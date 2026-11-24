@@ -475,7 +475,6 @@ def build_bundle(cfg, algorithm, topology):
         configure_kernels,
         liger_hidden_act,
     )
-    from specforge.modeling.draft.layers.mlp import MoEFFN
     from specforge.training.assembly import ModelBundle, _device
     from specforge.training.model_loading import training_target_config
 
@@ -589,7 +588,6 @@ def build_bundle(cfg, algorithm, topology):
         model,
         use_liger=use_liger,
         use_fused_conv=cfg.model.use_fused_conv,
-        moe_experts_kernel=cfg.model.moe_experts_kernel,
     )
     if cfg.training.attention_backend == "flex_attention":
         _raise_flex_recompile_limit()
@@ -648,9 +646,6 @@ def build_bundle(cfg, algorithm, topology):
         "canonical_lr_scheduler_min_lr_ratio": float(cfg.training.min_lr_ratio),
         "canonical_lr_scheduler_options": dict(cfg.training.lr_scheduler_options),
     }
-    if any(isinstance(module, MoEFFN) for module in model.modules()):
-        # Dense drafts never record the kernel, so their earlier checkpoints still resume.
-        contract["canonical_moe_experts_kernel"] = cfg.model.moe_experts_kernel
     from specforge.training.provenance import model_resume_provenance
 
     provenance = model_resume_provenance(
