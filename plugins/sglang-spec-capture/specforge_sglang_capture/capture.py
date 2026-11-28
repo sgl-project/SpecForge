@@ -208,9 +208,9 @@ class CaptureObserver:
                     jobs.append(self.runtime.hs.snapshot(req, item, aux, last_hidden))
                     continue
                 except Exception as exc:
-                    item = dataclasses.replace(item, error=str(exc))
-            self.runtime.hs.capture_error(req, item.error)
-            native_items.append(item)
+                    self.runtime.hs.record_capture_error(exc)
+            else:
+                self.runtime.hs.record_capture_error(RuntimeError(item.error))
         output = CaptureDeviceOutput.from_rows(
             self.runtime, native_items, aux, last_hidden, copy=can_run_graph
         )

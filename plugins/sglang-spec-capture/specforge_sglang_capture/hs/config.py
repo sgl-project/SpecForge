@@ -23,7 +23,6 @@ class HSConfig:
     output_bytes: int = 512 << 20
     device_bytes: int = 256 << 20
     max_workers: int = 4
-    attempt_capacity: int = 4096
 
     @classmethod
     def from_env(cls) -> HSConfig:
@@ -42,7 +41,6 @@ class HSConfig:
             "output_bytes",
             "device_bytes",
             "max_workers",
-            "attempt_capacity",
         ):
             env = "SPECFORGE_HS_" + name.upper()
             value = int(os.environ.get(env, str(getattr(cls, name))))

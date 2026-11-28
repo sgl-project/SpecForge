@@ -124,7 +124,7 @@ class RolloutWorker:
         return f"{self.run_id}:{task.task_id}"
 
     def lease_tasks(self, max_tasks: int) -> List[PromptTask]:
-        """Lease once, including queued preparation in worker health."""
+        """Count leased tasks while they await byte capacity or generation."""
         with self._health_lock:
             if self._state in ("stopped", "draining"):
                 return []
@@ -133,14 +133,12 @@ class RolloutWorker:
             self._begin_batch(len(tasks))
         return tasks
 
-    def fail_leased(self, tasks, reason: str, *, unhealthy: bool = True) -> None:
-        if unhealthy:
-            self._mark_unhealthy(reason)
+    def fail_leased(self, tasks, reason: str, *, retryable: bool) -> None:
         self.controller.fail_prompt_tasks(
             self.worker_id,
             [task.task_id for task in tasks],
             reason=reason,
-            retryable=True,
+            retryable=retryable,
         )
         self._finish_batch(len(tasks))
 
@@ -148,7 +146,7 @@ class RolloutWorker:
         return self.run_leased(self.lease_tasks(max_tasks), max_tasks=max_tasks)
 
     def run_leased(
-        self, tasks: List[PromptTask], *, max_tasks: Optional[int] = None, prepared=None
+        self, tasks: List[PromptTask], *, max_tasks: Optional[int] = None
     ) -> List[SampleRef]:
         """Execute an existing lease; preparation never leases a second time."""
         if not tasks:
@@ -173,12 +171,6 @@ class RolloutWorker:
                 raise NotImplementedError(
                     "target-TP batch partitioning is supported for colocated "
                     "feature capture only"
-                )
-            if prepared is not None:
-                produce_refs = (
-                    lambda _tasks, *, capture: self.feature_source.produce_prepared(
-                        prepared, capture=capture
-                    )
                 )
             return self._run_ref_source(tasks, produce_refs)
 
@@ -288,7 +280,7 @@ class RolloutWorker:
                 self.worker_id,
                 [t.task_id for t in tasks],
                 reason=f"produce_refs:{exc}",
-                retryable=True,
+                retryable=not getattr(self.feature_source, "hs_capture", False),
             )
             self._finish_batch(len(tasks))
             raise

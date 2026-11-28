@@ -567,27 +567,21 @@ def _cleanup_online_published_refs(store, channel):
     from specforge.runtime.data_plane.streaming_ref_channel import StreamingRefChannel
 
     reader = StreamingRefChannel(channel.path)
-    cleanup = getattr(store, "cleanup_terminal_refs", None)
+    drained = channel.consumer_done() and channel.is_closed()
     errors = []
     while True:
         refs = reader.poll(max_n=1024)
         if not refs:
             break
-        if callable(cleanup):
+        for ref in refs:
+            # All ranks must finish reading before terminal cleanup can free
+            # an HS publication. A failure sentinel may precede loader drain.
+            if ref.metadata.get("physical_keys") and not drained:
+                continue
             try:
-                cleanup(
-                    refs,
-                    consumer_done=channel.consumer_done(),
-                    producer_closed=channel.is_closed(),
-                )
+                abort_feature_ref(store, ref, reason="online-attempt-finished")
             except Exception as exc:
-                errors.append(f"{type(exc).__name__}: {exc}")
-        else:
-            for ref in refs:
-                try:
-                    abort_feature_ref(store, ref, reason="online-attempt-finished")
-                except Exception as exc:
-                    errors.append(f"{ref.sample_id}: {type(exc).__name__}: {exc}")
+                errors.append(f"{ref.sample_id}: {type(exc).__name__}: {exc}")
     if errors:
         raise RuntimeError("terminal published-ref scan unresolved: " + repr(errors))
 

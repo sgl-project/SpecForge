@@ -1,16 +1,8 @@
-"""Capture values, ownership handles, and canonical feature validation.
-
-The capture runtime names the auxiliary output and post-norm last hidden state.
-The sink assigns their physical object keys. Each ContentBlockKey keeps its
-canonical token tuple locally for prefix validation.
-"""
+"""Read-only values and feature validation for Teacher capture."""
 
 from __future__ import annotations
 
-import hashlib
-import json
-import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, Mapping
 
@@ -43,24 +35,11 @@ def checked_int(value: int, name: str, minimum: int = 0) -> int:
     return value
 
 
-def canonical_digest(value) -> str:
-    encoded = json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    )
-    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
-
-
-def _normalized_error(error: BaseException) -> BaseException:
-    """A safe error outcome cannot retain drained tensor/stream traceback locals."""
-    try:
-        clean = type(error)(str(error))
-    except BaseException:
-        clean = RuntimeError(f"{type(error).__name__}: {error}")
-    clean.__traceback__ = None
-    clean.__cause__ = None
-    clean.__context__ = None
-    clean.__suppress_context__ = True
-    return clean
+def _normalized_error(error: BaseException) -> Exception:
+    """Copy the error message without retaining released buffers in a traceback."""
+    if isinstance(error, (CaptureContractError, CaptureCancelledError)):
+        return type(error)(str(error))
+    return RuntimeError(str(error))
 
 
 @dataclass(frozen=True)
@@ -91,25 +70,15 @@ class FeatureSpec:
 @dataclass(frozen=True)
 class FeatureSchema:
     features: tuple[FeatureSpec, ...]
-    signature: str = field(init=False)
-    row_bytes: int = field(init=False)
 
     def __post_init__(self):
-        if not isinstance(self.features, tuple) or not self.features:
-            raise CaptureContractError("features must be a nonempty immutable tuple")
-        if any(not isinstance(f, FeatureSpec) for f in self.features):
-            raise CaptureContractError("schema requires FeatureSpec entries")
-        if len({f.name for f in self.features}) != len(self.features):
-            raise CaptureContractError("duplicate feature artifact")
-        manifest = [(f.name, f.width, f.dtype, f.layer_ids) for f in self.features]
-        object.__setattr__(
-            self, "signature", canonical_digest(["spec-features-v1", manifest])
-        )
-        object.__setattr__(
-            self,
-            "row_bytes",
-            sum(f.width * DTYPE_BYTES[f.dtype] for f in self.features),
-        )
+        names = {spec.name for spec in self.features}
+        if not names or len(names) != len(self.features):
+            raise CaptureContractError("schema requires distinct feature names")
+
+    @property
+    def row_bytes(self) -> int:
+        return sum(spec.width * DTYPE_BYTES[spec.dtype] for spec in self.features)
 
     def validate(
         self, features: Mapping[str, torch.Tensor], rows: int, device: str | None = None
@@ -142,17 +111,6 @@ class ExecutionIdentity:
     attempt_id: str
     execution_epoch: int
 
-    def __post_init__(self):
-        if not all(
-            isinstance(v, str) and v
-            for v in (self.server_epoch, self.request_id, self.attempt_id)
-        ):
-            raise CaptureContractError(
-                "execution identity fields must be nonempty strings"
-            )
-        checked_int(self.execution_epoch, "execution epoch")
-
-
 @dataclass(frozen=True)
 class ContentBlockKey:
     namespace: str
@@ -160,25 +118,21 @@ class ContentBlockKey:
     end: int
     digest: str
     parent_digest: str
-    _tokens: tuple[int, ...] = field(repr=False)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class PrefixLease:
-    lease_id: str
     coverage_end: int
 
 
 @dataclass(frozen=True)
 class OutputReservation:
-    reservation_id: str
     execution: ExecutionIdentity
     host_bytes: int
     pinned_bytes: int
     device_bytes: int
     N: int
     L: int
-    passthrough_bytes: int
 
 
 @dataclass(frozen=True)
@@ -188,10 +142,8 @@ class CapturePlan:
     tokens: tuple[int, ...]
     N: int
     L: int
-    schema_signature: str
     lease: PrefixLease
     reservation: OutputReservation
-    plan_digest: str
 
 
 @dataclass(frozen=True)
@@ -204,62 +156,24 @@ class CapturedSpan:
 
 
 class MaterializedSample:
-    """Owned CPU output; release only after every sink reader has ended.
-
-    A release drops this object's tensor references before returning its budget.
-    Copies/views retained by the caller must have ended before invoking release.
-    """
+    """Own CPU features until the sink releases its final read."""
 
     def __init__(
         self,
-        execution: ExecutionIdentity,
         features: Mapping[str, torch.Tensor],
-        n_tokens: int,
         on_release: Callable[[], None],
     ) -> None:
-        self.execution = execution
-        self.n_tokens = n_tokens
-        self._features = MappingProxyType(dict(features))
+        self._features = MappingProxyType(features)
         self._on_release = on_release
-        self._lock = threading.Lock()
-        self._released = False
 
     @property
     def features(self) -> Mapping[str, torch.Tensor]:
-        with self._lock:
-            if self._released:
-                raise CaptureContractError("sample already released")
-            return self._features
+        if self._on_release is None:
+            raise CaptureContractError("sample already released")
+        return self._features
 
     def release(self) -> None:
-        with self._lock:
-            if self._released:
-                return
-            self._released = True
+        if self._on_release is not None:
             self._features = MappingProxyType({})
-            callback, self._on_release = self._on_release, lambda: None
-        callback()
-
-
-@dataclass(frozen=True)
-class CaptureCompletion:
-    execution: ExecutionIdentity
-    sample: MaterializedSample | None = None
-    error: BaseException | None = None
-
-    def __post_init__(self):
-        if (self.sample is None) == (self.error is None):
-            raise CaptureContractError("completion must have exactly one outcome")
-
-
-class DrainHandle:
-    """A timeout means storage is still owned, never permission to reclaim."""
-
-    def __init__(self, event: threading.Event):
-        self._event = event
-
-    def done(self) -> bool:
-        return self._event.is_set()
-
-    def wait(self, timeout: float | None = None) -> bool:
-        return self._event.wait(timeout)
+            release, self._on_release = self._on_release, None
+            release()

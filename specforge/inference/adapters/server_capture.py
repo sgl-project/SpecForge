@@ -31,6 +31,7 @@ import json
 import logging
 import threading
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
@@ -39,12 +40,7 @@ from specforge.inference.capture import (
     CaptureMismatchError,
     verify_capture_specs,
 )
-from specforge.inference.capture_protocol import (
-    CaptureCapacityDeclined,
-    CaptureProtocol,
-    attempt_keys,
-    request_digest,
-)
+from specforge.inference.capture_protocol import CaptureProtocol, attempt_keys
 from specforge.runtime.contracts import (
     SCHEMA_VERSION,
     FeatureSpec,
@@ -58,6 +54,7 @@ logger = logging.getLogger(__name__)
 #: The supported capture integration.
 SERVER_CAPTURE_BACKENDS = ("plugin",)
 _SERVER_INFO_TIMEOUT_S = 30.0
+_HS_CAPABILITY_ID = ("protocol_version", "server_epoch", "capture_namespace", "capture_signature")
 _CAPTURE_HINTS = {
     "plugin": "the specforge-sglang-capture plugin with SPECFORGE_SPEC_CAPTURE=1",
 }
@@ -398,8 +395,8 @@ class SGLangServerCaptureAdapter:
                     }
             specs[name] = FeatureSpec(name=name, shape=shape, dtype=dtype, **extra)
             nbytes += _spec_nbytes(shape, dtype)
-        if result.get("publication_ownership") == "attempt-v1":
-            feature_keys = dict(result["physical_keys"])
+        if self.hs_capture:
+            feature_keys = {name: meta["key"] for name, meta in feats.items()}
         else:
             feature_keys = {name: f"{sample_id}/{name}" for name in specs}
         ref = SampleRef(
@@ -433,48 +430,16 @@ class SGLangServerCaptureAdapter:
                 ),
             },
         )
-        if result.get("protocol_version") == 1:
+        if self.hs_capture:
+            ref.metadata["physical_keys"] = feature_keys
             ref.metadata["capture_fence"] = {
-                **{
-                    name: result[name]
-                    for name in (
-                        "server_epoch",
-                        "store_id",
-                        "sample_id",
-                        "gen",
-                        "attempt_id",
-                        "reservation_token",
-                    )
-                },
-                "protocol_version": 1,
-                "control_url": self.base_url + "/spec_capture/control",
-                "timeout_s": self.timeout_s,
-                **{
-                    name: result[name]
-                    for name in (
-                        "object_key_layout",
-                        "publication_ownership",
-                        "physical_keys",
-                        "writer_drained",
-                        "state",
-                    )
-                    if name in result
-                },
+                name: result[name] for name in ("server_epoch", "attempt_id")
             }
             ref.metadata["capture_diagnostics"] = {
-                name: result.get(name)
-                for name in (
-                    "H",
-                    "L",
-                    "N",
-                    "span",
-                    "execution_epoch",
-                    "rank",
-                    "reused_tokens",
-                    "capture_namespace",
-                    "capture_signature",
-                )
+                name: result[name]
+                for name in ("H", "L", "N", "span", "execution_epoch", "rank")
             }
+            ref.metadata["capture_diagnostics"]["reused_tokens"] = result["L"]
         if "arena" in result:
             # Arena objects stay on the capture server; currently only online
             # NVLink capture uses the arena.
@@ -489,230 +454,68 @@ class SGLangServerCaptureAdapter:
             }
         return ref
 
-    # -- the RefSource entry point ----------------------------------------------
-    def produce_refs(
-        self, tasks: List[PromptTask], *, capture: CaptureConfig
-    ) -> List[Union["SampleRef", ServerCaptureFailure]]:  # noqa: F821
-        """One batched server call -> one committed-ready ref per task.
-
-        Order-aligned with ``tasks``; a per-task server error becomes a
-        :class:`ServerCaptureFailure` (the worker fails just that lease). Any
-        transport-level error raises — the worker fails the whole lease batch
-        retryable, mirroring ``generate_features`` semantics.
-        """
-        prepared = self.prepare_refs_batches([tasks], capture=capture)
-        self.register_prepared_batches(prepared)
-        return self.produce_prepared(prepared[0], capture=capture)
-
-    def prepare_refs_batches(self, task_batches, *, capture: CaptureConfig):
-        """Build bounded lease groups without registering a writer yet."""
-        self._resolve_server_capture()
-        capability = (
-            self._capture_protocol.capability()
-            if self._capture_protocol is not None
-            else None
-        )
-        if self.hs_capture:
-            if (
-                capability is None
-                or capability.get("published_ownership") != "attempt-v1"
-            ):
-                raise RuntimeError(
-                    "HS capture requires native plugin attempt-v1 capability"
-                )
-            if capability.get("cache_enabled") is not self.hs_prefix_cache:
-                raise RuntimeError("HS cache setting disagrees with server capability")
-        if capability is not None:
-            required = ("prepare_capture_retry", "track_capture_fence")
-            if any(not callable(getattr(self.store, name, None)) for name in required):
-                raise TypeError("negotiated capture requires attempt-fenced store")
-            requested_layers = tuple(capture.aux_hidden_state_layer_ids or ())
-            schema = {item["name"]: item for item in capability["schema"]}
-            if (
-                requested_layers
-                and schema.get("aux", {}).get("width") != capture.expected_aux_width
-            ):
-                raise CaptureMismatchError("server capability aux width mismatch")
-            if (
-                self.schema.last_hidden_feature is not None
-                and schema.get("last_hidden", {}).get("width")
-                != capture.target_hidden_size
-            ):
-                raise CaptureMismatchError(
-                    "server capability last hidden width mismatch"
-                )
-            if (
-                requested_layers
-                and tuple(schema.get("aux", {}).get("layer_ids", ()))
-                != requested_layers
-            ):
-                raise CaptureMismatchError("server capability aux layer order mismatch")
-        prepared = []
-        for tasks in task_batches:
-            body = self._request_inputs(tasks)
-            body["extra_key"] = [uuid.uuid4().hex for _ in tasks]
-            payloads = [self._spec_capture_payload(task) for task in tasks]
-            if capability is not None:
-                for payload in payloads:
-                    self.store.prepare_capture_retry(payload["sample_id"])
-                if capability["cache_enabled"]:
-                    body["extra_key"] = [capability["capture_namespace"]] * len(tasks)
-            prepared.append(
-                dict(
-                    tasks=tasks,
-                    body=body,
-                    payloads=payloads,
-                    capability=capability,
-                    estimated_bytes=self._output_bytes(tasks, capability),
-                )
-            )
-        return prepared
-
-    def _output_bytes(
-        self, tasks: list[PromptTask], capability: dict | None
-    ) -> int | None:
-        # The negotiated schema fixes the complete engine tensor width/dtype.
-        # Passthrough tensors are int64 and have client-declared trailing dims.
-        if capability is None:
-            return None
+    def _capability(self, capture: CaptureConfig) -> dict:
+        capability = self._capture_protocol.capability()
+        if capability["cache_enabled"] is not self.hs_prefix_cache:
+            raise RuntimeError("HS cache setting disagrees with server capability")
         schema = {item["name"]: item for item in capability["schema"]}
-        per_token = 0
-        for artifact, feature in (
-            ("aux", self.schema.aux_feature),
-            ("last_hidden", self.schema.last_hidden_feature),
+        aux = schema["aux"]
+        if (
+            aux["width"] != capture.expected_aux_width
+            or tuple(aux["layer_ids"]) != capture.aux_hidden_state_layer_ids
         ):
-            if feature is not None:
-                item = schema[artifact]
-                width = int(item["width"])
-                if width < 1 or item["dtype"] not in _DTYPE_BYTES:
-                    raise ValueError("invalid negotiated capture output schema")
-                per_token += width * _DTYPE_BYTES[item["dtype"]]
-        for _name, _key, trailing in self.schema.passthrough:
-            per_token += _spec_nbytes((1, *trailing), "int64")
+            raise CaptureMismatchError("server capability aux width or layer order mismatch")
+        if any(item["dtype"] not in _DTYPE_BYTES for item in schema.values()):
+            raise CaptureMismatchError("server capability has unsupported feature dtype")
+        if schema["last_hidden"]["width"] != capture.target_hidden_size:
+            raise CaptureMismatchError("server capability last hidden width mismatch")
+        return capability
+
+    def estimate_output_bytes(
+        self, tasks: list[PromptTask], capture: CaptureConfig
+    ) -> int:
+        schema = self._capability(capture)["schema"]
+        per_token = sum(item["width"] * _DTYPE_BYTES[item["dtype"]] for item in schema)
+        per_token += sum(
+            _spec_nbytes(trailing, "int64") for _, _, trailing in self.schema.passthrough
+        )
         if self.schema.attention_mask_feature is not None:
             per_token += 8
-        return sum(len(task.payload["input_ids"]) * per_token for task in tasks)
-
-    def registration_capacity(self) -> int | None:
-        """Return the negotiated endpoint's atomic begin bound before leasing."""
-        if self._capture_protocol is None:
-            return None
-        capability = self._capture_protocol.capability()
-        capacity = self._registration_capacity(capability)
-        if capability is not None and not capability.get("begin_batch"):
-            return 1
-        return capacity
+        return sum(len(task.payload["input_ids"]) for task in tasks) * per_token
 
     @staticmethod
-    def _registration_capacity(capability: dict | None) -> int | None:
-        if capability is None:
-            return None
-        capacity = capability.get("limits", {}).get("attempt_capacity")
-        if capacity is not None and (
-            isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1
+    def _verify_hs_result(result: dict, payload: dict, capability: dict, n: int) -> None:
+        for name in (*_HS_CAPABILITY_ID, "attempt_id"):
+            if result.get(name) != payload[name]:
+                raise RuntimeError("capture response identity mismatch: " + name)
+        reused, cached = result.get("L"), result.get("H")
+        if (
+            type(reused) is not int
+            or type(cached) is not int
+            or not 0 <= reused <= cached <= n
+            or reused >= n
+            or type(result.get("N")) is not int
+            or result["N"] != n
+            or result.get("span") != [reused, n]
         ):
-            raise RuntimeError("invalid capture attempt capacity")
-        return capacity
-
-    def register_prepared_batches(self, prepared):
-        """Coalesce all currently ready leases into one endpoint begin_batch."""
-        if not prepared:
-            return
-        capability = prepared[0]["capability"]
-        if any(item["capability"] != capability for item in prepared):
-            raise RuntimeError("capture capability changed within registration batch")
-        if capability is None:
-            return
-        payloads = [payload for item in prepared for payload in item["payloads"]]
-        tasks = [task for item in prepared for task in item["tasks"]]
-        capacity = self._registration_capacity(capability)
-        if capacity is not None and len(tasks) > capacity:
-            # No attempt identity or local begin intent exists yet. The producer
-            # splits ready groups before this boundary; direct callers receive a
-            # local error rather than an ambiguous partial remote reservation.
-            raise ValueError("registration batch exceeds capture attempt capacity")
-        requests = []
-        for item in prepared:
-            item["begin_control_url"] = self._capture_protocol.url
-        retryable_payloads = {
-            id(payload)
-            for item in prepared
-            if item.get("registration_refused")
-            for payload in item["payloads"]
-        }
-        for task, payload in zip(tasks, payloads):
-            names = [
-                *payload["features"].values(),
-                *(x["name"] for x in payload.get("passthrough", ())),
-            ]
-            # Freeze the begin identity before crossing HTTP. Even a lost reply
-            # must not let a late cleanup retarget a peer's replacement writer.
-            if "attempt_id" in payload and id(payload) not in retryable_payloads:
-                raise RuntimeError("prepared capture registration cannot be replayed")
-            payload.update(
-                attempt_id=payload.get("attempt_id", uuid.uuid4().hex),
-                server_epoch=capability["server_epoch"],
-                replace=False,
-            )
-            payload["request_digest"] = request_digest(
-                task.payload["input_ids"], payload
-            )
-            requests.append(
-                (payload, task.payload["input_ids"], payload["attempt_id"], names)
-            )
-        for item in prepared:
-            item["registration_refused"] = False
-        try:
-            fences = self.store.begin_capture_attempts(
-                self._capture_protocol, capability, requests
-            )
-        except CaptureCapacityDeclined:
-            for item in prepared:
-                item["registration_refused"] = True
-            raise
-        for payload, fence in zip(payloads, fences):
-            payload.update(
-                {
-                    name: capability[name]
-                    for name in (
-                        "server_epoch",
-                        "capture_namespace",
-                        "capture_signature",
-                    )
-                }
-            )
-            payload.update(
-                {
-                    name: fence[name]
-                    for name in ("protocol_version", "attempt_id", "reservation_token")
-                }
-            )
-            if fence.get("object_key_layout") == "attempt-v1":
-                payload["object_key_layout"] = "attempt-v1"
-
-    @staticmethod
-    def _verify_hs_feature_metadata(
-        result: dict, payload: dict, capability: dict
-    ) -> None:
-        """Check the complete negotiated schema, including passthrough dtype."""
+            raise RuntimeError("HS capture returned invalid absolute span")
         schema = {item["name"]: item for item in capability["schema"]}
-        n = result.get("N")
-        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
-            raise RuntimeError("negotiated capture returned invalid token count")
         expected = {
             name: ((1, n, int(schema[artifact]["width"])), schema[artifact]["dtype"])
             for artifact, name in payload["features"].items()
         }
-        expected.update(
-            {
-                item["name"]: (tuple(item["shape"]), item["dtype"])
-                for item in payload.get("passthrough", ())
-            }
-        )
+        for item in payload.get("passthrough", ()):
+            shape = tuple(item["shape"])
+            if shape[:2] != (1, n):
+                raise RuntimeError("HS passthrough requires the full prompt: " + item["name"])
+            expected[item["name"]] = (shape, item["dtype"])
         actual = result.get("features", {})
         if set(actual) != set(expected):
             raise RuntimeError("negotiated capture feature names mismatch")
+        keys = attempt_keys(payload, expected)
         for name, (shape, dtype) in expected.items():
+            if actual[name].get("key") != keys[name]:
+                raise RuntimeError("HS capture immutable key mismatch: " + name)
             if (
                 tuple(actual[name].get("shape", ())) != shape
                 or actual[name].get("dtype") != dtype
@@ -721,45 +524,27 @@ class SGLangServerCaptureAdapter:
                     "negotiated capture feature shape/dtype mismatch: " + name
                 )
 
-    def unreturned_prepared(self, prepared, refs):
-        """Retain only per-task failures for exact-attempt retirement."""
-        returned = {ref.sample_id for ref in refs}
-        pairs = [
-            (task, payload)
-            for task, payload in zip(prepared["tasks"], prepared["payloads"])
-            if payload["sample_id"] not in returned
-        ]
-        if not pairs:
-            return None
-        tasks, payloads = map(list, zip(*pairs))
-        return {
-            **prepared,
-            "tasks": tasks,
-            "payloads": payloads,
-            "estimated_bytes": self._output_bytes(tasks, prepared["capability"]),
-        }
-
-    def discard_prepared_batches(self, prepared):
-        # Resolve uncertain begin replies using the store's immutable original
-        # intent, then retire that exact writer before releasing byte credits.
-        for item in prepared:
-            for payload in item["payloads"]:
-                if "attempt_id" not in payload:
-                    continue  # This lease never registered a server writer.
-                self.store.discard_capture_attempt(
-                    payload["sample_id"],
-                    server_epoch=payload["server_epoch"],
-                    attempt_id=payload["attempt_id"],
-                    control_url=item["begin_control_url"],
-                    reservation_token=payload.get("reservation_token"),
-                )
-
-    def produce_prepared(self, prepared, *, capture: CaptureConfig):
-        tasks = prepared["tasks"]
-        body = prepared["body"]
-        capture_payloads = prepared["payloads"]
-        capability = prepared["capability"]
+    def produce_refs(
+        self, tasks: List[PromptTask], *, capture: CaptureConfig
+    ) -> List[Union[SampleRef, ServerCaptureFailure]]:
         server_capture = self._resolve_server_capture()
+        body = self._request_inputs(tasks)
+        capture_payloads = [self._spec_capture_payload(task) for task in tasks]
+        capability = self._capability(capture) if self.hs_capture else None
+        if capability is not None:
+            for payload in capture_payloads:
+                payload.update(
+                    {k: capability[k] for k in _HS_CAPABILITY_ID},
+                    attempt_id=uuid.uuid4().hex,
+                    object_key_layout="attempt-v1",
+                    replace=False,
+                )
+            if self.hs_prefix_cache:
+                body["extra_key"] = [capability["capture_namespace"]] * len(tasks)
+            else:
+                body["extra_key"] = ["spec-attempt:" + p["attempt_id"] for p in capture_payloads]
+        else:
+            body["extra_key"] = [uuid.uuid4().hex for _ in tasks]
         sampling_params = {"temperature": 0.0, "max_new_tokens": 0}
         body["sampling_params"] = [
             {
@@ -770,232 +555,151 @@ class SGLangServerCaptureAdapter:
             }
             for payload in capture_payloads
         ]
-        for payload in capture_payloads:
-            feature_names = list(payload["features"].values())
-            feature_names.extend(
-                item["name"] for item in payload.get("passthrough", ())
-            )
-            self.store.track_external_attempt(
-                payload["sample_id"],
-                generation=int(payload["gen"]),
-                feature_names=feature_names,
-                server_url=self.base_url,
-            )
-        try:
-            rows = self.post_fn(
-                f"{self.base_url}/generate", json_body=body, timeout=self.timeout_s
-            )
-        except Exception as exc:
-            if (
-                self._capture_protocol is not None
-                and getattr(getattr(exc, "response", None), "status_code", None) == 409
-            ):
-                self._capture_protocol.capability(refresh=True)
-            raise
+        if not self.hs_capture:
+            for payload in capture_payloads:
+                self.store.track_external_attempt(
+                    payload["sample_id"],
+                    generation=int(payload["gen"]),
+                    feature_names=[
+                        *payload["features"].values(),
+                        *(item["name"] for item in payload["passthrough"]),
+                    ],
+                    server_url=self.base_url,
+                )
+        rows = self.post_fn(
+            f"{self.base_url}/generate", json_body=body, timeout=self.timeout_s
+        )
         rows = _flatten_list_wrappers(rows)
         if len(rows) != len(tasks):
             raise RuntimeError(
                 f"spec-capture server returned {len(rows)} rows for "
                 f"{len(tasks)} tasks"
             )
-        capture_hint = _CAPTURE_HINTS[server_capture]
-        out: List[Union[Any, ServerCaptureFailure]] = []
-        successful_refs = []
-        for task, row, payload in zip(tasks, rows, capture_payloads):
-            if not isinstance(row, dict):
-                raise RuntimeError(
-                    "spec-capture server returned a non-object row for task "
-                    f"{task.task_id}: {type(row).__name__}"
-                )
-            meta = row.get("meta_info") or {}
-            # meta_info["spec_capture"] is the per-request result dict (or an
-            # {"error": ...} marker) from the server's dedicated output field.
-            result = _capture_result_for_task(
-                meta.get("spec_capture"),
-                task_id=task.task_id,
-                expected_sample_id=self._sample_id(task),
-            )
-            if not result:
-                out.append(
-                    ServerCaptureFailure(
-                        task_id=task.task_id,
-                        reason=(
-                            "server_capture: response carries no spec_capture "
-                            f"result — is the server running {capture_hint}?"
-                        ),
-                        retryable=False,
-                    )
-                )
-                continue
-            if result.get("error"):
-                out.append(
-                    ServerCaptureFailure(
-                        task_id=task.task_id,
-                        reason=f"server_capture:{result['error']}",
-                        retryable=True,
-                    )
-                )
-                continue
-            expected_identity = {
-                "sample_id": self._sample_id(task),
-                "store_id": str(self.store.store_id),
-                "gen": 1,
-            }
-            actual_identity = {
-                "sample_id": str(result.get("sample_id")),
-                "store_id": str(result.get("store_id")),
-                "gen": int(result.get("gen", -1)),
-            }
-            if actual_identity != expected_identity:
-                raise RuntimeError(
-                    "spec-capture server returned the wrong object identity for "
-                    f"task {task.task_id}: {actual_identity} != "
-                    f"{expected_identity}"
-                )
-            if capability is not None:
-                for name in (
-                    "protocol_version",
-                    "server_epoch",
-                    "capture_namespace",
-                    "capture_signature",
-                    "attempt_id",
-                    "reservation_token",
-                ):
-                    if result.get(name) != payload.get(name):
-                        if name == "server_epoch":
-                            self._capture_protocol.invalidate_epoch(result.get(name))
-                        raise RuntimeError(
-                            "negotiated capture response identity mismatch: " + name
-                        )
+        out = []
+        with ExitStack() as cleanup:
+            for task, row, payload in zip(tasks, rows, capture_payloads):
+                ref = self._read_result(task, row, payload, capture, capability, server_capture)
                 if self.hs_capture:
-                    if result.get("request_digest") != payload.get("request_digest"):
-                        raise RuntimeError(
-                            "negotiated capture response request digest mismatch"
-                        )
-                    self._verify_hs_feature_metadata(result, payload, capability)
-                if capability.get("published_ownership") == "attempt-v1":
-                    if (
-                        result.get("publication_ownership") != "attempt-v1"
-                        or result.get("state") != "PUBLISHED"
-                        or not result.get("writer_drained")
-                    ):
-                        raise RuntimeError(
-                            "capture response omitted drained ownership transfer"
-                        )
-                    names = [
-                        *payload["features"].values(),
-                        *(x["name"] for x in payload.get("passthrough", ())),
-                    ]
-                    keys = attempt_keys(result, names)
-                    if result.get("physical_keys") != keys or any(
-                        result.get("features", {}).get(name, {}).get("key") != key
-                        for name, key in keys.items()
-                    ):
-                        raise RuntimeError("capture response immutable keys mismatch")
-                if self.hs_capture:
-                    N, L = len(task.payload["input_ids"]), result.get("L")
-                    if (
-                        isinstance(L, bool)
-                        or not isinstance(L, int)
-                        or not 0 <= L < N
-                        or result.get("N") != N
-                        or result.get("span") != [L, N]
-                    ):
-                        raise RuntimeError(
-                            "negotiated capture returned invalid absolute span"
-                        )
-            ref = self._ref_from_result(task, result, capture)
-            if capability is not None and ref.estimated_bytes > self._output_bytes(
-                [task], capability
-            ):
-                raise RuntimeError(
-                    "capture output exceeded negotiated byte reservation"
-                )
-            # A capture shorter than the prompt is corrupt: it means cache
-            # isolation or another full-prefill invariant failed despite the
-            # request's fresh namespace.
-            expected_len = len(task.payload["input_ids"])
-            short = {
-                name: spec.shape
-                for name, spec in ref.feature_specs.items()
-                if len(spec.shape) >= 2 and spec.shape[1] != expected_len
-            }
-            if short:
-                self.store.adopt(ref)
-                abort_feature_ref(self.store, ref, reason="seq-len-mismatch")
-                out.append(
-                    ServerCaptureFailure(
-                        task_id=task.task_id,
-                        reason=(
-                            f"server_capture: captured seq len != prompt len "
-                            f"{expected_len} for {short}; the capture request "
-                            "did not execute a complete prefill"
-                        ),
-                        retryable=False,
+                    cleanup.callback(
+                        abort_feature_ref, self.store, ref, reason="capture-batch-failed"
                     )
-                )
-                continue
-            try:
-                recorded_aux_layer_ids = result.get("aux_layer_ids")
-                if (
-                    capture.aux_hidden_state_layer_ids
-                    and recorded_aux_layer_ids is None
-                ):
-                    raise CaptureMismatchError(
-                        f"[{ref.sample_id}] capture omitted aux-layer ids; "
-                        "cannot verify requested layers "
-                        f"{capture.aux_hidden_state_layer_ids}"
-                    )
-                verify_capture_specs(
-                    ref.feature_specs,
-                    capture,
-                    sample_id=ref.sample_id,
-                    recorded_aux_layer_ids=(
-                        tuple(recorded_aux_layer_ids)
-                        if recorded_aux_layer_ids is not None
-                        else None
-                    ),
-                    aux_feature_name=self.schema.aux_feature or "hidden_state",
-                    target_feature_name=self.schema.last_hidden_feature or "target",
-                )
-            except CaptureMismatchError as exc:
-                # Loud boundary failure; free the server-written keys so a
-                # mismatched sample is never consumable.
-                self.store.adopt(ref)
-                abort_feature_ref(self.store, ref, reason=f"contract:{exc}")
-                out.append(
-                    ServerCaptureFailure(
-                        task_id=task.task_id, reason=str(exc), retryable=False
-                    )
-                )
-                continue
-            # Do not transfer a successful row out of provisional ownership
-            # until every row in the response has passed structural and
-            # identity validation.  A later malformed row raises for the whole
-            # lease batch; adopting this prefix now would make it invisible to
-            # terminal provisional cleanup even though no refs are returned.
-            successful_refs.append(ref)
-            out.append(ref)
-        for index, ref in enumerate(successful_refs):
-            try:
-                self.store.adopt(ref)
-            except Exception as exc:
-                # No ref has left this call. An adopt may fail after installing
-                # ownership, so include the current row in the exact-ref rollback.
-                cleanup_errors = []
-                for unpublished in successful_refs[: index + 1]:
-                    try:
-                        abort_feature_ref(
-                            self.store, unpublished, reason="capture-adoption-failed"
+                out.append(ref)
+            for ref in out:
+                if isinstance(ref, SampleRef):
+                    if not self.hs_capture:
+                        cleanup.callback(
+                            abort_feature_ref, self.store, ref, reason="capture-adoption-failed"
                         )
-                    except Exception as cleanup_exc:
-                        cleanup_errors.append(f"{unpublished.sample_id}: {cleanup_exc}")
-                if cleanup_errors:
-                    raise RuntimeError(
-                        f"capture adoption rollback failed: {cleanup_errors}"
-                    ) from exc
-                raise
+                    self.store.adopt(ref)
+            cleanup.pop_all()
         return out
+
+    def _read_result(self, task, row, payload, capture, capability, server_capture):
+        capture_hint = _CAPTURE_HINTS[server_capture]
+        if not isinstance(row, dict):
+            raise RuntimeError(
+                "spec-capture server returned a non-object row for task "
+                f"{task.task_id}: {type(row).__name__}"
+            )
+        meta = row.get("meta_info") or {}
+        # meta_info["spec_capture"] is the per-request result dict (or an
+        # {"error": ...} marker) from the server's dedicated output field.
+        result = _capture_result_for_task(
+            meta.get("spec_capture"),
+            task_id=task.task_id,
+            expected_sample_id=self._sample_id(task),
+        )
+        if self.hs_capture and (not result or result.get("error")):
+            raise RuntimeError(f"HS capture failed for {task.task_id}: {result}")
+        if not result:
+            return ServerCaptureFailure(
+                task_id=task.task_id,
+                reason=(
+                    "server_capture: response carries no spec_capture "
+                    f"result — is the server running {capture_hint}?"
+                ),
+                retryable=False,
+            )
+        if result.get("error"):
+            return ServerCaptureFailure(
+                task_id=task.task_id,
+                reason=f"server_capture:{result['error']}",
+                retryable=True,
+            )
+        expected_identity = {
+            "sample_id": self._sample_id(task),
+            "store_id": str(self.store.store_id),
+            "gen": 1,
+        }
+        actual_identity = {
+            "sample_id": str(result.get("sample_id")),
+            "store_id": str(result.get("store_id")),
+            "gen": int(result.get("gen", -1)),
+        }
+        if actual_identity != expected_identity:
+            raise RuntimeError(
+                "spec-capture server returned the wrong object identity for "
+                f"task {task.task_id}: {actual_identity} != "
+                f"{expected_identity}"
+            )
+        if capability is not None:
+            self._verify_hs_result(result, payload, capability, len(task.payload["input_ids"]))
+        ref = self._ref_from_result(task, result, capture)
+        # A capture shorter than the prompt is corrupt: it means cache
+        # isolation or another full-prefill invariant failed despite the
+        # request's fresh namespace.
+        expected_len = len(task.payload["input_ids"])
+        short = {
+            name: spec.shape
+            for name, spec in ref.feature_specs.items()
+            if len(spec.shape) >= 2 and spec.shape[1] != expected_len
+        }
+        if short:
+            self.store.adopt(ref)
+            abort_feature_ref(self.store, ref, reason="seq-len-mismatch")
+            if self.hs_capture:
+                raise RuntimeError(f"HS capture returned short features: {short}")
+            return ServerCaptureFailure(
+                task_id=task.task_id,
+                reason=(
+                    f"server_capture: captured seq len != prompt len "
+                    f"{expected_len} for {short}; the capture request "
+                    "did not execute a complete prefill"
+                ),
+                retryable=False,
+            )
+        try:
+            recorded_aux_layer_ids = result.get("aux_layer_ids")
+            if (
+                capture.aux_hidden_state_layer_ids
+                and recorded_aux_layer_ids is None
+            ):
+                raise CaptureMismatchError(
+                    f"[{ref.sample_id}] capture omitted aux-layer ids; "
+                    "cannot verify requested layers "
+                    f"{capture.aux_hidden_state_layer_ids}"
+                )
+            verify_capture_specs(
+                ref.feature_specs,
+                capture,
+                sample_id=ref.sample_id,
+                recorded_aux_layer_ids=(
+                    tuple(recorded_aux_layer_ids)
+                    if recorded_aux_layer_ids is not None
+                    else None
+                ),
+                aux_feature_name=self.schema.aux_feature or "hidden_state",
+                target_feature_name=self.schema.last_hidden_feature or "target",
+            )
+        except CaptureMismatchError as exc:
+            # Loud boundary failure; free the server-written keys so a
+            # mismatched sample is never consumable.
+            self.store.adopt(ref)
+            abort_feature_ref(self.store, ref, reason=f"contract:{exc}")
+            if self.hs_capture:
+                raise
+            return ServerCaptureFailure(task_id=task.task_id, reason=str(exc), retryable=False)
+        return ref
 
     def health(self) -> Dict[str, Any]:
         return {

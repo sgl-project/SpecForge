@@ -102,18 +102,16 @@ class ConcurrentCaptureCudaTests(unittest.TestCase):
                 self.assertTrue(all(not future.done() for future in futures))
                 self.assertEqual(controller.stats()["pinned_bytes"], sample_bytes * 2)
                 offsets = [
-                    controller._reservations[p.reservation.reservation_id].pinned_offset
+                    controller._reservations[p.execution].pinned_offset
                     for p in plans
                 ]
                 self.assertEqual(abs(offsets[1] - offsets[0]), sample_bytes)
                 extra = ExecutionIdentity("cuda-probe", "extra", "extra", 0)
                 self.assertIsNone(controller.try_reserve_output(extra, 4, 0, 0))
-                drain = None
                 if cancel_first:
-                    drain = controller.invalidate(
+                    controller.invalidate(
                         plans[0].execution, "real DMA cancellation"
                     )
-                    self.assertFalse(drain.done())
                     self.assertEqual(
                         controller.stats()["pinned_bytes"], sample_bytes * 2
                     )
@@ -127,8 +125,6 @@ class ConcurrentCaptureCudaTests(unittest.TestCase):
                         samples.append(sample)
                         for name, tensor in sample.features.items():
                             self.assertTrue(torch.equal(tensor, expected[i][name]))
-                if drain is not None:
-                    self.assertTrue(drain.wait(2))
                 self.assertEqual(controller.stats()["pinned_bytes"], 0)
                 self.assertEqual(controller.stats()["device_bytes"], 0)
             for sample in samples:
@@ -138,7 +134,6 @@ class ConcurrentCaptureCudaTests(unittest.TestCase):
             )
             stats = controller.stats()
             self.assertEqual(stats["output_bytes"], 0)
-            self.assertEqual(stats["quarantined_executions"], 0)
             self.assertEqual(stats["pinned_arena_bytes"], sample_bytes * 2)
             self.assertEqual(stats["pinned_free_bytes"], sample_bytes * 2)
             print(
@@ -161,8 +156,6 @@ class ConcurrentCaptureCudaTests(unittest.TestCase):
                     pass
             for sample in samples:
                 sample.release()
-            controller.poll_completed()
-            controller.poll_drained()
             controller.shutdown()
 
     def test_two_real_d2h_jobs_are_isolated_and_bitexact(self):

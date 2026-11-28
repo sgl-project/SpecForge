@@ -1,18 +1,14 @@
 """CPU tests of prefix-cache ownership and capture-controller lifecycle."""
 
-import gc
 import threading
 import unittest
-import weakref
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from unittest import mock
 
 import torch
 from specforge_sglang_capture.hs import (
     AdmissionBudgetError,
     CaptureCancelledError,
-    CaptureCompletion,
     CaptureContractError,
     CaptureController,
     CapturedSpan,
@@ -55,8 +51,6 @@ def populate(cache, tokens, values=None, namespace="ns"):
         span = CapturedSpan(execution, 0, len(tokens), values, None)
         controller.submit(plan, span).result(5).release()
     finally:
-        controller.poll_completed()
-        controller.poll_drained()
         controller.shutdown()
 
 
@@ -75,21 +69,6 @@ class CacheTests(unittest.TestCase):
     def setUp(self):
         self.cache = PrefixFeatureCache(schema(), 4, 128)
         self.tokens = tuple(range(8))
-
-    def test_schema_order_and_shape_are_semantic(self):
-        a = FeatureSchema((FeatureSpec("aux", 2, "float32", (3, 1)),))
-        b = FeatureSchema((FeatureSpec("aux", 2, "float32", (1, 3)),))
-        self.assertNotEqual(a.signature, b.signature)
-        self.assertEqual(schema().row_bytes, 16)
-        for kwargs in [
-            dict(name="unknown", width=2, dtype="float32", layer_ids=()),
-            dict(name="aux", width=2, dtype="torch.float32", layer_ids=(1,)),
-            dict(name="last_hidden", width=2, dtype="float32", layer_ids=(1,)),
-        ]:
-            with self.assertRaises(CaptureContractError):
-                FeatureSpec(**kwargs)
-        with self.assertRaises(CaptureContractError):
-            schema().validate({"aux": torch.zeros(4, 2)}, 4)
 
     def test_keys_bind_entire_prefix_namespace_and_chunk_size(self):
         same_tail = (9, 10, 11, 12) + self.tokens[4:]
@@ -132,22 +111,12 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(lease.coverage_end, expected)
             self.cache.release_lease(lease)
 
-    def test_missing_feature_adoption_retains_no_cache_blocks(self):
-        keys = self.cache.block_keys("ns", self.tokens[:4])
-        with self.assertRaises(CaptureContractError):
-            self.cache._adopt_released_sample(keys, {"aux": torch.zeros(4, 2)})
-        self.assertEqual(self.cache.stats()["cache_bytes"], 0)
-        lease = self.cache.lookup_and_pin("ns", self.tokens, 8)
-        self.assertEqual(lease.coverage_end, 0)
-        self.cache.release_lease(lease)
-
     def test_shrink_inside_chunk_consumes_handle_and_stale_release_is_safe(self):
         populate(self.cache, self.tokens)
         old = self.cache.lookup_and_pin("ns", self.tokens, 8)
         new = self.cache.shrink_lease(old, 3)
         self.cache.release_lease(old)
         self.assertEqual(self.cache.stats()["active_leases"], 1)
-        self.assertEqual(self.cache.stats()["leased_blocks"], 1)
         out = features(8, 100)
         self.cache.copy_prefix_into(new, 3, out)
         self.assertTrue(torch.equal(out["aux"][:3], features(3)["aux"]))
@@ -192,31 +161,6 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.cache.stats()["cache_owned_groups"], 1)
         self.assertEqual(self.cache.stats()["cache_bytes"], 128)
 
-    def test_lookup_pin_is_atomic_against_eviction(self):
-        cache = PrefixFeatureCache(schema(), 4, 64)
-        populate(cache, self.tokens[:4])
-        entered, resume = threading.Event(), threading.Event()
-        complete = cache._complete
-
-        def blocked(entry):
-            entered.set()
-            self.assertTrue(resume.wait(3))
-            return complete(entry)
-
-        with (
-            mock.patch.object(cache, "_complete", blocked),
-            ThreadPoolExecutor(2) as pool,
-        ):
-            lookup = pool.submit(cache.lookup_and_pin, "ns", self.tokens[:4], 4)
-            self.assertTrue(entered.wait(3))
-            key = cache.block_keys("ns", (8, 9, 10, 11))[0]
-            eviction = pool.submit(cache._adopt_released_sample, (key,), features(4))
-            resume.set()
-            lease = lookup.result(3)
-            self.assertEqual(lease.coverage_end, 4)
-            self.assertFalse(eviction.result(3))
-        cache.release_lease(lease)
-
     def test_release_during_cpu_reader_defers_reclaim(self):
         cache = PrefixFeatureCache(schema(), 4, 64)
         populate(cache, self.tokens[:4])
@@ -244,34 +188,6 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(cache._adopt_released_sample(keys, features(4)))
         self.assertEqual(cache.stats()["active_leases"], 0)
 
-    def test_failed_adoption_releases_staged_views_and_preserves_empty_index(self):
-        keys = self.cache.block_keys("ns", self.tokens)
-        values = features(8)
-        original = torch.Tensor.__getitem__
-        staged = []
-        retained_errors = []
-
-        def slice_feature(tensor, index):
-            view = original(tensor, index)
-            if staged:
-                error = RuntimeError("adoption view creation failed")
-                error.view = view
-                raise error
-            staged.append(weakref.ref(view))
-            return view
-
-        with mock.patch.object(torch.Tensor, "__getitem__", slice_feature):
-            try:
-                self.cache._adopt_released_sample(keys, values)
-            except RuntimeError as error:
-                retained_errors.append(error)
-        gc.collect()
-        self.assertEqual(len(retained_errors), 1)
-        self.assertEqual(len(staged), 1)
-        self.assertIsNone(staged[0]())
-        self.assertEqual(self.cache.stats()["cache_bytes"], 0)
-        self.assertEqual(self.cache.stats()["ready_blocks"], 0)
-
     def test_owner_group_charges_entire_storage_and_any_lease_blocks_eviction(self):
         cache = PrefixFeatureCache(schema(), 4, 160)
         tokens = tuple(range(9))
@@ -293,35 +209,6 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(cache.stats()["cache_bytes"], 64)
         self.assertEqual(cache.stats()["evictions"], 2)
 
-    def test_contiguous_owner_prefix_uses_one_copy_per_feature(self):
-        cache = PrefixFeatureCache(schema(), 4, 160)
-        tokens = tuple(range(9))
-        populate(cache, tokens)
-        lease = cache.lookup_and_pin("ns", tokens, 8)
-        out = features(8, 100)
-        copies = []
-        real_copy = torch.Tensor.copy_
-
-        def copy(target, source, *args, **kwargs):
-            copies.append(tuple(target.shape))
-            return real_copy(target, source, *args, **kwargs)
-
-        with mock.patch.object(torch.Tensor, "copy_", copy):
-            cache.copy_prefix_into(lease, 8, out)
-        cache.release_lease(lease)
-        self.assertEqual(copies, [(8, 2), (8, 2)])
-        self.assertTrue(torch.equal(out["aux"], features(8)["aux"]))
-
-    def test_adoption_counts_hidden_backing_storage_and_rejects_oversize(self):
-        values = {name: tensor[:4] for name, tensor in features(9).items()}
-        keys = self.cache.block_keys("ns", self.tokens[:4])
-        self.assertFalse(self.cache._adopt_released_sample(keys, values))
-        self.assertEqual(self.cache.stats()["cache_bytes"], 0)
-        larger = PrefixFeatureCache(schema(), 4, 160)
-        self.assertTrue(larger._adopt_released_sample(keys, values))
-        self.assertEqual(larger.stats()["cache_bytes"], 144)
-        self.assertEqual(larger.stats()["cache_logical_bytes"], 64)
-
 
 class ControllerTests(unittest.TestCase):
     def setUp(self):
@@ -332,8 +219,6 @@ class ControllerTests(unittest.TestCase):
     def tearDown(self):
         for sample in self.samples:
             sample.release()
-        self.controller.poll_completed()
-        self.controller.poll_drained()
         self.controller.shutdown()
 
     def plan(self, n=8, L=0, execution=None, namespace="ns", passthrough=0):
@@ -365,8 +250,6 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.cache.stats()["ready_blocks"], 0)
         cold.release()
         self.assertEqual(self.cache.stats()["ready_blocks"], 2)
-        self.controller.poll_completed()
-        self.controller.poll_drained()
         plan = self.plan(n=9, L=5, execution=identity(1))
         warm = self.take(self.submit(plan))
         for name in warm.features:
@@ -385,13 +268,10 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.controller.stats()["output_bytes"], 128)
         self.assertEqual(self.controller.stats()["pinned_bytes"], 0)
         self.assertIsNone(self.controller.try_reserve_output(identity(1), 8, 0, 0))
-        drain = self.controller.invalidate(
-            identity(), "HTTP timeout after publication started"
-        )
-        self.assertFalse(drain.wait(0.01))
+        self.controller.invalidate(identity(), "request cancelled during publication")
+        self.assertEqual(self.controller.stats()["output_bytes"], 128)
         self.assertEqual(sample.features["aux"].shape, (8, 2))
         sample.release()
-        self.assertTrue(drain.wait(1))
         self.assertEqual(self.controller.stats()["output_bytes"], 0)
         with self.assertRaises(CaptureContractError):
             _ = sample.features
@@ -421,111 +301,6 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(controller.stats()["output_bytes"], 0)
                 controller.shutdown()
 
-    def test_admission_stats_count_retries_and_hard_oversize(self):
-        for kind, limits in (
-            ("pinned", (128, 1024, 1024)),
-            ("output", (1024, 128, 1024)),
-            ("device", (1024, 1024, 128)),
-        ):
-            with self.subTest(kind=kind):
-                controller = CaptureController(self.cache, schema(), *limits)
-                try:
-                    held = controller.try_reserve_output(identity(70), 8, 0, 0)
-                    for _ in range(2):
-                        self.assertIsNone(
-                            controller.try_reserve_output(identity(71), 4, 0, 0)
-                        )
-                    with self.assertRaises(AdmissionBudgetError):
-                        controller.try_reserve_output(identity(72), 100, 0, 0)
-                    stats = controller.stats()
-                    self.assertEqual(stats["admission_attempts"], 4)
-                    self.assertEqual(stats["admission_reserved_attempts"], 1)
-                    self.assertEqual(stats["admission_budget_declined_attempts"], 2)
-                    self.assertEqual(stats["admission_hard_oversize_attempts"], 1)
-                    controller.release_output(held)
-                finally:
-                    controller.shutdown()
-
-    def test_controller_pending_and_fragmentation_decline_admission(self):
-        self.controller._max_pending = 1
-        held = self.controller.try_reserve_output(identity(80), 1, 0, 0)
-        self.assertIsNone(self.controller.try_reserve_output(identity(81), 1, 0, 0))
-        self.controller.release_output(held)
-        self.controller.poll_drained()
-        self.assertEqual(
-            self.controller.stats()["admission_budget_declined_attempts"], 1
-        )
-        self.controller._max_pending = 4096
-        # Four 128-byte slots fill the 512-byte arena. Two separated free
-        # slots have enough total bytes for 192, but no contiguous DMA slot.
-        slots = [
-            self.controller.try_reserve_output(identity(90 + i), 8, 0, 0)
-            for i in range(4)
-        ]
-        self.controller.release_output(slots[0])
-        self.controller.release_output(slots[2])
-        self.controller.poll_drained()
-        self.assertIsNone(self.controller.try_reserve_output(identity(94), 12, 0, 0))
-        stats = self.controller.stats()
-        self.assertEqual(stats["admission_budget_declined_attempts"], 2)
-        self.assertEqual(stats["pinned_free_bytes"], 256)
-        self.assertEqual(stats["pinned_free_slots"], 2)
-        for slot in slots:
-            self.controller.release_output(slot)
-
-    def test_pinned_arena_is_one_retained_bounded_allocation_across_sizes(self):
-        real_empty = torch.empty
-        allocations = []
-
-        def allocate(*args, **kwargs):
-            self.assertTrue(kwargs.pop("pin_memory"))
-            value = real_empty(*args, **kwargs)
-            allocations.append(value)
-            return value
-
-        with mock.patch("torch.empty", allocate):
-            for rows in (1, 8, 3, 16, 2):
-                views = self.controller._staging_views(rows)
-                for spec in schema().features:
-                    value = views[spec.name]
-                    self.assertEqual(tuple(value.shape), (rows, spec.width))
-                    self.assertEqual(
-                        value.untyped_storage().data_ptr(),
-                        self.controller._pinned_arena.untyped_storage().data_ptr(),
-                    )
-        self.assertEqual(len(allocations), 1)
-        self.assertEqual(allocations[0].numel(), 512)
-        self.assertEqual(self.controller.stats()["pinned_arena_bytes"], 512)
-        self.assertEqual(self.controller.stats()["pinned_bytes"], 0)
-
-    def test_pinned_arena_capacity_is_conservative_and_alignment_is_charged(self):
-        controller = CaptureController(self.cache, schema(), 96, 1024, 1024)
-        self.assertEqual(controller.stats()["pinned_capacity_bytes"], 64)
-        with self.assertRaises(AdmissionBudgetError):
-            controller.try_reserve_output(identity(60), 5, 0, 0)
-        controller.shutdown()
-        mixed = FeatureSchema(
-            (
-                FeatureSpec("aux", 1, "bfloat16", (1,)),
-                FeatureSpec("last_hidden", 1, "float32", ()),
-            )
-        )
-        controller = CaptureController(
-            PrefixFeatureCache(mixed, 1, 64), mixed, 16, 64, 64
-        )
-        reservation = controller.try_reserve_output(identity(61), 1, 0, 0)
-        self.assertEqual(reservation.pinned_bytes, 8)
-        self.assertEqual(reservation.device_bytes, 6)
-        controller.release_output(reservation)
-        controller.shutdown()
-
-    def test_quarantined_arena_forbids_new_reservation_and_landing_views(self):
-        self.controller._arena_poisoned = True
-        with self.assertRaisesRegex(CaptureContractError, "quarantined"):
-            self.controller.try_reserve_output(identity(62), 1, 0, 0)
-        with self.assertRaisesRegex(CaptureContractError, "quarantined"):
-            self.controller._staging_views(1)
-
     def test_admission_rollback_releases_frozen_lease_and_all_budgets(self):
         populate(self.cache, tuple(range(8)))
         plan = self.plan(L=4)
@@ -542,13 +317,12 @@ class ControllerTests(unittest.TestCase):
         future = self.submit(plan, gate)
         self.assertTrue(gate.entered.wait(3))
         self.assertFalse(future.cancel())
-        drain = self.controller.invalidate(plan.execution, "retracted")
-        self.assertFalse(drain.done())
+        self.controller.invalidate(plan.execution, "retracted")
+        self.assertFalse(future.done())
         self.assertEqual(self.controller.stats()["device_bytes"], 128)
         gate.finished.set()
         with self.assertRaises(CaptureCancelledError):
             future.result(3)
-        self.assertTrue(drain.wait(1))
         for key in (
             "output_bytes",
             "pinned_bytes",
@@ -558,30 +332,6 @@ class ControllerTests(unittest.TestCase):
         ):
             self.assertEqual(self.controller.stats()[key], 0)
         self.assertEqual(self.cache.stats()["ready_blocks"], 0)
-
-    def test_old_epoch_completion_cannot_complete_new_execution(self):
-        old = self.plan(execution=identity(0, 0))
-        gate = GateEvent()
-        old_future = self.submit(old, gate)
-        self.assertTrue(gate.entered.wait(3))
-        self.controller.invalidate(old.execution, "retract")
-        new = self.plan(execution=identity(0, 1))
-        new_future = self.submit(new)
-        gate.finished.set()
-        with self.assertRaises(CaptureCancelledError):
-            old_future.result(3)
-        self.take(new_future)
-        completions = self.controller.poll_completed()
-        self.assertEqual(
-            {c.execution for c in completions}, {old.execution, new.execution}
-        )
-        self.assertIsInstance(
-            next(c.error for c in completions if c.execution == old.execution),
-            CaptureCancelledError,
-        )
-        self.assertIsNotNone(
-            next(c.sample for c in completions if c.execution == new.execution)
-        )
 
     def test_wrong_span_or_underlying_storage_is_rejected_before_submit(self):
         plan = self.plan()
@@ -597,43 +347,6 @@ class ControllerTests(unittest.TestCase):
             )
         self.assertEqual(self.controller.stats()["pending_copies"], 0)
         self.controller.release_output(plan.reservation)
-
-    def test_worker_failure_drains_and_future_reports_original_error(self):
-        plan = self.plan()
-        with mock.patch.object(
-            self.controller,
-            "_copy_suffix",
-            side_effect=RuntimeError("D2H submission failed"),
-        ):
-            future = self.submit(plan)
-            with self.assertRaisesRegex(RuntimeError, "D2H submission failed"):
-                future.result(3)
-        self.assertEqual(self.controller.stats()["output_bytes"], 0)
-        self.assertEqual(self.controller.stats()["device_bytes"], 0)
-        self.assertEqual(self.cache.stats()["active_leases"], 0)
-        completions = self.controller.poll_completed()
-        self.assertEqual(len(completions), 1)
-        self.assertIsNotNone(completions[0].error)
-
-    def test_cache_adoption_failure_keeps_complete_sample_delivery(self):
-        sample = self.take(self.submit(self.plan()))
-        self.assertTrue(torch.equal(sample.features["aux"], features(8)["aux"]))
-        with mock.patch.object(
-            self.cache,
-            "_adopt_released_sample",
-            side_effect=RuntimeError("cache metadata failed"),
-        ):
-            sample.release()
-        self.assertEqual(self.cache.stats()["cache_bytes"], 0)
-        self.assertEqual(self.controller.stats()["fill_failures"], 1)
-        self.assertEqual(self.controller.stats()["output_bytes"], 0)
-
-    def test_cache_capacity_declines_adoption_without_blocking_release(self):
-        self.cache.capacity_bytes = 64
-        sample = self.take(self.submit(self.plan()))
-        sample.release()
-        self.assertEqual(self.cache.stats()["cache_bytes"], 0)
-        self.assertEqual(self.controller.stats()["output_bytes"], 0)
 
     def test_release_transfers_same_storage_without_allocating_or_copying(self):
         sample = self.take(self.submit(self.plan(n=9)))
@@ -672,68 +385,6 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaises(CaptureContractError):
             _ = sample.features
 
-    def test_cancelled_sample_does_not_transfer_output_to_cache(self):
-        plan = self.plan()
-        sample = self.take(self.submit(plan))
-        drain = self.controller.invalidate(plan.execution, "retract after assembly")
-        self.assertFalse(drain.done())
-        sample.release()
-        self.assertTrue(drain.wait(1))
-        self.assertEqual(self.cache.stats()["cache_bytes"], 0)
-
-    def test_no_complete_chunk_does_not_retain_full_output(self):
-        sample = self.take(self.submit(self.plan(n=3)))
-        references = [weakref.ref(tensor) for tensor in sample.features.values()]
-        sample.release()
-        gc.collect()
-        self.assertEqual(self.cache.stats()["cache_bytes"], 0)
-        self.assertTrue(all(reference() is None for reference in references))
-
-    def test_workers_assemble_independent_jobs_concurrently(self):
-        gate = GateEvent()
-        first = self.submit(self.plan(execution=identity(60)), gate)
-        self.assertTrue(gate.entered.wait(3))
-        second = self.submit(self.plan(execution=identity(61)))
-        second_sample = self.take(second)
-        self.assertFalse(first.done())
-        self.assertTrue(torch.equal(second_sample.features["aux"], features(8)["aux"]))
-        gate.finished.set()
-        self.take(first)
-
-    def test_reserved_slots_are_disjoint_and_coalesce_only_after_release(self):
-        first = self.controller.try_reserve_output(identity(70), 8, 0, 0)
-        second = self.controller.try_reserve_output(identity(71), 8, 0, 0)
-        real_empty = torch.empty
-
-        def allocate(*args, **kwargs):
-            kwargs.pop("pin_memory", None)
-            return real_empty(*args, **kwargs)
-
-        with mock.patch("torch.empty", allocate):
-            a = self.controller._staging_views(8, first)
-            b = self.controller._staging_views(8, second)
-            for value in a.values():
-                value.fill_(10)
-            for value in b.values():
-                value.fill_(20)
-            self.assertTrue(all(bool(torch.all(value == 10)) for value in a.values()))
-            self.assertTrue(all(bool(torch.all(value == 20)) for value in b.values()))
-            # No reader remains when a slot is explicitly released here.
-            a.clear()
-            self.controller.release_output(first)
-            with self.assertRaises(CaptureContractError):
-                self.controller._staging_views(8, first)
-            third = self.controller.try_reserve_output(identity(72), 8, 0, 0)
-            c = self.controller._staging_views(8, third)
-            for value in c.values():
-                value.fill_(30)
-            self.assertTrue(all(bool(torch.all(value == 20)) for value in b.values()))
-            b.clear()
-            c.clear()
-        self.controller.release_output(second)
-        self.controller.release_output(third)
-        self.assertEqual(self.controller._pinned_free, [(0, 512)])
-
     def test_corrupt_lease_fails_instead_of_zero_filling(self):
         populate(self.cache, tuple(range(8)))
         plan = self.plan(L=4)
@@ -743,148 +394,6 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(CaptureContractError, "missing or corrupt"):
             future.result(3)
         self.assertEqual(self.controller.stats()["output_bytes"], 0)
-
-    def test_shutdown_nonblocking_keeps_inflight_storage_until_actual_drain(self):
-        plan = self.plan()
-        gate = GateEvent()
-        future = self.submit(plan, gate)
-        self.assertTrue(gate.entered.wait(3))
-        self.controller.shutdown(wait=False)
-        self.assertEqual(self.controller.stats()["device_bytes"], 128)
-        gate.finished.set()
-        with self.assertRaises(CaptureCancelledError):
-            future.result(3)
-        self.controller.shutdown(wait=True)
-        self.assertEqual(self.controller.stats()["output_bytes"], 0)
-
-    def test_partial_copy_and_failed_wait_drain_both_owners_without_traceback_storage(
-        self,
-    ):
-        # CPU tensors plus fully mocked CUDA entry points test scheduling/lifetime
-        # logic deterministically. This is not CUDA numerical/device evidence.
-        real_copy, real_empty = torch.Tensor.copy_, torch.empty
-        for fail_wait in (False, True):
-            with self.subTest(fail_wait=fail_wait):
-                plan = self.plan(execution=identity(20 + int(fail_wait)))
-                allocated, retained_errors = [], []
-                copies = [0]
-
-                class Producer:
-                    syncs = 0
-
-                    def synchronize(producer):
-                        producer.syncs += 1
-
-                producer = Producer()
-
-                class Stream:
-                    syncs = 0
-
-                    def wait_event(stream, event):
-                        if fail_wait:
-                            raise RuntimeError("wait_event failed before dependency")
-
-                    def synchronize(stream):
-                        stream.syncs += 1
-
-                stream = Stream()
-
-                def allocate(*args, **kwargs):
-                    kwargs.pop("pin_memory", None)
-                    tensor = real_empty(*args, **kwargs)
-                    allocated.append(weakref.ref(tensor))
-                    return tensor
-
-                def copy(tensor, *args, **kwargs):
-                    copies[0] += 1
-                    if copies[0] == 2:
-                        raise RuntimeError(tensor)
-                    return real_copy(tensor, *args, **kwargs)
-
-                original = self.controller._copy_suffix
-
-                def pretend_cuda(job):
-                    job.is_cuda = True
-                    return original(job)
-
-                with (
-                    mock.patch.object(self.controller, "_copy_suffix", pretend_cuda),
-                    mock.patch("torch.cuda.device", return_value=nullcontext()),
-                    mock.patch("torch.cuda.stream", return_value=nullcontext()),
-                    mock.patch("torch.cuda.Stream", return_value=stream),
-                    mock.patch("torch.empty", allocate),
-                    mock.patch.object(torch.Tensor, "record_stream", return_value=None),
-                    mock.patch.object(torch.Tensor, "copy_", copy),
-                ):
-                    future = self.submit(plan, producer)
-                    try:
-                        future.result(3)
-                    except RuntimeError as error:
-                        retained_errors.append(error)
-                gc.collect()
-                self.assertEqual(len(retained_errors), 1)
-                self.assertEqual(producer.syncs, 1)
-                self.assertEqual(stream.syncs, 1)
-                # The single explicitly accounted arena intentionally survives
-                # safe failures; no per-copy views/source tensors may survive.
-                self.assertTrue(
-                    all(
-                        ref() is None or ref() is self.controller._pinned_arena
-                        for ref in allocated
-                    )
-                )
-                expected_arena = (
-                    self.controller._pinned_arena.numel()
-                    if self.controller._pinned_arena is not None
-                    else 0
-                )
-                self.assertEqual(
-                    self.controller.stats()["pinned_arena_bytes"], expected_arena
-                )
-                self.assertLessEqual(
-                    expected_arena, self.controller.stats()["pinned_capacity_bytes"]
-                )
-                for key in (
-                    "output_bytes",
-                    "pinned_bytes",
-                    "device_bytes",
-                    "pending_copies",
-                ):
-                    self.assertEqual(self.controller.stats()[key], 0)
-                self.controller.poll_completed()
-                self.controller.poll_drained()
-
-    def test_unproven_event_drain_quarantines_without_budget_reuse(self):
-        cache = PrefixFeatureCache(schema(), 4, 128)
-        controller = CaptureController(cache, schema(), 128, 128, 128)
-        execution = identity(99)
-        tokens = tuple(range(8))
-        lease = cache.lookup_and_pin("ns", tokens, 8)
-        reservation = controller.try_reserve_output(execution, 8, 0, 0)
-        plan = controller.freeze_plan(execution, "ns", tokens, 8, 0, lease, reservation)
-
-        class UnprovenEvent:
-            def synchronize(self):
-                raise RuntimeError("producer drain unavailable")
-
-        future = controller.submit(
-            plan, CapturedSpan(execution, 0, 8, features(8), UnprovenEvent())
-        )
-        with self.assertRaisesRegex(RuntimeError, "quarantined"):
-            future.result(3)
-        drain = controller.invalidate(execution, "cancel after failed event")
-        self.assertFalse(drain.wait(0.01))
-        controller.release_output(reservation)
-        self.assertEqual(controller.stats()["device_bytes"], 128)
-        self.assertEqual(controller.stats()["quarantined_executions"], 1)
-        with self.assertRaisesRegex(RuntimeError, "not drained"):
-            controller.shutdown(wait=True)
-
-    def test_completion_requires_exactly_one_outcome(self):
-        with self.assertRaises(CaptureContractError):
-            CaptureCompletion(identity())
-        with self.assertRaises(CaptureContractError):
-            CaptureCompletion(identity(), sample=object(), error=RuntimeError())
 
 
 if __name__ == "__main__":

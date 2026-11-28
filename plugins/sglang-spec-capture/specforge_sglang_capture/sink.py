@@ -113,27 +113,17 @@ def object_key(store_id: str, sample_id: str, gen: int, name: str) -> str:
 
 def sample_object_key(spec: Dict[str, Any], name: str) -> str:
     if spec.get("object_key_layout") == "attempt-v1":
-        if not spec.get("server_epoch") or not spec.get("reservation_token"):
+        if not spec.get("server_epoch") or not spec.get("attempt_id"):
             raise ValueError(
-                "immutable capture keys require epoch and reservation token"
+                "immutable capture keys require epoch and attempt ID"
             )
         return (
             f"{spec['store_id']}/{spec['sample_id']}/g{int(spec.get('gen', 1))}"
-            f"/attempt/{spec['server_epoch']}/{spec['reservation_token']}/{name}"
+            f"/attempt/{spec['server_epoch']}/{spec['attempt_id']}/{name}"
         )
     return object_key(
         str(spec["store_id"]), str(spec["sample_id"]), int(spec.get("gen", 1)), name
     )
-
-
-class CaptureWriterUncertain(RuntimeError):
-    """A native write may still be reading its registered source allocation."""
-
-    capture_writer_drained = False
-
-
-class _DrainedWriteFailure(RuntimeError):
-    """A complete status vector proves the native call has returned ownership."""
 
 
 class _CudaBytes:
@@ -333,9 +323,7 @@ class SpecCaptureSink:
         self._nvlink: Optional[NvlinkArena] = None
         self._control_listener: Optional[socket.socket] = None
         self._lock = threading.Lock()
-        self._uncertain_publications = []
-        self._uncertain_lock = threading.Lock()
-        self._closed = False
+        self._fatal_error: BaseException | None = None
         self.require_hard_pin = False
         # One writer is enough: Mooncake stripes a batched transfer itself.
         # The thread only decouples that transfer from the scheduler.
@@ -343,14 +331,31 @@ class SpecCaptureSink:
             max_workers=1, thread_name_prefix="spec-capture-batch-put"
         )
 
-    # -- connection ---------------------------------------------------------
+    @staticmethod
+    def _replicate_config(require_hard_pin: bool):
+        from mooncake.store import ReplicateConfig
+
+        config = ReplicateConfig()
+        config.replica_num = 1
+        if hasattr(config, "with_hard_pin"):
+            config.with_hard_pin = True
+        elif require_hard_pin:
+            raise RuntimeError("HS publication requires Mooncake hard-pin ownership")
+        elif hasattr(config, "with_soft_pin"):
+            config.with_soft_pin = True
+        return config
+
+    def enable_hard_pin(self) -> None:
+        self._put_config = self._replicate_config(require_hard_pin=True)
+        self.require_hard_pin = True
+
     def _connect(self):
         if self._store is not None:
             return self._store
         with self._lock:
             if self._store is not None:
                 return self._store
-            from mooncake.store import MooncakeDistributedStore, ReplicateConfig
+            from mooncake.store import MooncakeDistributedStore
 
             store = MooncakeDistributedStore()
             global_segment_size = int(
@@ -396,20 +401,8 @@ class SpecCaptureSink:
                     raise RuntimeError(
                         f"spec-capture mooncake mount segment failed (status {mrc})"
                     )
-            # Hard-pin every object: SpecForge, not Mooncake's LRU, owns the
-            # lifetime, so a committed feature is never evicted before use.
-            cfg = ReplicateConfig()
-            cfg.replica_num = 1
-            # Older ROCm Mooncake builds only expose `with_soft_pin`.
-            if hasattr(cfg, "with_hard_pin"):
-                cfg.with_hard_pin = True
-            elif self.require_hard_pin:
-                raise RuntimeError(
-                    "HS publication requires Mooncake hard-pin ownership"
-                )
-            elif hasattr(cfg, "with_soft_pin"):
-                cfg.with_soft_pin = True
-            self._put_config = cfg
+            if self._put_config is None:
+                self._put_config = self._replicate_config(self.require_hard_pin)
             self._store = store
             self._owns_store = True
             logger.info("spec-capture mooncake sink connected")
@@ -474,21 +467,9 @@ class SpecCaptureSink:
         future.add_done_callback(report_failure)
         return future
 
-    def _uncertain_snapshot(self):
-        with self._uncertain_lock:
-            return tuple(self._uncertain_publications)
-
-    def _retain_uncertain(self, item):
-        with self._uncertain_lock:
-            self._uncertain_publications.append(item)
-
     def _discard_keys(self, keys: List[str]) -> None:
-        if any(
-            set(keys).intersection(item["keys"]) for item in self._uncertain_snapshot()
-        ):
-            raise CaptureWriterUncertain(
-                "cannot remove objects before native writer drain"
-            )
+        if self._fatal_error is not None:
+            raise RuntimeError("capture writer failed") from self._fatal_error
         if self._nvlink is not None:
             self._nvlink.free(keys)
             return
@@ -525,63 +506,23 @@ class SpecCaptureSink:
 
         ``ready_event`` orders device tensors after the work that produced them.
         """
-        if self._closed:
-            raise RuntimeError("capture sink is closed")
-        # Own a separate list: the caller may still be assigning completions
-        # while this worker finishes and drops its last source references.
-        owned = list(samples)
-        # submit() may enqueue and then fail while starting a worker. Keep a
-        # separate immutable owner: the accepted worker clears its own list.
-        retained = tuple(owned)
-        keys = tuple(
-            sample_object_key(spec, str(name))
-            for spec, _, _ in retained
-            for name in [
-                *(spec.get("features") or {}).values(),
-                *(item["name"] for item in spec.get("passthrough") or []),
-            ]
-        )
-        try:
-            future = self._executor.submit(self._put_ready_samples, owned, ready_event)
-        except BaseException as exc:
-            self._retain_uncertain(
-                {
-                    "samples": retained,
-                    "keys": keys,
-                    "registered": (),
-                    "acceptance_unknown": True,
-                }
-            )
-            raise CaptureWriterUncertain(
-                "capture enqueue acceptance unknown: " + str(exc)
-            ) from None
-        return future
+        if self._fatal_error is not None:
+            raise RuntimeError("capture writer failed") from self._fatal_error
+        return self._executor.submit(self._put_ready_samples, list(samples), ready_event)
 
     def _put_ready_samples(self, samples, ready_event):
-        error = None
         try:
             if ready_event is not None:
                 ready_event.synchronize()
-            result = self.put_samples(samples)
-        except BaseException as exc:
-            # A Future retains its exception traceback. It must not retain
-            # drained sink tensor aliases across cache adoption.
-            from specforge_sglang_capture.hs.attempts import scalar_error
-
-            error = scalar_error(exc)
+            return self.put_samples(samples)
         finally:
             samples.clear()
-        if error is not None:
-            raise error
-        return result
 
-    def close(self) -> None:
-        self._closed = True
-        self._executor.shutdown(wait=True, cancel_futures=False)
-        if self._uncertain_snapshot():
-            raise RuntimeError(
-                "capture sink retains native writes whose drain is unproven"
-            )
+    def close(self, wait: bool = True) -> None:
+        wait = wait and self._fatal_error is None
+        self._executor.shutdown(wait=wait, cancel_futures=False)
+        if not wait:
+            return
         if self._control_listener is not None and self._nvlink is None:
             self._control_listener.close()
         if self._owns_store and self._store is not None:
@@ -597,8 +538,8 @@ class SpecCaptureSink:
         """
         if not samples:
             return []
-        if self._uncertain_snapshot():
-            raise CaptureWriterUncertain("capture native writer is quarantined")
+        if self._fatal_error is not None:
+            raise RuntimeError("capture writer failed") from self._fatal_error
 
         store = None if nvlink_enabled() else self._connect()
         timing_enabled = os.environ.get("SGLANG_SPEC_CAPTURE_TIMING", "0") == "1"
@@ -611,7 +552,7 @@ class SpecCaptureSink:
         results: List[Dict[str, Any]] = []
         feature_meta: List[Dict[str, Any]] = []  # aligned with keys
 
-        def stage(result_feats, *, store_id, sample_id, gen, replace, name, tensor):
+        def stage(result_feats, *, replace, name, tensor):
             if gpu_put and tensor.is_cuda:
                 tensor = tensor.detach().contiguous()
             else:
@@ -639,7 +580,6 @@ class SpecCaptureSink:
             replace = bool(spec.get("replace", False))
             features: Dict[str, str] = dict(spec.get("features") or {})
             result_feats: Dict[str, Dict[str, Any]] = {}
-            common = dict(store_id=store_id, sample_id=sample_id, gen=gen)
 
             for artifact, tensor in (
                 (ARTIFACT_AUX, aux),
@@ -659,7 +599,6 @@ class SpecCaptureSink:
                     replace=replace,
                     name=name,
                     tensor=tensor.unsqueeze(0),
-                    **common,
                 )
             for item in spec.get("passthrough") or []:
                 dtype = STR_DTYPE.get(str(item.get("dtype", "int64")))
@@ -676,7 +615,6 @@ class SpecCaptureSink:
                     replace=replace,
                     name=str(item["name"]),
                     tensor=tensor,
-                    **common,
                 )
             results.append(
                 {
@@ -699,7 +637,7 @@ class SpecCaptureSink:
         self._remove_many_quiet(replace_keys)
         registered: List[int] = []
         seen_storage = set()
-        submitted = quarantined = False
+        submitted = False
         register_started = time.perf_counter()
         try:
             for tensor, nbytes in zip(tensors, sizes):
@@ -743,12 +681,8 @@ class SpecCaptureSink:
             if statuses is None:
                 statuses = [0] * len(keys)
             if len(statuses) != len(keys):
-                raise CaptureWriterUncertain(
+                raise RuntimeError(
                     f"capture sink returned {len(statuses)} statuses for {len(keys)} objects"
-                )
-            if any(status is not None and int(status) == -800 for status in statuses):
-                raise CaptureWriterUncertain(
-                    "native capture transfer drain unknown (status -800)"
                 )
             failed = [
                 (key, status)
@@ -756,27 +690,18 @@ class SpecCaptureSink:
                 if status is not None and int(status) < 0
             ]
             if failed:
-                raise _DrainedWriteFailure(
+                raise RuntimeError(
                     f"spec-capture batch_put_from failed for {len(failed)}/{len(keys)} keys; first={failed[0]}"
                 )
-        except Exception as exc:
-            if getattr(exc, "capture_writer_drained", True) is False or (
-                submitted and not isinstance(exc, _DrainedWriteFailure)
-            ):
-                quarantined = True
-                self._retain_uncertain(
-                    {
-                        "tensors": tensors,
-                        "keys": keys,
-                        "registered": tuple(registered),
-                        "bytes": sum(sizes),
-                    }
-                )
-                raise CaptureWriterUncertain(str(exc)) from None
-            self._remove_many_quiet(keys)
+        except BaseException as exc:
+            if submitted and self.require_hard_pin:
+                # The failed native call may still own the registered buffers.
+                self._fatal_error = exc
+            else:
+                self._remove_many_quiet(keys)
             raise
         finally:
-            if not quarantined:
+            if self._fatal_error is None:
                 for ptr in registered:
                     try:
                         store.unregister_buffer(ptr)

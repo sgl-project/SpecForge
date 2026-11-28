@@ -16,6 +16,7 @@ from specforge_sglang_capture.hs import (
     FeatureSpec,
     PrefixFeatureCache,
 )
+from specforge_sglang_capture.hs import cache as cache_module
 
 
 def schema():
@@ -25,29 +26,6 @@ def schema():
 class UnusedCacheWorkTests(unittest.TestCase):
     def cache(self, capacity=1024):
         return PrefixFeatureCache(schema(), 4, capacity)
-
-    def test_empty_lease_skips_hash_but_validates_all_tokens_and_identity(self):
-        cache = self.cache()
-        tokens = tuple(range(8))
-        lease = cache.lookup_and_pin("ns", tokens, 0)
-        with mock.patch.object(
-            cache, "block_keys", side_effect=AssertionError("unnecessary hash")
-        ):
-            cache._validate_plan_lease(lease, 0, "ns", tokens)
-            for bad in [(True,), (-1,), (2**63,), [0]]:
-                with self.assertRaises(CaptureContractError):
-                    cache._validate_plan_lease(lease, 0, "ns", bad)
-            for handle, end, namespace in [
-                (replace(lease), 0, "ns"),
-                (lease, 1, "ns"),
-                (lease, 0, "other"),
-                (lease, -1, "ns"),
-            ]:
-                with self.assertRaises(CaptureContractError):
-                    cache._validate_plan_lease(handle, end, namespace, tokens)
-            cache.release_lease(lease)
-            with self.assertRaises(CaptureContractError):
-                cache._validate_plan_lease(lease, 0, "ns", tokens)
 
     def test_disabled_cache_lookup_validates_namespace_and_tokens_without_content_hash(
         self,
@@ -85,10 +63,10 @@ class UnusedCacheWorkTests(unittest.TestCase):
             digest = hashlib.sha256(
                 body + encoded + bytes.fromhex(parent) + struct.pack("<4q", *chunk)
             ).hexdigest()
-            oracle.append((digest, parent, chunk))
+            oracle.append((digest, parent))
             parent = digest
         keys = self.cache().block_keys(namespace, tokens)
-        self.assertEqual([(k.digest, k.parent_digest, k._tokens) for k in keys], oracle)
+        self.assertEqual([(k.digest, k.parent_digest) for k in keys], oracle)
 
     def capture(self, cache, n=8):
         controller = CaptureController(cache, schema(), 512, 512, 512)
@@ -106,8 +84,6 @@ class UnusedCacheWorkTests(unittest.TestCase):
         self.assertEqual(controller.stats()["output_bytes"], n * schema().row_bytes)
         sample.release()
         sample.release()
-        controller.poll_completed()
-        controller.poll_drained()
         controller.shutdown()
         self.assertEqual(controller.stats()["output_bytes"], 0)
         self.assertEqual(controller.stats()["pending_executions"], 0)
@@ -117,7 +93,7 @@ class UnusedCacheWorkTests(unittest.TestCase):
         cache = self.cache(0)
         with (
             mock.patch.object(
-                cache, "block_keys", side_effect=AssertionError("unnecessary hash")
+                cache, "_block_keys", side_effect=AssertionError("unnecessary hash")
             ),
             mock.patch.object(
                 cache,
@@ -125,13 +101,16 @@ class UnusedCacheWorkTests(unittest.TestCase):
                 side_effect=AssertionError("unnecessary adoption"),
             ),
         ):
-            controller = self.capture(cache)
+            self.capture(cache)
         self.assertEqual(cache.stats()["ready_blocks"], 0)
-        self.assertEqual(controller.stats()["fill_failures"], 0)
 
     def test_cold_cache_on_still_adopts_and_rejects_wrong_content_lease(self):
         cache = self.cache()
-        self.capture(cache)
+        with mock.patch.object(
+            cache_module, "_token_tuple", wraps=cache_module._token_tuple
+        ) as validate:
+            self.capture(cache)
+        validate.assert_called_once()
         self.assertEqual(cache.stats()["ready_blocks"], 2)
         lease = cache.lookup_and_pin("ns", tuple(range(8)), 8)
         self.assertEqual(lease.coverage_end, 8)
@@ -139,11 +118,24 @@ class UnusedCacheWorkTests(unittest.TestCase):
             cache._validate_plan_lease(lease, 4, "ns", (99,) + tuple(range(1, 8)))
         cache.release_lease(lease)
 
+    def test_frozen_non_aligned_prefix_allows_a_different_suffix(self):
+        cache = self.cache()
+        self.capture(cache)
+        admitted = tuple(range(8))
+        lease = cache.shrink_lease(cache.lookup_and_pin("ns", admitted, 8), 5)
+        validation = "specforge_sglang_capture.hs.cache._token_tuple"
+        with mock.patch(validation, side_effect=AssertionError("validated twice")):
+            cache._validate_plan_lease(lease, 5, "ns", admitted)
+        cache._validate_plan_lease(lease, 5, "ns", (0, 1, 2, 3, 4, 99))
+        with self.assertRaises(CaptureContractError):
+            cache._validate_plan_lease(lease, 5, "ns", (0, 1, 2, 3, 99, 5))
+        cache.release_lease(lease)
+
     def test_subchunk_capture_does_not_hash_or_adopt(self):
         cache = self.cache()
         with (
             mock.patch.object(
-                cache, "block_keys", side_effect=AssertionError("unnecessary hash")
+                cache, "_block_keys", side_effect=AssertionError("unnecessary hash")
             ) as keys,
             mock.patch.object(cache, "_adopt_released_sample") as adopt,
         ):

@@ -880,7 +880,6 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
     hs_output_bytes: int = Field(default=512 << 20, gt=0)
     hs_device_bytes: int = Field(default=256 << 20, gt=0)
     hs_max_workers: int = Field(default=4, gt=0)
-    hs_attempt_capacity: int = Field(default=4096, gt=0)
     mooncake_metadata_server: Optional[str] = None
     mooncake_master_server_addr: Optional[str] = None
     mooncake_local_hostname: Optional[str] = None
@@ -917,6 +916,14 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
     #: managed_local supervisors use managed_local.shutdown_grace_s instead.
     shutdown_grace_s: float = Field(default=30.0, gt=0)
     managed_local: Optional[ManagedLocalStackConfig] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_capture_capacity(cls, value):
+        # Older launch configs include the capacity of the removed begin registry.
+        if isinstance(value, dict) and "hs_attempt_capacity" in value:
+            return {k: v for k, v in value.items() if k != "hs_attempt_capacity"}
+        return value
 
     @model_validator(mode="after")
     def _validate_store(self):

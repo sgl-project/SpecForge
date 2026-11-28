@@ -795,7 +795,6 @@ def _managed_local_services(
                         "output_bytes",
                         "device_bytes",
                         "max_workers",
-                        "attempt_capacity",
                     )
                 },
             }
