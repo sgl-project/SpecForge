@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional, Tuple
 
 from specforge.algorithms.registry import AlgorithmRegistration
@@ -29,6 +31,7 @@ from specforge.runtime.data_plane import (
     LocalFeatureStore,
     drain_feature_store_removals,
 )
+from specforge.training.contracts import EVAL_PADDING_METADATA_KEY
 
 if TYPE_CHECKING:
     from specforge.distributed import Topology
@@ -191,6 +194,17 @@ def _offline_io(
     )
 
 
+def _data_dp_layout(topology: Topology, use_usp_preprocess: bool):
+    """The (rank, size) the data is sharded over: draft-DP under USP, else DP."""
+    if use_usp_preprocess:
+        dp_rank, dp_size = topology.draft_dp_rank, topology.draft_dp_size
+    else:
+        dp_rank, dp_size = topology.dp_rank, topology.dp_size
+    if dp_size < 1 or not 0 <= dp_rank < dp_size:
+        raise ValueError(f"invalid data-DP layout rank={dp_rank}, size={dp_size}")
+    return dp_rank, dp_size
+
+
 def _shard_offline_refs(
     refs,
     *,
@@ -210,12 +224,7 @@ def _shard_offline_refs(
     seek, exactly like the legacy ``DistributedSampler.set_epoch`` lifecycle.
     """
     refs = list(refs)
-    if use_usp_preprocess:
-        dp_rank, dp_size = topology.draft_dp_rank, topology.draft_dp_size
-    else:
-        dp_rank, dp_size = topology.dp_rank, topology.dp_size
-    if dp_size < 1 or not 0 <= dp_rank < dp_size:
-        raise ValueError(f"invalid data-DP layout rank={dp_rank}, size={dp_size}")
+    dp_rank, dp_size = _data_dp_layout(topology, use_usp_preprocess)
     indices = _distributed_sampler_indices(
         len(refs),
         dp_rank=dp_rank,
@@ -280,15 +289,18 @@ def _make_offline_eval_data_factory(
         ttt_length=ttt_length,
         max_len=max_len,
     ).read()
-    refs = _shard_offline_refs(
-        refs, topology=topology, use_usp_preprocess=use_usp_preprocess, shuffle=False
+    real_refs, pad_refs = _shard_eval_refs(
+        refs,
+        topology=topology,
+        use_usp_preprocess=use_usp_preprocess,
+        batch_size=batch_size,
     )
     store = LocalFeatureStore(eval_run_id)
 
     def build_loader():
-        return FeatureDataLoader(
+        real_loader = FeatureDataLoader(
             store,
-            refs=refs,
+            refs=real_refs,
             batch_size=batch_size,
             collate_fn=collate_fn,
             per_sample_transform=per_sample_transform,
@@ -296,8 +308,76 @@ def _make_offline_eval_data_factory(
             strategy=algorithm.name,
             num_workers=dataloader_num_workers,
         )
+        pad_loader = (
+            FeatureDataLoader(
+                store,
+                refs=pad_refs,
+                batch_size=1,
+                collate_fn=collate_fn,
+                per_sample_transform=per_sample_transform,
+                drop_last=False,
+                strategy=algorithm.name,
+                num_workers=0,
+            )
+            if pad_refs
+            else None
+        )
+        return _EvalPaddingLoader(real_loader, pad_loader)
 
     return build_loader
+
+
+def _shard_eval_refs(
+    refs, *, topology: Topology, use_usp_preprocess: bool, batch_size: int = 1
+):
+    """Shard eval refs in order and compute dummy padding batches for rank alignment.
+
+    Real refs are never duplicated across ranks or mixed with padding inside a
+    batch, so every real sample is evaluated once with its natural batching.
+    When a rank has fewer eval batches than the widest DP rank, ``pad_refs``
+    carries one real ref per extra batch so collective forwards (FSDP, sequence
+    parallelism) stay aligned while :class:`specforge.eval.Evaluator` discards
+    those batches' results completely.
+    """
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    refs = list(refs)
+    dp_rank, dp_size = _data_dp_layout(topology, use_usp_preprocess)
+    if not refs:
+        return [], []
+    real_refs = refs[dp_rank::dp_size]
+    max_batches = math.ceil(math.ceil(len(refs) / dp_size) / batch_size)
+    local_batches = math.ceil(len(real_refs) / batch_size)
+    pad_batches = max_batches - local_batches
+    return real_refs, [refs[0]] * pad_batches
+
+
+class _EvalPaddingLoader:
+    """Yields real eval batches followed by tagged rank-alignment padding batches."""
+
+    def __init__(self, loader, pad_loader=None):
+        self.loader = loader
+        self.pad_loader = pad_loader
+
+    def __iter__(self):
+        yield from self.loader
+        if self.pad_loader is not None:
+            for batch in self.pad_loader:
+                yield replace(
+                    batch,
+                    metadata={**batch.metadata, EVAL_PADDING_METADATA_KEY: True},
+                )
+
+    def close(self):
+        try:
+            close = getattr(self.loader, "close", None)
+            if callable(close):
+                close()
+        finally:
+            if self.pad_loader is not None:
+                close = getattr(self.pad_loader, "close", None)
+                if callable(close):
+                    close()
 
 
 def _streaming_collate(

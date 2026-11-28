@@ -269,6 +269,49 @@ class KitCanFailTest(unittest.TestCase):
             with self.subTest(expected=messages[0]):
                 self.assertEqual(protocol_violations(broken), messages)
 
+    def test_unisolated_or_unseeded_evaluation_fails_the_eval_job(self):
+        class UnisolatedEval(DataParallelRunner):
+            @contextlib.contextmanager
+            def evaluation(self):
+                was_training = self.program.training
+                self.program.eval()
+                self._evaluating = True
+                try:
+                    yield
+                finally:
+                    self._evaluating = False
+                    self.program.train(was_training)
+                    self._mode_unset = True
+
+        class UnseededEval(DataParallelRunner):
+            @contextlib.contextmanager
+            def evaluation(self):
+                was_training = self.program.training
+                device = self._device()
+                self.program.eval()
+                self._evaluating = True
+                try:
+                    with torch.random.fork_rng(
+                        devices=[] if device.type == "cpu" else [device.index],
+                        device_type=device.type,
+                    ):
+                        yield
+                finally:
+                    self._evaluating = False
+                    self.program.train(was_training)
+                    self._mode_unset = True
+
+        for broken in (UnisolatedEval, UnseededEval):
+            with self.subTest(runner=broken.__name__):
+                # Both diagnostics=False and diagnostics=True subtests fail.
+                self.assertEqual(
+                    self.failures(
+                        broken, "test_evaluation_reports_what_the_program_computed"
+                    ),
+                    2,
+                )
+                self.assertEqual(self.failures(broken, "test_window_reduction"), 0)
+
     def test_runner_that_ignores_the_terms_cannot_train_the_microbatch_job(self):
         class _WindowOnly(DataParallelRunner):
             def _loss_terms(self, result):

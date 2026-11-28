@@ -45,6 +45,15 @@ EPOCH_METADATA_KEY = "epoch"
 #: The epoch an evaluation forward reports: one value for every pass, so a
 #: draw keyed on the epoch is the same at every evaluation.
 EVALUATION_EPOCH = -1
+#: Key of ``TrainBatch.metadata`` marking a rank-alignment padding batch in an
+#: evaluation pass. The runner still evaluates it so collective forwards
+#: (FSDP, sequence parallelism) stay aligned across ranks, while
+#: :class:`specforge.eval.Evaluator` excludes its result from every metric.
+EVAL_PADDING_METADATA_KEY = "eval_padding"
+#: Fixed seed installed on the forked RNG inside :meth:`StepRunner.evaluation`
+#: so stochastic evaluation draws (device-sampled anchors, COD indices) are
+#: reproducible across steps at identical weights.
+EVALUATION_RNG_SEED = 0
 
 
 @dataclass(frozen=True)
@@ -558,7 +567,11 @@ class StepRunner(Protocol):
 
         The model is in evaluation mode from entry to exit, between batches
         as well, and back in the mode it was found in afterwards, also when
-        the pass raises. Every rank enters it, with or without batches.
+        the pass raises. Training RNG state is isolated across the pass
+        (restored on exit, even on error), and the forked evaluation
+        generators are seeded to :data:`EVALUATION_RNG_SEED` on entry so
+        repeated evaluations at identical weights produce identical draws.
+        Every rank enters it, with or without batches.
         """
 
     def evaluate(self, batch: "TrainBatch", ctx: StepContext) -> "ObjectiveResult":

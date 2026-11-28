@@ -10,6 +10,7 @@ from specforge.lr_scheduler import warmup_steps_from_ratio
 
 from ..base import ObjectiveResult, check_options
 from ..configuration import LossDefinition
+from ..execution import accepted_draft_tokens
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import LossContext, TokenLoss, decay_weighting
 from ..plan import LossPlan, LossTerm
@@ -266,6 +267,18 @@ class DSpineObjective:
                 (covered.any(-1) * predictions.mask).sum().detach(),
                 predictions.mask.sum().detach(),
             )
+            if predictions.acceptance_slots is not None:
+                # Up to the first miss, autoregressive greedy refinement sees the
+                # same predecessors ``scores`` already conditioned on.
+                with torch.no_grad():
+                    selected = ids.gather(-1, scores.argmax(-1, keepdim=True)).squeeze(
+                        -1
+                    )
+                    calc.ratios["accepted_draft_tokens"] = accepted_draft_tokens(
+                        selected == labels,
+                        calc.request.terms[0].mask > 0,
+                        predictions.acceptance_slots,
+                    )
 
         def finalize(result):
             backbone, ce, alignment = result.terms

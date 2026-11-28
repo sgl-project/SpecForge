@@ -102,9 +102,43 @@ def _additive_scalar_result(loss_num, loss_den, accuracy_num, accuracy_den):
     )
 
 
+def _chain_result(hits):
+    """A block-shaped result: one fully supervised chain per row of ``hits``."""
+    from specforge.algorithms.objectives.execution import accepted_draft_tokens
+
+    hit = torch.tensor(hits, dtype=torch.bool)
+    supervised = torch.ones_like(hit)
+    return ObjectiveResult(
+        torch.tensor(1.0),
+        torch.tensor(1.0),
+        ratios={
+            "acc": (hit.sum().float(), supervised.sum().float()),
+            "accepted_draft_tokens": accepted_draft_tokens(
+                hit, supervised, torch.ones(hit.shape[1], dtype=torch.bool)
+            ),
+        },
+    )
+
+
 class TestEvaluatorAggregation(unittest.TestCase):
     def _run(self, results):
         return _evaluate(results)
+
+    def test_scalar_acceptance_length_is_the_greedy_prefix(self):
+        # Token accuracy ranks these two drafts the other way round: the
+        # verifier rejects the first at its first token.
+        late = _evaluate([_chain_result([[False, True, True, True]])])
+        early = _evaluate([_chain_result([[True, True, False, False]])])
+        self.assertEqual((late["eval/avg_acc"], early["eval/avg_acc"]), (0.75, 0.5))
+        self.assertEqual(late["eval/simulated_acc_len"], 0.0)
+        self.assertEqual(early["eval/simulated_acc_len"], 2.0)
+
+    def test_scalar_acceptance_length_pools_chains_over_batches(self):
+        hits = [[True, False, True], [True, True, True], [False, True, True]]
+        split = _evaluate([_chain_result([row]) for row in hits])
+        combined = _evaluate([_chain_result(hits)])
+        self.assertEqual(split, combined)
+        self.assertEqual(split["eval/simulated_acc_len"], 4 / 3)
 
     def test_aggregates_counts_before_geometric_sum(self):
         # pos0: (3+1)/(4+1)=0.8 ; pos1: (2+0)/(4+1)=0.4  -- NOT the mean of ratios.
@@ -173,7 +207,8 @@ class TestEvaluatorAggregation(unittest.TestCase):
         ]
         m = _evaluate(results)
         self.assertAlmostEqual(m["eval/avg_acc"], 0.6, places=6)
-        self.assertAlmostEqual(m["eval/simulated_acc_len"], 0.6, places=6)
+        # Without chain counts there is no acceptance length to report.
+        self.assertNotIn("eval/simulated_acc_len", m)
 
     def test_scalar_accuracy_weighted_by_accuracy_denom(self):
         # Realistic DFlash shapes: the accuracy denominator (anchor-block eval
@@ -188,7 +223,6 @@ class TestEvaluatorAggregation(unittest.TestCase):
         for results in (split, combined):
             m = _evaluate(results)
             self.assertAlmostEqual(m["eval/avg_acc"], 4 / 6, places=6)
-            self.assertAlmostEqual(m["eval/simulated_acc_len"], 4 / 6, places=6)
             # loss-token weighting would skew to (0.75*10 + 0.5*50)/60 ~ 0.542
             self.assertNotAlmostEqual(m["eval/avg_acc"], 32.5 / 60, places=2)
 
@@ -244,6 +278,109 @@ class TestEvaluatorAggregation(unittest.TestCase):
         self.assertNotIn("eval/expected_acceptance_0", m2)
         self.assertNotIn("eval/ploss_0", m2)
 
+    def test_padding_batches_execute_forward_but_are_excluded_from_metrics(self):
+        from specforge.eval import Evaluator
+        from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+        from specforge.training.contracts import EVAL_PADDING_METADATA_KEY, StepContext
+        from specforge.training.runner import DataParallelRunner
+
+        real_result = _per_depth_result(
+            2.0,
+            corrects=[3, 2],
+            denoms=[4, 4],
+            acceptance_rates=[0.8, 0.6],
+            plosses=[1.0, 2.0],
+        )
+        bogus_pad_result = _per_depth_result(
+            999.0,
+            corrects=[0, 0],
+            denoms=[100, 100],
+            acceptance_rates=[0.0, 0.0],
+            plosses=[999.0, 999.0],
+        )
+
+        class _CountingProgram(_ScriptedProgram):
+            def __init__(self, results):
+                super().__init__(results)
+                self.calls = 0
+
+            def forward(self, *args, **kwargs):
+                self.calls += 1
+                return super().forward(*args, **kwargs)
+
+        program = _CountingProgram([real_result, bogus_pad_result])
+        runner = DataParallelRunner(
+            program, FSDPTrainingBackend(ParallelConfig()), fake_spec()
+        )
+        pad_batch = TrainBatch(
+            sample_ids=["pad"],
+            strategy="eagle3",
+            tensors={"loss_mask": torch.ones(4, dtype=torch.long)},
+            metadata={EVAL_PADDING_METADATA_KEY: True},
+        )
+        metrics = Evaluator().run(runner, [_batch(), pad_batch], StepContext())
+        # Both batches ran forward (keeping FSDP/SP collectives aligned), while
+        # only the real batch contributed to metrics.
+        self.assertEqual(program.calls, 2)
+        self.assertEqual(metrics, self._run([real_result]))
+        # A pass containing only padding batches reports nothing.
+        self.assertEqual(
+            _evaluate([bogus_pad_result], batches=[pad_batch]),
+            {},
+        )
+
+    def test_evaluation_seeds_accelerator_device_rng_inside_fork_rng(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+        from specforge.training.contracts import EVALUATION_RNG_SEED
+        from specforge.training.runner import DataParallelRunner
+
+        program = _ScriptedProgram([])
+        runner = DataParallelRunner(
+            program, FSDPTrainingBackend(ParallelConfig()), fake_spec()
+        )
+        events = []
+
+        class _FakeDeviceCtx:
+            def __init__(self, device):
+                self.device = device
+
+            def __enter__(self):
+                events.append(("enter_device", self.device))
+
+            def __exit__(self, *exc):
+                events.append(("exit_device", self.device))
+
+        fake_mod = SimpleNamespace(
+            device=_FakeDeviceCtx,
+            manual_seed=lambda seed: events.append(("manual_seed", seed)),
+        )
+        fake_device = SimpleNamespace(type="npu", index=3)
+        fake_cpu = SimpleNamespace(
+            manual_seed=lambda seed: events.append(("cpu_seed", seed))
+        )
+        with (
+            patch.object(runner, "_device", return_value=fake_device),
+            patch("torch.random.fork_rng", return_value=nullcontext()) as fork_rng,
+            patch("torch.get_device_module", return_value=fake_mod),
+            patch("torch.default_generator", fake_cpu),
+        ):
+            with runner.evaluation():
+                pass
+        fork_rng.assert_called_once_with(devices=[3], device_type="npu")
+        self.assertEqual(
+            events,
+            [
+                ("cpu_seed", EVALUATION_RNG_SEED),
+                ("enter_device", fake_device),
+                ("manual_seed", EVALUATION_RNG_SEED),
+                ("exit_device", fake_device),
+            ],
+        )
+
 
 def _free_port():
     # A fixed rendezvous port collides with parallel suite runs.
@@ -290,9 +427,66 @@ def _dp_worker(rank, world_size, port, results_dir):
         [_per_depth_result(1.0, corrects=[1] * (2 + rank), denoms=[2] * (2 + rank))]
     )
 
+    # Scenario 5 — padding batch on rank 1 runs forward for collective parity
+    # while contributing nothing to the DP-reduced metrics.
+    from specforge.training.contracts import EVAL_PADDING_METADATA_KEY
+
+    pad_batch = TrainBatch(
+        sample_ids=["pad"],
+        strategy="eagle3",
+        tensors={"loss_mask": torch.ones(4, dtype=torch.long)},
+        metadata={EVAL_PADDING_METADATA_KEY: True},
+    )
+    if rank == 0:
+        padded = _evaluate(
+            [
+                _per_depth_result(
+                    2.0,
+                    corrects=[3, 2],
+                    denoms=[4, 4],
+                    acceptance_rates=[0.8, 0.6],
+                    plosses=[1.0, 2.0],
+                ),
+                _per_depth_result(
+                    8.0,
+                    corrects=[1, 0],
+                    denoms=[1, 1],
+                    acceptance_rates=[0.4, 0.2],
+                    plosses=[3.0, 4.0],
+                ),
+            ]
+        )
+    else:
+        padded = _evaluate(
+            [
+                _per_depth_result(
+                    999.0,
+                    corrects=[0, 0],
+                    denoms=[100, 100],
+                    acceptance_rates=[0.0, 0.0],
+                    plosses=[999.0, 999.0],
+                ),
+                _per_depth_result(
+                    999.0,
+                    corrects=[0, 0],
+                    denoms=[100, 100],
+                    acceptance_rates=[0.0, 0.0],
+                    plosses=[999.0, 999.0],
+                ),
+            ],
+            batches=[pad_batch, pad_batch],
+        )
+
     with open(os.path.join(results_dir, f"rank{rank}.json"), "w") as fh:
         json.dump(
-            {"scalar": scalar, "ragged": ragged, "empty": empty, "widths": widths}, fh
+            {
+                "scalar": scalar,
+                "ragged": ragged,
+                "empty": empty,
+                "widths": widths,
+                "padded": padded,
+            },
+            fh,
         )
     dist.destroy_process_group()
 
@@ -322,6 +516,12 @@ class TestEvaluatorDataParallel(unittest.TestCase):
         self.assertEqual(results[0]["empty"], {})
         # two positions from both ranks, a third from rank 1 alone
         self.assertEqual(results[0]["widths"]["eval/per_position_acc"], [0.5, 0.5, 0.5])
+        padded = results[0]["padded"]
+        self.assertAlmostEqual(padded["eval/avg_loss"], 3.2, places=6)
+        self.assertAlmostEqual(padded["eval/avg_acc"], 0.8, places=6)
+        self.assertAlmostEqual(padded["eval/simulated_acc_len"], 1.12, places=6)
+        self.assertAlmostEqual(padded["eval/acceptance_rate_0"], 0.72, places=6)
+        self.assertAlmostEqual(padded["eval/ploss_0"], 1.4, places=6)
 
 
 class TestCheckpointManager(unittest.TestCase):

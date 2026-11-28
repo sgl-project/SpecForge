@@ -92,6 +92,23 @@ class PEagleObjective:
             output_logits=False,
         )
         model.vocabulary.require_ready()
+
+        def compute(calc):
+            calc.run()
+            with torch.no_grad():
+                prediction = calc.predicted.get("logits")
+                if prediction is None:
+                    prediction = calc.outputs()["logits"].argmax(-1)
+                    calc.predicted["logits"] = prediction
+                supervised = calc.request.terms[0].mask > 0
+                correct = (prediction == calc.labels) & supervised
+                depth = calc.predictions.positions.flatten()
+                counts = torch.zeros(self.num_depths, device=depth.device)
+                hit = counts.index_add(0, depth, correct.flatten().float())
+                total = counts.index_add(0, depth, supervised.flatten().float())
+                for index in range(self.num_depths):
+                    calc.ratios[f"acc_{index}"] = (hit[index], total[index])
+
         predictions = runtime.predictions(
             output.hidden_states,
             batch,
@@ -101,6 +118,7 @@ class PEagleObjective:
             chain_ids=anchors.reshape(-1, 1),
             sequence_ids=torch.searchsorted(ends, anchors, right=True)[None],
             vocab_mask=model.vocabulary.t2d,
+            compute=compute,
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,
         )

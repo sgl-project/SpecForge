@@ -31,6 +31,7 @@ from specforge.training.backend import TrainingBackend
 from specforge.training.contracts import (
     EPOCH_METADATA_KEY,
     EVALUATION_EPOCH,
+    EVALUATION_RNG_SEED,
     CheckpointState,
     PendingStep,
     ProgramSpec,
@@ -365,10 +366,26 @@ class DataParallelRunner:
     @contextlib.contextmanager
     def evaluation(self):
         was_training = self.program.training
+        device = self._device()
         self.program.eval()
         self._evaluating = True
         try:
-            yield
+            # eval draws (block anchors, COD indices) must neither shift
+            # training's generators nor vary across evaluations at identical
+            # weights.
+            with torch.random.fork_rng(
+                devices=[] if device.type == "cpu" else [device.index],
+                device_type=device.type,
+            ):
+                torch.default_generator.manual_seed(EVALUATION_RNG_SEED)
+                if device.type != "cpu":
+                    device_mod = torch.get_device_module(device.type)
+                    if hasattr(device_mod, "device"):
+                        with device_mod.device(device):
+                            device_mod.manual_seed(EVALUATION_RNG_SEED)
+                    else:
+                        device_mod.manual_seed(EVALUATION_RNG_SEED)
+                yield
         finally:
             self._evaluating = False
             self.program.train(was_training)

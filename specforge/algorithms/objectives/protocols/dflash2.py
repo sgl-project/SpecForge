@@ -2,11 +2,14 @@
 
 from dataclasses import dataclass
 
+import torch
+
 from specforge.data.loss_mask import has_consecutive_supervised_tokens
 
 from ..base import check_options
 from ..configuration import LossDefinition
 from ..diagnostics import block_diagnostics, diagnostic_requirements, report_token_loss
+from ..execution import accepted_draft_tokens
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
 from ..plan import LossPlan, LossTerm
@@ -155,6 +158,18 @@ class DFlash2Objective:
                 ),
             ).values * covered.any(-1)
             calc.add(1, selector)
+            if predictions.acceptance_slots is not None:
+                # Up to the first miss, autoregressive greedy predecessors equal
+                # the ground-truth predecessors ``scores`` already used.
+                with torch.no_grad():
+                    selected = ids.gather(-1, scores.argmax(-1, keepdim=True)).squeeze(
+                        -1
+                    )
+                    calc.ratios["accepted_draft_tokens"] = accepted_draft_tokens(
+                        selected == labels,
+                        calc.request.terms[0].mask > 0,
+                        predictions.acceptance_slots,
+                    )
 
         predictions = runtime.block_predictions(
             output,
