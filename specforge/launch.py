@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional, Tuple
@@ -30,6 +31,7 @@ from specforge.runtime.data_plane import (
     LocalFeatureStore,
     drain_feature_store_removals,
 )
+from specforge.training.contracts import EVAL_PADDING_METADATA_KEY
 
 if TYPE_CHECKING:
     from specforge.distributed import Topology
@@ -287,74 +289,95 @@ def _make_offline_eval_data_factory(
         ttt_length=ttt_length,
         max_len=max_len,
     ).read()
-    refs = _shard_eval_refs(
-        refs, topology=topology, use_usp_preprocess=use_usp_preprocess
+    real_refs, pad_refs = _shard_eval_refs(
+        refs,
+        topology=topology,
+        use_usp_preprocess=use_usp_preprocess,
+        batch_size=batch_size,
     )
     store = LocalFeatureStore(eval_run_id)
 
     def build_loader():
-        return _PaddingMaskedLoader(
+        real_loader = FeatureDataLoader(
+            store,
+            refs=real_refs,
+            batch_size=batch_size,
+            collate_fn=collate_fn,
+            per_sample_transform=per_sample_transform,
+            drop_last=False,
+            strategy=algorithm.name,
+            num_workers=dataloader_num_workers,
+        )
+        pad_loader = (
             FeatureDataLoader(
                 store,
-                refs=refs,
-                batch_size=batch_size,
+                refs=pad_refs,
+                batch_size=1,
                 collate_fn=collate_fn,
                 per_sample_transform=per_sample_transform,
                 drop_last=False,
                 strategy=algorithm.name,
-                num_workers=dataloader_num_workers,
+                num_workers=0,
             )
+            if pad_refs
+            else None
         )
+        return _EvalPaddingLoader(real_loader, pad_loader)
 
     return build_loader
 
 
-_EVAL_PADDING_SUFFIX = "#eval-padding"
+def _shard_eval_refs(
+    refs, *, topology: Topology, use_usp_preprocess: bool, batch_size: int = 1
+):
+    """Shard eval refs in order and compute dummy padding batches for rank alignment.
 
-
-def _shard_eval_refs(refs, *, topology: Topology, use_usp_preprocess: bool):
-    """Shard eval refs in order, marking the copies that even out the shards.
-
-    Every rank needs the same number of eval batches (an FSDP forward is
-    collective), so the copies stay but carry ``_EVAL_PADDING_SUFFIX``, and
-    the loader drops their supervision.
+    Real refs are never duplicated across ranks or mixed with padding inside a
+    batch, so every real sample is evaluated once with its natural batching.
+    When a rank has fewer eval batches than the widest DP rank, ``pad_refs``
+    carries one real ref per extra batch so collective forwards (FSDP, sequence
+    parallelism) stay aligned while :class:`specforge.eval.Evaluator` discards
+    those batches' results completely.
     """
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     refs = list(refs)
     dp_rank, dp_size = _data_dp_layout(topology, use_usp_preprocess)
-    shard = _shard_offline_refs(
-        refs, topology=topology, use_usp_preprocess=use_usp_preprocess, shuffle=False
-    )
-    # unshuffled: shard position k is global index dp_rank + k * dp_size
-    return [
-        (
-            replace(ref, sample_id=ref.sample_id + _EVAL_PADDING_SUFFIX)
-            if dp_rank + k * dp_size >= len(refs)
-            else ref
-        )
-        for k, ref in enumerate(shard)
-    ]
+    if not refs:
+        return [], []
+    real_refs = refs[dp_rank::dp_size]
+    max_batches = math.ceil(math.ceil(len(refs) / dp_size) / batch_size)
+    local_batches = math.ceil(len(real_refs) / batch_size)
+    pad_batches = max_batches - local_batches
+    return real_refs, [refs[0]] * pad_batches
 
 
-class _PaddingMaskedLoader:
-    """Yields the eval loader's batches with the padding copies' loss mask zeroed."""
+class _EvalPaddingLoader:
+    """Yields real eval batches followed by tagged rank-alignment padding batches."""
 
-    def __init__(self, loader):
+    def __init__(self, loader, pad_loader=None):
         self.loader = loader
+        self.pad_loader = pad_loader
 
     def __iter__(self):
-        for batch in self.loader:
-            padding = [
-                row
-                for row, sample_id in enumerate(batch.sample_ids)
-                if sample_id.endswith(_EVAL_PADDING_SUFFIX)
-            ]
-            if padding:
-                loss_mask = batch.tensors["loss_mask"].clone()
-                loss_mask[padding] = 0
-                batch = replace(
-                    batch, tensors={**batch.tensors, "loss_mask": loss_mask}
+        yield from self.loader
+        if self.pad_loader is not None:
+            for batch in self.pad_loader:
+                yield replace(
+                    batch,
+                    metadata={**batch.metadata, EVAL_PADDING_METADATA_KEY: True},
                 )
-            yield batch
+
+    def close(self):
+        try:
+            close = getattr(self.loader, "close", None)
+            if callable(close):
+                close()
+        finally:
+            if self.pad_loader is not None:
+                close = getattr(self.pad_loader, "close", None)
+                if callable(close):
+                    close()
 
 
 def _streaming_collate(

@@ -244,11 +244,9 @@ class KitProgram(FakeProgram):
         self.schedule.append((step, total_steps))
         weight = self.linear.weight
         x = tensors["x"].to(weight.dtype)
-        noise = (
-            torch.rand(2, device=weight.device)
-            if self.training
-            else torch.zeros(2, device=weight.device)
-        )
+        noise = torch.rand(2, device=weight.device)
+        if not self.training:
+            noise = 0.5 * noise
         first, second = (self.linear(x) * (1 + noise).to(weight.dtype)).unbind()
         # As a schedule would: by the step, as a share of the run when its
         # length is known.
@@ -652,12 +650,29 @@ class RunnerChecks:
                         program.linear.weight, before, rtol=0, atol=0
                     )
                     self.assertTrue(torch.equal(torch.get_rng_state(), generator))
-                    results.append(
-                        {
-                            "loss": (result.numerator, result.denominator),
-                            **result.ratios,
-                        }
+                    first = {
+                        "loss": (result.numerator, result.denominator),
+                        **result.ratios,
+                    }
+                    # Advancing training's generator must not shift a repeat
+                    # evaluation at the same weights, nor may the repeat shift
+                    # training's generator.
+                    torch.rand(5)
+                    advanced = torch.get_rng_state()
+                    with runner.evaluation():
+                        again = runner.evaluate(batch(0, 3.0), ctx)
+                    self.assertTrue(torch.equal(torch.get_rng_state(), advanced))
+                    self.assertEqual(
+                        differences(
+                            {
+                                "loss": (again.numerator, again.denominator),
+                                **again.ratios,
+                            },
+                            first,
+                        ),
+                        [],
                     )
+                    results.append(first)
                 self.assertEqual(differences(results[1], results[0]), [])
 
     def test_resume_continues_the_same_trajectory(self):

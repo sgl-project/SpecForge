@@ -605,7 +605,7 @@
  "domino shifted": {
   "acc": 0.6764705777168274,
   "accept_len": 2.5,
-  "accepted_draft_tokens": 1.399999976158142,
+  "accepted_draft_tokens": 1.2999999523162842,
   "base_accept_len": 2.5,
   "base_accuracy": 0.6764705777168274,
   "base_loss": 3.6897289752960205,
@@ -747,6 +747,9 @@
  },
  "peagle": {
   "acc": 0.6521739363670349,
+  "acc_0": 1.0,
+  "acc_1": 0.2857142984867096,
+  "acc_2": 0.4000000059604645,
   "loss": 2.4579639434814453,
   "position_0_acc_sum": 11.0,
   "position_0_acc_total": 11.0,

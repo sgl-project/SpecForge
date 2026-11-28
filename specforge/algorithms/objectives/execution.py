@@ -243,7 +243,7 @@ def evaluate_predictions(
     )
     # a set under its own name also counts toward the pooled accuracy
     ratios[p.accuracy_name] = ratios["acc"] = accuracy
-    if p.acceptance_slots is not None:
+    if p.acceptance_slots is not None and "accepted_draft_tokens" not in ratios:
         ratios["accepted_draft_tokens"] = accepted_draft_tokens(
             hit, metric_weights > 0, p.acceptance_slots
         )
@@ -262,7 +262,8 @@ def accepted_draft_tokens(hit, supervised, slots):
     """Greedy accepted draft tokens over chains that are one unit each.
 
     A chain accepts its ``slots`` in order up to the first slot that is missed
-    or unsupervised; the unit's other slots are skipped.
+    or unsupervised; the unit's other slots are skipped. Only units whose first
+    chain slot is supervised count as a chain.
 
     Args:
         hit: Bool [units, positions], the draft's token equals the target.
@@ -270,13 +271,14 @@ def accepted_draft_tokens(hit, supervised, slots):
         slots: Bool [positions], the unit's chain slots.
 
     Returns:
-        A ratio pair: the accepted tokens summed over the chains with a
-        supervised slot, and the number of those chains.
+        A ratio pair: the accepted tokens summed over the chains whose first
+        slot is supervised, and the number of those chains.
     """
     in_chain = slots.expand_as(hit)
     alive = (hit & supervised) | ~in_chain
     accepted = (alive.long().cumprod(-1) * in_chain).sum(-1)
-    chains = (supervised & in_chain).any(-1)
+    first = slots & (slots.long().cumsum(-1) == 1)
+    chains = (supervised & first).any(-1)
     return (accepted * chains).sum().float(), chains.sum().float()
 
 

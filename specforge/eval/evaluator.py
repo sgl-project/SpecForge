@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 import torch
 
 from specforge.runtime.contracts import TrainBatch
+from specforge.training.contracts import EVAL_PADDING_METADATA_KEY
 
 if TYPE_CHECKING:
     from specforge.training.contracts import StepContext, StepRunner
@@ -44,10 +45,10 @@ class Evaluator:
     eval-set-wide ratio of its ``acc`` pair.
 
     ``eval/simulated_acc_len``: expected accepted draft tokens per chain, the
-    bonus token excluded. From ``acc_<depth>`` pairs it is
+    bonus token excluded. From ``acc_<depth>`` pairs (EAGLE3, P-EAGLE) it is
     ``a0 + a0*a1 + ...``; otherwise the eval-set-wide ratio of the
-    ``accepted_draft_tokens`` pair. An objective that reports neither (its
-    chains span prediction units, as P-EAGLE's do) gets no value.
+    ``accepted_draft_tokens`` pair. An objective that reports neither gets no
+    value.
     """
 
     def run(
@@ -77,6 +78,8 @@ class Evaluator:
         with runner.evaluation(), torch.no_grad():
             for batch in batches if batches is not None else ():
                 result = runner.evaluate(batch, ctx)
+                if batch.metadata.get(EVAL_PADDING_METADATA_KEY):
+                    continue
                 if sums is None:
                     sums = torch.zeros(
                         9, dtype=torch.float64, device=result.numerator.device

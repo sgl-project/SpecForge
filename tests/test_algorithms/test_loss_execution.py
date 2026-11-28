@@ -605,3 +605,209 @@ class AcceptedDraftTokensTest(unittest.TestCase):
         )
         accepted, chains = accepted_draft_tokens(hit, supervised, slots)
         self.assertEqual((accepted.item(), chains.item()), (4.0, 3.0))
+
+    def test_chain_requires_first_slot_to_be_supervised(self):
+        from specforge.algorithms.objectives.execution import accepted_draft_tokens
+
+        # DMTP can leave the first draft slot unsupervised while later slots
+        # carry supervision; that unit must not count as a zero-accepted chain.
+        slots = torch.tensor([False, True, True, True])
+        hit = torch.tensor(
+            [
+                [False, True, True, True],
+                [False, True, True, True],
+            ]
+        )
+        supervised = torch.tensor(
+            [
+                [False, True, True, False],
+                [False, False, True, True],
+            ]
+        )
+        accepted, chains = accepted_draft_tokens(hit, supervised, slots)
+        self.assertEqual((accepted.item(), chains.item()), (2.0, 1.0))
+
+    def test_predictions_rejects_acceptance_slots_on_wrong_device(self):
+        from types import SimpleNamespace
+
+        class _FakeDeviceTensor:
+            def __init__(self, tensor, device):
+                self._tensor = tensor
+                self.device = device
+                self.shape = tensor.shape
+                self.ndim = tensor.ndim
+                self.dtype = tensor.dtype
+
+        hidden = _FakeDeviceTensor(torch.zeros(2, 3, 4), SimpleNamespace(type="cuda"))
+        with self.assertRaisesRegex(ValueError, "hidden states' device"):
+            Predictions(
+                hidden=hidden,
+                projection=Projection(lambda h: {"logits": h}),
+                mask=torch.ones(2, 3),
+                positions=torch.zeros(2, 3, dtype=torch.long),
+                acceptance_slots=torch.ones(3, dtype=torch.bool),
+            )
+
+    def test_shifted_domino_caps_accepted_draft_tokens_at_num_draft_tokens(self):
+        from tests.test_algorithms.test_objective_goldens import block_runtime
+
+        runtime = block_runtime("domino", shifted=True)
+        config = runtime.draft_model.config.draft
+        protocol = config.spec_config.protocol
+        batch = training_batch(config)
+        # Force every prediction to match its target label so the accepted
+        # prefix hits the serving cap (num_draft_tokens = block_size - 1).
+        original = runtime.block_predictions
+
+        def perfect_predictions(output, blocks, batch_in, **options):
+            pred = original(output, blocks, batch_in, **options)
+            expected = torch.zeros(protocol.num_model_slots, dtype=torch.bool)
+            expected[list(protocol.candidate_positions)] = True
+            self.assertTrue(torch.equal(pred.acceptance_slots, expected))
+            vocab = config.vocab_size
+            labels = pred.labels
+            logits = torch.full((*labels.shape, vocab), -10.0)
+            logits.scatter_(-1, labels[..., None], 10.0)
+            return replace(
+                pred,
+                mask=torch.ones_like(pred.mask),
+                projection=Projection(
+                    lambda h, **kw: {"base_logits": logits, "logits": logits}
+                ),
+            )
+
+        with patch.object(
+            runtime, "block_predictions", side_effect=perfect_predictions
+        ):
+            result = runtime(
+                batch, step=1, total_steps=10, collect_detailed_metrics=False
+            )
+        accepted, chains = result.ratios["accepted_draft_tokens"]
+        self.assertGreater(chains.item(), 0.0)
+        self.assertAlmostEqual(
+            (accepted / chains).item(), float(protocol.num_draft_tokens), places=5
+        )
+
+    def test_dflash2_accepted_draft_tokens_reflects_candidate_selector(self):
+        config, runtime = build_runtime("DFlash2DraftModel", options={"num_anchors": 2})
+        batch = training_batch(config)
+        runtime.eval()
+
+        # Make the unary head rank the wrong token 1st and the true label 2nd
+        # (inside top_k), while the selector prefers the true label.
+        def controlled_score(
+            *, candidate_ids, unary_logits, hidden_states, predecessor_ids
+        ):
+            return torch.where(
+                candidate_ids == true_labels[..., None],
+                torch.full_like(unary_logits, 10.0),
+                torch.full_like(unary_logits, -10.0),
+            )
+
+        original = runtime.block_predictions
+        true_labels = None
+
+        def inject_unary(output, blocks, batch_in, **options):
+            nonlocal true_labels
+            pred = original(output, blocks, batch_in, **options)
+            true_labels = pred.labels
+            vocab = config.vocab_size
+            wrong = (true_labels + 1) % vocab
+            logits = torch.full((*true_labels.shape, vocab), -10.0)
+            logits.scatter_(-1, true_labels[..., None], 1.0)
+            logits.scatter_(-1, wrong[..., None], 5.0)
+            return replace(
+                pred,
+                projection=Projection(lambda h: {"logits": logits}),
+            )
+
+        with (
+            patch.object(runtime, "block_predictions", side_effect=inject_unary),
+            patch.object(
+                runtime.draft_model.candidate_selector,
+                "score_candidates",
+                side_effect=controlled_score,
+            ),
+        ):
+            result = runtime(
+                batch, step=1, total_steps=10, collect_detailed_metrics=False
+            )
+        # Unary argmax missed every slot, while the selector accepted the chain.
+        self.assertEqual(result.ratios["acc"][0].item(), 0.0)
+        accepted, chains = result.ratios["accepted_draft_tokens"]
+        self.assertGreater(chains.item(), 0.0)
+        self.assertGreater(accepted.item(), 0.0)
+
+    def test_dspine_accepted_draft_tokens_reflects_refinement_head(self):
+        config, runtime = build_runtime("DSpineDraftModel", options={"num_anchors": 2})
+        batch = training_batch(config)
+        runtime.eval()
+
+        # Backbone puts the wrong token 1st and the true label 2nd (in top_k);
+        # refinement aligns with the true label's candidate weight row.
+        original = runtime.block_predictions
+        true_labels = None
+
+        def inject_backbone(output, blocks, batch_in, **options):
+            nonlocal true_labels
+            pred = original(output, blocks, batch_in, **options)
+            true_labels = pred.labels
+            vocab = config.vocab_size
+            wrong = (true_labels + 1) % vocab
+            logits = torch.full((*true_labels.shape, vocab), -10.0)
+            logits.scatter_(-1, true_labels[..., None], 1.0)
+            logits.scatter_(-1, wrong[..., None], 5.0)
+            return replace(
+                pred,
+                projection=Projection(lambda h: {"logits": logits}),
+            )
+
+        def perfect_refine(pre_injection, predecessors):
+            weights = runtime.draft_model.lm_head.bound_weight()
+            return weights[true_labels] * 10.0
+
+        with (
+            patch.object(runtime, "block_predictions", side_effect=inject_backbone),
+            patch.object(runtime.draft_model, "refine", side_effect=perfect_refine),
+        ):
+            result = runtime(batch, step=1, total_steps=10)
+        self.assertEqual(result.ratios["acc"][0].item(), 0.0)
+        accepted, chains = result.ratios["accepted_draft_tokens"]
+        self.assertGreater(chains.item(), 0.0)
+        self.assertGreater(accepted.item(), 0.0)
+
+    def test_peagle_emits_per_depth_accuracy_and_simulated_acc_len(self):
+        from specforge.eval import Evaluator
+        from specforge.runtime.contracts import TrainBatch
+        from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+        from specforge.training.contracts import StepContext
+        from specforge.training.program import program_spec
+        from specforge.training.runner import DataParallelRunner
+
+        config, runtime = build_runtime("PEagleDraftModel", options={"num_depths": 3})
+        batch = training_batch(config)
+        runtime.eval()
+        result = runtime(batch, step=0, total_steps=1, collect_detailed_metrics=False)
+        for depth in range(3):
+            self.assertIn(f"acc_{depth}", result.ratios)
+        self.assertAlmostEqual(
+            sum(result.ratios[f"acc_{d}"][0].item() for d in range(3)),
+            result.ratios["acc"][0].item(),
+            places=5,
+        )
+        self.assertAlmostEqual(
+            sum(result.ratios[f"acc_{d}"][1].item() for d in range(3)),
+            result.ratios["acc"][1].item(),
+            places=5,
+        )
+        runner = DataParallelRunner(
+            runtime, FSDPTrainingBackend(ParallelConfig()), program_spec(runtime)
+        )
+        metrics = Evaluator().run(
+            runner,
+            [TrainBatch(sample_ids=["s0"], strategy="peagle", tensors=batch)],
+            StepContext(global_step=0, total_steps=1),
+        )
+        self.assertIn("eval/per_position_acc", metrics)
+        self.assertEqual(len(metrics["eval/per_position_acc"]), 3)
+        self.assertIn("eval/simulated_acc_len", metrics)

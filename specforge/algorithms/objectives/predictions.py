@@ -86,8 +86,9 @@ class Predictions:
     the algorithm decides where supervision must be detached.
 
     ``acceptance_slots`` (bool over a unit's positions) marks the slots the
-    verifier accepts in order as one chain. It is None where a chain spans
-    units (P-EAGLE), which then report no accepted draft tokens.
+    verifier accepts in order as one chain. Objectives whose chains span
+    prediction units (EAGLE3, P-EAGLE) leave it None and report per-depth
+    ``acc_<depth>`` pairs instead.
     """
 
     hidden: Tensor
@@ -117,9 +118,11 @@ class Predictions:
         if self.acceptance_slots is not None and (
             self.acceptance_slots.dtype != torch.bool
             or self.acceptance_slots.shape != shape[1:]
+            or self.acceptance_slots.device != self.hidden.device
         ):
             raise ValueError(
-                "acceptance_slots must be a bool vector over a unit's positions"
+                "acceptance_slots must be a bool vector over a unit's positions "
+                "on the hidden states' device"
             )
         if (
             self.hidden.ndim != 3

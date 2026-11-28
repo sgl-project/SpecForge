@@ -152,9 +152,12 @@ class TestEvalLaunch(unittest.TestCase):
                 dataloader_num_workers=3,
             )
 
-        first = factory().loader
-        second = factory().loader
+        first_wrapper = factory()
+        second_wrapper = factory()
+        first = first_wrapper.loader
+        second = second_wrapper.loader
         self.assertIsNot(first, second)
+        self.assertIsNone(first_wrapper.pad_loader)
         self.assertIs(first.store, store)
         self.assertEqual(first._refs, refs)
         self.assertIs(first.collate_fn, collate)
@@ -172,7 +175,9 @@ class TestEvalLaunch(unittest.TestCase):
         )
 
     def test_eval_shards_count_every_sample_once(self):
-        from specforge.launch import _EVAL_PADDING_SUFFIX, _shard_eval_refs
+        import math
+
+        from specforge.launch import _shard_eval_refs
         from specforge.runtime.contracts import SampleRef
 
         refs = [
@@ -188,40 +193,84 @@ class TestEvalLaunch(unittest.TestCase):
             for index in range(5)
         ]
         for dp_size in (1, 2, 3, 4, 8):
-            with self.subTest(dp_size=dp_size):
-                shards = [
-                    _shard_eval_refs(
-                        refs,
-                        topology=Topology(rank=rank, world_size=dp_size, dp_rank=rank),
-                        use_usp_preprocess=False,
+            for batch_size in (1, 2):
+                with self.subTest(dp_size=dp_size, batch_size=batch_size):
+                    shards = [
+                        _shard_eval_refs(
+                            refs,
+                            topology=Topology(
+                                rank=rank, world_size=dp_size, dp_rank=rank
+                            ),
+                            use_usp_preprocess=False,
+                            batch_size=batch_size,
+                        )
+                        for rank in range(dp_size)
+                    ]
+                    batch_counts = {
+                        math.ceil(len(real) / batch_size) + len(pad)
+                        for real, pad in shards
+                    }
+                    # Every rank runs the exact same number of eval batches.
+                    self.assertEqual(len(batch_counts), 1)
+                    # At most one padding batch is ever needed per rank.
+                    self.assertTrue(all(len(pad) in (0, 1) for _real, pad in shards))
+                    counted = sorted(
+                        ref.sample_id for real, _pad in shards for ref in real
                     )
-                    for rank in range(dp_size)
-                ]
-                # Even shards, so every rank runs the same eval batches.
-                self.assertEqual(len({len(shard) for shard in shards}), 1)
-                counted = sorted(
-                    ref.sample_id
-                    for shard in shards
-                    for ref in shard
-                    if not ref.sample_id.endswith(_EVAL_PADDING_SUFFIX)
-                )
-                self.assertEqual(counted, [ref.sample_id for ref in refs])
+                    self.assertEqual(counted, [ref.sample_id for ref in refs])
+        # Empty eval datasets yield zero real and zero padding refs.
+        self.assertEqual(
+            _shard_eval_refs(
+                [],
+                topology=Topology(rank=0, world_size=2, dp_rank=0),
+                use_usp_preprocess=False,
+                batch_size=2,
+            ),
+            ([], []),
+        )
 
-    def test_eval_loader_drops_the_supervision_of_padding_copies(self):
+    def test_eval_padding_loader_tags_pad_batches_and_forwards_close(self):
         import torch
 
-        from specforge.launch import _EVAL_PADDING_SUFFIX, _PaddingMaskedLoader
+        from specforge.launch import _EvalPaddingLoader
         from specforge.runtime.contracts import TrainBatch
+        from specforge.training.contracts import EVAL_PADDING_METADATA_KEY
 
-        loss_mask = torch.ones(2, 3, dtype=torch.long)
-        batch = TrainBatch(
-            sample_ids=["s0", "s1" + _EVAL_PADDING_SUFFIX],
+        real_batch = TrainBatch(
+            sample_ids=["s0", "s1"],
             strategy="dflash",
-            tensors={"loss_mask": loss_mask},
+            tensors={"loss_mask": torch.ones(2, 3, dtype=torch.long)},
+            metadata={"source": "real"},
         )
-        (seen,) = list(_PaddingMaskedLoader([batch]))
-        self.assertEqual(seen.tensors["loss_mask"].tolist(), [[1, 1, 1], [0, 0, 0]])
-        self.assertEqual(loss_mask.tolist(), [[1, 1, 1], [1, 1, 1]])
+        pad_batch = TrainBatch(
+            sample_ids=["s0"],
+            strategy="dflash",
+            tensors={"loss_mask": torch.ones(1, 3, dtype=torch.long)},
+            metadata={"source": "pad"},
+        )
+
+        class _Closable:
+            def __init__(self, items):
+                self.items = items
+                self.closed = False
+
+            def __iter__(self):
+                return iter(self.items)
+
+            def close(self):
+                self.closed = True
+
+        real_loader = _Closable([real_batch])
+        pad_loader = _Closable([pad_batch])
+        loader = _EvalPaddingLoader(real_loader, pad_loader)
+        seen_real, seen_pad = list(loader)
+        self.assertNotIn(EVAL_PADDING_METADATA_KEY, seen_real.metadata)
+        self.assertTrue(seen_pad.metadata[EVAL_PADDING_METADATA_KEY])
+        self.assertNotIn(EVAL_PADDING_METADATA_KEY, pad_batch.metadata)
+        self.assertEqual(seen_pad.tensors["loss_mask"].tolist(), [[1, 1, 1]])
+        loader.close()
+        self.assertTrue(real_loader.closed)
+        self.assertTrue(pad_loader.closed)
 
     def test_offline_builder_passes_eval_factory_to_the_one_trainer(self):
         from specforge.launch import build_offline_runtime

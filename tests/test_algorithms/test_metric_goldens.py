@@ -408,20 +408,38 @@ class MetricGoldenTest(unittest.TestCase):
                 )
         depths = range(ROLLOUT_DEPTHS)
         for case in ROLLOUT_CASES:
-            # A depth's accuracy and loss come with the loss; its acceptance
-            # and the P-EAGLE counts need a second projection.
-            expected = ["acc", "loss"]
+            # A depth's accuracy and loss come with the loss; EAGLE3's expected
+            # acceptance and P-EAGLE's raw count series still come from the
+            # diagnostic projection.
+            expected = ["acc", "loss"] + [f"acc_{depth}" for depth in depths]
             if case.kind == "eagle3":
                 name = "lk_loss" if case.token else "kl_loss"
                 expected += [name] + [
                     f"{family}_{depth}"
-                    for family in ("acc", "ploss", name)
+                    for family in ("ploss", name)
                     for depth in depths
                 ]
             with self.subTest(case=case.name):
                 self.assertEqual(
                     sorted(rollout_metrics(case, detailed=False)), sorted(expected)
                 )
+
+    def test_accepted_draft_tokens_matches_selector_and_peagle_depth_counts(self):
+        dflash2 = block_metrics(Case("dflash2", "dflash2"), detailed=True)
+        # greedy_accepted_length includes the +1 anchor bonus token.
+        self.assertAlmostEqual(
+            dflash2["accepted_draft_tokens"],
+            dflash2["dflash2/selector/greedy_accepted_length"] - 1.0,
+            places=5,
+        )
+        peagle = rollout_metrics(RolloutCase("peagle", "peagle"), detailed=True)
+        for depth in range(ROLLOUT_DEPTHS):
+            self.assertAlmostEqual(
+                peagle[f"acc_{depth}"],
+                peagle[f"position_{depth}_acc_sum"]
+                / peagle[f"position_{depth}_acc_total"],
+                places=5,
+            )
 
 
 if __name__ == "__main__":

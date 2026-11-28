@@ -306,7 +306,7 @@ class ObjectiveModel(nn.Module):
         acceptance_slots = torch.zeros(
             slots, dtype=torch.bool, device=blocks.labels.device
         )
-        acceptance_slots[list(protocol.prediction_positions)] = True
+        acceptance_slots[list(protocol.candidate_positions)] = True
         return self.predictions(
             output.hidden_states,
             batch,
