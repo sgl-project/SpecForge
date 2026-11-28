@@ -303,10 +303,11 @@ class ObjectiveModel(nn.Module):
         """
         protocol = self.draft_model.config.draft.spec_config.protocol
         slots = protocol.num_model_slots
-        acceptance_slots = torch.zeros(
-            slots, dtype=torch.bool, device=blocks.labels.device
-        )
-        acceptance_slots[list(protocol.candidate_positions)] = True
+        slot_ids = torch.arange(slots, device=blocks.labels.device)
+        # compared, not indexed: a host index list is a synchronizing copy
+        acceptance_slots = torch.zeros_like(slot_ids, dtype=torch.bool)
+        for position in protocol.candidate_positions:
+            acceptance_slots |= slot_ids == position
         return self.predictions(
             output.hidden_states,
             batch,
@@ -314,8 +315,7 @@ class ObjectiveModel(nn.Module):
             mask=blocks.weights,
             labels=blocks.labels,
             unit_size=slots,
-            positions=torch.arange(slots, device=blocks.labels.device)
-            - protocol.prediction_positions[0],
+            positions=slot_ids - protocol.prediction_positions[0],
             acceptance_slots=acceptance_slots,
             **options,
         )
