@@ -42,6 +42,19 @@ class SequenceParallelTest(unittest.TestCase):
             )
             run = resolve_run(cfg)
             self.assertEqual(run.config.training.sp_ulysses_size, 2)
+            fsdp2_cfg = run_config(
+                target,
+                model_config(),
+                training={
+                    "runtime": "fsdp2",
+                    "attention_backend": "usp",
+                    "sp_ulysses_size": 2,
+                    "objective_options": {"ttt_length": 3},
+                },
+            )
+            fsdp2_run = resolve_run(fsdp2_cfg)
+            self.assertEqual(fsdp2_run.config.training.runtime, "fsdp2")
+            self.assertEqual(fsdp2_run.config.training.attention_backend, "usp")
             # chain weights are normalized inside each shard
             cfg.training.weighting = {"kind": "dpace"}
             with self.assertRaisesRegex(ValueError, "D-PACE weighting"):

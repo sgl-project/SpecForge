@@ -744,7 +744,7 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
             reference.load_state_dict({"optimizer": {FSDP2_OPTIMIZER_FORMAT_KEY: True}})
         self.assertIsInstance(raised.exception.__cause__, ValueError)
 
-    def test_config_refuses_fsdp2_with_cpu_offload_or_usp(self):
+    def test_config_refuses_fsdp2_with_cpu_offload_and_allows_usp(self):
         base = {
             "model": {"target_model_path": "target"},
             "data": {"hidden_states_path": "features"},
@@ -757,17 +757,18 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
                     "training": {"runtime": "fsdp2", "optimizer_cpu_offload": True},
                 }
             )
-        with self.assertRaisesRegex(ValueError, "sequence parallelism"):
-            Config.model_validate(
-                {
-                    **base,
-                    "training": {
-                        "runtime": "fsdp2",
-                        "attention_backend": "usp",
-                        "sp_ulysses_size": 2,
-                    },
-                }
-            )
+        cfg = Config.model_validate(
+            {
+                **base,
+                "training": {
+                    "runtime": "fsdp2",
+                    "attention_backend": "usp",
+                    "sp_ulysses_size": 2,
+                },
+            }
+        )
+        self.assertEqual(cfg.training.runtime, "fsdp2")
+        self.assertEqual(cfg.training.attention_backend, "usp")
 
     def test_reference_state_without_retained_layout_is_refused(self):
         from specforge.training.contracts import RankFailure

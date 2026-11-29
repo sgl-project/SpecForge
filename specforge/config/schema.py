@@ -1166,18 +1166,12 @@ class TrainingConfig(StrictConfigModel):
                 "training.sp_ulysses_size/sp_ring_size require "
                 "training.attention_backend=usp"
             )
-        if self.runtime == "fsdp2":
-            if self.optimizer_cpu_offload:
-                raise ValueError(
-                    "training.runtime=fsdp2 keeps the fp32 masters in the "
-                    "parameters; training.optimizer_cpu_offload has no copy to "
-                    "move to the host"
-                )
-            if self.attention_backend == "usp":
-                raise ValueError(
-                    "training.runtime=fsdp2 is untested with sequence "
-                    "parallelism (attention_backend=usp)"
-                )
+        if self.runtime == "fsdp2" and self.optimizer_cpu_offload:
+            raise ValueError(
+                "training.runtime=fsdp2 keeps the fp32 masters in the "
+                "parameters; training.optimizer_cpu_offload has no copy to "
+                "move to the host"
+            )
         return self
 
 

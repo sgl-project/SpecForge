@@ -70,9 +70,15 @@ class TrajectoryTopologiesTest(unittest.TestCase):
             trajectories.every_case([0])
 
     def test_usp_case_drives_two_data_replicas_and_the_lk_loss(self):
-        (case,) = (
+        usp_cases = [
             case for case in trajectories.every_case() if case.sp_ulysses_size > 1
-        )
+        ]
+        self.assertEqual({case.runtime for case in usp_cases}, {"fsdp", "fsdp2"})
+        for case in usp_cases:
+            with self.subTest(runtime=case.runtime):
+                self._check_usp_case(case)
+
+    def _check_usp_case(self, case):
         self.assertEqual(case.world_size // case.sp_ulysses_size, 2)
         self.assertEqual(
             (case.window_size, case.batches_per_epoch, case.updates), (4, 6, 3)
