@@ -65,6 +65,45 @@ class _PerfWindow:
     stream_s: float = 0.0
     train_compute_s: float = 0.0
     durable_ack_s: float = 0.0
+    tokens: Any = 0
+    positions: int = 0
+    supervised: Any = 0
+
+
+def batch_token_counts(batch: TrainBatch) -> tuple[Any, Any, Any]:
+    """Real tokens, processed positions and supervised tokens in one batch.
+
+    Positions count every sequence slot the step computes over, padding
+    included; real tokens exclude padding. Host tensors give integers, and
+    device tensors stay lazy sums so a non-logging step does not synchronize.
+    """
+    tensors = batch.tensors
+    ids = tensors.get("input_ids")
+    if ids is None:
+        return 0, 0, 0
+    mask = tensors.get("attention_mask")
+    real = torch.ones_like(ids, dtype=torch.bool) if mask is None else mask.bool()
+    loss_mask = tensors.get("loss_mask")
+    tokens = real.sum()
+    supervised = (
+        ((loss_mask > 0.5) & real).sum() if loss_mask is not None else tokens * 0
+    )
+    if ids.device.type == "cpu":
+        return int(tokens), ids.numel(), int(supervised)
+    return tokens, ids.numel(), supervised
+
+
+def _peak_memory_metrics() -> Dict[str, float]:
+    """This rank's peak accelerator memory since the previous call, in GiB."""
+    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+        return {}
+    gib = float(1 << 30)
+    metrics = {
+        "perf/peak_memory_allocated_gib": torch.cuda.max_memory_allocated() / gib,
+        "perf/peak_memory_reserved_gib": torch.cuda.max_memory_reserved() / gib,
+    }
+    torch.cuda.reset_peak_memory_stats()
+    return metrics
 
 
 def _take(items: List[TrainBatch]) -> Iterator[TrainBatch]:
@@ -397,6 +436,7 @@ class TrainerController:
         )
         self._pending_ack = []
         self._perf = perf = _PerfWindow()
+        _peak_memory_metrics()
         for window in self._windows(data):
             ctx = StepContext(
                 global_step=self.global_step,
@@ -468,6 +508,25 @@ class TrainerController:
                         "perf/global_samples_per_second": (
                             perf.samples * self.data_parallel_size / perf_elapsed_s
                         ),
+                        # Useful tokens: padding excluded.
+                        "perf/global_tokens_per_second": (
+                            float(perf.tokens)
+                            * self.data_parallel_size
+                            / perf_elapsed_s
+                        ),
+                        # Positions the step computed over, padding included.
+                        "perf/global_positions_per_second": (
+                            perf.positions * self.data_parallel_size / perf_elapsed_s
+                        ),
+                        "perf/global_supervised_tokens_per_second": (
+                            float(perf.supervised)
+                            * self.data_parallel_size
+                            / perf_elapsed_s
+                        ),
+                        "perf/padding_fraction": (
+                            1.0 - float(perf.tokens) / max(1, perf.positions)
+                        ),
+                        **_peak_memory_metrics(),
                     }
                 )
                 # Loader wait attribution: producer bucket = capture or
@@ -576,6 +635,10 @@ class TrainerController:
                     break
                 self._perf.data_wait_s += time.perf_counter() - data_wait_started
                 self._perf.samples += len(batch.sample_ids)
+                tokens, positions, supervised = batch_token_counts(batch)
+                self._perf.tokens = self._perf.tokens + tokens
+                self._perf.positions += positions
+                self._perf.supervised = self._perf.supervised + supervised
                 self._epoch_batch += 1
                 self._epoch_samples += len(batch.sample_ids)
                 self.micro_step += 1
