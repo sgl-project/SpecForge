@@ -1,6 +1,11 @@
+import json
 import unittest
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from benchmarks.plot_eagle3 import metric_rows
+from benchmarks.plot_eagle3 import main, metric_rows
 
 
 class Eagle3PlotTest(unittest.TestCase):
@@ -44,5 +49,28 @@ class Eagle3PlotTest(unittest.TestCase):
     def test_missing_dataset_or_metric(self):
         with self.assertRaisesRegex(ValueError, "no benchmark named 'mtbench'"):
             metric_rows(self.result, "mtbench", "accuracy")
-        with self.assertRaisesRegex(ValueError, "no latency measurements"):
-            metric_rows(self.result, "gsm8k", "latency")
+        self.assertEqual(metric_rows(self.result, "gsm8k", "latency"), [])
+
+    @unittest.skipUnless(find_spec("matplotlib"), "plotting requires matplotlib")
+    def test_plot_includes_scored_file_when_other_file_has_no_scores(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            scored = root / "scored.jsonl"
+            unscored = root / "unscored.jsonl"
+            plot = root / "scores.png"
+            scored.write_text(json.dumps(self.result))
+            unscored.write_text(json.dumps({"gsm8k": self.result["gsm8k"][:1]}))
+            argv = [
+                "plot_eagle3",
+                scored,
+                unscored,
+                "--dataset",
+                "gsm8k",
+                "--metric",
+                "accuracy",
+                "--output",
+                plot,
+            ]
+            with patch("sys.argv", list(map(str, argv))):
+                main()
+            self.assertTrue(plot.read_bytes().startswith(b"\x89PNG"))

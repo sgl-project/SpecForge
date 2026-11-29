@@ -36,8 +36,6 @@ def metric_rows(result, dataset: str, metric: str):
         if config.get("num_samples") is not None:
             label += f", {config['num_samples']} prompts requested"
         rows.append((label, fmean(values)))
-    if not rows:
-        raise ValueError(f"no {metric} measurements for {dataset!r}")
     return rows
 
 
@@ -65,6 +63,10 @@ def main():
         for label, value in rows:
             labels.append(f"{path.stem}\n{label}" if len(args.results) > 1 else label)
             values.append(value)
+    if not values:
+        parser.error(
+            f"no {args.metric} measurements for {args.dataset!r} in the result files"
+        )
 
     try:
         from matplotlib.figure import Figure
