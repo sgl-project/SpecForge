@@ -254,6 +254,9 @@ class DataParallelRunner:
         return values
 
     def _device(self) -> torch.device:
+        device = getattr(self.backend, "compute_device", None)
+        if device is not None:
+            return device
         return next(self.program.parameters()).device
 
     def _forward(

@@ -755,19 +755,19 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
             reference.load_state_dict({"optimizer": {FSDP2_OPTIMIZER_FORMAT_KEY: True}})
         self.assertIsInstance(raised.exception.__cause__, ValueError)
 
-    def test_config_refuses_fsdp2_with_cpu_offload_or_usp(self):
+    def test_config_allows_fsdp2_cpu_offload_and_refuses_usp(self):
         base = {
             "model": {"target_model_path": "target"},
             "data": {"hidden_states_path": "features"},
             "draft": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
         }
-        with self.assertRaisesRegex(ValueError, "optimizer_cpu_offload"):
-            Config.model_validate(
-                {
-                    **base,
-                    "training": {"runtime": "fsdp2", "optimizer_cpu_offload": True},
-                }
-            )
+        cfg = Config.model_validate(
+            {
+                **base,
+                "training": {"runtime": "fsdp2", "optimizer_cpu_offload": True},
+            }
+        )
+        self.assertTrue(cfg.training.optimizer_cpu_offload)
         with self.assertRaisesRegex(ValueError, "sequence parallelism"):
             Config.model_validate(
                 {
@@ -778,6 +778,23 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
                         "sp_ulysses_size": 2,
                     },
                 }
+            )
+        backend = FSDP2TrainingBackend(
+            ParallelConfig(),
+            optimizer_spec=_opt_spec(offload_master=True),
+            scheduler_spec=_sched_spec(),
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        self.assertTrue(backend.cpu_offload)
+        with self.assertRaisesRegex(ValueError, "conflicts with"):
+            FSDP2TrainingBackend(
+                ParallelConfig(),
+                optimizer_spec=_opt_spec(offload_master=True),
+                scheduler_spec=_sched_spec(),
+                max_grad_norm=1.0,
+                precision=_FSDP2_BF16,
+                cpu_offload=False,
             )
 
     def test_reference_state_without_retained_layout_is_refused(self):
@@ -1388,6 +1405,7 @@ def _nested_and_bf16_grad_worker(rank, world, out_dir):
         "root_reshards": root_reshards,
         "outer_reshards": outer_reshards,
         "inner_reshards": inner_reshards,
+        "nested_prefetch_chains": len(backend._prefetch_chains),
         "grad_dtypes": grad_dtypes,
         "norm_bf16_finite": bool(torch.isfinite(norm_bf16)),
     }
@@ -1401,6 +1419,7 @@ class FSDP2NestedBlocksAndBF16GradTest(unittest.TestCase):
             self.assertFalse(report["root_reshards"])
             self.assertTrue(report["outer_reshards"])
             self.assertTrue(report["inner_reshards"])
+            self.assertEqual(report["nested_prefetch_chains"], 0)
             self.assertEqual(report["grad_dtypes"], ["torch.float32"])
             self.assertTrue(report["norm_bf16_finite"])
 
@@ -1414,6 +1433,524 @@ class FSDP2NestedBlocksAndBF16GradTest(unittest.TestCase):
             backend.prepare_model(model, blocks=("DoesNotExist",))
         self.assertEqual(model.weight.dtype, torch.bfloat16)
         self.assertEqual(backend._owned_groups, ())
+
+
+class _StackBlock(nn.Module):
+    def __init__(self, *, freeze_first: bool = False):
+        super().__init__()
+        self.first = nn.Linear(8, 8, bias=False)
+        self.second = nn.Linear(8, 8, bias=False)
+        if freeze_first:
+            self.first.requires_grad_(False)
+
+    def forward(self, x):
+        return self.second(self.first(x))
+
+
+class _FrozenStackModel(nn.Module):
+    """3-layer stack with one fully frozen block, one partially frozen block,
+    and one trainable block (modeling ``training.frozen`` prefixes)."""
+
+    def __init__(self):
+        super().__init__()
+        layer0 = _StackBlock()
+        layer0.requires_grad_(False)
+        self.layers = nn.ModuleList(
+            [layer0, _StackBlock(freeze_first=True), _StackBlock()]
+        )
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+def _frozen_and_prefetch_worker(rank, world, out_dir, sharding):
+    del world, out_dir
+    from torch.distributed.fsdp import FSDPModule
+    from torch.distributed.tensor import DTensor
+
+    torch.manual_seed(7)
+    base = _FrozenStackModel().to(torch.bfloat16)
+    init_weights = {k: v.detach().clone() for k, v in base.state_dict().items()}
+    inputs = [
+        torch.randn(2, 8, generator=torch.Generator().manual_seed(10 * step + rank)).to(
+            torch.bfloat16
+        )
+        for step in range(4)
+    ]
+
+    backend = resumed = ref_backend = migrated = None
+    try:
+        model = _FrozenStackModel().to(torch.bfloat16)
+        model.load_state_dict(init_weights)
+        backend = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2, weight_decay=0.01),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        backend.prepare_model(model, blocks=("_StackBlock",))
+
+        frozen_plain_bf16 = all(
+            not isinstance(p, DTensor) and p.dtype == torch.bfloat16
+            for p in model.parameters()
+            if not p.requires_grad
+        )
+        layer0_unwrapped = not isinstance(model.layers[0], FSDPModule)
+        prefetch_chain_ids = [
+            [
+                next(i for i, layer in enumerate(model.layers) if layer is m)
+                for m in chain
+            ]
+            for chain in backend._prefetch_chains
+        ]
+
+        backend.backward(model(inputs[0]).float().pow(2).mean(), is_boundary=False)
+        backend.backward(model(inputs[1]).float().pow(2).mean(), is_boundary=True)
+        gn1 = backend.step()
+        saved = copy.deepcopy(backend.state_dict())
+
+        # Frozen parameters must remain bit-identical after stepping.
+        frozen_unchanged = all(
+            torch.equal(model.state_dict()[k].cpu(), init_weights[k])
+            for k, p in model.named_parameters()
+            if not p.requires_grad
+        )
+        saved_dtypes = sorted({str(v.dtype) for v in saved["model"].values()})
+
+        # Continue one more window and compare with a resumed FSDP2 backend.
+        backend.backward(model(inputs[2]).float().pow(2).mean(), is_boundary=False)
+        backend.backward(model(inputs[3]).float().pow(2).mean(), is_boundary=True)
+        backend.step()
+        continued = {k: v.clone() for k, v in _full(model).items()}
+
+        again = _FrozenStackModel().to(torch.bfloat16)
+        again.load_state_dict(init_weights)
+        resumed = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2, weight_decay=0.01),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        resumed.prepare_model(again, blocks=("_StackBlock",))
+        resumed.load_state_dict({"optimizer": saved["optimizer"], "rng": saved["rng"]})
+        resumed.backward(again(inputs[2]).float().pow(2).mean(), is_boundary=False)
+        resumed.backward(again(inputs[3]).float().pow(2).mean(), is_boundary=True)
+        resumed.step()
+        resumed_weights = {k: v.clone() for k, v in _full(again).items()}
+
+        # FSDP1/DDP -> FSDP2 migration with training.frozen parameters.
+        ref_model = _FrozenStackModel().to(torch.bfloat16)
+        ref_model.load_state_dict(init_weights)
+        trainable_shapes = [p.shape for p in ref_model.parameters() if p.requires_grad]
+        ref_backend = FSDPTrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2, weight_decay=0.01),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=PrecisionSpec.resolve(
+                runtime="fsdp", model_dtype=torch.bfloat16, sharding_strategy=sharding
+            ),
+        )
+        with on_host_fsdp1():
+            ref_wrapped = ref_backend.prepare_model(ref_model, blocks=("_StackBlock",))
+        with ref_backend.accumulation_context(is_boundary=False):
+            ref_backend.backward(
+                ref_wrapped(inputs[0]).float().pow(2).mean(), is_boundary=False
+            )
+        with ref_backend.accumulation_context(is_boundary=True):
+            ref_backend.backward(
+                ref_wrapped(inputs[1]).float().pow(2).mean(), is_boundary=True
+            )
+        ref_backend.step()
+        ref_saved = copy.deepcopy(ref_backend.state_dict())
+        ref_written = _written(ref_backend, trainable_shapes)
+
+        mig_model = _FrozenStackModel().to(torch.bfloat16)
+        mig_model.load_state_dict(init_weights)
+        migrated = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2, weight_decay=0.01),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        migrated.prepare_model(
+            mig_model, blocks=("_StackBlock",), retain_reference_layout=True
+        )
+        migrated.load_state_dict(
+            {"optimizer": ref_saved["optimizer"], "rng": ref_saved["rng"]}
+        )
+        migrated_masters = [p.full_tensor().cpu() for p in migrated._trainable]
+        migrated_m1 = [
+            migrated.optimizer.state[p]["exp_avg"].full_tensor().cpu()
+            for p in migrated._trainable
+        ]
+        migrated_m2 = [
+            migrated.optimizer.state[p]["exp_avg_sq"].full_tensor().cpu()
+            for p in migrated._trainable
+        ]
+        migrated_exact = True
+        if rank == 0:
+            migrated_exact = all(
+                torch.equal(m, exp["master"])
+                and torch.equal(m1, exp["exp_avg"])
+                and torch.equal(m2, exp["exp_avg_sq"])
+                for m, m1, m2, exp in zip(
+                    migrated_masters, migrated_m1, migrated_m2, ref_written["whole"]
+                )
+            )
+        migrated.backward(mig_model(inputs[2]).float().pow(2).mean(), is_boundary=False)
+        migrated.backward(mig_model(inputs[3]).float().pow(2).mean(), is_boundary=True)
+        mig_gn = migrated.step()
+
+        return {
+            "frozen_plain_bf16": frozen_plain_bf16,
+            "layer0_unwrapped": layer0_unwrapped,
+            "prefetch_chain_ids": prefetch_chain_ids,
+            "gn1_finite": bool(torch.isfinite(gn1) and float(gn1) > 0),
+            "frozen_unchanged": frozen_unchanged,
+            "saved_dtypes": saved_dtypes,
+            "resume_exact": all(
+                torch.equal(continued[k], resumed_weights[k]) for k in continued
+            ),
+            "migrated_exact": migrated_exact,
+            "migrated_gn_finite": bool(torch.isfinite(mig_gn) and float(mig_gn) > 0),
+        }
+    finally:
+        for b in (migrated, ref_backend, resumed, backend):
+            if b is not None:
+                b.close()
+
+
+@unittest.skipUnless(_GLOO, "needs gloo")
+class FSDP2FrozenParamsAndPrefetchTest(unittest.TestCase):
+    def test_training_frozen_params_prefetch_resume_and_fsdp1_migration(self):
+        for sharding in ("SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"):
+            with self.subTest(sharding=sharding):
+                reports = spawn_gloo(_frozen_and_prefetch_worker, sharding)
+                expected_chains = [] if sharding == "NO_SHARD" else [[1, 2]]
+                for rank, report in enumerate(reports):
+                    self.assertTrue(report["frozen_plain_bf16"])
+                    self.assertTrue(report["layer0_unwrapped"])
+                    self.assertEqual(report["prefetch_chain_ids"], expected_chains)
+                    self.assertTrue(report["gn1_finite"])
+                    self.assertTrue(report["frozen_unchanged"])
+                    if rank == 0:
+                        self.assertEqual(report["saved_dtypes"], ["torch.bfloat16"])
+                    self.assertTrue(report["resume_exact"])
+                    self.assertTrue(report["migrated_exact"])
+                    self.assertTrue(report["migrated_gn_finite"])
+
+
+def _cpu_offload_worker(rank, world, out_dir, sharding):
+    del world, out_dir
+    torch.manual_seed(13)
+    base = _FrozenStackModel().to(torch.bfloat16)
+    init_weights = {k: v.detach().clone() for k, v in base.state_dict().items()}
+    inputs = [
+        torch.randn(2, 8, generator=torch.Generator().manual_seed(20 * step + rank)).to(
+            torch.bfloat16
+        )
+        for step in range(4)
+    ]
+
+    resident = offloaded = toggled_off = toggled_on = None
+    try:
+        m_res = _FrozenStackModel().to(torch.bfloat16)
+        m_res.load_state_dict(init_weights)
+        resident = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2, offload_master=False),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        resident.prepare_model(m_res, blocks=("_StackBlock",))
+
+        m_off = _FrozenStackModel().to(torch.bfloat16)
+        m_off.load_state_dict(init_weights)
+        offloaded = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2, offload_master=True),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        offloaded.prepare_model(m_off, blocks=("_StackBlock",))
+
+        # Step 1 on both resident and offloaded
+        for m, b in ((m_res, resident), (m_off, offloaded)):
+            b.backward(m(inputs[0]).float().pow(2).mean(), is_boundary=False)
+            b.backward(m(inputs[1]).float().pow(2).mean(), is_boundary=True)
+        gn_res_1 = resident.step()
+        gn_off_1 = offloaded.step()
+        saved_res = copy.deepcopy(resident.state_dict())
+        saved_off = copy.deepcopy(offloaded.state_dict())
+
+        # Step 2 on both
+        for m, b in ((m_res, resident), (m_off, offloaded)):
+            b.backward(m(inputs[2]).float().pow(2).mean(), is_boundary=False)
+            b.backward(m(inputs[3]).float().pow(2).mean(), is_boundary=True)
+        resident.step()
+        offloaded.step()
+        w_res = {k: v.clone() for k, v in _full(m_res).items()}
+        w_off = {k: v.clone() for k, v in _full(m_off).items()}
+
+        # Resume offloaded checkpoint with offload_master=False
+        m_t_off = _FrozenStackModel().to(torch.bfloat16)
+        m_t_off.load_state_dict(init_weights)
+        toggled_off = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2, offload_master=False),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        toggled_off.prepare_model(m_t_off, blocks=("_StackBlock",))
+        toggled_off.load_state_dict(
+            {"optimizer": saved_off["optimizer"], "rng": saved_off["rng"]}
+        )
+        toggled_off.backward(
+            m_t_off(inputs[2]).float().pow(2).mean(), is_boundary=False
+        )
+        toggled_off.backward(m_t_off(inputs[3]).float().pow(2).mean(), is_boundary=True)
+        toggled_off.step()
+        w_t_off = {k: v.clone() for k, v in _full(m_t_off).items()}
+
+        # Resume resident checkpoint with offload_master=True
+        m_t_on = _FrozenStackModel().to(torch.bfloat16)
+        m_t_on.load_state_dict(init_weights)
+        toggled_on = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2, offload_master=True),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        toggled_on.prepare_model(m_t_on, blocks=("_StackBlock",))
+        toggled_on.load_state_dict(
+            {"optimizer": saved_res["optimizer"], "rng": saved_res["rng"]}
+        )
+        toggled_on.backward(m_t_on(inputs[2]).float().pow(2).mean(), is_boundary=False)
+        toggled_on.backward(m_t_on(inputs[3]).float().pow(2).mean(), is_boundary=True)
+        toggled_on.step()
+        w_t_on = {k: v.clone() for k, v in _full(m_t_on).items()}
+
+        return {
+            "compute_device": str(offloaded.compute_device),
+            "gn_match": bool(torch.equal(gn_res_1, gn_off_1)),
+            "weights_match": all(torch.equal(w_res[k], w_off[k]) for k in w_res),
+            "toggle_off_match": all(torch.equal(w_res[k], w_t_off[k]) for k in w_res),
+            "toggle_on_match": all(torch.equal(w_res[k], w_t_on[k]) for k in w_res),
+        }
+    finally:
+        for b in (toggled_on, toggled_off, offloaded, resident):
+            if b is not None:
+                b.close()
+
+
+@unittest.skipUnless(_GLOO, "needs gloo")
+class FSDP2CpuOffloadTest(unittest.TestCase):
+    def test_cpu_offload_matches_resident_and_toggles_across_resume(self):
+        for sharding in ("SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"):
+            with self.subTest(sharding=sharding):
+                for report in spawn_gloo(_cpu_offload_worker, sharding):
+                    self.assertEqual(report["compute_device"], "cpu")
+                    self.assertTrue(report["gn_match"])
+                    self.assertTrue(report["weights_match"])
+                    self.assertTrue(report["toggle_off_match"])
+                    self.assertTrue(report["toggle_on_match"])
+
+    def test_runner_prefers_backend_compute_device_over_offloaded_parameters(self):
+        prog = KitProgram(dtype=torch.bfloat16)
+        fake_backend = mock.MagicMock()
+        fake_backend.compute_device = torch.device("meta")
+        runner = DataParallelRunner(prog, fake_backend, prog.spec())
+        self.assertEqual(runner._device(), torch.device("meta"))
+
+    def test_global_grad_norm_stages_offloaded_scalar_to_compute_device_before_reduce(
+        self,
+    ):
+        with gloo_single_rank() as group:
+            model = nn.Linear(4, 4, bias=False).to(torch.bfloat16)
+            backend = FSDP2TrainingBackend(
+                ParallelConfig(
+                    sharding_strategy="SHARD_GRAD_OP", fsdp_process_group=group
+                ),
+                optimizer_spec=_opt_spec(lr=1e-2, offload_master=True),
+                scheduler_spec=_sched_spec(),
+                max_grad_norm=1.0,
+                precision=_FSDP2_BF16,
+            )
+            backend.prepare_model(model)
+            backend.backward(
+                model(torch.ones(2, 4, dtype=torch.bfloat16)).float().sum()
+            )
+            # Simulate an accelerator compute_device (meta) distinct from the CPU
+            # offloaded DTensor shard and a multi-rank shard mesh, then verify the
+            # scalar sum-of-squares is moved to compute_device BEFORE all_reduce.
+            mesh = backend._trainable[0].device_mesh
+            reduce_devices = []
+
+            def fake_all_reduce(tensor, op=dist.ReduceOp.SUM, group=None):
+                del op, group
+                reduce_devices.append(tensor.device)
+
+            backend._compute_device = torch.device("meta")
+            with (
+                mock.patch.object(mesh, "size", return_value=2),
+                mock.patch.object(mesh, "get_group", return_value=group),
+                mock.patch.object(dist, "all_reduce", side_effect=fake_all_reduce),
+            ):
+                norm = backend._global_grad_norm(list(backend._trainable))
+            self.assertEqual(reduce_devices, [torch.device("meta")])
+            self.assertEqual(norm.device, torch.device("meta"))
+            backend.close()
+
+
+def _nan_recovery_worker(rank, world, out_dir, sharding, grad_dtype):
+    del world, out_dir
+    torch.manual_seed(31)
+    base = nn.Sequential(_StackBlock(), _StackBlock()).to(torch.bfloat16)
+    init_weights = {k: v.detach().clone() for k, v in base.state_dict().items()}
+    clean_x0 = torch.randn(
+        2, 8, generator=torch.Generator().manual_seed(100 + rank)
+    ).to(torch.bfloat16)
+    clean_x1 = torch.randn(
+        2, 8, generator=torch.Generator().manual_seed(200 + rank)
+    ).to(torch.bfloat16)
+    precision = PrecisionSpec.resolve(
+        runtime="fsdp2", model_dtype=torch.bfloat16, gradient_dtype=grad_dtype
+    )
+
+    backend = control = None
+    try:
+        m = nn.Sequential(_StackBlock(), _StackBlock()).to(torch.bfloat16)
+        m.load_state_dict(init_weights)
+        backend = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=precision,
+        )
+        backend.prepare_model(m, blocks=("_StackBlock",))
+
+        m_ctrl = nn.Sequential(_StackBlock(), _StackBlock()).to(torch.bfloat16)
+        m_ctrl.load_state_dict(init_weights)
+        control = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2),
+            scheduler_spec=_sched_spec(total_steps=6),
+            max_grad_norm=1.0,
+            precision=precision,
+        )
+        control.prepare_model(m_ctrl, blocks=("_StackBlock",))
+
+        before_lr = backend.learning_rate()
+        before_weights = {k: v.clone() for k, v in _full(m).items()}
+
+        # Asymmetric single-rank NaN on boundary micro-batch (rank 1 only).
+        bad_x1 = clean_x1.clone()
+        if rank == 1:
+            bad_x1[0, 0] = float("nan")
+        backend.backward(m(clean_x0).float().pow(2).mean(), is_boundary=False)
+        backend.backward(m(bad_x1).float().pow(2).mean(), is_boundary=True)
+        raised_boundary = False
+        try:
+            backend.step()
+        except FloatingPointError:
+            raised_boundary = True
+        grads_cleared_1 = all(p.grad is None for p in backend._trainable)
+        lr_unchanged_1 = backend.learning_rate() == before_lr
+
+        # Asymmetric single-rank Inf on non-boundary micro-batch 0 (rank 1 only).
+        bad_x0 = clean_x0.clone()
+        if rank == 1:
+            bad_x0[0, 0] = float("inf")
+        backend.backward(m(bad_x0).float().pow(2).mean(), is_boundary=False)
+        backend.backward(m(clean_x1).float().pow(2).mean(), is_boundary=True)
+        raised_early = False
+        try:
+            backend.step()
+        except FloatingPointError:
+            raised_early = True
+        grads_cleared_2 = all(p.grad is None for p in backend._trainable)
+        weights_unchanged = all(
+            torch.equal(_full(m)[k], before_weights[k]) for k in before_weights
+        )
+        state_empty = len(backend.optimizer.state) == 0
+
+        # Subsequent clean window must match a fresh control backend bit-for-bit.
+        backend.backward(m(clean_x0).float().pow(2).mean(), is_boundary=False)
+        backend.backward(m(clean_x1).float().pow(2).mean(), is_boundary=True)
+        gn_recovered = backend.step()
+
+        control.backward(m_ctrl(clean_x0).float().pow(2).mean(), is_boundary=False)
+        control.backward(m_ctrl(clean_x1).float().pow(2).mean(), is_boundary=True)
+        gn_control = control.step()
+
+        w_rec = _full(m)
+        w_ctrl = _full(m_ctrl)
+        return {
+            "raised_boundary": raised_boundary,
+            "raised_early": raised_early,
+            "grads_cleared": grads_cleared_1 and grads_cleared_2,
+            "lr_unchanged": lr_unchanged_1,
+            "weights_unchanged": weights_unchanged,
+            "state_empty": state_empty,
+            "gn_recovered_exact": bool(torch.equal(gn_recovered, gn_control)),
+            "weights_recovered_exact": all(
+                torch.equal(w_rec[k], w_ctrl[k]) for k in w_ctrl
+            ),
+        }
+    finally:
+        for b in (control, backend):
+            if b is not None:
+                b.close()
+
+
+@unittest.skipUnless(_GLOO, "needs gloo")
+class FSDP2NonFiniteGradRecoveryTest(unittest.TestCase):
+    def test_asymmetric_nan_and_inf_reject_cleanly_and_recover_on_next_window(self):
+        for sharding in ("SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"):
+            for grad_dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(sharding=sharding, grad_dtype=grad_dtype):
+                    for report in spawn_gloo(
+                        _nan_recovery_worker, sharding, grad_dtype
+                    ):
+                        self.assertTrue(report["raised_boundary"])
+                        self.assertTrue(report["raised_early"])
+                        self.assertTrue(report["grads_cleared"])
+                        self.assertTrue(report["lr_unchanged"])
+                        self.assertTrue(report["weights_unchanged"])
+                        self.assertTrue(report["state_empty"])
+                        self.assertTrue(report["gn_recovered_exact"])
+                        self.assertTrue(report["weights_recovered_exact"])
 
 
 if __name__ == "__main__":

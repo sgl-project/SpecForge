@@ -434,6 +434,222 @@ def _nccl_fsdp1_to_fsdp2_worker(rank, world, out_dir):
             ref_backend.close()
 
 
+def _cuda_cpu_offload_worker(rank, world, out_dir):
+    del world, out_dir
+    from specforge.optimizer import local_tensor
+
+    device = torch.device("cuda", rank)
+    cfg = _head_dim_16(
+        next(c for c in drafts() if c.architecture == "DFlashDraftModel")
+    )
+    report = {}
+    for sharding in ("SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"):
+        off_backend = res_backend = None
+        try:
+            torch.manual_seed(19)
+            torch.cuda.manual_seed_all(19)
+            prog = _build_program(cfg, device=device, backend="sdpa", fused_loss=True)
+            off_backend = FSDP2TrainingBackend(
+                ParallelConfig(
+                    sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+                ),
+                optimizer_spec=OptimizerSpec(
+                    kind="adamw", lr=5e-3, offload_master=True
+                ),
+                scheduler_spec=SchedulerSpec(kind="cosine", total_steps=10),
+                max_grad_norm=1.0,
+                precision=PrecisionSpec.resolve(
+                    runtime="fsdp2", model_dtype=torch.bfloat16
+                ),
+            )
+            spec = program_spec(prog)
+            wrapped = off_backend.prepare_model(
+                prog,
+                optimizer_target=prog.draft_model,
+                frozen_modules=prog.frozen_modules,
+                blocks=spec.partition.blocks,
+            )
+            runner = DataParallelRunner(wrapped, off_backend, spec)
+            param_devices = sorted(
+                {local_tensor(p).device.type for p in off_backend._trainable}
+            )
+            all_pinned = all(
+                local_tensor(p).is_pinned() for p in off_backend._trainable
+            )
+            metrics = fx.train_window(
+                runner,
+                _make_batches(cfg, 2, seed=400 + rank, device=device),
+                ctx=StepContext(global_step=0, total_steps=10, accumulation_steps=2),
+            )
+            saved = off_backend.state_dict()
+
+            # Resume the offloaded checkpoint back onto resident CUDA fused AdamW.
+            torch.manual_seed(19)
+            torch.cuda.manual_seed_all(19)
+            res_prog = _build_program(
+                cfg, device=device, backend="sdpa", fused_loss=True
+            )
+            res_backend = FSDP2TrainingBackend(
+                ParallelConfig(
+                    sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+                ),
+                optimizer_spec=OptimizerSpec(
+                    kind="adamw", lr=5e-3, offload_master=False
+                ),
+                scheduler_spec=SchedulerSpec(kind="cosine", total_steps=10),
+                max_grad_norm=1.0,
+                precision=PrecisionSpec.resolve(
+                    runtime="fsdp2", model_dtype=torch.bfloat16
+                ),
+            )
+            res_wrapped = res_backend.prepare_model(
+                res_prog,
+                optimizer_target=res_prog.draft_model,
+                frozen_modules=res_prog.frozen_modules,
+                blocks=spec.partition.blocks,
+            )
+            res_runner = DataParallelRunner(res_wrapped, res_backend, spec)
+            res_backend.load_state_dict(
+                {"optimizer": saved["optimizer"], "rng": saved["rng"]}
+            )
+            res_metrics = fx.train_window(
+                res_runner,
+                _make_batches(cfg, 2, seed=500 + rank, device=device),
+                ctx=StepContext(global_step=1, total_steps=10, accumulation_steps=2),
+            )
+            report[sharding] = {
+                "compute_device": str(off_backend.compute_device),
+                "runner_device": str(runner._device()),
+                "param_devices": param_devices,
+                "all_pinned": all_pinned,
+                "offload_unfused": all(
+                    g.get("fused") is None for g in off_backend.optimizer.param_groups
+                ),
+                "resumed_fused": all(
+                    g.get("fused") is True for g in res_backend.optimizer.param_groups
+                ),
+                "loss": float(metrics.loss),
+                "grad_norm": float(metrics.grad_norm),
+                "resumed_loss": float(res_metrics.loss),
+                "resumed_grad_norm": float(res_metrics.grad_norm),
+            }
+        finally:
+            if res_backend is not None:
+                res_backend.close()
+            if off_backend is not None:
+                off_backend.close()
+    return report
+
+
+def _cuda_frozen_prefetch_and_nan_worker(rank, world, out_dir):
+    del world, out_dir
+    from torch.distributed.tensor import DTensor
+
+    device = torch.device("cuda", rank)
+    base_cfg = _head_dim_16(
+        next(c for c in drafts() if c.architecture == "DFlashDraftModel")
+    )
+    # Build a 3-layer draft so freezing layer 0 still leaves 2 trainable sibling
+    # DecoderLayers to exercise explicit FSDP2 forward/backward prefetch.
+    cfg = replace(base_cfg, layer_types=(base_cfg.layer_types[0],) * 3)
+    backend = None
+    try:
+        torch.manual_seed(29)
+        torch.cuda.manual_seed_all(29)
+        prog = _build_program(cfg, device=device, backend="sdpa", fused_loss=True)
+        # Simulate training.frozen on layer 0 plus one projection inside layer 1.
+        prog.draft_model.backbone.layers[0].requires_grad_(False)
+        first_layer1_param = next(prog.draft_model.backbone.layers[1].parameters())
+        first_layer1_param.requires_grad_(False)
+        frozen_before = {
+            name: p.detach().clone()
+            for name, p in prog.draft_model.named_parameters()
+            if not p.requires_grad
+        }
+
+        backend = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy="FULL_SHARD", fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=OptimizerSpec(kind="adamw", lr=5e-3),
+            scheduler_spec=SchedulerSpec(kind="cosine", total_steps=10),
+            max_grad_norm=1.0,
+            precision=PrecisionSpec.resolve(
+                runtime="fsdp2", model_dtype=torch.bfloat16
+            ),
+        )
+        spec = program_spec(prog)
+        wrapped = backend.prepare_model(
+            prog,
+            optimizer_target=prog.draft_model,
+            frozen_modules=prog.frozen_modules,
+            blocks=spec.partition.blocks,
+        )
+        runner = DataParallelRunner(wrapped, backend, spec)
+        frozen_plain_cuda_bf16 = all(
+            not isinstance(p, DTensor)
+            and p.device == device
+            and p.dtype == torch.bfloat16
+            for p in prog.draft_model.parameters()
+            if not p.requires_grad
+        )
+        prefetch_chain_lens = [len(chain) for chain in backend._prefetch_chains]
+
+        # Window 1: clean step with frozen params + multi-layer FULL_SHARD prefetch.
+        batches = _make_batches(cfg, 2, seed=600 + rank, device=device)
+        metrics = fx.train_window(
+            runner,
+            batches,
+            ctx=StepContext(global_step=0, total_steps=10, accumulation_steps=2),
+        )
+        frozen_unchanged = all(
+            torch.equal(prog.draft_model.get_parameter(name).detach(), before)
+            for name, before in frozen_before.items()
+        )
+
+        # Window 2: asymmetric single-rank NaN on boundary micro-batch, then clean step.
+        bad_batches = _make_batches(cfg, 2, seed=700 + rank, device=device)
+        if rank == 1:
+            bad_batches[1].tensors["hidden_states"] = (
+                bad_batches[1].tensors["hidden_states"].clone()
+            )
+            bad_batches[1].tensors["hidden_states"].fill_(float("nan"))
+        nan_raised = False
+        try:
+            fx.train_window(
+                runner,
+                bad_batches,
+                ctx=StepContext(global_step=1, total_steps=10, accumulation_steps=2),
+            )
+        except FloatingPointError:
+            nan_raised = True
+        grads_cleared = all(p.grad is None for p in backend._trainable)
+
+        # Reset runner pending handle by building a fresh runner over the same
+        # backend (DataParallelRunner intentionally refuses to step past a failed
+        # handle, while the backend itself must remain cleanly reusable).
+        clean_runner = DataParallelRunner(wrapped, backend, spec)
+        rec_metrics = fx.train_window(
+            clean_runner,
+            _make_batches(cfg, 2, seed=800 + rank, device=device),
+            ctx=StepContext(global_step=1, total_steps=10, accumulation_steps=2),
+        )
+        return {
+            "frozen_plain_cuda_bf16": frozen_plain_cuda_bf16,
+            "prefetch_chain_lens": prefetch_chain_lens,
+            "loss": float(metrics.loss),
+            "grad_norm": float(metrics.grad_norm),
+            "frozen_unchanged": frozen_unchanged,
+            "nan_raised": nan_raised,
+            "grads_cleared": grads_cleared,
+            "rec_loss": float(rec_metrics.loss),
+            "rec_grad_norm": float(rec_metrics.grad_norm),
+        }
+    finally:
+        if backend is not None:
+            backend.close()
+
+
 @unittest.skipUnless(CUDA and NGPU >= 2, "requires >=2 CUDA GPUs")
 class FSDP2CudaTest(unittest.TestCase):
     def test_production_kernels_under_sharded_fsdp2(self):
@@ -453,6 +669,45 @@ class FSDP2CudaTest(unittest.TestCase):
             self.assertEqual(res["mismatches"], [])
             self.assertTrue(math.isfinite(res["next_loss"]))
             self.assertTrue(math.isfinite(res["next_grad_norm"]))
+
+    def test_cpu_offload_policy_end_to_end_on_cuda(self):
+        reports = _spawn_nccl(_cuda_cpu_offload_worker, world=2)
+        for rank, rep in enumerate(reports):
+            for sharding, info in rep.items():
+                with self.subTest(rank=rank, sharding=sharding):
+                    self.assertEqual(info["compute_device"], f"cuda:{rank}")
+                    self.assertEqual(info["runner_device"], f"cuda:{rank}")
+                    self.assertEqual(info["param_devices"], ["cpu"])
+                    self.assertTrue(info["all_pinned"])
+                    self.assertTrue(info["offload_unfused"])
+                    self.assertTrue(info["resumed_fused"])
+                    self.assertTrue(math.isfinite(info["loss"]))
+                    self.assertTrue(
+                        math.isfinite(info["grad_norm"]) and info["grad_norm"] > 0
+                    )
+                    self.assertTrue(math.isfinite(info["resumed_loss"]))
+                    self.assertTrue(
+                        math.isfinite(info["resumed_grad_norm"])
+                        and info["resumed_grad_norm"] > 0
+                    )
+
+    def test_frozen_params_prefetch_and_asymmetric_nan_recovery_on_cuda(self):
+        reports = _spawn_nccl(_cuda_frozen_prefetch_and_nan_worker, world=2)
+        for rank, info in enumerate(reports):
+            with self.subTest(rank=rank):
+                self.assertTrue(info["frozen_plain_cuda_bf16"])
+                self.assertEqual(info["prefetch_chain_lens"], [2])
+                self.assertTrue(math.isfinite(info["loss"]))
+                self.assertTrue(
+                    math.isfinite(info["grad_norm"]) and info["grad_norm"] > 0
+                )
+                self.assertTrue(info["frozen_unchanged"])
+                self.assertTrue(info["nan_raised"])
+                self.assertTrue(info["grads_cleared"])
+                self.assertTrue(math.isfinite(info["rec_loss"]))
+                self.assertTrue(
+                    math.isfinite(info["rec_grad_norm"]) and info["rec_grad_norm"] > 0
+                )
 
 
 if __name__ == "__main__":
