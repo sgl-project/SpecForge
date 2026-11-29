@@ -220,18 +220,17 @@ def main():
                 host=args.host, port=args.port, batch_size=batch_size
             )
             send_flush_cache_request(base_url)
-            if benchmark_name not in results:
-                results[benchmark_name] = []
-            results[benchmark_name].append(
-                dict(
-                    batch_size=batch_size,
-                    steps=steps,
-                    topk=topk,
-                    num_draft_tokens=num_draft_tokens,
-                    metrics=[asdict(metric) for metric in metrics_list],
-                    num_samples=num_prompts,
-                )
+            result = dict(
+                batch_size=batch_size,
+                steps=steps,
+                topk=topk,
+                num_draft_tokens=num_draft_tokens,
+                metrics=[asdict(metric) for metric in metrics_list],
+                num_samples=num_prompts,
             )
+            if subset is not None:
+                result["subset"] = subset
+            results.setdefault(benchmark_name, []).append(result)
 
     if args.skip_launch_server:
         batch_size = configs[0][0] if len(configs) > 0 else 8
