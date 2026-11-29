@@ -100,8 +100,10 @@ class PEagleObjective:
                 if prediction is None:
                     prediction = calc.outputs()["logits"].argmax(-1)
                     calc.predicted["logits"] = prediction
-                supervised = calc.request.terms[0].mask > 0
-                correct = (prediction == calc.labels) & supervised
+                # teacher token outside the draft vocabulary: no loss, a miss
+                supervised = calc.predictions.mask > 0
+                in_vocab = calc.request.terms[0].mask > 0
+                correct = (prediction == calc.labels) & in_vocab
                 depth = calc.predictions.positions.flatten()
                 counts = torch.zeros(self.num_depths, device=depth.device)
                 hit = counts.index_add(0, depth, correct.flatten().float())
@@ -118,6 +120,7 @@ class PEagleObjective:
             chain_ids=anchors.reshape(-1, 1),
             sequence_ids=torch.searchsorted(ends, anchors, right=True)[None],
             vocab_mask=model.vocabulary.t2d,
+            draft_to_target=model.vocabulary.d2t,
             compute=compute,
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,

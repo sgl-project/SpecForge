@@ -308,6 +308,20 @@ class ObjectiveContractTest(unittest.TestCase):
         torch.testing.assert_close(result.loss, ce[:, [0, 1, 3, 4]].mean())
         self.assertEqual(result.denominator.item(), 1)
 
+    def test_peagle_accuracy_counts_out_of_vocabulary_teacher_tokens(self):
+        config = peagle_config()
+        model = build_draft_model(config)
+        install_mapping(model)
+        batch = training_batch(config)
+        batch["target_logits"] = torch.zeros(1, 9, config.vocab_size)
+        batch["target_logits"][..., 1] = 20  # Outside the even-ID draft vocabulary.
+        runtime = build_objective_model(model, options={"num_depths": 1})
+        result = runtime(batch, step=0, total_steps=None)
+        # the loss skips all six supervised positions; the accuracy misses them
+        for name in ("acc_0", "acc"):
+            self.assertEqual(result.ratios[name][0].item(), 0)
+            self.assertEqual(result.ratios[name][1].item(), 6)
+
     def test_registered_loss_extends_existing_algorithm(self):
         from specforge.algorithms.objectives import register_loss
         from specforge.algorithms.objectives.losses import _LOSSES

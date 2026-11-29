@@ -746,16 +746,16 @@
   "eval/simulated_acc_len": 1.0875331564986737
  },
  "peagle": {
-  "acc": 0.6521739363670349,
-  "acc_0": 1.0,
-  "acc_1": 0.2857142984867096,
-  "acc_2": 0.4000000059604645,
+  "acc": 0.4166666567325592,
+  "acc_0": 0.6875,
+  "acc_1": 0.1666666716337204,
+  "acc_2": 0.25,
   "loss": 2.4579639434814453,
   "position_0_acc_sum": 11.0,
-  "position_0_acc_total": 11.0,
+  "position_0_acc_total": 16.0,
   "position_1_acc_sum": 2.0,
-  "position_1_acc_total": 7.0,
+  "position_1_acc_total": 12.0,
   "position_2_acc_sum": 2.0,
-  "position_2_acc_total": 5.0
+  "position_2_acc_total": 8.0
  }
 }
