@@ -21,7 +21,9 @@ def ring_cached_attention(query, keys, values, ring_group, scale):
         return _USPRingFlashCachedMergeFunc.apply(
             query, all_keys, all_values, ring_group, scale
         )
-    lengths = torch.full(
-        (query.shape[0],), query.shape[1], device=query.device, dtype=torch.long
+    batch, length = query.shape[:2]
+    active = torch.ones(batch, length, device=query.device, dtype=torch.bool)
+    counts = torch.full((batch,), length, device=query.device, dtype=torch.long)
+    return _FlashCachedMergeFunc.apply(
+        query, all_keys, all_values, active, counts, scale, (batch * length, length)
     )
-    return _FlashCachedMergeFunc.apply(query, all_keys, all_values, lengths, scale)

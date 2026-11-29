@@ -23,13 +23,26 @@ def gather(sequence: Tensor, positions: Tensor) -> Tensor:
 
 
 def sequence_inputs(
-    config, positions, visibility, *, key_positions=None, rotary_positions=None
+    config,
+    positions,
+    visibility,
+    *,
+    key_positions=None,
+    rotary_positions=None,
+    active_queries=None,
 ):
+    if callable(visibility):
+        if active_queries is None:
+            raise ValueError("callable visibility requires active_queries")
+    else:
+        active_queries = visibility.any(-1)
+        visibility = visibility[:, None]
     layout = AttentionLayout(
         query_positions=positions,
         key_positions=positions if key_positions is None else key_positions,
-        visibility=visibility[:, None],
-        active_queries=visibility.any(-1),
+        visibility=visibility,
+        active_queries=active_queries,
+        shared_heads=callable(visibility),
     )
     return tuple(
         LayerInputs(

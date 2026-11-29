@@ -1,5 +1,6 @@
 """Tensor-only EAGLE branch-cache kernels, shared by FlashAttention and USP."""
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -9,15 +10,11 @@ if TYPE_CHECKING:
 
 try:
     from flash_attn import flash_attn_varlen_func as _std_flash_attn_varlen_func
-    from flash_attn.bert_padding import pad_input as _std_flash_pad_input
-    from flash_attn.bert_padding import unpad_input as _std_flash_unpad_input
     from flash_attn.flash_attn_interface import (
         _flash_attn_varlen_backward as _std_flash_attn_varlen_backward,
     )
 except ImportError as exc:
     _std_flash_attn_varlen_func = None
-    _std_flash_pad_input = None
-    _std_flash_unpad_input = None
     _std_flash_attn_varlen_backward = None
     _std_flash_attn_import_error = exc
 else:
@@ -31,39 +28,85 @@ def _raise_standard_flash_attn_unavailable() -> None:
     )
 
 
+@dataclass(frozen=True, eq=False)
+class VarlenSegments:
+    """Active rows of a ``[batch, length]`` layout, grouped into causal segments.
+
+    A segment is one padded row or one packed document. Its active positions
+    are contiguous in row-major order, so FlashAttention sees each segment as
+    one variable-length sequence and no query attends across segments.
+    """
+
+    indices: torch.Tensor
+    cu_seqlens: torch.Tensor
+    max_seqlen: int
+
+    @classmethod
+    def build(cls, active, counts, sizes=None):
+        """Group ``active`` positions into segments of ``counts`` positions.
+
+        Args:
+            active: Boolean ``[batch, length]`` mask of attending positions.
+            counts: Active positions per segment, in row-major order. Empty
+                segments are allowed; FlashAttention skips them.
+            sizes: Optional host ``(total, max)`` active counts. Without them
+                one device-to-host read derives both.
+        """
+        counts = counts.to(device=active.device, dtype=torch.int32).flatten()
+        cu_seqlens = torch.nn.functional.pad(
+            counts.cumsum(0, dtype=torch.int32), (1, 0)
+        )
+        if sizes is None:
+            sizes = (
+                torch.stack((cu_seqlens[-1], counts.max())).tolist()
+                if counts.numel()
+                else (0, 0)
+            )
+        total, max_seqlen = sizes
+        indices = torch.nonzero_static(active.flatten(), size=total).flatten()
+        return cls(indices, cu_seqlens, max_seqlen)
+
+    def unpad(self, tensor):
+        """``[batch, length, ...]`` to ``[active positions, ...]``."""
+        return tensor.flatten(0, 1)[self.indices]
+
+    def pad(self, tensor, batch, length):
+        """``[active positions, ...]`` back to zero-filled ``[batch, length, ...]``."""
+        padded = tensor.new_zeros(batch * length, *tensor.shape[1:])
+        return padded.index_copy(0, self.indices, tensor).view(
+            batch, length, *tensor.shape[1:]
+        )
+
+
 def _standard_flash_attn_varlen_forward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    attention_mask: torch.Tensor,
+    segments: VarlenSegments,
     softmax_scale: float,
     causal: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    q_unpad, indices_q, cu_seqlens_q, max_seqlen_q, _ = _std_flash_unpad_input(
-        q, attention_mask
-    )
-    k_unpad, _, cu_seqlens_k, max_seqlen_k, _ = _std_flash_unpad_input(
-        k, attention_mask
-    )
-    v_unpad, _, _, _, _ = _std_flash_unpad_input(v, attention_mask)
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return padded output ``[B, L, H, D]`` and LSE ``[B, H, L]`` (zero when inactive)."""
+    batch, length, heads = q.shape[:3]
+    if not segments.indices.numel():
+        lse = q.new_zeros(batch, heads, length, dtype=torch.float32)
+        return torch.zeros_like(q), lse
     out_unpad, lse_unpad, _ = _std_flash_attn_varlen_func(
-        q_unpad,
-        k_unpad,
-        v_unpad,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
+        segments.unpad(q),
+        segments.unpad(k),
+        segments.unpad(v),
+        segments.cu_seqlens,
+        segments.cu_seqlens,
+        segments.max_seqlen,
+        segments.max_seqlen,
         dropout_p=0.0,
         softmax_scale=softmax_scale,
         causal=causal,
         return_attn_probs=True,
     )
-    out = _std_flash_pad_input(out_unpad, indices_q, q.shape[0], q.shape[1])
-    lse_padded = _std_flash_pad_input(
-        lse_unpad.transpose(0, 1), indices_q, q.shape[0], q.shape[1]
-    ).transpose(1, 2)
-    return out, lse_padded, indices_q, cu_seqlens_q
+    out = segments.pad(out_unpad, batch, length)
+    lse = segments.pad(lse_unpad.transpose(0, 1), batch, length).transpose(1, 2)
+    return out, lse
 
 
 def _standard_flash_attn_varlen_backward_call(
@@ -73,44 +116,36 @@ def _standard_flash_attn_varlen_backward_call(
     v: torch.Tensor,
     out: torch.Tensor,
     softmax_lse: torch.Tensor,
-    attention_mask: torch.Tensor,
+    segments: VarlenSegments,
     dq: torch.Tensor,
     dk: torch.Tensor,
     dv: torch.Tensor,
     softmax_scale: float,
     causal: bool,
 ) -> None:
-    q_unpad, indices_q, cu_seqlens_q, max_seqlen_q, _ = _std_flash_unpad_input(
-        q, attention_mask
-    )
-    k_unpad, indices_k, cu_seqlens_k, max_seqlen_k, _ = _std_flash_unpad_input(
-        k, attention_mask
-    )
-    v_unpad, _, _, _, _ = _std_flash_unpad_input(v, attention_mask)
-    dout_unpad, _, _, _, _ = _std_flash_unpad_input(dout, attention_mask)
-    out_unpad, _, _, _, _ = _std_flash_unpad_input(out, attention_mask)
-    lse_unpad, _, _, _, _ = _std_flash_unpad_input(
-        softmax_lse.transpose(1, 2), attention_mask
-    )
+    if not segments.indices.numel():
+        return
+    q_unpad, k_unpad, v_unpad = (segments.unpad(t) for t in (q, k, v))
+    lse_unpad = segments.unpad(softmax_lse.transpose(1, 2))
     lse_unpad = lse_unpad.transpose(0, 1).contiguous()
 
     dq_unpad = torch.empty_like(q_unpad)
     dk_unpad = torch.empty_like(k_unpad)
     dv_unpad = torch.empty_like(v_unpad)
     _std_flash_attn_varlen_backward(
-        dout_unpad,
+        segments.unpad(dout),
         q_unpad,
         k_unpad,
         v_unpad,
-        out_unpad,
+        segments.unpad(out),
         lse_unpad,
         dq_unpad,
         dk_unpad,
         dv_unpad,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
+        segments.cu_seqlens,
+        segments.cu_seqlens,
+        segments.max_seqlen,
+        segments.max_seqlen,
         0.0,
         softmax_scale,
         causal,
@@ -121,9 +156,10 @@ def _standard_flash_attn_varlen_backward_call(
         False,
         None,
     )
-    dq.copy_(_std_flash_pad_input(dq_unpad, indices_q, q.shape[0], q.shape[1]))
-    dk.copy_(_std_flash_pad_input(dk_unpad, indices_k, k.shape[0], k.shape[1]))
-    dv.copy_(_std_flash_pad_input(dv_unpad, indices_k, v.shape[0], v.shape[1]))
+    batch, length = q.shape[:2]
+    dq.copy_(segments.pad(dq_unpad, batch, length))
+    dk.copy_(segments.pad(dk_unpad, batch, length))
+    dv.copy_(segments.pad(dv_unpad, batch, length))
 
 
 def _cached_merge_dims(q: torch.Tensor, cache_k: torch.Tensor):
@@ -140,27 +176,24 @@ def _kernel_lse(lse: torch.Tensor, bsz: int, q_len: int, num_heads: int):
 
 class _FlashCachedMergeFunc(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, cache_k, cache_v, valid_lengths, softmax_scale: float):
+    def forward(
+        ctx, q, cache_k, cache_v, active, counts, softmax_scale: float, sizes=None
+    ):
         bsz, q_len, num_heads, head_dim, num_blocks, num_kv_heads, num_groups = (
             _cached_merge_dims(q, cache_k)
         )
         q_expanded = q.view(bsz, q_len, num_kv_heads, num_groups, head_dim)
-        valid_lengths = valid_lengths.to(device=q.device, dtype=torch.long).clamp_(
-            0, q_len
-        )
-        valid_mask = (
-            torch.arange(q_len, device=q.device).unsqueeze(0)
-            < valid_lengths.unsqueeze(1)
-        ).view(bsz, q_len, 1, 1)
-        attention_mask = valid_mask.view(bsz, q_len)
+        active = active.to(device=q.device, dtype=torch.bool)
+        valid_mask = active.view(bsz, q_len, 1, 1)
+        segments = VarlenSegments.build(active, counts, sizes)
 
         k0 = cache_k[:, 0].contiguous()
         v0 = cache_v[:, 0].contiguous()
-        out0, lse0_kernel, _, _ = _standard_flash_attn_varlen_forward(
+        out0, lse0_kernel = _standard_flash_attn_varlen_forward(
             q.contiguous(),
             k0,
             v0,
-            attention_mask,
+            segments,
             softmax_scale=softmax_scale,
             causal=True,
         )
@@ -190,25 +223,33 @@ class _FlashCachedMergeFunc(torch.autograd.Function):
         )
         out = torch.where(valid_mask.unsqueeze(-1), out, 0.0)
         merged_lse = torch.where(valid_mask, merged_lse, 0.0)
-        ctx.save_for_backward(q, cache_k, cache_v, out, merged_lse, valid_lengths)
+        ctx.save_for_backward(
+            q,
+            cache_k,
+            cache_v,
+            out,
+            merged_lse,
+            active,
+            segments.indices,
+            segments.cu_seqlens,
+        )
+        ctx.max_seqlen = segments.max_seqlen
         ctx.softmax_scale = softmax_scale
         return out.to(q.dtype).reshape_as(q)
 
     @staticmethod
     def backward(ctx, grad_out):
-        q, cache_k, cache_v, out, merged_lse, valid_lengths = ctx.saved_tensors
+        q, cache_k, cache_v, out, merged_lse, active, indices, cu_seqlens = (
+            ctx.saved_tensors
+        )
+        segments = VarlenSegments(indices, cu_seqlens, ctx.max_seqlen)
         bsz, q_len, num_heads, head_dim, num_blocks, num_kv_heads, num_groups = (
             _cached_merge_dims(q, cache_k)
         )
         scale = ctx.softmax_scale
         if grad_out.ndim == 3:
             grad_out = grad_out.view(bsz, q_len, num_heads, head_dim)
-        valid_lengths = valid_lengths.to(device=q.device, dtype=torch.long)
-        valid_mask = (
-            torch.arange(q_len, device=q.device).unsqueeze(0)
-            < valid_lengths.unsqueeze(1)
-        ).view(bsz, q_len, 1, 1)
-        attention_mask = valid_mask.view(bsz, q_len)
+        valid_mask = active.view(bsz, q_len, 1, 1)
         grad_out = torch.where(valid_mask, grad_out, 0.0)
 
         grad_out_f = grad_out.float().view(
@@ -235,7 +276,7 @@ class _FlashCachedMergeFunc(torch.autograd.Function):
             cache_v[:, 0].contiguous(),
             out_q.contiguous(),
             merged_lse_kernel,
-            attention_mask,
+            segments,
             dq0,
             dk0,
             dv0,
@@ -263,6 +304,8 @@ class _FlashCachedMergeFunc(torch.autograd.Function):
             dq.to(q.dtype),
             dcache_k.to(cache_k.dtype),
             dcache_v.to(cache_v.dtype),
+            None,
+            None,
             None,
             None,
         )
