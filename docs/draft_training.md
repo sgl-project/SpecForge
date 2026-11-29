@@ -48,10 +48,12 @@ Auxiliary features are `hidden_states`; final normalized target states are
 DMTP additionally requires `mtp_hidden_states` from a frozen MTP provider: state at
 anchor A fuses with token A+1, and the objective supervises A+2 onward. Objectives
 never run the target or frozen MTP themselves. P-EAGLE additionally needs an
-`PEagleSpec.mask_token_id` configuration and currently requires batch size one.
+`PEagleSpec.mask_token_id` configuration and requires batch size one unless
+batches are packed (see [varlen batching](#variable-length-varlen-batching)).
 
 `ObjectiveResult` exposes an additive numerator, denominator and metric ratios.
-EAGLE/P-EAGLE return each microbatch mean with denominator one. Other objectives
+EAGLE/P-EAGLE return each microbatch mean with denominator one, or for a
+packed row the sum of its per-sample means with the sample count. Other objectives
 return token-weighted sums. Pooling these pairs preserves each method's existing
 accumulation semantics. DSpark is the exception in training: its microbatch mean
 normalizes each loss term over all ranks, so a training call also returns
@@ -69,8 +71,9 @@ alignment multiplier uses the global backbone CE for the optimizer window; with
 accumulation, a graph-free prepass followed by RNG-preserving replay supplies that
 multiplier. Its transfer space must be initialized or restored before the first
 forward. Callers pass `step` and `total_steps` explicitly (`None` when no total-step
-schedule is used). EAGLE and block objectives reject packed sequences. P-EAGLE
-supports packed documents and excludes shifted labels crossing document ends.
+schedule is used). Block objectives reject packed sequences; EAGLE
+accepts only varlen rows of single-document samples. P-EAGLE supports packed
+documents and excludes shifted labels crossing document ends.
 
 Each protocol owns sampling, model execution and auxiliary supervision. It returns
 `Predictions` containing hidden states, aligned labels/masks, a deferred teacher
@@ -589,8 +592,7 @@ need explicit compatible projection implementations before using these fused pat
 ### Canonical training requirements
 
 `register_protocol(..., training=TrainingRequirements(...))` declares capture
-method, vocabulary mapping, batch-size constraints, `attention_backends` and an
-optional `loss_mask_filter` callable. EAGLE3 and MTP also accept `sdpa`; the other objectives keep
+method, vocabulary mapping, batch-size constraints, `attention_backends`, `varlen_attention_backends` and an optional `loss_mask_filter` callable. EAGLE3 and MTP also accept `sdpa`; the other objectives keep
 eager attention; block objectives register the shared consecutive-supervision filter.
 `explicit_initialization=True` makes training refuse to start without an
 initialization choice or resume, and `host_inputs` computes extra batch tensors on
@@ -633,6 +635,35 @@ python scripts/prepare_hidden_states.py -c /configs/run.yaml \
 `-c` and `--draft` are mutually exclusive. The
 canonical YAML selects the architecture, capture layers and output schema.
 
+### Variable-length (varlen) batching
+
+`training.batching: varlen` packs each micro-batch's `batch_size` samples into
+one `[1, total_length]` row instead of padding them to `[batch_size,
+max_length]`. Only the layout changes: the sampler, resume position,
+accumulation and step counts are those of a padded run with the same
+`batch_size`.
+
+| Objective | Varlen attention backends |
+| --- | --- |
+| EAGLE3 | `fa`, `flex_attention`; `eager` and `sdpa` as dense reference paths |
+| P-EAGLE | `flex_attention`; `eager` and `sdpa` as dense reference paths. `batch_size` may exceed 1 |
+
+Other objectives, `attention_backend: usp` and online features are rejected at
+configuration time, and EAGLE3 requires each sample to be one document.
+
+Samples never attend to each other. A packed micro-batch of B samples trains
+like B micro-batches of one sample: each sample's loss is normalized as at
+batch size one, and the micro-batch loss is their mean. Padded EAGLE3 instead
+divides each depth by `batch_size * padded_length`, so at `batch_size > 1` its
+loss scale differs from varlen's, which matches a `batch_size: 1` run. To
+migrate, keep `batch_size` and `accumulation_steps` and add `batching: varlen`.
+
+On `fa` and `flex_attention` memory grows linearly with the packed row's
+tokens; `eager` and `sdpa` materialize a dense mask that grows with the square
+of `batch_size * max_length`, and configuration warns about them. To bound
+memory, lower `batch_size` and raise `accumulation_steps` by the same factor:
+under varlen the two train identically. `perf/global_tokens_per_second` and
+`perf/padding_fraction` in the training log show the effect of either layout.
 
 ### Checkpoint and configuration boundary
 
