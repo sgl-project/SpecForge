@@ -29,6 +29,7 @@ python benchmarks/bench_eagle3.py \
 
 - `--config-list` uses `batch-size,num-steps,topk,num-draft-tokens`; `1,0,0,0` is a target-only baseline.
 - `--benchmark-list` uses `name[:num-prompts[:subset,...]]`.
+- For MT-Bench, `mtbench:5:math,coding` takes the first five questions across those categories in dataset order. Omit the category list to use all categories.
 - Supported datasets are AIME, C-Eval, FinanceQA, GPQA, GSM8K, HumanEval, LiveCodeBench, MATH-500, MBPP, MMLU, MMStar, MT-Bench, and SimpleQA.
 - The runner starts a fresh server for each configuration, runs every requested dataset, flushes the cache between datasets, and writes results under `--output-dir`.
 

@@ -31,7 +31,16 @@ class MTBenchBenchmarker(Benchmarker):
         url = "https://raw.githubusercontent.com/lm-sys/FastChat/main/fastchat/llm_judge/data/mt_bench/question.jsonl"
         download_and_cache_file(url, filename="mtbench.jsonl")
         questions_data = list(read_jsonl("mtbench.jsonl"))
-        questions_data = questions_data
+        categories = set(self.subset)
+        unknown = categories - {"all"} - {q["category"] for q in questions_data}
+        if unknown:
+            raise ValueError(
+                f"Unknown MT-Bench categories: {', '.join(sorted(unknown))}"
+            )
+        if "all" not in categories:
+            questions_data = [q for q in questions_data if q["category"] in categories]
+        if self.num_samples is not None:
+            questions_data = questions_data[: self.num_samples]
 
         questions = [
             {"question_1": q["turns"][0], "question_2": q["turns"][1]}
@@ -40,9 +49,6 @@ class MTBenchBenchmarker(Benchmarker):
         # MT-Bench doesn't have labels for accuracy computation
         labels = [None] * len(questions)
 
-        if self.num_samples is not None:
-            questions = questions[: self.num_samples]
-            labels = labels[: self.num_samples]
         return questions, labels
 
     def create_sgl_function(self):
