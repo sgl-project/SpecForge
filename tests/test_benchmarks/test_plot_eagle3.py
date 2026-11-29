@@ -37,6 +37,24 @@ class Eagle3PlotTest(unittest.TestCase):
         self.assertEqual(rows[0], ("Target only, batch 2", 10))
         self.assertEqual(rows[-1], ("Existing server, batch 2", 10))
 
+    def test_distinguishes_saved_subsets_and_keeps_legacy_labels(self):
+        config = self.result["gsm8k"][0]
+        dataset = {
+            "mtbench": [
+                dict(config, subset=["math"], metrics=[{"latency": 3}]),
+                dict(config, subset=["coding", "writing"], metrics=[{"latency": 5}]),
+                dict(config, metrics=[{"latency": 7}]),
+            ]
+        }
+        self.assertEqual(
+            metric_rows(dataset, "mtbench", "latency"),
+            [
+                ("Target only, batch 2, subset: math", 3),
+                ("Target only, batch 2, subset: coding, writing", 5),
+                ("Target only, batch 2", 7),
+            ],
+        )
+
     def test_averages_repeated_runs_and_keeps_zero_accuracy(self):
         self.assertEqual(
             metric_rows(self.result, "gsm8k", "accuracy"),

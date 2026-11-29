@@ -35,6 +35,8 @@ def metric_rows(result, dataset: str, metric: str):
         label += f", batch {config['batch_size']}"
         if config.get("num_samples") is not None:
             label += f", {config['num_samples']} prompts requested"
+        if config.get("subset"):
+            label += f", subset: {', '.join(config['subset'])}"
         rows.append((label, fmean(values)))
     return rows
 

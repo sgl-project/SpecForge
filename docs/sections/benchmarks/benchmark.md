@@ -75,7 +75,8 @@ python benchmarks/plot_eagle3.py results/run_results_20260601_120000.jsonl \
 
 Pass multiple result files to show runs side by side, labeled by filename.
 `--metric` also accepts `accept_length`, `latency`, and `accuracy`. Each bar
-shows the mean across measured runs for one configuration. Configurations
+shows the mean across measured runs for one configuration. Labels include the
+selected categories when the result file records a subset. Configurations
 without the selected metric are omitted. Use `.svg` or `.pdf` as the output
 extension for vector graphics.
 
