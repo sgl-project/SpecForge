@@ -28,12 +28,13 @@ class Teacher:
         with torch.no_grad():
             return self.head(self.values) if self.head is not None else self.values
 
-    def compact(self, vocab_mask, chunk_size):
+    def compact(self, vocab_mask, chunk_size, columns=None):
         """Project a linear teacher in vocabulary tiles.
 
         Args:
             vocab_mask: Boolean mask of selected tokens in the full target vocabulary.
             chunk_size: Positive number of vocabulary columns per tile.
+            columns: Optional ascending indices of the mask's true entries.
 
         Returns:
             (selected_logits, full_vocabulary_argmax, retained_probability_mass),
@@ -59,7 +60,7 @@ class Teacher:
             raise ValueError(
                 "compact teacher requires a matching draft vocabulary mask"
             )
-        ids = vocab_mask.nonzero().flatten()
+        ids = vocab_mask.nonzero().flatten() if columns is None else columns
         log_z, argmax, logits = tiled_logsumexp_argmax(
             self.values, weight, chunk_size=chunk_size, selected_token_ids=ids
         )
@@ -106,6 +107,7 @@ class Predictions:
     default_loss: TokenLoss = field(default_factory=lambda: TokenLoss(kind="ce"))
     plan: LossPlan = field(default_factory=LossPlan)
     vocab_mask: Tensor | None = None
+    vocab_columns: Tensor | None = None
     draft_to_target: Tensor | None = None
     denominator: Tensor | None = None
     accuracy_name: str = "acc"
@@ -132,6 +134,8 @@ class Predictions:
             raise ValueError(
                 "predictions must align [units, positions] with hidden states"
             )
+        if self.vocab_columns is not None and self.vocab_mask is None:
+            raise ValueError("vocab_columns index vocab_mask; pass both")
         if self.labels is not None and self.labels.shape != shape:
             raise ValueError("prediction labels must align with hidden states")
         for value in (self.chain_ids, self.sequence_ids):
@@ -228,3 +232,6 @@ class PredictionBatch:
     set_metrics: Callable | None = None
     # Optional protocol reduction after all chunks of a microbatch are combined.
     finalize: Callable | None = None
+    #: Under "sum_means": independent samples whose per-sample losses the
+    #: prediction sets add up; it becomes the batch denominator
+    samples: int = 1

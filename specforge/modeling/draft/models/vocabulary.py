@@ -116,6 +116,10 @@ class DraftVocabulary(nn.Module):
                 "Install or restore the draft vocabulary mapping before use"
             )
 
+    def target_ids(self) -> Tensor:
+        self.require_ready()
+        return self.d2t + torch.arange(self.draft_vocab_size, device=self.d2t.device)
+
     def to_target(self, draft_ids: Tensor) -> Tensor:
         self.require_ready()
         if draft_ids.dtype not in (torch.int32, torch.int64):
