@@ -1,0 +1,48 @@
+import unittest
+
+from benchmarks.plot_eagle3 import metric_rows
+
+
+class Eagle3PlotTest(unittest.TestCase):
+    def setUp(self):
+        configs = [
+            (0, 0, 0, [None]),
+            (3, 1, 4, [0.0, 0.5]),
+            (None, None, None, [0.0]),
+        ]
+        self.result = {
+            "model": "draft",
+            "gsm8k": [
+                {
+                    "batch_size": 2,
+                    "steps": steps,
+                    "topk": topk,
+                    "num_draft_tokens": tokens,
+                    "num_samples": None,
+                    "metrics": [
+                        {"accuracy": score, "output_throughput": 10} for score in scores
+                    ],
+                }
+                for steps, topk, tokens, scores in configs
+            ],
+        }
+
+    def test_distinguishes_target_only_and_existing_server(self):
+        rows = metric_rows(self.result, "gsm8k", "output_throughput")
+        self.assertEqual(rows[0], ("Target only, batch 2", 10))
+        self.assertEqual(rows[-1], ("Existing server, batch 2", 10))
+
+    def test_averages_repeated_runs_and_keeps_zero_accuracy(self):
+        self.assertEqual(
+            metric_rows(self.result, "gsm8k", "accuracy"),
+            [
+                ("3 steps, top-k 1, 4 draft tokens, batch 2", 0.25),
+                ("Existing server, batch 2", 0.0),
+            ],
+        )
+
+    def test_missing_dataset_or_metric(self):
+        with self.assertRaisesRegex(ValueError, "no benchmark named 'mtbench'"):
+            metric_rows(self.result, "mtbench", "accuracy")
+        with self.assertRaisesRegex(ValueError, "no latency measurements"):
+            metric_rows(self.result, "gsm8k", "latency")

@@ -1,0 +1,89 @@
+"""Plot a metric from saved bench_eagle3.py results."""
+
+import argparse
+import json
+from pathlib import Path
+from statistics import fmean
+
+METRICS = {
+    "output_throughput": "Output throughput (tokens/s)",
+    "accept_length": "Mean acceptance length (tokens)",
+    "latency": "Total latency (s)",
+    "accuracy": "Accuracy (fraction)",
+}
+
+
+def metric_rows(result, dataset: str, metric: str):
+    if dataset == "model" or dataset not in result:
+        raise ValueError(f"no benchmark named {dataset!r}")
+
+    rows = []
+    for config in result[dataset]:
+        runs = config["metrics"]
+        values = [run[metric] for run in runs if run.get(metric) is not None]
+        if not values:
+            continue
+        if config["steps"] is None:
+            label = "Existing server"
+        elif config["steps"] == 0:
+            label = "Target only"
+        else:
+            label = (
+                f"{config['steps']} steps, top-k {config['topk']}, "
+                f"{config['num_draft_tokens']} draft tokens"
+            )
+        label += f", batch {config['batch_size']}"
+        if config.get("num_samples") is not None:
+            label += f", {config['num_samples']} prompts requested"
+        rows.append((label, fmean(values)))
+    if not rows:
+        raise ValueError(f"no {metric} measurements for {dataset!r}")
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("results", nargs="+", type=Path, help="EAGLE3 result files")
+    parser.add_argument("--dataset", required=True, help="Dataset key, e.g. gsm8k")
+    parser.add_argument("--metric", choices=METRICS, default="output_throughput")
+    parser.add_argument(
+        "--output", required=True, type=Path, help="Plot path, e.g. plot.png"
+    )
+    args = parser.parse_args()
+
+    title = args.dataset
+    labels, values = [], []
+    for path in args.results:
+        try:
+            with path.open(encoding="utf-8") as stream:
+                result = json.load(stream)
+            rows = metric_rows(result, args.dataset, args.metric)
+        except (OSError, ValueError) as error:
+            parser.error(f"{path}: {error}")
+        if len(args.results) == 1 and result.get("model"):
+            title += f"\n{result['model']}"
+        for label, value in rows:
+            labels.append(f"{path.stem}\n{label}" if len(args.results) > 1 else label)
+            values.append(value)
+
+    try:
+        from matplotlib.figure import Figure
+    except ModuleNotFoundError as error:
+        if error.name == "matplotlib":
+            parser.error("plotting requires matplotlib")
+        raise
+
+    figure = Figure(figsize=(10, max(3, 1.5 + 0.65 * len(values))), tight_layout=True)
+    ax = figure.subplots()
+    positions = range(len(values))
+    ax.barh(positions, values)
+    ax.set_yticks(positions)
+    ax.set_yticklabels(labels)
+    ax.invert_yaxis()
+    ax.set_xlabel(METRICS[args.metric])
+    ax.set_title(title)
+    figure.savefig(args.output)
+
+
+if __name__ == "__main__":
+    main()

@@ -66,6 +66,19 @@ specforge benchmark \
 
 ## Comparing results
 
+To plot an EAGLE3 matrix result with Matplotlib installed, run:
+
+```bash
+python benchmarks/plot_eagle3.py results/run_results_20260601_120000.jsonl \
+  --dataset gsm8k --metric output_throughput --output gsm8k.png
+```
+
+Pass multiple result files to show runs side by side, labeled by filename.
+`--metric` also accepts `accept_length`, `latency`, and `accuracy`. Each bar
+shows the mean across measured runs for one configuration. Configurations
+without the selected metric are omitted. Use `.svg` or `.pdf` as the output
+extension for vector graphics.
+
 Measure target-only and speculative decoding with the same target revision,
 tokenizer and chat template, prompts, sampling parameters, output length,
 hardware, tensor parallelism, and concurrency. For the EAGLE3 matrix, include a
