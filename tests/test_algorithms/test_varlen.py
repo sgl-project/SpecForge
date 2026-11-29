@@ -7,20 +7,27 @@ gradients and metrics, and no attention or rollout across sample boundaries.
 
 import copy
 import unittest
+import warnings
 from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from specforge.algorithms.contracts import AlgorithmCapabilities, FeatureMode
 from specforge.algorithms.objectives import build_objective_model
+from specforge.algorithms.objectives.registry import protocol_registrations
 from specforge.algorithms.objectives.varlen import packed_row
+from specforge.application.planning import _validate_algorithm_capabilities
+from specforge.config.schema import TrainingConfig
 from specforge.modeling import build_draft_model
 from specforge.runtime.contracts import TrainBatch
 from specforge.training import canonical_data
 from tests.test_modeling.test_canonical_eagle3 import install_mapping
 from tests.test_modeling.test_canonical_eagle3 import model_config as eagle_config
+from tests.test_modeling.test_canonical_peagle import model_config as peagle_config
 
 CUDA = torch.cuda.is_available()
 DEVICE = "cuda" if CUDA else "cpu"
@@ -374,6 +381,102 @@ class Eagle3VarlenTest(unittest.TestCase):
             runtime(packed(make_samples(config)), step=0, total_steps=1)
 
 
+class PEagleVarlenTest(unittest.TestCase):
+    """Packed P-EAGLE rows against unpadded micro-batches of one sample.
+
+    COD sampling draws each sample's positions in sample order, so a shared
+    seed gives the packed row and the sequential micro-batches the same draws.
+    """
+
+    def backends(self):
+        # The flex path builds a callable mask; the dense model backend
+        # evaluates it on CPU.
+        cases = [("eager", "eager"), ("sdpa", "sdpa"), ("flex_attention", "sdpa")]
+        if CUDA:
+            cases.append(("flex_attention", "flex_attention"))
+        return cases
+
+    def assert_equivalent(self, backend, model_backend, samples, **selection):
+        config = flex_config(peagle_config())
+        options = selection.pop("options", {})
+        runtime = make_runtime(
+            config, backend, model_backend=model_backend, options=options, **selection
+        )
+        reference = copy.deepcopy(runtime)
+        expected = run_reference(reference, samples)
+        actual = run_packed(runtime, samples)
+        assert_matches(self, actual, expected)
+        return actual[0]
+
+    def samples(self, config, **kwargs):
+        samples = make_samples(config, **kwargs)
+        # a pre-packed record keeps its own documents inside the varlen row
+        samples.append(make_sample(config, 8, seed=50, documents=[5, 3]))
+        return samples
+
+    def test_matches_single_sample_microbatches(self):
+        config = peagle_config()
+        for selection_name, selection in (
+            ("default", {}),
+            ("dpace", dict(weighting={"kind": "dpace"})),
+            (
+                "lk_lambda",
+                dict(loss={"terms": {"token": {"kind": "lk_lambda", "options": {}}}}),
+            ),
+            ("full_sampling", dict(options={"down_sample_ratio_min": 0.8})),
+        ):
+            for backend, model_backend in self.backends():
+                with self.subTest(selection=selection_name, backend=backend):
+                    self.assert_equivalent(
+                        backend,
+                        model_backend,
+                        self.samples(config),
+                        **copy.deepcopy(selection),
+                    )
+
+    def test_unsupervised_batch(self):
+        config = peagle_config()
+        samples = make_samples(config, unsupervised=range(len(LENGTHS)))
+        for backend, model_backend in self.backends():
+            with self.subTest(backend=backend):
+                loss = self.assert_equivalent(backend, model_backend, samples)
+                self.assertEqual(loss.item(), 0)
+
+    def test_samples_cannot_see_each_other(self):
+        config = flex_config(peagle_config())
+        start, end = LENGTHS[0], LENGTHS[0] + LENGTHS[1]
+        for backend, model_backend in self.backends():
+            with self.subTest(backend=backend):
+                runtime = make_runtime(config, backend, model_backend=model_backend)
+                captured = []
+
+                def differentiable_features(module, args):
+                    # COD features in unit order, with each unit's row position
+                    features = args[1].detach().requires_grad_()
+                    positions = args[2][0].attention_layout.query_positions
+                    captured.append((features, positions))
+                    return (args[0], features, *args[2:])
+
+                hook = runtime.draft_model.register_forward_pre_hook(
+                    differentiable_features
+                )
+                self.addCleanup(hook.remove)
+                outcomes = []
+                for variant in isolation_variants(config):
+                    captured.clear()
+                    runtime.zero_grad(set_to_none=True)
+                    torch.manual_seed(3)
+                    result = runtime(packed(variant), step=0, total_steps=1)
+                    result.numerator.backward()
+                    features, positions = captured[0]
+                    inside = (positions >= start) & (positions < end)
+                    grad = features.grad.abs().sum(-1)
+                    self.assertGreater(grad[inside].sum().item(), 0)
+                    self.assertEqual(grad[~inside].count_nonzero().item(), 0)
+                    outcomes.append((result.numerator.detach(), gradients(runtime)))
+                assert_same_outcome(self, *outcomes)
+
+
 def isolation_variants(config):
     """The same supervised second sample between two different neighbourhoods."""
     samples = make_samples(config, unsupervised=(0, 2, 3))
@@ -454,6 +557,91 @@ class VocabularyTargetIdsTest(unittest.TestCase):
         # an equal vocabulary is the identity mapping
         identity = DraftVocabulary(vocab_size=4, draft_vocab_size=4)
         torch.testing.assert_close(identity.target_ids(), torch.arange(4))
+
+
+class VarlenConfigurationTest(unittest.TestCase):
+    def cfg(self, **training):
+        return SimpleNamespace(
+            training=TrainingConfig(**training),
+            model=SimpleNamespace(use_liger_kernel=None, input_modality="text"),
+        )
+
+    def algorithm(self, name):
+        requirements = protocol_registrations()[name].training
+        return SimpleNamespace(
+            name=name,
+            spec=SimpleNamespace(
+                capabilities=AlgorithmCapabilities(
+                    attention_backends=requirements.attention_backends,
+                    required_batch_size=requirements.required_batch_size,
+                    varlen_attention_backends=requirements.varlen_attention_backends,
+                )
+            ),
+        )
+
+    def test_supported_combinations(self):
+        registrations = protocol_registrations()
+        self.assertEqual(
+            registrations["eagle3"].training.varlen_attention_backends,
+            {"eager", "sdpa", "flex_attention", "fa"},
+        )
+        self.assertEqual(
+            registrations["peagle"].training.varlen_attention_backends,
+            {"eager", "sdpa", "flex_attention"},
+        )
+        others = {
+            name
+            for name, registration in registrations.items()
+            if registration.training.varlen_attention_backends
+        }
+        self.assertEqual(others, {"eagle3", "peagle"})
+        offline = FeatureMode.OFFLINE
+        for name, backend, batch_size in (
+            ("eagle3", "fa", 8),
+            ("eagle3", "flex_attention", 4),
+            ("peagle", "flex_attention", 4),
+        ):
+            cfg = self.cfg(
+                batching="varlen", attention_backend=backend, batch_size=batch_size
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                _validate_algorithm_capabilities(cfg, self.algorithm(name), offline)
+            # sparse backends do not warn
+            self.assertFalse(any("dense mask" in str(w.message) for w in caught))
+        # dense masks are quadratic in the packed row: allowed, with a warning
+        for name, backend in (("eagle3", "sdpa"), ("peagle", "eager")):
+            cfg = self.cfg(batching="varlen", attention_backend=backend, batch_size=4)
+            cfg.data = SimpleNamespace(max_length=2048)
+            # assertWarns would import every lazy module while it scans them
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                _validate_algorithm_capabilities(cfg, self.algorithm(name), offline)
+            messages = [str(w.message) for w in caught if w.category is RuntimeWarning]
+            self.assertTrue(any("up to 8192 tokens" in m for m in messages), messages)
+
+    def test_rejections(self):
+        offline, streaming = FeatureMode.OFFLINE, FeatureMode.STREAMING
+        with self.assertRaisesRegex(ValueError, "usp"):
+            TrainingConfig(batching="varlen", attention_backend="usp")
+        for name, training, mode, message in (
+            ("peagle", dict(batch_size=4), offline, "batch_size=1"),
+            (
+                "peagle",
+                dict(batching="varlen", attention_backend="fa"),
+                offline,
+                "attention_backend='fa'",
+            ),
+            ("eagle3", dict(batching="varlen"), streaming, "offline"),
+            ("dflash", dict(batching="varlen"), offline, "does not support"),
+        ):
+            with (
+                self.subTest(name=name, training=training),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                _validate_algorithm_capabilities(
+                    self.cfg(**training), self.algorithm(name), mode
+                )
 
 
 if __name__ == "__main__":

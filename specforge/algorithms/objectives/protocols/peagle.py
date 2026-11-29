@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import partial
+from itertools import accumulate
 
 import torch
 
@@ -17,12 +18,16 @@ from ..inputs import gather, sequence_inputs, valid_tokens
 from ..losses import TokenLoss
 from ..predictions import PredictionBatch
 from ..registry import TrainingRequirements, register_protocol
+from ..varlen import packed_row
 
 
 @register_protocol(
     "peagle",
     training=TrainingRequirements(
-        capture_method="eagle3", supports_vocab_mapping=True, required_batch_size=1
+        capture_method="eagle3",
+        supports_vocab_mapping=True,
+        required_batch_size=1,
+        varlen_attention_backends=frozenset({"eager", "sdpa", "flex_attention"}),
     ),
     requires=("teacher_logits",),
     architectures=("PEagleDraftModel",),
@@ -60,6 +65,7 @@ class PEagleObjective:
         model, ids = runtime.draft_model, batch["input_ids"]
         if ids.shape[0] != 1:
             raise ValueError("P-EAGLE COD sampling requires batch size one")
+        packed = packed_row(batch)
         valid = valid_tokens(batch)
         # The capture contract is unshifted; align once before COD expansion.
         shifted = torch.cat((ids[:, 1:], torch.zeros_like(ids[:, :1])), 1)
@@ -70,24 +76,58 @@ class PEagleObjective:
         supervised &= ~torch.isin(
             torch.arange(1, ids.shape[1] + 1, device=ids.device), ends
         )[None]
-        anchors, depths = generate_cod_sample_indices(
-            ids.shape[1],
-            supervised,
-            self.num_depths,
-            self.down_sample_ratio,
-            self.down_sample_ratio_min,
-            lengths=lengths,
-        )
+        sampling = (self.num_depths, self.down_sample_ratio, self.down_sample_ratio_min)
+        if packed is None:
+            anchors, depths = generate_cod_sample_indices(
+                ids.shape[1], supervised, *sampling, lengths=lengths
+            )
+            units = None
+        else:
+            # Sample each packed sample as a micro-batch of its own, in order,
+            # then lay the samples' COD sequences end to end.
+            pieces = []
+            for (start, end), documents in zip(
+                packed.sample_bounds, packed.sample_documents
+            ):
+                # a sample's last input token would otherwise be the next one's
+                shifted[:, end - 1] = 0
+                sample_anchors, sample_depths = generate_cod_sample_indices(
+                    end - start,
+                    supervised[:, start:end],
+                    *sampling,
+                    lengths=documents,
+                )
+                pieces.append((sample_anchors + start, sample_depths))
+            anchors = torch.cat([piece[0] for piece in pieces])
+            depths = torch.cat([piece[1] for piece in pieces])
+            units = [piece[0].numel() for piece in pieces]
         original = (anchors + depths)[None]
         feature_mask = (depths > 0)[None]
         sampled = shifted[:, anchors + depths]
-        index = torch.arange(anchors.numel(), device=ids.device)
         mask_mod = create_peagle_mask_mod(anchors, depths, lengths, ids.shape[1])
-        visible = mask_mod(0, 0, index[:, None], index[None])[None]
+        rotary = None if packed is None else gather(batch["position_ids"], original)
+        if runtime.attention_backend == "flex_attention":
+            # Flex derives the block-sparse mask from mask_mod; materializing
+            # it would cost the squared COD length, and a packed row's is long.
+            # The COD mask reads neither batch nor head: one mask for all heads.
+            covered = torch.arange(ids.shape[1], device=ids.device) < ends[-1]
+            layer_inputs = sequence_inputs(
+                model.config.draft,
+                original,
+                mask_mod,
+                rotary_positions=rotary,
+                active_queries=covered[anchors][None],
+            )
+        else:
+            index = torch.arange(anchors.numel(), device=ids.device)
+            visible = mask_mod(0, 0, index[:, None], index[None])[None]
+            layer_inputs = sequence_inputs(
+                model.config.draft, original, visible, rotary_positions=rotary
+            )
         output = model(
             sampled,
             gather(batch["hidden_states"], original),
-            sequence_inputs(model.config.draft, original, visible),
+            layer_inputs,
             feature_mask=feature_mask,
             output_logits=False,
         )
@@ -118,22 +158,31 @@ class PEagleObjective:
             chain_ids=anchors.reshape(-1, 1),
             sequence_ids=torch.searchsorted(ends, anchors, right=True)[None],
             vocab_mask=model.vocabulary.t2d,
+            vocab_columns=model.vocabulary.target_ids(),
             compute=compute,
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,
         )
+        sets = (predictions,)
+        if units is not None:
+            bounds = [0, *accumulate(units)]
+            sets = tuple(
+                predictions.select(slice(start, end))
+                for start, end in zip(bounds[:-1], bounds[1:])
+            )
         return PredictionBatch(
-            (predictions,),
+            sets,
             reduction="sum_means",
+            samples=len(sets),
             diagnostics=(
-                partial(depth_counts, runtime, predictions, self.num_depths)
+                partial(depth_counts, runtime, predictions, self.num_depths, len(sets))
                 if context.get("collect_detailed_metrics", True)
                 else None
             ),
         )
 
 
-def depth_counts(runtime, predictions, depths):
+def depth_counts(runtime, predictions, depths, samples=1):
     """Count correct and supervised positions per depth under the wrapper's names.
 
     The wrapper logged each count as a scalar, which accumulation and ranks
@@ -143,7 +192,7 @@ def depth_counts(runtime, predictions, depths):
     measured = measure_predictions(
         runtime, predictions, partial(depth_accuracy, depths=depths)
     )
-    one = measured["supervised"].new_ones(())
+    one = measured["supervised"].new_full((), float(samples))
     ratios = {}
     for depth in range(depths):
         ratios[f"position_{depth}_acc_sum"] = (measured["correct"][depth], one)
