@@ -74,6 +74,8 @@ TOPOLOGIES = (
 # their own; each is compared with its reference twin within a tolerance.
 FSDP2_TOPOLOGIES = (
     _TWO_RANKS | dict(dtype="bfloat16", runtime="fsdp2"),
+    _TWO_RANKS | _SHARDED | dict(dtype="bfloat16", runtime="fsdp2"),
+    _TWO_RANKS | dict(sharding="FULL_SHARD", dtype="bfloat16", runtime="fsdp2"),
     dict(world_size=4, accumulation_steps=2, dtype="bfloat16", runtime="fsdp2")
     | _SHARDED,
 )
