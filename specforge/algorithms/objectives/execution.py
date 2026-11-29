@@ -236,12 +236,17 @@ def evaluate_predictions(
     if p.draft_to_target is not None:
         prediction = prediction + p.draft_to_target[prediction]
         target, metric_weights = projected.teacher_ids, p.mask
+    hit = prediction == target
     accuracy = (
-        ((prediction == target) * metric_weights).sum().detach(),
+        (hit * metric_weights).sum().detach(),
         metric_weights.sum().detach(),
     )
     # a set under its own name also counts toward the pooled accuracy
     ratios[p.accuracy_name] = ratios["acc"] = accuracy
+    if p.acceptance_slots is not None and "accepted_draft_tokens" not in ratios:
+        ratios["accepted_draft_tokens"] = accepted_draft_tokens(
+            hit, metric_weights > 0, p.acceptance_slots
+        )
     terms = tuple(
         ObjectiveResult(numerators[i], item.denominator)
         for i, item in enumerate(inputs)
@@ -250,6 +255,31 @@ def evaluate_predictions(
     return PlanResult(
         terms, coefficients, p.plan.shared_reduction, ratios, computation.partials
     )
+
+
+@torch.no_grad()
+def accepted_draft_tokens(hit, supervised, slots):
+    """Greedy accepted draft tokens over chains that are one unit each.
+
+    A chain accepts its ``slots`` in order up to the first slot that is missed
+    or unsupervised; the unit's other slots are skipped. Only units whose first
+    chain slot is supervised count as a chain.
+
+    Args:
+        hit: Bool [units, positions], the draft's token equals the target.
+        supervised: Bool [units, positions], the position carries supervision.
+        slots: Bool [positions], the unit's chain slots.
+
+    Returns:
+        A ratio pair: the accepted tokens summed over the chains whose first
+        slot is supervised, and the number of those chains.
+    """
+    in_chain = slots.expand_as(hit)
+    alive = (hit & supervised) | ~in_chain
+    accepted = (alive.long().cumprod(-1) * in_chain).sum(-1)
+    first = slots & (slots.long().cumsum(-1) == 1)
+    chains = (supervised & first).any(-1)
+    return (accepted * chains).sum().float(), chains.sum().float()
 
 
 @dataclass
@@ -539,7 +569,8 @@ def execute_batch(
         batch: PredictionBatch with prediction sets, reduction and chunk default.
         loss: Runtime mathematical loss selection.
         weighting: Runtime position weights or complete-chain weighting policy.
-        training: Whether global_microbatch synchronizes denominators across ranks.
+        training: Whether a global_microbatch result carries its terms, for
+            the runner to pool each denominator over the ranks.
         execution: Overrides for chunking, checkpointing and optimized execution.
         selection: Persistent implementation choices; standalone calls use a local selection.
 
@@ -607,10 +638,13 @@ def execute_batch(
         else:
             statistics = []
             device = predictions[0].hidden.device
-            devices = [device.index] if device.type == "cuda" else []
+            devices = [] if device.type == "cpu" else [device.index]
             # This pass collects detached chain probabilities. Restore RNG so the
             # differentiable pass sees the same stochastic projector outputs.
-            with torch.random.fork_rng(devices=devices), torch.no_grad():
+            with (
+                torch.random.fork_rng(devices=devices, device_type=device.type),
+                torch.no_grad(),
+            ):
                 for prediction in predictions:
                     pieces = [
                         chain_statistics(
@@ -677,7 +711,7 @@ def execute_batch(
         )
     result = combine_results(results)
     if batch.reduction == "global_microbatch":
-        return result.objective_result(global_denominator=training, normalize=True)
+        return result.objective_result(normalize=True, with_terms=training)
     if batch.reduction not in ("tokens", "sum_means"):
         raise ValueError(f"unknown protocol reduction: {batch.reduction!r}")
     if not result.shared_reduction:

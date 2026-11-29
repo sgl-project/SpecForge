@@ -102,16 +102,13 @@ class ConcurrentCaptureCudaTests(unittest.TestCase):
                 self.assertTrue(all(not future.done() for future in futures))
                 self.assertEqual(controller.stats()["pinned_bytes"], sample_bytes * 2)
                 offsets = [
-                    controller._reservations[p.execution].pinned_offset
-                    for p in plans
+                    controller._reservations[p.execution].pinned_offset for p in plans
                 ]
                 self.assertEqual(abs(offsets[1] - offsets[0]), sample_bytes)
                 extra = ExecutionIdentity("cuda-probe", "extra", "extra", 0)
                 self.assertIsNone(controller.try_reserve_output(extra, 4, 0, 0))
                 if cancel_first:
-                    controller.invalidate(
-                        plans[0].execution, "real DMA cancellation"
-                    )
+                    controller.invalidate(plans[0].execution, "real DMA cancellation")
                     self.assertEqual(
                         controller.stats()["pinned_bytes"], sample_bytes * 2
                     )

@@ -131,7 +131,7 @@ deployment:
           python_executable: /path/to/sglang-venv/bin/python
 ```
 
-## Requests
+## Ordinary capture requests
 
 The producer sends `max_new_tokens=0` requests. Each one carries its spec as a
 JSON string in `sampling_params.custom_params["spec_capture"]`:
@@ -140,7 +140,8 @@ JSON string in `sampling_params.custom_params["spec_capture"]`:
 The response's `meta_info["spec_capture"]` holds `[result]`, where `result` is
 `{sample_id, store_id, gen, aux_layer_ids, features: {name: {shape, dtype}}}`
 or `{sample_id, error}`. Objects are stored at
-`{store_id}/{sample_id}/g{gen}/{name}`.
+`{store_id}/{sample_id}/g{gen}/{name}`. For the HS request fields, physical
+keys and response checks, see [HS capture protocol v1](#opt-in-hs-capture-protocol-v1).
 
 ## Multi-node NVLink
 
@@ -215,10 +216,10 @@ The expected source tree is from the validated SGLang commit
 `d1e5107d3443030ac2a2228d9f0df1ba742aed46`. Replaying the series with `git am`
 can produce different commit IDs with the same source tree.
 
-Enable `SPECFORGE_HS_CAPTURE=1` to negotiate server-issued attempt reservations
-at `POST /spec_capture/control`. Set `SPECFORGE_HS_CACHE=1` to reuse hidden-state
-prefixes. With only capture enabled, the plugin uses the same complete-output,
-byte-budget and immutable-attempt protocol with a zero prefix.
+With `SPECFORGE_HS_CAPTURE=1`, the producer queries `capability` at
+`POST /spec_capture/control` once per endpoint. It attaches a fresh attempt ID
+to each `/generate` request. Set `SPECFORGE_HS_CACHE=1` to reuse hidden-state
+prefixes. With capture alone the Teacher publishes all rows with zero reuse.
 
 | Variable | Default |
 |---|---:|
@@ -228,16 +229,11 @@ byte-budget and immutable-attempt protocol with a zero prefix.
 | `SPECFORGE_HS_OUTPUT_BYTES` | 536870912 |
 | `SPECFORGE_HS_DEVICE_BYTES` | 268435456 |
 | `SPECFORGE_HS_MAX_WORKERS` | 4 |
-| `SPECFORGE_HS_ATTEMPT_CAPACITY` | 4096 |
 
-All limits must be positive. Pinned staging uses one retained arena, conservatively
-rounded down to a power of two, with aligned independent reservation slots.
-Cache adoption charges complete underlying storage, including unmatchable tails.
-Output, pinned and device limits are separate. Hard oversize fails explicitly;
-temporary admission pressure permits only the native transaction's single
-fully-rolled-back reclaim/retry. Atomic registry-capacity rejection returns
-`error_code=capture_capacity_declined, reservation_granted=false` before granting
-any attempt in that begin operation.
+All limits must be positive. The Teacher checks pinned staging, device suffix
+and full output bytes separately. Cache entries charge their complete backing
+storage, including any partial tail. An oversized request fails. When a
+temporary shortage clears, the scheduler can admit the request again.
 
 HS capture supports complete causal text, nonchunked prefill, PP1/DP1, no
 offload/session/LoRA/weight updates, and host publication with Mooncake hard pin.
@@ -246,29 +242,22 @@ requires deterministic batch-invariant inference, enabled radix, and an exact
 selected recurrent checkpoint backend. Unsupported modes fail startup rather
 than changing capture semantics. Capability metadata advertises these limits.
 
-The content namespace binds model/config/load epoch, ordered raw auxiliary
-layers, post-norm last hidden state, dtype/layout, causal position/attention,
-TP/KV/checkpoint/backend and deterministic semantics. Tokens form complete parent
-hash chains; sample/attempt IDs and loss masks do not enter content keys.
-Passthrough data remains part of the registered request digest.
+The content namespace binds the model, load epoch, capture schema and
+deterministic execution settings. The cache hashes the complete token prefix
+of each block. Per-request tensors such as loss masks are published from the
+current request. The producer bounds concurrent requests per endpoint with
+`runtime.producer_concurrency` and reserves output bytes across endpoints.
 
-For negotiated HS capture, each endpoint can prepare and register new leases
-while earlier capture calls complete. Ready leases share a registration up to
-the endpoint's atomic limit. Each lease publishes or cleans up independently.
-`runtime.producer_concurrency` bounds the endpoint's active leases, and the
-producer reserves output bytes across endpoints before registration.
-
-Each external attempt has immutable keys
-`store/sample/g1/attempt/server_epoch/reservation_token/feature`. The native
-observer retains independently owned suffix snapshots; its auxiliary output
-carries controller jobs and performs no second D2H. Assembly reconstructs every
-row `[0,N)` from the leased prefix and the current `[L,N)` suffix. Scheduler safe
-points batch ready samples into the native sink, then resolve native deferred
-responses. A PUBLISHED certificate is issued only after exact key/schema/digest
-validation and source-reader drain. Sink completion permits cache adoption; it
-does not retire storage retained by cache leases. Unknown DMA/native transfer
-drain quarantines sources, registrations and charges until an external drain
-proof exists. Timeouts do not authorize reuse.
+Each sample's features use immutable keys
+`store/sample/g1/attempt/server_epoch/attempt_id/feature`. From a host-cache
+match of length H, SGLang selects a recoverable L at most H. The Teacher
+combines the leased rows `[0,L)` with the new rows `[L,N)`. The copy stream
+waits for the producing CUDA event before copying to host. Publication waits
+for that copy and writes all N rows with Mooncake hard pinning. The producer
+validates the response's identity, shapes, dtypes, layer order and exact keys.
+The trainer owns those keys after handoff and frees consumed samples after a
+durable optimizer acknowledgement. An HTTP failure or epoch mismatch stops
+the HS job.
 
 Install the plugin in the interpreter running the tests, including for
 ordinary test discovery against the official SGLang revision.
@@ -279,26 +268,22 @@ store; `test_hs_controller_parallel_cuda` requires actual CUDA/pinned copies.
 CPU fixtures do not certify numerical model, real Mooncake, scheduler TP or
 training equivalence.
 
-Internal TP control/admission collectives use named local phases: owner/poll,
-writer payload construction, received-state application, target lookup and
-permit validation all vote local errors before entering a later collective.
-Ranks agree request membership and control branches before dispatch. Startup
-epoch/model/schema/core failures use the same protocol. `poll` and `lifecycle`
-themselves remain local because native completion paths may call them only on
-the writer. Begin operations preflight a separate registry on every rank;
-only unanimous capacity refusal of uncommitted trials can emit the typed
-`reservation_granted=false` proof. A rank disagreement or partial commit fails
-closed without that proof.
+The native scheduler coordinates admission and rollback across TP ranks.
+Writer-local capture failures are recorded until the next coordinated poll,
+so every rank can fail together. Cancellation of one sample waits for its
+in-flight shared write before deleting that sample's keys. The read-only
+`stats` action reports plans and byte budgets for the current server epoch.
 
 Run the CPU TP contract from the SpecForge checkout using the environment
 with the patched SGLang and plugin installed as above.
 
 ```bash
-python -m unittest tests.test_runtime.hs_tp_protocol -v
+python -m unittest tests.test_runtime.test_hs_tp_protocol -v
 ```
 
 The contract imports the installed SGLang `PrefixAdmissionCoordinator` and
 drives its phase protocol and the plugin runtime from two scheduler threads.
-A blocking rendezvous checks collective order under injected faults. A missing
-companion module or incompatible protocol fails the contract. Distributed TP,
-CUDA and transport failure validation remain separate.
+A blocking rendezvous checks collective order under injected faults. Stock
+SGLang skips the companion-specific suite. The patched CI job checks the
+resolved module and protocol before running it. Distributed TP, CUDA and
+transport failure validation remain separate.

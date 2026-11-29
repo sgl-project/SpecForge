@@ -94,6 +94,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
 
     def test_attempt_keys_are_returned_and_cancelled_independently(self):
         store = self.sink._store = _BufferStore()
+
         def remove(key, *, force):
             del store.values[key]
             return 0

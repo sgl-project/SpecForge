@@ -114,9 +114,7 @@ def object_key(store_id: str, sample_id: str, gen: int, name: str) -> str:
 def sample_object_key(spec: Dict[str, Any], name: str) -> str:
     if spec.get("object_key_layout") == "attempt-v1":
         if not spec.get("server_epoch") or not spec.get("attempt_id"):
-            raise ValueError(
-                "immutable capture keys require epoch and attempt ID"
-            )
+            raise ValueError("immutable capture keys require epoch and attempt ID")
         return (
             f"{spec['store_id']}/{spec['sample_id']}/g{int(spec.get('gen', 1))}"
             f"/attempt/{spec['server_epoch']}/{spec['attempt_id']}/{name}"
@@ -508,7 +506,9 @@ class SpecCaptureSink:
         """
         if self._fatal_error is not None:
             raise RuntimeError("capture writer failed") from self._fatal_error
-        return self._executor.submit(self._put_ready_samples, list(samples), ready_event)
+        return self._executor.submit(
+            self._put_ready_samples, list(samples), ready_event
+        )
 
     def _put_ready_samples(self, samples, ready_event):
         try:

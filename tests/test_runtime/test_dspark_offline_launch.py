@@ -18,13 +18,13 @@ class TestDSparkOfflineLaunch(unittest.TestCase):
     def test_dspark_trains_from_precomputed_target_features(self):
         from tests.test_runtime import _fixtures as fx
 
-        fx.build_single_rank_distributed(port="29580")
+        topology = fx.build_single_rank_distributed(port="29580")
 
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
         from specforge.launch import build_offline_runtime
         from specforge.optimizer import BF16Optimizer
-        from specforge.training.strategies.canonical import CanonicalTrainStrategy
+        from specforge.training.program import program_spec
 
         hidden, sequence_length = 64, 12
         workdir = tempfile.mkdtemp(prefix="dspark_offline_")
@@ -44,6 +44,7 @@ class TestDSparkOfflineLaunch(unittest.TestCase):
         )
 
         trainer = build_offline_runtime(
+            topology=topology,
             algorithm=ALGORITHM,
             hidden_states_path=feature_dir,
             draft_model=model,
@@ -55,6 +56,7 @@ class TestDSparkOfflineLaunch(unittest.TestCase):
                 warmup_ratio=0.0,
                 total_steps=2,
             ),
+            runtime=fx.reference_runtime(torch.bfloat16),
             run_id="dspark-offline",
             output_dir=os.path.join(workdir, "out"),
             max_len=sequence_length,
@@ -64,10 +66,10 @@ class TestDSparkOfflineLaunch(unittest.TestCase):
             total_steps=2,
         )
 
-        strategy = trainer.core.strategy
-        self.assertIsInstance(strategy, CanonicalTrainStrategy)
-        module = strategy.trainable_module()
-        self.assertIsInstance(strategy.model, FSDP)
+        module = trainer.runner.program
+        self.assertIsInstance(module, FSDP)
+        self.assertIs(module.module, model)
+        self.assertEqual(trainer.runner.spec, program_spec(model))
         self.assertEqual(trainer.fit(), 2)
         self.assertTrue(all(torch.isfinite(p).all() for p in module.parameters()))
 

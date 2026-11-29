@@ -32,7 +32,10 @@ class NativeHSConfiguration(unittest.TestCase):
                     **{"control_dir": "/tmp/test", "backend": "mooncake", **fields}
                 )
         cfg = DisaggregatedDeploymentConfig(
-            control_dir="/tmp/test", backend="mooncake", hs_capture=True, hs_attempt_capacity=8192
+            control_dir="/tmp/test",
+            backend="mooncake",
+            hs_capture=True,
+            hs_attempt_capacity=8192,
         )
         self.assertFalse(cfg.hs_prefix_cache)
         self.assertNotIn("hs_attempt_capacity", cfg.model_dump())
@@ -93,11 +96,14 @@ class NativeHSConfiguration(unittest.TestCase):
 
 
 class ReceiveDrain(unittest.TestCase):
-    def make_ref(self):
-        backend = _FakeMooncakeStore()
+    def make_ref(self, backend=None):
+        if backend is None:
+            backend = _FakeMooncakeStore()
         store = MooncakeFeatureStore(store=backend, store_id="run0")
-        ref, = TransferServer(backend).adapter(store).produce_refs(
-            [_task(0, 5)], capture=_eagle3_contract()
+        (ref,) = (
+            TransferServer(backend)
+            .adapter(store)
+            .produce_refs([_task(0, 5)], capture=_eagle3_contract())
         )
         return backend, ref
 
@@ -110,8 +116,8 @@ class ReceiveDrain(unittest.TestCase):
                     store_id="run0",
                     receive_buffers=kind,
                     receive_pool_bytes=4096,
+                    close_store=True,
                 )
-                consumer._owns_store = True
                 entered, finish = threading.Event(), threading.Event()
 
                 def close_transport():
@@ -132,7 +138,7 @@ class ReceiveDrain(unittest.TestCase):
                     closed = pool.submit(consumer.close)
                     try:
                         self.assertTrue(entered.wait(2))
-                        with self.assertRaisesRegex(RuntimeError, "closing"):
+                        with self.assertRaisesRegex(RuntimeError, "clos"):
                             consumer.get(ref)
                         self.assertEqual(get.call_count, 0)
                     finally:
@@ -140,38 +146,185 @@ class ReceiveDrain(unittest.TestCase):
                     closed.result(timeout=3)
                 self.assertTrue(consumer._closed)
 
-    def test_close_refuses_an_existing_receive_and_keeps_new_reads_fenced(self):
+    def test_close_waits_for_an_existing_receive_and_rejects_new_reads(self):
         backend, ref = self.make_ref()
-        consumer = MooncakeFeatureStore(store=backend, store_id="run0")
-        consumer._owns_store = True
+        consumer = MooncakeFeatureStore(
+            store=backend, store_id="run0", close_store=True
+        )
         entered, finish = threading.Event(), threading.Event()
         original = backend.get_into
 
         def get_into(*args):
             entered.set()
-            if not finish.wait(3):
+            if not finish.wait(5):
                 raise TimeoutError("read test gate")
             return original(*args)
 
         with (
             mock.patch.object(backend, "get_into", side_effect=get_into),
             mock.patch.object(backend, "close", create=True, return_value=0) as close,
-            ThreadPoolExecutor(max_workers=1) as pool,
+            ThreadPoolExecutor(max_workers=2) as pool,
         ):
-            read = pool.submit(consumer.get, ref)
+            reading = pool.submit(consumer.get, ref, names=["loss_mask"])
             try:
-                self.assertTrue(entered.wait(2))
-                with self.assertRaisesRegex(RuntimeError, "live readers"):
-                    consumer.close()
+                self.assertTrue(entered.wait(3))
+                closing = pool.submit(consumer.close)
+                self.assertTrue(consumer._closed_event.wait(3))
                 close.assert_not_called()
-                with self.assertRaisesRegex(RuntimeError, "closing"):
+                with self.assertRaisesRegex(RuntimeError, "clos"):
                     consumer.get(ref)
             finally:
                 finish.set()
-            _, handle = read.result(timeout=3)
-            consumer.release(handle)
-            consumer.close()
-            self.assertEqual(close.call_count, 1)
+            values, _ = reading.result(timeout=3)
+            self.assertEqual(set(values), {"loss_mask"})
+            closing.result(timeout=3)
+            close.assert_called_once_with()
+
+    def test_abort_first_partial_reads_reclaims_only_the_exact_attempt(self):
+        backend, first = self.make_ref()
+        _, second = self.make_ref(backend)
+        self.assertEqual(first.sample_id, second.sample_id)
+        self.assertEqual(first.metadata["generation"], second.metadata["generation"])
+        keys_a, keys_b = set(first.feature_keys.values()), set(
+            second.feature_keys.values()
+        )
+        self.assertTrue(keys_a.isdisjoint(keys_b))
+        consumer = MooncakeFeatureStore(
+            store=backend, store_id="run0", retain_on_release=True
+        )
+
+        # Neither partial read calls adopt(). Both protect the complete ref while
+        # different tensor keys of the same immutable attempt are in native IO.
+        names = ("input_ids", "loss_mask")
+        events = {
+            first.feature_keys[name]: (threading.Event(), threading.Event())
+            for name in names
+        }
+        original_get = backend.get_into
+        original_remove = backend.remove
+        fail_once = {first.feature_keys["input_ids"]}
+        removed = []
+
+        def get_into(key, *args):
+            if key in events:
+                entered, finish = events[key]
+                entered.set()
+                if not finish.wait(8):
+                    raise TimeoutError(f"read test gate for {key}")
+            return original_get(key, *args)
+
+        def remove(key, *, force=False):
+            removed.append(key)
+            if key in fail_once:
+                fail_once.remove(key)
+                return -1
+            return original_remove(key)
+
+        with (
+            mock.patch.object(backend, "get_into", side_effect=get_into),
+            mock.patch.object(backend, "remove", side_effect=remove),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            reads = [pool.submit(consumer.get, first, names=[name]) for name in names]
+            try:
+                for entered, _ in events.values():
+                    self.assertTrue(entered.wait(3))
+                consumer.adopt(second)
+                values, handle = consumer.get(second, names=["input_ids"])
+                self.assertEqual(set(values), {"input_ids"})
+                consumer.release(handle)
+                consumer.abort_ref(first)
+                consumer.retry_sample_removals([first.sample_id])
+                self.assertEqual(removed, [])
+                self.assertEqual(set(backend._d), keys_a | keys_b)
+
+                for index, name in enumerate(names):
+                    events[first.feature_keys[name]][1].set()
+                    with self.assertRaises(KeyError):
+                        reads[index].result(timeout=3)
+                    if index == 0:
+                        self.assertEqual(removed, [])
+                self.assertTrue(removed)
+                self.assertTrue(set(removed) <= keys_a)
+                consumer.drain_sample_removals([first.sample_id], retry_interval_s=0)
+                self.assertFalse(fail_once)
+                self.assertEqual(set(backend._d), keys_b)
+                values, handle = consumer.get(second, names=["loss_mask"])
+                self.assertEqual(set(values), {"loss_mask"})
+                consumer.release(handle)
+                consumer.abort(
+                    second.sample_id, reason="optimizer-boundary-durable-ack"
+                )
+                self.assertFalse(backend._d)
+            finally:
+                for _, finish in events.values():
+                    finish.set()
+
+    def test_shared_store_handoff_keeps_native_read_until_durable_ack(self):
+        for handoff in ("during_get", "with_handle", "after_release"):
+            with self.subTest(handoff=handoff):
+                backend, ref = self.make_ref()
+                store = MooncakeFeatureStore(
+                    store=backend,
+                    store_id="run0",
+                    retain_on_release=True,
+                    max_hold_age_s=1,
+                    clock=lambda: 0,
+                )
+                store.adopt(ref)
+                entered, finish = threading.Event(), threading.Event()
+                original_get = backend.get_into
+
+                def get_into(*args):
+                    entered.set()
+                    if not finish.wait(5):
+                        raise TimeoutError("shared store read gate")
+                    return original_get(*args)
+
+                with (
+                    mock.patch.object(backend, "get_into", side_effect=get_into),
+                    ThreadPoolExecutor(1) as pool,
+                ):
+                    read = pool.submit(store.get, ref, names=["input_ids"])
+                    try:
+                        self.assertTrue(entered.wait(3))
+                        if handoff == "during_get":
+                            store.forget_published(ref)
+                            store.gc(now=2)
+                    finally:
+                        finish.set()
+                    _, handle = read.result(timeout=3)
+                if handoff == "with_handle":
+                    store.forget_published(ref)
+                store.release(handle)
+                if handoff == "after_release":
+                    store.forget_published(ref)
+                self.assertEqual(store.health()["resident_bytes"], 0)
+                store.gc(now=3)
+                self.assertEqual(set(backend._d), set(ref.feature_keys.values()))
+                store.abort(ref.sample_id, reason="optimizer-boundary-durable-ack")
+                self.assertFalse(backend._d)
+
+    def test_late_release_and_handoff_cannot_remove_replacement_g1(self):
+        backend, first = self.make_ref()
+        _, second = self.make_ref(backend)
+        consumer = MooncakeFeatureStore(
+            store=backend, store_id="run0", max_hold_age_s=1, clock=lambda: 0
+        )
+        consumer.adopt(first)
+        _, old_handle = consumer.get(first)
+        consumer.abort_ref(first)
+        consumer.adopt(second)
+        consumer.release(old_handle)
+        consumer.forget_published(first)
+        self.assertEqual(consumer.health()["resident_samples"], 1)
+        self.assertEqual(set(backend._d), set(second.feature_keys.values()))
+        consumer.forget_published(second)
+        consumer.gc(now=2)
+        self.assertEqual(consumer.health()["resident_samples"], 0)
+        self.assertEqual(set(backend._d), set(second.feature_keys.values()))
+        consumer.abort_ref(second)
+        self.assertFalse(backend._d)
 
 
 class NativeHSLaunch(unittest.TestCase):

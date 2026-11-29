@@ -111,6 +111,7 @@ class ExecutionIdentity:
     attempt_id: str
     execution_epoch: int
 
+
 @dataclass(frozen=True)
 class ContentBlockKey:
     namespace: str

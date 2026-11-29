@@ -24,7 +24,7 @@ from specforge.application import build_application_run
 from specforge.cli import main
 from specforge.config import load_config
 from specforge.config.draft.codec import encode_config
-from specforge.distributed import destroy_distributed
+from specforge.distributed import Topology, destroy_distributed
 from specforge.loading import load_draft
 from specforge.training.checkpoint import CheckpointManager
 from specforge.utils import get_device_type
@@ -44,7 +44,15 @@ ROOT = Path(__file__).resolve().parents[2]
 CUT, STEPS = 2, 4
 LEARNING_RATE = 1e-3
 # torchrun's rendezvous variables; an earlier in-process test may have left them set.
-DISTRIBUTED_ENV = ("RANK", "WORLD_SIZE", "LOCAL_RANK", "MASTER_ADDR", "MASTER_PORT")
+DISTRIBUTED_ENV = (
+    "RANK",
+    "WORLD_SIZE",
+    "LOCAL_RANK",
+    "NODE_RANK",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "TORCHELASTIC_USE_AGENT_STORE",
+)
 # The pinned SGLang revision serves these; every other architecture must refuse.
 SGLANG_SERVED = {
     "DFlashDraftModel",
@@ -79,18 +87,22 @@ def drafts():
     ]
 
 
-def write_run(root, draft):
-    """Write a synthetic target, offline features and the run YAML; return its path."""
-    torch.manual_seed(0)
-    target = target_directory(root)
-    features = root / "features"
+def write_features(features, draft, records):
+    """Write fresh offline records from the current CPU RNG stream."""
     features.mkdir()
-    # Three records over two epochs: a four-step run crosses an epoch boundary.
-    for index in range(3):
+    for index in range(records):
         record = {
             name: value[0].detach() for name, value in training_batch(draft).items()
         }
         torch.save(record, features / f"{index}.ckpt")
+
+
+def write_run(root, draft, *, records=3):
+    """Write a synthetic target, offline features and the run YAML; return its path."""
+    torch.manual_seed(0)
+    target = target_directory(root)
+    features = root / "features"
+    write_features(features, draft, records)
     raw = dict(
         draft=encode_config(draft),
         model=dict(
@@ -147,13 +159,16 @@ def process_group(root):
         dist.destroy_process_group()
 
 
+def current_topology():
+    """The one-rank job of the default group that is up."""
+    return Topology(device_type=get_device_type(), world_group=dist.group.WORLD)
+
+
 def build(config, *overrides):
     """Assemble a run as the ``specforge train`` worker does, in the current group."""
     cfg = load_config(str(config), list(overrides))
     set_seed(cfg.training.seed)
-    # The worker exports the recipe's sharding for the trainer backend to read.
-    with patch.dict(os.environ, {"FSDP_SHARDING": cfg.training.fsdp_sharding}):
-        return build_application_run(cfg)
+    return build_application_run(cfg, topology=current_topology())
 
 
 def train(config, *overrides):
@@ -359,7 +374,9 @@ class TrainCommandTest(unittest.TestCase):
         if dist.is_initialized():
             self.skipTest("specforge train creates the default process group itself")
         # A worker that fails only aborts its groups; do not leak them to other tests.
-        self.addCleanup(destroy_distributed)
+        self.addCleanup(
+            lambda: dist.is_initialized() and destroy_distributed(current_topology())
+        )
         with TemporaryDirectory() as temp:
             root = Path(temp)
             config = write_run(root, drafts()[0])

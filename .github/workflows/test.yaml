@@ -244,7 +244,7 @@ jobs:
           assert Path(prefix_admission.__file__).samefile(source / "srt/managers/prefix_admission.py")
           assert prefix_admission.CAPTURE_ADMISSION_PROTOCOL == 1
           PYTHON
-          sf-capture/bin/python -m unittest tests.test_runtime.hs_tp_protocol -v
+          sf-capture/bin/python -m unittest tests.test_runtime.test_hs_tp_protocol -v
           tests="$checkout/test/registered/unit/managers"
           sf-capture/bin/python -m unittest discover -s "$tests" -p 'test_prefix_admission*.py' -v
           sf-capture/bin/python "$tests/test_gdn_track_snapshot_contract.py" -v

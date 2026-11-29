@@ -24,9 +24,15 @@ class CaptureProtocol:
                     timeout=self.timeout,
                 )
                 if not isinstance(result, dict) or result.get("protocol_version") != 1:
-                    raise RuntimeError("HS capture requires version-one server capability")
+                    raise RuntimeError(
+                        "HS capture requires version-one server capability"
+                    )
                 required = (
-                    "server_epoch", "capture_namespace", "capture_signature", "schema", "cache_enabled"
+                    "server_epoch",
+                    "capture_namespace",
+                    "capture_signature",
+                    "schema",
+                    "cache_enabled",
                 )
                 if any(name not in result for name in required):
                     raise RuntimeError("incomplete HS capture capability")

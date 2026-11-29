@@ -19,9 +19,15 @@ class TerminalCleanupTests(unittest.TestCase):
         other_key = "run/late/g1/attempt/epoch/second/hidden"
         backend._d.update({keys["hidden"]: b"first", other_key: b"second"})
         ref = SampleRef(
-            "late", "run", "task", "mooncake://run/late", keys,
-            {"hidden": FeatureSpec("hidden", (1, 1), "uint8")}, "dflash",
-            num_tokens=1, estimated_bytes=1,
+            "late",
+            "run",
+            "task",
+            "mooncake://run/late",
+            keys,
+            {"hidden": FeatureSpec("hidden", (1, 1), "uint8")},
+            "dflash",
+            num_tokens=1,
+            estimated_bytes=1,
             metadata={"generation": 1, "physical_keys": keys},
         )
         with tempfile.TemporaryDirectory() as directory:

@@ -54,7 +54,12 @@ logger = logging.getLogger(__name__)
 #: The supported capture integration.
 SERVER_CAPTURE_BACKENDS = ("plugin",)
 _SERVER_INFO_TIMEOUT_S = 30.0
-_HS_CAPABILITY_ID = ("protocol_version", "server_epoch", "capture_namespace", "capture_signature")
+_HS_CAPABILITY_ID = (
+    "protocol_version",
+    "server_epoch",
+    "capture_namespace",
+    "capture_signature",
+)
 _CAPTURE_HINTS = {
     "plugin": "the specforge-sglang-capture plugin with SPECFORGE_SPEC_CAPTURE=1",
 }
@@ -181,11 +186,11 @@ def _capture_result_for_task(
 class SGLangServerCaptureAdapter:
     """RefSource over a live spec-capture SGLang server.
 
-    Implements ``produce_refs`` (not ``generate_features``): the returned
-    ``SampleRef``s point at tensors the SERVER already wrote to the Mooncake
-    store, so the RolloutWorker commits them without any local put. The refs
-    are verified against the :class:`CaptureConfig` from their FeatureSpecs
-    alone — same loud extraction-boundary guarantee, no tensor fetch.
+    Implements ``produce_refs``: the returned ``SampleRef``s point at tensors
+    the SERVER already wrote to the Mooncake store, so the RolloutWorker
+    commits them without any local put. The refs are verified against the
+    :class:`CaptureConfig` from their FeatureSpecs alone — same loud
+    extraction-boundary guarantee, no tensor fetch.
 
     ``store`` must be the run's :class:`MooncakeFeatureStore` (its ``store_id``
     namespaces the keys and ``adopt()`` registers each ref so a later
@@ -464,9 +469,13 @@ class SGLangServerCaptureAdapter:
             aux["width"] != capture.expected_aux_width
             or tuple(aux["layer_ids"]) != capture.aux_hidden_state_layer_ids
         ):
-            raise CaptureMismatchError("server capability aux width or layer order mismatch")
+            raise CaptureMismatchError(
+                "server capability aux width or layer order mismatch"
+            )
         if any(item["dtype"] not in _DTYPE_BYTES for item in schema.values()):
-            raise CaptureMismatchError("server capability has unsupported feature dtype")
+            raise CaptureMismatchError(
+                "server capability has unsupported feature dtype"
+            )
         if schema["last_hidden"]["width"] != capture.target_hidden_size:
             raise CaptureMismatchError("server capability last hidden width mismatch")
         return capability
@@ -477,14 +486,17 @@ class SGLangServerCaptureAdapter:
         schema = self._capability(capture)["schema"]
         per_token = sum(item["width"] * _DTYPE_BYTES[item["dtype"]] for item in schema)
         per_token += sum(
-            _spec_nbytes(trailing, "int64") for _, _, trailing in self.schema.passthrough
+            _spec_nbytes(trailing, "int64")
+            for _, _, trailing in self.schema.passthrough
         )
         if self.schema.attention_mask_feature is not None:
             per_token += 8
         return sum(len(task.payload["input_ids"]) for task in tasks) * per_token
 
     @staticmethod
-    def _verify_hs_result(result: dict, payload: dict, capability: dict, n: int) -> None:
+    def _verify_hs_result(
+        result: dict, payload: dict, capability: dict, n: int
+    ) -> None:
         for name in (*_HS_CAPABILITY_ID, "attempt_id"):
             if result.get(name) != payload[name]:
                 raise RuntimeError("capture response identity mismatch: " + name)
@@ -507,7 +519,9 @@ class SGLangServerCaptureAdapter:
         for item in payload.get("passthrough", ()):
             shape = tuple(item["shape"])
             if shape[:2] != (1, n):
-                raise RuntimeError("HS passthrough requires the full prompt: " + item["name"])
+                raise RuntimeError(
+                    "HS passthrough requires the full prompt: " + item["name"]
+                )
             expected[item["name"]] = (shape, item["dtype"])
         actual = result.get("features", {})
         if set(actual) != set(expected):
@@ -527,6 +541,7 @@ class SGLangServerCaptureAdapter:
     def produce_refs(
         self, tasks: List[PromptTask], *, capture: CaptureConfig
     ) -> List[Union[SampleRef, ServerCaptureFailure]]:
+        """Fetch complete captures in task order. HS failures terminate the batch."""
         server_capture = self._resolve_server_capture()
         body = self._request_inputs(tasks)
         capture_payloads = [self._spec_capture_payload(task) for task in tasks]
@@ -542,7 +557,9 @@ class SGLangServerCaptureAdapter:
             if self.hs_prefix_cache:
                 body["extra_key"] = [capability["capture_namespace"]] * len(tasks)
             else:
-                body["extra_key"] = ["spec-attempt:" + p["attempt_id"] for p in capture_payloads]
+                body["extra_key"] = [
+                    "spec-attempt:" + p["attempt_id"] for p in capture_payloads
+                ]
         else:
             body["extra_key"] = [uuid.uuid4().hex for _ in tasks]
         sampling_params = {"temperature": 0.0, "max_new_tokens": 0}
@@ -578,17 +595,25 @@ class SGLangServerCaptureAdapter:
         out = []
         with ExitStack() as cleanup:
             for task, row, payload in zip(tasks, rows, capture_payloads):
-                ref = self._read_result(task, row, payload, capture, capability, server_capture)
+                ref = self._read_result(
+                    task, row, payload, capture, capability, server_capture
+                )
                 if self.hs_capture:
                     cleanup.callback(
-                        abort_feature_ref, self.store, ref, reason="capture-batch-failed"
+                        abort_feature_ref,
+                        self.store,
+                        ref,
+                        reason="capture-batch-failed",
                     )
                 out.append(ref)
             for ref in out:
                 if isinstance(ref, SampleRef):
                     if not self.hs_capture:
                         cleanup.callback(
-                            abort_feature_ref, self.store, ref, reason="capture-adoption-failed"
+                            abort_feature_ref,
+                            self.store,
+                            ref,
+                            reason="capture-adoption-failed",
                         )
                     self.store.adopt(ref)
             cleanup.pop_all()
@@ -643,7 +668,9 @@ class SGLangServerCaptureAdapter:
                 f"{expected_identity}"
             )
         if capability is not None:
-            self._verify_hs_result(result, payload, capability, len(task.payload["input_ids"]))
+            self._verify_hs_result(
+                result, payload, capability, len(task.payload["input_ids"])
+            )
         ref = self._ref_from_result(task, result, capture)
         # A capture shorter than the prompt is corrupt: it means cache
         # isolation or another full-prefill invariant failed despite the
@@ -670,10 +697,7 @@ class SGLangServerCaptureAdapter:
             )
         try:
             recorded_aux_layer_ids = result.get("aux_layer_ids")
-            if (
-                capture.aux_hidden_state_layer_ids
-                and recorded_aux_layer_ids is None
-            ):
+            if capture.aux_hidden_state_layer_ids and recorded_aux_layer_ids is None:
                 raise CaptureMismatchError(
                     f"[{ref.sample_id}] capture omitted aux-layer ids; "
                     "cannot verify requested layers "
@@ -698,7 +722,9 @@ class SGLangServerCaptureAdapter:
             abort_feature_ref(self.store, ref, reason=f"contract:{exc}")
             if self.hs_capture:
                 raise
-            return ServerCaptureFailure(task_id=task.task_id, reason=str(exc), retryable=False)
+            return ServerCaptureFailure(
+                task_id=task.task_id, reason=str(exc), retryable=False
+            )
         return ref
 
     def health(self) -> Dict[str, Any]:

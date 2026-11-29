@@ -151,7 +151,10 @@ class PrefixFeatureCache:
                 raise CaptureContractError("lease namespace differs from plan")
             # The scheduler reuses the admitted tuple. Another prompt may
             # still use this lease if all rows it reads have matching tokens.
-            if tokens is not rec.tokens and _token_tuple(tokens)[:end] != rec.tokens[:end]:
+            if (
+                tokens is not rec.tokens
+                and _token_tuple(tokens)[:end] != rec.tokens[:end]
+            ):
                 raise CaptureContractError("lease content differs from plan")
 
     def shrink_lease(self, lease: PrefixLease, end: int) -> PrefixLease:
@@ -167,7 +170,9 @@ class PrefixFeatureCache:
                 owner.leases -= 1
             del self._leases[lease]
             handle = PrefixLease(end)
-            self._leases[handle] = _Lease(handle, rec.namespace, rec.tokens, rec.entries[:keep])
+            self._leases[handle] = _Lease(
+                handle, rec.namespace, rec.tokens, rec.entries[:keep]
+            )
             return handle
 
     def _finish_release(self, rec: _Lease) -> None:

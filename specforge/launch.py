@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
-from typing import Any, Callable, List, Mapping, Optional, Tuple
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional, Tuple
 
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.runtime.contracts import SampleRef, consumer_dispatch_quantum
@@ -30,6 +32,15 @@ from specforge.runtime.data_plane import (
     drain_feature_store_removals,
 )
 from specforge.runtime.data_plane.feature_store import abort_feature_ref
+from specforge.training.contracts import EVAL_PADDING_METADATA_KEY
+
+if TYPE_CHECKING:
+    from specforge.distributed import Topology
+    from specforge.training.contracts import (
+        OptimizerSpec,
+        SchedulerSpec,
+        TrainingRuntime,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +56,11 @@ def _assemble_trainer(
     store: FeatureStore,
     ref_source: dict,  # {"refs": [...]} re-iterable (offline) | {"queue": q} stream (online)
     model,
-    target_head,
-    optimizer_factory,
+    optimizer_factory=None,
+    optimizer_spec: Optional[OptimizerSpec] = None,
+    scheduler_spec: Optional[SchedulerSpec] = None,
+    max_grad_norm: Optional[float] = None,
+    runtime: TrainingRuntime,
     run_id: str,
     output_dir: str,
     batch_size: int,
@@ -69,9 +83,9 @@ def _assemble_trainer(
     dataset_size: Optional[int] = None,
     checkpoint_extra: Optional[dict] = None,
     max_checkpoints: int = 0,
-    tp_size: int = 1,
-    sp_ulysses_size: int = 1,
-    sp_ring_size: int = 1,
+    topology: Topology,
+    fsdp_sharding: str = "SHARD_GRAD_OP",
+    ddp_bucket_cap_mb: Optional[float] = None,
     dataloader_num_workers: int = 0,
     profiling_options=None,
     fit_context=None,
@@ -80,7 +94,7 @@ def _assemble_trainer(
     on_fit_finally: Optional[Callable[[], None]] = None,
 ):
     """Delegate to the domain ``Trainer`` (``specforge.training``) — the one
-    assembly (FSDP wrap, optimizer-after-wrap, per-step strategy, loader, acks)
+    assembly (FSDP wrap, optimizer-after-wrap, step runner, loader, acks)
     shared by every trainer-bearing builder.
     """
     from specforge.algorithms.common.providers import (
@@ -88,6 +102,7 @@ def _assemble_trainer(
         StepRuntimeConfig,
     )
     from specforge.training import Trainer
+    from specforge.training.program import program_spec
 
     if not isinstance(strategy_kwargs, StepRuntimeConfig):
         if resume_from is not None:
@@ -115,13 +130,16 @@ def _assemble_trainer(
 
     trainer = Trainer(
         algorithm_name=algorithm.name,
-        make_step_strategy=algorithm.providers.step.build,
         controller=controller,
         store=store,
         ref_source=ref_source,
         model=model,
-        target_head=target_head,
+        program_spec=program_spec(model),
         optimizer_factory=optimizer_factory,
+        optimizer_spec=optimizer_spec,
+        scheduler_spec=scheduler_spec,
+        max_grad_norm=max_grad_norm,
+        runtime=runtime,
         run_id=run_id,
         output_dir=output_dir,
         batch_size=batch_size,
@@ -144,9 +162,9 @@ def _assemble_trainer(
         dataset_size=dataset_size,
         checkpoint_extra=checkpoint_extra,
         max_checkpoints=max_checkpoints,
-        tp_size=tp_size,
-        sp_ulysses_size=sp_ulysses_size,
-        sp_ring_size=sp_ring_size,
+        topology=topology,
+        fsdp_sharding=fsdp_sharding,
+        ddp_bucket_cap_mb=ddp_bucket_cap_mb,
         dataloader_num_workers=dataloader_num_workers,
         profiling_options=profiling_options,
         fit_context=fit_context,
@@ -164,6 +182,7 @@ def _offline_io(
     *,
     ttt_length: int,
     use_usp_preprocess: bool,
+    topology: Topology,
 ):
     """Resolve the algorithm-owned normalizer and collator for one modality."""
     provider = algorithm.providers.offline_for(modality)
@@ -171,18 +190,30 @@ def _offline_io(
         max_len,
         ttt_length=ttt_length,
         use_usp_preprocess=use_usp_preprocess,
+        sp_rank=topology.sp_rank,
+        sp_size=topology.sp_size,
     )
+
+
+def _data_dp_layout(topology: Topology, use_usp_preprocess: bool):
+    """The (rank, size) the data is sharded over: draft-DP under USP, else DP."""
+    if use_usp_preprocess:
+        dp_rank, dp_size = topology.draft_dp_rank, topology.draft_dp_size
+    else:
+        dp_rank, dp_size = topology.dp_rank, topology.dp_size
+    if dp_size < 1 or not 0 <= dp_rank < dp_size:
+        raise ValueError(f"invalid data-DP layout rank={dp_rank}, size={dp_size}")
+    return dp_rank, dp_size
 
 
 def _shard_offline_refs(
     refs,
     *,
+    topology: Topology,
     use_usp_preprocess: bool,
     seed=0,
     epoch=0,
     shuffle=True,
-    dp_rank=None,
-    dp_size=None,
 ):
     """Match ``DistributedSampler`` over metadata-only refs for one epoch.
 
@@ -193,21 +224,8 @@ def _shard_offline_refs(
     caller rebuilds this plan with ``seed + epoch`` before applying a resume
     seek, exactly like the legacy ``DistributedSampler.set_epoch`` lifecycle.
     """
-    import torch.distributed as dist
-
     refs = list(refs)
-    if (dp_rank is None) != (dp_size is None):
-        raise ValueError("dp_rank and dp_size must be provided together")
-    if dp_rank is None:
-        if dist.is_available() and dist.is_initialized():
-            from specforge.distributed import get_dp_group, get_draft_dp_group
-
-            group = get_draft_dp_group() if use_usp_preprocess else get_dp_group()
-            dp_rank, dp_size = dist.get_rank(group), dist.get_world_size(group)
-        else:
-            dp_rank, dp_size = 0, 1
-    if dp_size < 1 or not 0 <= dp_rank < dp_size:
-        raise ValueError(f"invalid data-DP layout rank={dp_rank}, size={dp_size}")
+    dp_rank, dp_size = _data_dp_layout(topology, use_usp_preprocess)
     indices = _distributed_sampler_indices(
         len(refs),
         dp_rank=dp_rank,
@@ -252,6 +270,7 @@ def _make_offline_eval_data_factory(
     max_len: int,
     ttt_length: int,
     use_usp_preprocess: bool,
+    topology: Topology,
     dataloader_num_workers: int,
 ):
     """Build a fresh re-iterable eval loader over the offline feature path."""
@@ -262,6 +281,7 @@ def _make_offline_eval_data_factory(
         max_len,
         ttt_length=ttt_length,
         use_usp_preprocess=use_usp_preprocess,
+        topology=topology,
     )
     eval_run_id = f"{run_id}-eval"
     refs = provider.build_reader(
@@ -270,15 +290,18 @@ def _make_offline_eval_data_factory(
         ttt_length=ttt_length,
         max_len=max_len,
     ).read()
-    refs = _shard_offline_refs(
-        refs, use_usp_preprocess=use_usp_preprocess, shuffle=False
+    real_refs, pad_refs = _shard_eval_refs(
+        refs,
+        topology=topology,
+        use_usp_preprocess=use_usp_preprocess,
+        batch_size=batch_size,
     )
     store = LocalFeatureStore(eval_run_id)
 
     def build_loader():
-        return FeatureDataLoader(
+        real_loader = FeatureDataLoader(
             store,
-            refs=refs,
+            refs=real_refs,
             batch_size=batch_size,
             collate_fn=collate_fn,
             per_sample_transform=per_sample_transform,
@@ -286,8 +309,76 @@ def _make_offline_eval_data_factory(
             strategy=algorithm.name,
             num_workers=dataloader_num_workers,
         )
+        pad_loader = (
+            FeatureDataLoader(
+                store,
+                refs=pad_refs,
+                batch_size=1,
+                collate_fn=collate_fn,
+                per_sample_transform=per_sample_transform,
+                drop_last=False,
+                strategy=algorithm.name,
+                num_workers=0,
+            )
+            if pad_refs
+            else None
+        )
+        return _EvalPaddingLoader(real_loader, pad_loader)
 
     return build_loader
+
+
+def _shard_eval_refs(
+    refs, *, topology: Topology, use_usp_preprocess: bool, batch_size: int = 1
+):
+    """Shard eval refs in order and compute dummy padding batches for rank alignment.
+
+    Real refs are never duplicated across ranks or mixed with padding inside a
+    batch, so every real sample is evaluated once with its natural batching.
+    When a rank has fewer eval batches than the widest DP rank, ``pad_refs``
+    carries one real ref per extra batch so collective forwards (FSDP, sequence
+    parallelism) stay aligned while :class:`specforge.eval.Evaluator` discards
+    those batches' results completely.
+    """
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    refs = list(refs)
+    dp_rank, dp_size = _data_dp_layout(topology, use_usp_preprocess)
+    if not refs:
+        return [], []
+    real_refs = refs[dp_rank::dp_size]
+    max_batches = math.ceil(math.ceil(len(refs) / dp_size) / batch_size)
+    local_batches = math.ceil(len(real_refs) / batch_size)
+    pad_batches = max_batches - local_batches
+    return real_refs, [refs[0]] * pad_batches
+
+
+class _EvalPaddingLoader:
+    """Yields real eval batches followed by tagged rank-alignment padding batches."""
+
+    def __init__(self, loader, pad_loader=None):
+        self.loader = loader
+        self.pad_loader = pad_loader
+
+    def __iter__(self):
+        yield from self.loader
+        if self.pad_loader is not None:
+            for batch in self.pad_loader:
+                yield replace(
+                    batch,
+                    metadata={**batch.metadata, EVAL_PADDING_METADATA_KEY: True},
+                )
+
+    def close(self):
+        try:
+            close = getattr(self.loader, "close", None)
+            if callable(close):
+                close()
+        finally:
+            if self.pad_loader is not None:
+                close = getattr(self.pad_loader, "close", None)
+                if callable(close):
+                    close()
 
 
 def _streaming_collate(
@@ -299,6 +390,18 @@ def _streaming_collate(
     if collate_fn is not None:
         return collate_fn
     return algorithm.providers.server_streaming_for(modality).build_collator()
+
+
+def _resolve_dispatch_block_size(draft_model: Any, default: int = 16) -> int:
+    """Resolve the model's block width for cost-balanced dispatch."""
+    inner = getattr(draft_model, "draft_model", None) or draft_model
+    try:
+        slots = inner.config.draft.spec_config.protocol.num_model_slots
+    except AttributeError:
+        slots = None
+    if slots is not None:
+        return int(slots)
+    return int(getattr(draft_model, "block_size", default))
 
 
 def _resolve_metadata_store(
@@ -337,35 +440,20 @@ def _checkpoint_global_step(resume_from: str) -> int:
     return int(state.get("global_step", 0) or 0)
 
 
-def _dp_consumer_layout(
-    dp_rank: Optional[int],
-    dp_size: Optional[int],
-    tp_size: int,
-    sp_ulysses_size: int,
-    sp_ring_size: int,
-) -> Tuple[int, int]:
-    """Resolve the online consumer's (dp_rank, dp_size), defaulting from dist.
+def _dp_consumer_layout(topology: Topology) -> Tuple[int, int]:
+    """The online consumer's (dp_rank, dp_size): its world rank and size.
 
     The DP online consumer shards DATA across ranks (one inbox each), so its DP
     width is the whole trainer world.
     """
-    import torch.distributed as dist
-
-    initialized = dist.is_available() and dist.is_initialized()
-    if dp_size is None:
-        dp_size = dist.get_world_size() if initialized else 1
-    if dp_rank is None:
-        dp_rank = dist.get_rank() if initialized else 0
-    if dp_size > 1 and (tp_size != 1 or sp_ulysses_size != 1 or sp_ring_size != 1):
+    if topology.world_size > 1 and (topology.tp_size != 1 or topology.sp_size != 1):
         raise NotImplementedError(
             "the online disaggregated consumer assigns one inbox to every "
             "trainer rank; nested target TP or draft SP is not supported "
-            f"(tp={tp_size}, sp_ulysses={sp_ulysses_size}, "
-            f"sp_ring={sp_ring_size})"
+            f"(tp={topology.tp_size}, sp_ulysses={topology.sp_ulysses_size}, "
+            f"sp_ring={topology.sp_ring_size})"
         )
-    if not 0 <= dp_rank < dp_size:
-        raise ValueError(f"dp_rank {dp_rank} out of range for dp_size {dp_size}")
-    return dp_rank, dp_size
+    return topology.rank, topology.world_size
 
 
 def _normalize_prompt_epochs(prompt_epochs: int) -> int:
@@ -475,8 +563,6 @@ def _assemble_server_rollout_workers(
     algorithm: AlgorithmRegistration,
     modality: str,
     controller: DataFlowController,
-    store: FeatureStore,
-    run_id: str,
     target_hidden_size: int,
     target_vocab_size: Optional[int],
     draft_vocab_size: Optional[int],
@@ -520,10 +606,8 @@ def _assemble_server_rollout_workers(
     return [
         RolloutWorker(
             controller,
-            store,
             source,
             capture_config,
-            run_id=run_id,
             worker_id=f"rollout-{index}",
             strategy=algorithm.name,
         )
@@ -552,7 +636,11 @@ def build_offline_runtime(
     hidden_states_path: str,
     draft_model,
     target_head,
-    optimizer_factory,
+    optimizer_factory=None,
+    optimizer_spec: Optional[OptimizerSpec] = None,
+    scheduler_spec: Optional[SchedulerSpec] = None,
+    max_grad_norm: Optional[float] = None,
+    runtime: TrainingRuntime,
     run_id: str,
     output_dir: str,
     ttt_length: int = 7,
@@ -566,9 +654,9 @@ def build_offline_runtime(
     eval_interval: int = 0,
     eval_hidden_states_path: Optional[str] = None,
     eval_data_factory=None,
-    tp_size: int = 1,
-    sp_ulysses_size: int = 1,
-    sp_ring_size: int = 1,
+    topology: Topology,
+    fsdp_sharding: str = "SHARD_GRAD_OP",
+    ddp_bucket_cap_mb: Optional[float] = None,
     use_usp_preprocess: bool = False,
     seed: int = 0,
     logger=None,
@@ -585,7 +673,7 @@ def build_offline_runtime(
     trainable module as ``.draft_model``. Colocated offline refs are fixed and
     re-iterable, so this path does not allocate a training ledger or ref queue.
     """
-    _validate_offline_trainer_tp(tp_size)
+    _validate_offline_trainer_tp(topology.tp_size)
     provider = algorithm.providers.offline_for(modality)
     collate_fn, per_sample_transform = _offline_io(
         algorithm,
@@ -593,6 +681,7 @@ def build_offline_runtime(
         max_len,
         ttt_length=ttt_length,
         use_usp_preprocess=use_usp_preprocess,
+        topology=topology,
     )
     controller = DataFlowController(
         run_id,
@@ -606,6 +695,7 @@ def build_offline_runtime(
     def refs_for_epoch(epoch):
         return _shard_offline_refs(
             source_refs,
+            topology=topology,
             use_usp_preprocess=use_usp_preprocess,
             seed=seed,
             epoch=epoch,
@@ -627,6 +717,7 @@ def build_offline_runtime(
             max_len=max_len,
             ttt_length=ttt_length,
             use_usp_preprocess=use_usp_preprocess,
+            topology=topology,
             dataloader_num_workers=dataloader_num_workers,
         )
     return _assemble_trainer(
@@ -635,10 +726,11 @@ def build_offline_runtime(
         store=store,
         ref_source={"refs": refs, "refs_for_epoch": refs_for_epoch},
         model=draft_model,
-        target_head=(
-            target_head if algorithm.providers.step.uses_external_target_head else None
-        ),
         optimizer_factory=optimizer_factory,
+        optimizer_spec=optimizer_spec,
+        scheduler_spec=scheduler_spec,
+        max_grad_norm=max_grad_norm,
+        runtime=runtime,
         run_id=run_id,
         output_dir=output_dir,
         batch_size=batch_size,
@@ -662,9 +754,9 @@ def build_offline_runtime(
             "source_dataset_size": len(source_refs),
         },
         max_checkpoints=max_checkpoints,
-        tp_size=tp_size,
-        sp_ulysses_size=sp_ulysses_size,
-        sp_ring_size=sp_ring_size,
+        topology=topology,
+        fsdp_sharding=fsdp_sharding,
+        ddp_bucket_cap_mb=ddp_bucket_cap_mb,
         dataloader_num_workers=dataloader_num_workers,
         profiling_options=profiling_options,
     )
@@ -678,7 +770,11 @@ def build_disagg_offline_runtime(
     refs: List[SampleRef],
     draft_model,
     target_head,
-    optimizer_factory,
+    optimizer_factory=None,
+    optimizer_spec: Optional[OptimizerSpec] = None,
+    scheduler_spec: Optional[SchedulerSpec] = None,
+    max_grad_norm: Optional[float] = None,
+    runtime: TrainingRuntime,
     run_id: str,
     output_dir: str,
     ttt_length: int = 7,
@@ -692,9 +788,9 @@ def build_disagg_offline_runtime(
     eval_interval: int = 0,
     eval_hidden_states_path: Optional[str] = None,
     eval_data_factory=None,
-    tp_size: int = 1,
-    sp_ulysses_size: int = 1,
-    sp_ring_size: int = 1,
+    topology: Topology,
+    fsdp_sharding: str = "SHARD_GRAD_OP",
+    ddp_bucket_cap_mb: Optional[float] = None,
     use_usp_preprocess: bool = False,
     seed: int = 0,
     logger=None,
@@ -711,19 +807,21 @@ def build_disagg_offline_runtime(
     ``disagg://`` refs its producer published. Same trainer assembly as the
     colocated offline path, so results match within determinism tolerance.
     """
-    _validate_offline_trainer_tp(tp_size)
+    _validate_offline_trainer_tp(topology.tp_size)
     collate_fn, per_sample_transform = _offline_io(
         algorithm,
         modality,
         max_len,
         ttt_length=ttt_length,
         use_usp_preprocess=use_usp_preprocess,
+        topology=topology,
     )
     source_refs = list(refs)
 
     def refs_for_epoch(epoch):
         return _shard_offline_refs(
             source_refs,
+            topology=topology,
             use_usp_preprocess=use_usp_preprocess,
             seed=seed,
             epoch=epoch,
@@ -749,6 +847,7 @@ def build_disagg_offline_runtime(
             max_len=max_len,
             ttt_length=ttt_length,
             use_usp_preprocess=use_usp_preprocess,
+            topology=topology,
             dataloader_num_workers=dataloader_num_workers,
         )
     return _assemble_trainer(
@@ -757,10 +856,11 @@ def build_disagg_offline_runtime(
         store=feature_store,
         ref_source={"refs": refs, "refs_for_epoch": refs_for_epoch},
         model=draft_model,
-        target_head=(
-            target_head if algorithm.providers.step.uses_external_target_head else None
-        ),
         optimizer_factory=optimizer_factory,
+        optimizer_spec=optimizer_spec,
+        scheduler_spec=scheduler_spec,
+        max_grad_norm=max_grad_norm,
+        runtime=runtime,
         run_id=run_id,
         output_dir=output_dir,
         batch_size=batch_size,
@@ -784,9 +884,9 @@ def build_disagg_offline_runtime(
             "source_dataset_size": len(source_refs),
         },
         max_checkpoints=max_checkpoints,
-        tp_size=tp_size,
-        sp_ulysses_size=sp_ulysses_size,
-        sp_ring_size=sp_ring_size,
+        topology=topology,
+        fsdp_sharding=fsdp_sharding,
+        ddp_bucket_cap_mb=ddp_bucket_cap_mb,
         dataloader_num_workers=dataloader_num_workers,
         profiling_options=profiling_options,
     )
@@ -840,13 +940,15 @@ def build_disagg_online_producer(
 ):
     """Producer side of an ONLINE disaggregated run (rollout pool).
 
-    Workers put() into a cross-node ``feature_store``; committed refs stream to
-    the consumer via ``channel``. ``feature_source`` is an injected SGLang
-    server-capture transport; a *sequence* of sources fans out to one logical
-    worker per source (the multi-server topology). Each logical worker keeps
-    ``producer_concurrency`` capture calls in flight and replenishes a slot as
-    soon as that call completes. HS admission reserves each in-flight batch's
-    full output bytes against the shared feature-store capacity.
+    The SGLang server-capture transport writes features into the cross-node
+    ``feature_store`` and returns adopted ``SampleRef``s via ``produce_refs``;
+    workers commit those refs and stream them to the consumer via ``channel``.
+    ``feature_source`` is an injected SGLang server-capture transport; a
+    *sequence* of sources fans out to one logical worker per source (the
+    multi-server topology). Each logical worker keeps ``producer_concurrency``
+    capture calls in flight and replenishes a slot as soon as that call
+    completes. HS captures reserve their full output bytes across all endpoints
+    before dispatch.
     The producer has no training ledger or local ref queue; the consumer owns
     deduplication and durable acknowledgements. Returns ``(workers,
     drive_producer)``:
@@ -986,8 +1088,6 @@ def build_disagg_online_producer(
         modality=modality,
         feature_source=feature_source,
         controller=controller,
-        store=feature_store,
-        run_id=run_id,
         target_hidden_size=target_hidden_size,
         target_vocab_size=target_vocab_size,
         draft_vocab_size=draft_vocab_size,
@@ -1345,8 +1445,13 @@ def build_disagg_online_producer(
                                             f"lease needs {credit} bytes"
                                         )
                                 with publish_lock:
-                                    used = reconcile_consumed_locked() + state["reserved_bytes"]
-                                    budget_wait = used + credit > feature_store_max_resident_bytes
+                                    used = (
+                                        reconcile_consumed_locked()
+                                        + state["reserved_bytes"]
+                                    )
+                                    budget_wait = (
+                                        used + credit > feature_store_max_resident_bytes
+                                    )
                                     if budget_wait or abort.is_set():
                                         break
                                     state["reserved_bytes"] += credit
@@ -1358,7 +1463,9 @@ def build_disagg_online_producer(
                                     raise
                                 pending = []
                             else:
-                                future = executor.submit(w.run_once, max_tasks=worker_lease)
+                                future = executor.submit(
+                                    w.run_once, max_tasks=worker_lease
+                                )
                             futures[future] = (request_start, credit)
                             submitted += 1
                             status = controller.status()
@@ -1416,7 +1523,9 @@ def build_disagg_online_producer(
                                     )
                                 continue
                             failures = 0
-                            if hs and (abort.is_set() or (should_stop and should_stop())):
+                            if hs and (
+                                abort.is_set() or (should_stop and should_stop())
+                            ):
                                 for ref in refs:
                                     abort_feature_ref(
                                         feature_store, ref, reason="producer-stopped"
@@ -1429,7 +1538,9 @@ def build_disagg_online_producer(
                     abort.set()
                     abort_unpublished(futures)
                     if pending:
-                        w.fail_leased(pending, "producer-driver-failed", retryable=False)
+                        w.fail_leased(
+                            pending, "producer-driver-failed", retryable=False
+                        )
                     raise
 
         last_ingest_log = {"t": None}
@@ -1513,8 +1624,14 @@ def build_disagg_online_producer(
                 fatal.append((w.worker_id, exc))
                 abort.set()
 
+        def signal_abort() -> None:
+            abort.set()
+            stop_attempts = getattr(feature_store, "stop_external_attempts", None)
+            if callable(stop_attempts):
+                stop_attempts()
+
         try:
-            threads = []
+            started_threads = []
             try:
                 if should_stop is not None and should_stop():
                     feed["stopped"] = True
@@ -1531,21 +1648,32 @@ def build_disagg_online_producer(
                 ]
                 for t in threads:
                     t.start()
+                    started_threads.append(t)
                 # Keep feeding while any worker runs; a worker leaves an empty
                 # pool only after ingest_closed, so no chunk boundary drains
                 # the servers. All-dropped workers end the feed early.
                 while not (feed["exhausted"] or feed["stopped"] or abort.is_set()):
-                    if not any(t.is_alive() for t in threads):
+                    if not any(t.is_alive() for t in started_threads):
                         break
                     sleep(backpressure_poll_s)
                     feed_pool()
             except BaseException:
-                abort.set()
+                signal_abort()
                 raise
             finally:
                 ingest_closed.set()
-                for t in threads:
-                    t.join()
+                join_exc: Optional[BaseException] = None
+                for t in started_threads:
+                    while t.is_alive():
+                        try:
+                            t.join()
+                        except BaseException as exc:
+                            if join_exc is not None:
+                                raise
+                            join_exc = exc
+                            signal_abort()
+                if join_exc is not None:
+                    raise join_exc
             if fatal:
                 raise fatal[0][1]
             st = controller.status()
@@ -1612,7 +1740,11 @@ def build_disagg_online_consumer(
     feature_store: FeatureStore,
     channel,
     draft_model,
-    optimizer_factory,
+    optimizer_factory=None,
+    optimizer_spec: Optional[OptimizerSpec] = None,
+    scheduler_spec: Optional[SchedulerSpec] = None,
+    max_grad_norm: Optional[float] = None,
+    runtime: TrainingRuntime,
     run_id: str,
     output_dir: str,
     target_head=None,
@@ -1631,11 +1763,9 @@ def build_disagg_online_consumer(
     log_interval: int = 50,
     strategy_kwargs: Optional[Mapping[str, Any]] = None,
     max_checkpoints: int = 0,
-    tp_size: int = 1,
-    sp_ulysses_size: int = 1,
-    sp_ring_size: int = 1,
-    dp_rank: Optional[int] = None,
-    dp_size: Optional[int] = None,
+    topology: Topology,
+    fsdp_sharding: str = "SHARD_GRAD_OP",
+    ddp_bucket_cap_mb: Optional[float] = None,
     inbox_dir: Optional[str] = None,
     resume_from: Optional[str] = None,
     dataloader_num_workers: int = 0,
@@ -1676,18 +1806,10 @@ def build_disagg_online_consumer(
     from specforge.runtime.data_plane.streaming_ref_channel import StreamingRefQueue
 
     algorithm.providers.server_streaming_for(modality)
-    distributed = dist.is_available() and dist.is_initialized()
-    world = dist.get_world_size() if distributed else 1
-    actual_rank = dist.get_rank() if distributed else 0
+    world = topology.world_size
     preflight_exc = None
     try:
-        dp_rank, dp_size = _dp_consumer_layout(
-            dp_rank,
-            dp_size,
-            tp_size,
-            sp_ulysses_size,
-            sp_ring_size,
-        )
+        dp_rank, dp_size = _dp_consumer_layout(topology)
         if metadata_store is None and metadata_db_path is None:
             raise ValueError(
                 "online consumer needs a metadata_store/metadata_db_path "
@@ -1697,16 +1819,6 @@ def build_disagg_online_consumer(
             raise ValueError(
                 "online consumer feature_store must set retain_on_release=True; "
                 "features are deleted only after an optimizer-boundary durable ack"
-            )
-        if distributed and world != dp_size:
-            raise ValueError(
-                f"online consumer: dp_size={dp_size} but the process group has "
-                f"{world} ranks — every rank must own exactly one inbox"
-            )
-        if distributed and actual_rank != dp_rank:
-            raise ValueError(
-                f"online consumer: dp_rank={dp_rank} but process-group rank is "
-                f"{actual_rank}"
             )
     except BaseException as exc:
         preflight_exc = exc
@@ -1718,7 +1830,7 @@ def build_disagg_online_consumer(
     preflight_error = (
         f"{type(preflight_exc).__name__}: {preflight_exc}" if preflight_exc else None
     )
-    if distributed and world > 1:
+    if world > 1:
         gathered = [None] * world
         dist.all_gather_object(gathered, (preflight_error, async_ack))
         preflight_error = next((error for error, _ in gathered if error), None)
@@ -1726,7 +1838,7 @@ def build_disagg_online_consumer(
         # same decision, so one rank opting out disables async acks for all.
         async_ack = all(enabled for _, enabled in gathered)
     if preflight_error is not None:
-        if not distributed or world == 1:
+        if world == 1:
             raise preflight_exc
         raise RuntimeError(f"online consumer preflight failed: {preflight_error}")
 
@@ -1736,7 +1848,7 @@ def build_disagg_online_consumer(
     # Synchronous acks (DISAGG_ASYNC_ACK=0) keep the default group, so the
     # kill switch also removes the new Gloo connectivity requirement.
     ack_group = None
-    if async_ack and distributed and world > 1:
+    if async_ack and world > 1:
         ack_group = new_durable_ack_process_group()
         if ack_group is None:
             async_ack = False
@@ -1747,10 +1859,12 @@ def build_disagg_online_consumer(
     distributor = None
     inbox_server = None
     store = None
+    owns_metadata_store = False
     setup_exc = None
     if dp_rank == 0:
         try:
             store = _resolve_metadata_store(metadata_store, metadata_db_path)
+            owns_metadata_store = metadata_store is None and store is not None
             if store is None or isinstance(store, NoOpMetadataStore):
                 raise ValueError("online consumer requires a retaining metadata ledger")
             controller = DPAckController(
@@ -1816,7 +1930,7 @@ def build_disagg_online_consumer(
                 refs_per_rank_batch=batch_size,
                 dispatch_policy=consumer_dispatch,
                 num_anchors=dispatch_num_anchors,
-                block_size=getattr(draft_model, "block_size", 16),
+                block_size=_resolve_dispatch_block_size(draft_model),
                 skip_ids=skip_ids,
                 requeued_ids=requeued_ids,
                 idle_timeout_s=idle_timeout_s,
@@ -1843,16 +1957,16 @@ def build_disagg_online_consumer(
             setup_exc = exc
 
     setup_error = f"{type(setup_exc).__name__}: {setup_exc}" if setup_exc else None
-    if distributed and world > 1:
+    if world > 1:
         payload = [setup_error]
         dist.broadcast_object_list(payload, src=0)
         setup_error = payload[0]
     if setup_error is not None:
         if dp_rank == 0 and inbox_server is not None:
             inbox_server.stop()
-        if dp_rank == 0 and store is not None and hasattr(store, "close"):
+        if owns_metadata_store:
             store.close()
-        if not distributed or world == 1:
+        if world == 1:
             raise setup_exc
         raise RuntimeError(f"online consumer rank-0 setup failed: {setup_error}")
 
@@ -1895,7 +2009,7 @@ def build_disagg_online_consumer(
             drain_consumer_store()
         except BaseException as exc:
             cleanup_error = f"{type(exc).__name__}: {exc}"
-        if distributed and world > 1:
+        if world > 1:
             gathered_errors = [None] * world
             dist.all_gather_object(gathered_errors, cleanup_error)
             failures = [
@@ -1923,36 +2037,59 @@ def build_disagg_online_consumer(
             print(f"failed to publish consumer failure: {signal_exc}", flush=True)
 
     def stop_distributor_and_drain() -> None:
-        if distributor is not None:
-            distributor.stop()
-        if inbox_server is not None:
-            inbox_server.stop()
-        # The success hook already drained before publishing consumer_done. On
-        # an exception, finalization still makes one bounded local attempt and
-        # reports a cleanup failure loudly without replacing the primary fit
-        # exception that is already propagating through Trainer.fit().
-        if not drain_state["attempted"]:
-            try:
-                drain_consumer_store()
-            except BaseException as cleanup_exc:
-                primary = fit_failure["error"]
-                if primary is None:
-                    raise
-                combined = RuntimeError(
-                    f"primary consumer failure ({type(primary).__name__}: "
-                    f"{primary}); pending-remove drain also failed "
-                    f"({type(cleanup_exc).__name__}: {cleanup_exc})"
-                )
+        distributor_stopped = True
+        stop_error: Optional[BaseException] = None
+        try:
+            if distributor is not None:
                 try:
-                    channel.mark_consumer_failed(
-                        f"{type(combined).__name__}: {combined}"
+                    distributor.stop()
+                except BaseException as exc:
+                    distributor_stopped = not distributor.is_alive()
+                    stop_error = exc
+                    if fit_failure["error"] is None:
+                        logging.getLogger(__name__).error("%s", exc)
+                    else:
+                        logging.getLogger(__name__).error(
+                            "primary consumer failure (%s: %s); distributor stop "
+                            "also failed (%s: %s)",
+                            type(fit_failure["error"]).__name__,
+                            fit_failure["error"],
+                            type(exc).__name__,
+                            exc,
+                        )
+            if inbox_server is not None:
+                inbox_server.stop()
+            # The success hook already drained before publishing consumer_done. On
+            # an exception, finalization still makes one bounded local attempt and
+            # reports a cleanup failure loudly without replacing the primary fit
+            # exception that is already propagating through Trainer.fit().
+            if not drain_state["attempted"]:
+                try:
+                    drain_consumer_store()
+                except BaseException as cleanup_exc:
+                    primary = fit_failure["error"]
+                    if primary is None:
+                        raise
+                    combined = RuntimeError(
+                        f"primary consumer failure ({type(primary).__name__}: "
+                        f"{primary}); pending-remove drain also failed "
+                        f"({type(cleanup_exc).__name__}: {cleanup_exc})"
                     )
-                except Exception as signal_exc:
-                    print(
-                        f"failed to publish consumer cleanup failure: {signal_exc}",
-                        flush=True,
-                    )
-                logging.getLogger(__name__).error("%s", combined)
+                    try:
+                        channel.mark_consumer_failed(
+                            f"{type(combined).__name__}: {combined}"
+                        )
+                    except Exception as signal_exc:
+                        print(
+                            f"failed to publish consumer cleanup failure: {signal_exc}",
+                            flush=True,
+                        )
+                    logging.getLogger(__name__).error("%s", combined)
+            if stop_error is not None and fit_failure["error"] is None:
+                raise stop_error
+        finally:
+            if distributor_stopped and owns_metadata_store:
+                store.close()
 
     try:
         trainer = _assemble_trainer(
@@ -1965,12 +2102,11 @@ def build_disagg_online_consumer(
                 "defer_ack_until_durable": True,
             },
             model=draft_model,
-            target_head=(
-                target_head
-                if algorithm.providers.step.uses_external_target_head
-                else None
-            ),
             optimizer_factory=optimizer_factory,
+            optimizer_spec=optimizer_spec,
+            scheduler_spec=scheduler_spec,
+            max_grad_norm=max_grad_norm,
+            runtime=runtime,
             run_id=run_id,
             output_dir=output_dir,
             batch_size=batch_size,
@@ -1987,9 +2123,9 @@ def build_disagg_online_consumer(
             strategy_kwargs=strategy_kwargs,
             per_sample_transform=None,
             max_checkpoints=max_checkpoints,
-            tp_size=tp_size,
-            sp_ulysses_size=sp_ulysses_size,
-            sp_ring_size=sp_ring_size,
+            topology=topology,
+            fsdp_sharding=fsdp_sharding,
+            ddp_bucket_cap_mb=ddp_bucket_cap_mb,
             resume_from=resume_from,
             dataloader_num_workers=dataloader_num_workers,
             profiling_options=profiling_options,

@@ -352,7 +352,9 @@ class HSCaptureRuntime:
         if any(not isinstance(name, str) or not name for name in names) or len(
             set(names)
         ) != len(names):
-            raise CaptureContractError("capture output names must be distinct and nonempty")
+            raise CaptureContractError(
+                "capture output names must be distinct and nonempty"
+            )
 
     def control(self, scheduler: Scheduler, body: dict) -> dict[str, Any]:
         self._assert_owner()
@@ -373,7 +375,9 @@ class HSCaptureRuntime:
             "active_readers": 0,
             "plans": list(self.history),
             "cache": self.cache.stats() if self.cache is not None else {},
-            "controller": self.controller.stats() if self.controller is not None else {},
+            "controller": (
+                self.controller.stats() if self.controller is not None else {}
+            ),
         }
 
     def prepare(self, scheduler: Scheduler, req: Req) -> PrefixAdmissionProposal | None:
@@ -389,7 +393,10 @@ class HSCaptureRuntime:
             if self._closed or req.rid in self.candidates or not req.origin_input_ids:
                 raise CaptureContractError("invalid HS admission candidate")
             execution = ExecutionIdentity(
-                self.epoch, req.rid, spec["attempt_id"], getattr(req, "_specforge_hs_epoch", 0)
+                self.epoch,
+                req.rid,
+                spec["attempt_id"],
+                getattr(req, "_specforge_hs_epoch", 0),
             )
             candidate = _Candidate(execution, tuple(req.origin_input_ids))
             self.candidates[req.rid] = candidate
@@ -399,12 +406,18 @@ class HSCaptureRuntime:
             )
             cap = 0
             if self.writer:
-                allow_reuse = self.enabled and not getattr(req, "_specforge_hs_force_full", False)
+                allow_reuse = self.enabled and not getattr(
+                    req, "_specforge_hs_force_full", False
+                )
                 candidate.lease = self.cache.lookup_and_pin(
-                    self.namespace, candidate.tokens, len(candidate.tokens) - 1 if allow_reuse else 0
+                    self.namespace,
+                    candidate.tokens,
+                    len(candidate.tokens) - 1 if allow_reuse else 0,
                 )
                 cap = candidate.lease.coverage_end
-            return PrefixAdmissionProposal(cap, dataclasses.astuple(execution), candidate)
+            return PrefixAdmissionProposal(
+                cap, dataclasses.astuple(execution), candidate
+            )
         except Exception as exc:
             self.record_capture_error(exc)
             raise
@@ -413,7 +426,9 @@ class HSCaptureRuntime:
         candidate = self.candidates[req.rid]
         if self.writer:
             try:
-                candidate.lease = self.cache.shrink_lease(candidate.lease, lawful_prefix_len)
+                candidate.lease = self.cache.shrink_lease(
+                    candidate.lease, lawful_prefix_len
+                )
             except Exception as exc:
                 self.record_capture_error(exc)
                 raise
@@ -423,21 +438,30 @@ class HSCaptureRuntime:
             return True
         candidate = self.candidates[req.rid]
         try:
-            if any(job.execution.attempt_id == candidate.attempt_id for job in self.jobs.values()):
+            if any(
+                job.execution.attempt_id == candidate.attempt_id
+                for job in self.jobs.values()
+            ):
                 return False
             passthrough = 0
             for item in request_spec(req).get("passthrough", []):
                 dtype = STR_DTYPE.get(item.get("dtype", "int64"))
                 shape = item.get("shape")
                 if (
-                    dtype is None or not isinstance(shape, list)
+                    dtype is None
+                    or not isinstance(shape, list)
                     or shape[:2] != [1, len(candidate.tokens)]
                     or any(type(dim) is not int or dim < 0 for dim in shape)
                 ):
-                    raise CaptureContractError("passthrough shape or dtype does not match the prompt")
+                    raise CaptureContractError(
+                        "passthrough shape or dtype does not match the prompt"
+                    )
                 passthrough += prod(shape) * torch.empty((), dtype=dtype).element_size()
             candidate.reservation = self.controller.try_reserve_output(
-                candidate.execution, len(candidate.tokens), lawful_prefix_len, passthrough
+                candidate.execution,
+                len(candidate.tokens),
+                lawful_prefix_len,
+                passthrough,
             )
             return candidate.reservation is not None
         except Exception as exc:
@@ -449,8 +473,13 @@ class HSCaptureRuntime:
         N = len(candidate.tokens)
         if self.writer:
             req._specforge_hs_plan = self.controller.freeze_plan(
-                candidate.execution, self.namespace, candidate.tokens,
-                N, lawful_prefix_len, candidate.lease, candidate.reservation,
+                candidate.execution,
+                self.namespace,
+                candidate.tokens,
+                N,
+                lawful_prefix_len,
+                candidate.lease,
+                candidate.reservation,
             )
         candidate.last_plan = {
             "N": N,
@@ -490,7 +519,11 @@ class HSCaptureRuntime:
             raise RuntimeError("HS capture forbids weight updates within a load epoch")
         elif event in ("retract", "retry", "cancel") and req is not None:
             execution = getattr(req, "_specforge_hs_execution", None)
-            if execution is None or identity not in (None, execution, dataclasses.astuple(execution)):
+            if execution is None or identity not in (
+                None,
+                execution,
+                dataclasses.astuple(execution),
+            ):
                 return
             self._release_candidate(req.rid)
             if (job := self.jobs.get(execution)) is not None:
@@ -512,7 +545,9 @@ class HSCaptureRuntime:
 
     def _raise_fatal(self) -> None:
         if self.fatal_error is not None:
-            raise RuntimeError(f"HS capture failed: {self.fatal_error}") from self.fatal_error
+            raise RuntimeError(
+                f"HS capture failed: {self.fatal_error}"
+            ) from self.fatal_error
 
     def snapshot(self, req: Req, item: CaptureItem, aux, last_hidden) -> _Publication:
         self._assert_owner()
@@ -521,9 +556,9 @@ class HSCaptureRuntime:
         if plan.execution != candidate.execution or plan.execution in self.jobs:
             raise RuntimeError("capture plan execution is stale or already submitted")
         features = {
-            name: tensor[item.start : item.start + item.length].detach().clone(
-                memory_format=torch.contiguous_format
-            )
+            name: tensor[item.start : item.start + item.length]
+            .detach()
+            .clone(memory_format=torch.contiguous_format)
             for name, tensor in (("aux", aux), ("last_hidden", last_hidden))
         }
         ready = None
@@ -544,7 +579,11 @@ class HSCaptureRuntime:
         for job in jobs:
             req = reqs.get(job.execution.request_id)
             try:
-                if req is None or job.cancelled or getattr(req, "_specforge_hs_execution", None) != job.execution:
+                if (
+                    req is None
+                    or job.cancelled
+                    or getattr(req, "_specforge_hs_execution", None) != job.execution
+                ):
                     self._cancel(job, "capture request disappeared before consume")
                     continue
                 if not req.finished():
@@ -621,7 +660,10 @@ class HSCaptureRuntime:
         if len(results) != job.batch_size:
             raise RuntimeError("capture sink batch result count mismatch")
         result = results[job.index]
-        if any(result.get(name) != job.spec[name] for name in ("store_id", "sample_id", "gen")):
+        if any(
+            result.get(name) != job.spec[name]
+            for name in ("store_id", "sample_id", "gen")
+        ):
             raise RuntimeError("capture sink batch result identity mismatch")
         if job.cancelled:
             self._release_sample(job)

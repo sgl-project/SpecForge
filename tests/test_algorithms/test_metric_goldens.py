@@ -23,9 +23,9 @@ from specforge.algorithms.objectives.losses import PositionWeighting
 from specforge.modeling import build_draft_model
 from specforge.runtime.contracts import TrainBatch
 from specforge.training.backend import TrainingBackend
-from specforge.training.controller import TrainerController, TrainerCore
-from specforge.training.strategies.base import StepContext
-from specforge.training.strategies.canonical import CanonicalTrainStrategy
+from specforge.training.contracts import StepContext
+from specforge.training.controller import TrainerController
+from specforge.training.frame import run_window
 from tests.test_algorithms.test_objective_goldens import block_runtime
 from tests.test_algorithms.test_objectives import (
     eagle_config,
@@ -33,6 +33,7 @@ from tests.test_algorithms.test_objectives import (
     training_batch,
 )
 from tests.test_modeling.test_canonical_eagle3 import install_mapping
+from tests.test_runtime._fixtures import build_runner
 
 GOLDENS = Path(__file__).resolve().parents[1] / "fixtures/metric_goldens.json"
 # The target tables stay at their initial values while the draft is fitted.
@@ -100,6 +101,7 @@ ROLLOUT_DEPTHS = 3
 class NullBackend(TrainingBackend):
     """Runs the trainer's metric reduction without gradients or an optimizer."""
 
+    process_group = None
     name = "null"
 
     def prepare_model(self, model):
@@ -121,24 +123,31 @@ class NullBackend(TrainingBackend):
         pass
 
 
-def logged_metrics(strategy, tensors, *, detailed=True):
+def logged_metrics(runtime, tensors, *, detailed=True):
     """The metrics one optimizer step hands to the tracker."""
-    batch = TrainBatch(sample_ids=["a", "b"], strategy=strategy.name, tensors=tensors)
+    runner = build_runner(runtime, NullBackend())
+    batch = TrainBatch(
+        sample_ids=["a", "b"], strategy=runner.spec.name, tensors=tensors
+    )
     ctx = StepContext(
         global_step=STEP, total_steps=TOTAL_STEPS, collect_detailed_metrics=detailed
     )
-    return TrainerCore(strategy, NullBackend()).train_step(batch, ctx).metrics
+    return run_window(runner, [batch], ctx).materialize()
 
 
-def evaluated_metrics(strategy, batches):
+def evaluated_metrics(runtime, batches):
     """The metrics the trainer's evaluation pass reports for these batches."""
+    runner = build_runner(runtime, NullBackend())
     data = [
-        TrainBatch(sample_ids=["a", "b"], strategy=strategy.name, tensors=tensors)
+        TrainBatch(sample_ids=["a", "b"], strategy=runner.spec.name, tensors=tensors)
         for tensors in batches
     ]
     with TemporaryDirectory() as output_dir:
         controller = TrainerController(
-            TrainerCore(strategy, NullBackend()),
+            runner,
+            strategy_name=runner.spec.name,
+            rank=0,
+            world_size=1,
             run_id="metrics",
             output_dir=output_dir,
             total_steps=TOTAL_STEPS,
@@ -241,17 +250,14 @@ def prepared(case, runtime):
 
 
 def canonical_metrics(case, runtime, tensors, *, detailed=True):
-    """What a step of the canonical strategy reports for a prepared runtime."""
+    """What a step of the runner reports for a prepared runtime."""
     if not case.lk_lambda:
         # Three of ten blocks per chunk, so merging chunks is covered too.
         # LK-lambda reads the whole prediction set and stays unsplit.
         runtime.execution = replace(runtime.execution, chunk_size=3)
-    strategy = CanonicalTrainStrategy(
-        runtime, name=case.kind, objective=case.kind, required_features=tuple(tensors)
-    )
     torch.manual_seed(11)
     with patch.dict("os.environ", {"SPECFORGE_DFLASH2_FUSED_CONV": "0"}):
-        return logged_metrics(strategy, tensors, detailed=detailed)
+        return logged_metrics(runtime, tensors, detailed=detailed)
 
 
 def block_metrics(case, *, detailed=True):
@@ -330,20 +336,13 @@ def evaluation_batches(tensors):
     return [tensors, {name: value[:1, :9] for name, value in tensors.items()}]
 
 
-def rollout_strategy(case, runtime, tensors):
-    return CanonicalTrainStrategy(
-        runtime, name=case.kind, objective=case.kind, required_features=tuple(tensors)
-    )
-
-
 def rollout_metrics(case, *, detailed=True, evaluation=False):
-    """What the canonical strategy reports for a rollout case."""
+    """What the runner reports for a rollout case."""
     runtime, tensors = prepared_rollout(case)
-    strategy = rollout_strategy(case, runtime, tensors)
     torch.manual_seed(11)
     if evaluation:
-        return evaluated_metrics(strategy, evaluation_batches(tensors))
-    return logged_metrics(strategy, tensors, detailed=detailed)
+        return evaluated_metrics(runtime, evaluation_batches(tensors))
+    return logged_metrics(runtime, tensors, detailed=detailed)
 
 
 def flattened(metrics):
@@ -396,11 +395,12 @@ class MetricGoldenTest(unittest.TestCase):
             GOLDENS.write_text(json.dumps(recorded, indent=1, sort_keys=True) + "\n")
 
     def test_non_logging_step_reports_only_what_the_loss_already_computed(self):
+        # A block's accepted draft tokens come from the accuracy's argmax.
         for kind, expected in (
-            ("dflash", ["acc", "ce_loss", "loss"]),
-            ("dflash2", ["acc", "ce_loss", "loss"]),
-            ("domino", ["acc", "loss"]),
-            ("dspark", ["acc", "loss"]),
+            ("dflash", ["acc", "accepted_draft_tokens", "ce_loss", "loss"]),
+            ("dflash2", ["acc", "accepted_draft_tokens", "ce_loss", "loss"]),
+            ("domino", ["acc", "accepted_draft_tokens", "loss"]),
+            ("dspark", ["acc", "accepted_draft_tokens", "loss"]),
         ):
             with self.subTest(kind=kind):
                 self.assertEqual(
@@ -408,20 +408,38 @@ class MetricGoldenTest(unittest.TestCase):
                 )
         depths = range(ROLLOUT_DEPTHS)
         for case in ROLLOUT_CASES:
-            # A depth's accuracy and loss come with the loss; its acceptance
-            # and the P-EAGLE counts need a second projection.
-            expected = ["acc", "loss"]
+            # A depth's accuracy and loss come with the loss; EAGLE3's expected
+            # acceptance and P-EAGLE's raw count series still come from the
+            # diagnostic projection.
+            expected = ["acc", "loss"] + [f"acc_{depth}" for depth in depths]
             if case.kind == "eagle3":
                 name = "lk_loss" if case.token else "kl_loss"
                 expected += [name] + [
                     f"{family}_{depth}"
-                    for family in ("acc", "ploss", name)
+                    for family in ("ploss", name)
                     for depth in depths
                 ]
             with self.subTest(case=case.name):
                 self.assertEqual(
                     sorted(rollout_metrics(case, detailed=False)), sorted(expected)
                 )
+
+    def test_accepted_draft_tokens_matches_selector_and_peagle_depth_counts(self):
+        dflash2 = block_metrics(Case("dflash2", "dflash2"), detailed=True)
+        # greedy_accepted_length includes the +1 anchor bonus token.
+        self.assertAlmostEqual(
+            dflash2["accepted_draft_tokens"],
+            dflash2["dflash2/selector/greedy_accepted_length"] - 1.0,
+            places=5,
+        )
+        peagle = rollout_metrics(RolloutCase("peagle", "peagle"), detailed=True)
+        for depth in range(ROLLOUT_DEPTHS):
+            self.assertAlmostEqual(
+                peagle[f"acc_{depth}"],
+                peagle[f"position_{depth}_acc_sum"]
+                / peagle[f"position_{depth}_acc_total"],
+                places=5,
+            )
 
 
 if __name__ == "__main__":

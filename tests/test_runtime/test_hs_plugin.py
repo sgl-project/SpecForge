@@ -17,6 +17,7 @@ from specforge_sglang_capture.hs.config import HSConfig
 from specforge_sglang_capture.hs.protocol import FeatureSchema, FeatureSpec
 from specforge_sglang_capture.hs.runtime import HSCaptureRuntime
 
+
 @dataclasses.dataclass
 class _Proposal:
     max_prefix_len: int
@@ -243,7 +244,8 @@ class HSPluginTests(unittest.TestCase):
         values = hs.capture.sink._store.values
         for name in ("hidden_states", "target"):
             self.assertEqual(
-                values[cold["features"][name]["key"]], values[warm["features"][name]["key"]]
+                values[cold["features"][name]["key"]],
+                values[warm["features"][name]["key"]],
             )
         evicted = self.request(hs, "evicted")
         proposal, _ = self.admit(hs, evicted, lawful=0)
@@ -252,7 +254,9 @@ class HSPluginTests(unittest.TestCase):
         self.spin(hs, lambda: hs.deferred[2][1].done())
         hs.deferred[2][1].result()
         cold_again = hs.capture.results[evicted.rid]
-        self.assertEqual((cold_again["H"], cold_again["L"], cold_again["span"]), (4, 0, [0, 8]))
+        self.assertEqual(
+            (cold_again["H"], cold_again["L"], cold_again["span"]), (4, 0, [0, 8])
+        )
         self.assertEqual(hs.controller.stats()["output_bytes"], 0)
         self.assertGreater(hs.cache.stats()["cache_owned_bytes"], 0)
 
@@ -301,9 +305,7 @@ class HSPluginTests(unittest.TestCase):
         )
         self.spin(hs, lambda: not hs.jobs)
         cancelled = capture.request_spec(reqs[0])
-        self.assertFalse(
-            any(cancelled["attempt_id"] in key for key in store.values)
-        )
+        self.assertFalse(any(cancelled["attempt_id"] in key for key in store.values))
         self.assertEqual(hs.controller.stats()["output_bytes"], 0)
         self.admit(hs, reqs[0])
         hs.lifecycle(hs.s, reqs[0], "cancel", reqs[0]._specforge_hs_execution)

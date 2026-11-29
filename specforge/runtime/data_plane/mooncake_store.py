@@ -64,7 +64,9 @@ import threading
 import time
 import uuid
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -270,10 +272,10 @@ def _stays_on_host(dtype: torch.dtype) -> bool:
     """Whether a pooled device read still delivers this feature to the host.
 
     Integer features (token ids, loss and attention masks) are a few bytes per
-    token, and strategies read them on the host: DFlash-family anchor sizing
+    token, and objectives read them on the host: DFlash-family anchor sizing
     counts valid anchors from the CPU loss mask. Delivering them on the device
     forces a CUDA synchronization per micro-step, while their non-blocking H2D
-    in the strategy is negligible. Hidden states stay on the device.
+    in the step runner is negligible. Hidden states stay on the device.
     """
     return not (dtype.is_floating_point or dtype.is_complex)
 
@@ -538,6 +540,19 @@ class ReceiveBufferPool:
             }
 
 
+class _ObjectId(NamedTuple):
+    sample_id: str
+    generation: int
+    # Empty for upstream generation keys, otherwise the immutable attempt's root.
+    attempt_root: str = ""
+
+
+@dataclass
+class _NativeReaders:
+    keys: Dict[str, str]
+    count: int = 0
+
+
 class MooncakeFeatureStore(FeatureStore):
     """A disaggregated :class:`FeatureStore` backed by the Mooncake store.
 
@@ -569,6 +584,7 @@ class MooncakeFeatureStore(FeatureStore):
         *,
         store_id: Optional[str] = None,
         store: Optional[Any] = None,
+        close_store: bool = False,
         setup_kwargs: Optional[Dict[str, Any]] = None,
         auth: Optional[AuthPolicy] = None,
         credential: Optional[str] = None,
@@ -588,10 +604,14 @@ class MooncakeFeatureStore(FeatureStore):
         self.auth.check(credential)  # attach-time gate (B9)
         self.store_id = store_id or uuid.uuid4().hex[:8]
         self._owns_store = store is None
-        self._closed = False
+        self._close_store = bool(close_store) or self._owns_store
         self._closing = False
-        self._active_get_calls = 0
-        self._close_lock = threading.Lock()
+        self._closed = False
+        self._closed_event = threading.Event()
+        self._external_attempts_closed = False
+        self._inflight_ops = 0
+        self._inflight_external_attempts = 0
+        self._inflight_reads: Dict[_ObjectId, _NativeReaders] = {}
         if store is None:
             kw = dict(_MOONCAKE_SETUP_DEFAULTS)
             kw.update(setup_kwargs or {})
@@ -663,23 +683,20 @@ class MooncakeFeatureStore(FeatureStore):
         self._generation: Dict[str, int] = {}
         self._put_time: Dict[str, float] = {}
         self._sample_bytes: Dict[str, int] = {}
-        # feature names per resident sample -> the per-tensor keys to remove on
-        # free. Cached on both put() (producer) and get()
-        # (consumer) so each side can free the sample it owns/consumed without the
-        # ref in hand at release() time.
+        # Exact object names for get, durable ACK, and cleanup after channel handoff.
         self._sample_keys: Dict[str, Dict[str, str]] = {}
         # Server capture registers deterministic keys before issuing HTTP. If
         # the response is lost, no SampleRef exists to adopt/abort them. Keep a
         # shared (multi-adapter) provisional index so terminal producer cleanup
         # can reclaim those provisional objects; a successful adopt clears it.
         self._external_provisional: Dict[Tuple[str, int], List[str]] = {}
-        self._active_leases: Dict[str, FeatureHandle] = {}
+        self._active_leases: Dict[str, _ObjectId] = {}
         # Samples whose remote remove() failed. gc() performs bounded
         # steady-state retries; lifecycle drain either removes them or raises.
         self._release_pending: Dict[str, int] = {}
         # Failed local puts may leave objects from a generation that was never
         # published. Keep these separate from the sample's live generation.
-        self._partial_put_pending: Dict[Tuple[str, int], Tuple[List[str], int]] = {}
+        self._partial_put_pending: Dict[_ObjectId, Tuple[List[str], int]] = {}
         # Object identities logically freed in THIS process. Mooncake's
         # remove() is lease-deferred (an object keeps a short read-lease), so the
         # bytes can linger after release/abort; this makes the B5 "no
@@ -689,6 +706,8 @@ class MooncakeFeatureStore(FeatureStore):
         # shared index would own this in the online multi-node follow-up.
         self._freed: set = set()
         self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._close_lock = threading.Lock()
         self._counter = 0
         self._gen_counter = 0
         self._stats = {"force_freed": 0, "force_freed_bytes": 0}
@@ -699,6 +718,40 @@ class MooncakeFeatureStore(FeatureStore):
         # a re-put writes a new-gen key set and removes the old, so a stale ref's
         # keys are gone -> get() raises (B5), no payload-carried gen needed.
         return f"{self.store_id}/{sample_id}/g{gen}/{name}"
+
+    def _ref_keys(self, ref: SampleRef, gen: int) -> Dict[str, str]:
+        root = f"{self.store_id}/{ref.sample_id}/g{gen}/attempt/"
+        keys = ref.metadata.get("physical_keys")
+        if keys is None:
+            # Earlier attempt-v1 refs already put exact names in feature_keys.
+            if not any(key.startswith(root) for key in ref.feature_keys.values()):
+                return {
+                    name: self._tkey(ref.sample_id, gen, name)
+                    for name in ref.feature_keys
+                }
+            keys = ref.feature_keys
+        if not keys or keys != ref.feature_keys:
+            raise ValueError(f"physical keys disagree with ref {ref.sample_id}")
+        first = next(iter(keys))
+        attempt_root = keys[first].removesuffix("/" + first)
+        if not attempt_root.startswith(root) or any(
+            key != f"{attempt_root}/{name}" for name, key in keys.items()
+        ):
+            raise ValueError(f"inconsistent attempt keys for {ref.sample_id}")
+        return dict(keys)
+
+    def _object_id(self, sid: str, gen: int, keys: Dict[str, str]) -> _ObjectId:
+        if keys:
+            name = next(iter(keys))
+            if keys[name] != self._tkey(sid, gen, name):
+                return _ObjectId(sid, gen, keys[name].removesuffix("/" + name))
+        return _ObjectId(sid, gen)
+
+    def _current_id_locked(self, sid: str) -> Optional[_ObjectId]:
+        gen = self._generation.get(sid)
+        return (
+            None if gen is None else self._object_id(sid, gen, self._sample_keys[sid])
+        )
 
     # -- store wrappers (status-code aware) --------------------------------
     def _store_exists(self, key: str) -> bool:
@@ -751,54 +804,79 @@ class MooncakeFeatureStore(FeatureStore):
         )
         return torch.device("cuda", index)
 
+    def _check_open_locked(self) -> None:
+        if self._closing or self._closed:
+            raise RuntimeError("Mooncake feature store is closed")
+
+    @contextmanager
+    def _admit_op(self):
+        """Coordinate RPC admission with close() so teardown waits for active ops."""
+        with self._cond:
+            self._check_open_locked()
+            self._inflight_ops += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._inflight_ops -= 1
+                if self._inflight_ops == 0:
+                    self._cond.notify_all()
+
     def close(self) -> None:
         """Release receive memory after loaders and removal drains have stopped.
 
-        An injected/shared backend is never closed here. Its failed-transfer
-        buffers stay quarantined because its owner may still be using transport.
+        An injected/shared backend is closed only when ``close_store=True`` is
+        requested explicitly. Failed-transfer buffers stay quarantined unless
+        the store owns and stops the native transport.
         """
         with self._close_lock:
-            with self._lock:
+            with self._cond:
                 if self._closed:
                     return
                 self._closing = True
-                if self._active_get_calls:
-                    raise RuntimeError("cannot close capture transport with live readers")
-            self._close_transport()
-
-    def _close_transport(self) -> None:
-        if self._receive_pool is not None:
-            self._receive_pool.close()
-        if self._owns_store:
-            rc = self._store.close()
-            if rc is not None and int(rc) != 0:
-                raise RuntimeError(f"Mooncake transport close failed ({rc})")
+                self._external_attempts_closed = True
+                self._closed_event.set()
+                while self._inflight_ops > 0:
+                    self._cond.wait()
             if self._receive_pool is not None:
-                self._receive_pool.close(transport_stopped=True)
-            self._quarantined_buffers.clear()
-            self._quarantined_bytes = 0
-        self._closed = True
+                self._receive_pool.close()
+            if self._close_store:
+                rc = self._store.close()
+                if rc is not None and int(rc) != 0:
+                    raise RuntimeError(f"Mooncake transport close failed ({rc})")
+            if self._owns_store:
+                if self._receive_pool is not None:
+                    self._receive_pool.close(transport_stopped=True)
+                with self._quarantine_lock:
+                    self._quarantined_buffers.clear()
+                    self._quarantined_bytes = 0
+            with self._cond:
+                self._closed = True
 
     def _fetch_tensor(self, key: str, spec, device="cpu") -> torch.Tensor:
         """Retry transient reads into fresh storage; return caller-owned tensors."""
-        if self._closed:
-            raise RuntimeError("Mooncake feature store is closed")
         attempts = len(_GET_RETRY_DELAYS_S) + 1
         for attempt in range(attempts):
-            try:
-                return self._fetch_tensor_once(key, spec, device)
-            except _MooncakeGetError as exc:
-                if exc.status not in _RETRYABLE_GET_STATUSES or attempt + 1 == attempts:
-                    raise
-                delay = _GET_RETRY_DELAYS_S[attempt]
-                logger.warning(
-                    "%s; retry %d/%d in %.0fs",
-                    exc,
-                    attempt + 1,
-                    len(_GET_RETRY_DELAYS_S),
-                    delay,
-                )
-                time.sleep(delay)
+            with self._admit_op():
+                try:
+                    return self._fetch_tensor_once(key, spec, device)
+                except _MooncakeGetError as exc:
+                    if (
+                        exc.status not in _RETRYABLE_GET_STATUSES
+                        or attempt + 1 == attempts
+                    ):
+                        raise
+                    retry_exc = exc
+            delay = _GET_RETRY_DELAYS_S[attempt]
+            logger.warning(
+                "%s; retry %d/%d in %.0fs",
+                retry_exc,
+                attempt + 1,
+                len(_GET_RETRY_DELAYS_S),
+                delay,
+            )
+            if self._closed_event.wait(delay):
+                raise RuntimeError("Mooncake feature store is closed")
         raise AssertionError("unreachable Mooncake fetch retry state")
 
     def _fetch_tensor_once(self, key: str, spec, device) -> torch.Tensor:
@@ -918,88 +996,81 @@ class MooncakeFeatureStore(FeatureStore):
         sample_id: str,
         metadata: Dict[str, Any],
     ) -> SampleRef:
-        self.auth.check(self._credential)
-        if not tensors:
-            raise ValueError("put requires at least one tensor")
-        staged = {k: v.detach().cpu().contiguous() for k, v in tensors.items()}
-        specs = {k: spec_from_tensor(k, v) for k, v in staged.items()}
-        nbytes = sum(_nbytes(t) for t in staged.values())
-        with self._lock:
-            if (
-                self.max_resident_bytes is not None
-                and sum(self._sample_bytes.values()) + nbytes > self.max_resident_bytes
-            ):
-                raise MemoryError(
-                    f"MooncakeFeatureStore {self.store_id} over budget "
-                    f"({self.max_resident_bytes} bytes): consumer is behind"
-                )
-            self._gen_counter += 1
-            gen = self._gen_counter
-            prior_gen = self._generation.get(sample_id)
-            prior_keys = self._sample_keys.get(sample_id, {})
-        # One object per tensor, DMA'd straight from its storage. The shared put
-        # config requests hard pinning when the Mooncake client supports it.
-        # staged keeps the source tensors alive across the synchronous puts.
-        keys = {name: self._tkey(sample_id, gen, name) for name in staged}
-        attempted_keys: List[str] = []
-        try:
-            for name, t in staged.items():
-                # A failed RPC may still have published its key.
-                attempted_keys.append(keys[name])
-                self._store_put_tensor(keys[name], t)
-        except BaseException:
+        with self._admit_op():
+            self.auth.check(self._credential)
+            if not tensors:
+                raise ValueError("put requires at least one tensor")
+            staged = {k: v.detach().cpu().contiguous() for k, v in tensors.items()}
+            specs = {k: spec_from_tensor(k, v) for k, v in staged.items()}
+            nbytes = sum(_nbytes(t) for t in staged.values())
             with self._lock:
-                attempt = (sample_id, gen)
-                self._partial_put_pending[attempt] = (attempted_keys, 0)
-                try:
-                    self._try_partial_put_free_locked(attempt)
-                except Exception:
-                    # Preserve both the original put error and cleanup ownership.
-                    logger.exception(
-                        "Failed to roll back partial Mooncake put %s", attempt
+                if (
+                    self.max_resident_bytes is not None
+                    and sum(self._sample_bytes.values()) + nbytes
+                    > self.max_resident_bytes
+                ):
+                    raise MemoryError(
+                        f"MooncakeFeatureStore {self.store_id} over budget "
+                        f"({self.max_resident_bytes} bytes): consumer is behind"
                     )
-            raise
-        # Overwrite-safe: drop the prior generation's tensor keys so a stale
-        # ref's keys are gone (its get() then raises -> no use-after-free).
-        if prior_gen is not None and prior_gen != gen:
-            leaked = [
-                key for key in prior_keys.values() if not self._store_remove(key)
-            ]
-            if leaked:
-                logger.warning(
-                    "MooncakeFeatureStore re-put of %s gen %s: removing prior "
-                    "generation %s tensors %s failed; scheduling retry via gc()",
-                    sample_id,
-                    gen,
-                    prior_gen,
-                    leaked,
-                )
+                self._gen_counter += 1
+                gen = self._gen_counter
+            # One object per tensor, DMA'd straight from its storage. The shared put
+            # config requests hard pinning when the Mooncake client supports it.
+            # staged keeps the source tensors alive across the synchronous puts.
+            keys = {name: self._tkey(sample_id, gen, name) for name in staged}
+            attempted_keys: List[str] = []
+            try:
+                for name, t in staged.items():
+                    # A failed RPC may still have published its key.
+                    attempted_keys.append(keys[name])
+                    self._store_put_tensor(keys[name], t)
+            except BaseException:
                 with self._lock:
-                    self._partial_put_pending[(sample_id, prior_gen)] = (leaked, 0)
-        with self._lock:
-            self._generation[sample_id] = gen
-            self._put_time[sample_id] = self._clock()
-            self._sample_bytes[sample_id] = nbytes
-            self._sample_keys[sample_id] = keys
-        return SampleRef(
-            sample_id=sample_id,
-            run_id=str(metadata.get("run_id", "unknown")),
-            source_task_id=metadata.get("source_task_id"),
-            feature_store_uri=f"mooncake://{self.store_id}/{sample_id}",
-            feature_keys={k: f"{sample_id}/{k}" for k in staged},
-            feature_specs=specs,
-            strategy=metadata.get("strategy", "eagle3"),
-            schema_version=int(metadata.get("schema_version", SCHEMA_VERSION)),
-            target_model_version=str(metadata.get("target_model_version", "unknown")),
-            draft_weight_version=metadata.get("draft_weight_version"),
-            tokenizer_version=str(metadata.get("tokenizer_version", "unknown")),
-            num_tokens=int(metadata.get("num_tokens", 0)),
-            estimated_bytes=nbytes,
-            metadata={
-                **{k: v for k, v in metadata.items() if k != "num_tokens"},
-                "generation": gen,  # travels with the ref for the staleness guard
-            },
-        )
+                    attempt = _ObjectId(sample_id, gen)
+                    self._partial_put_pending[attempt] = (attempted_keys, 0)
+                    try:
+                        self._try_partial_put_free_locked(attempt)
+                    except Exception:
+                        # Preserve both the original put error and cleanup ownership.
+                        logger.exception(
+                            "Failed to roll back partial Mooncake put %s", attempt
+                        )
+                raise
+            # Atomically retire the superseded generation under _lock before
+            # installing the new one so stale refs cannot pass get() even when
+            # physical removal is deferred by a read lease or in-flight read.
+            with self._lock:
+                previous = self._current_id_locked(sample_id)
+                if previous is not None and previous != _ObjectId(sample_id, gen):
+                    self._freed.add(previous)
+                    self._release_pending.pop(sample_id, None)
+                    self._queue_keys_locked(previous, self._sample_keys[sample_id])
+                self._generation[sample_id] = gen
+                self._put_time[sample_id] = self._clock()
+                self._sample_bytes[sample_id] = nbytes
+                self._sample_keys[sample_id] = keys
+            return SampleRef(
+                sample_id=sample_id,
+                run_id=str(metadata.get("run_id", "unknown")),
+                source_task_id=metadata.get("source_task_id"),
+                feature_store_uri=f"mooncake://{self.store_id}/{sample_id}",
+                feature_keys={k: f"{sample_id}/{k}" for k in staged},
+                feature_specs=specs,
+                strategy=metadata.get("strategy", "eagle3"),
+                schema_version=int(metadata.get("schema_version", SCHEMA_VERSION)),
+                target_model_version=str(
+                    metadata.get("target_model_version", "unknown")
+                ),
+                draft_weight_version=metadata.get("draft_weight_version"),
+                tokenizer_version=str(metadata.get("tokenizer_version", "unknown")),
+                num_tokens=int(metadata.get("num_tokens", 0)),
+                estimated_bytes=nbytes,
+                metadata={
+                    **{k: v for k, v in metadata.items() if k != "num_tokens"},
+                    "generation": gen,  # travels with the ref for the staleness guard
+                },
+            )
 
     def adopt(self, sample_ref: SampleRef) -> None:
         """Register an externally-produced sample for lifecycle management.
@@ -1016,20 +1087,38 @@ class MooncakeFeatureStore(FeatureStore):
                 f"cannot adopt {sample_ref.sample_id}: ref carries no generation"
             )
         gen = int(gen)
+        sid = sample_ref.sample_id
         keys = self._ref_keys(sample_ref, gen)
-        self._locate(sample_ref, keys)
-        with self._lock:
-            sid = sample_ref.sample_id
-            if (sid in self._sample_keys and self._sample_keys[sid] != keys
-                    and self._still_leased_locked(sid, self._generation[sid])):
-                raise RuntimeError(f"cannot replace Mooncake keys while {sid} is leased")
-            self._generation[sample_ref.sample_id] = gen
-            self._sample_keys[sample_ref.sample_id] = keys
-            self._sample_bytes[sample_ref.sample_id] = int(
-                sample_ref.estimated_bytes or 0
-            )
-            self._put_time[sample_ref.sample_id] = self._clock()
-            self._external_provisional.pop((sample_ref.sample_id, gen), None)
+        identity = self._object_id(sid, gen, keys)
+        with self._admit_op():
+            self._locate(sample_ref, keys)
+            with self._lock:
+                if identity in self._freed:
+                    return  # A delayed cleanup may adopt an already retired ref.
+                previous = self._current_id_locked(sid)
+                if previous is not None and previous != identity:
+                    if previous.generation == gen and self._still_leased_locked(
+                        previous
+                    ):
+                        raise RuntimeError(
+                            f"cannot replace Mooncake keys while {sid} is leased"
+                        )
+                    self._freed.add(previous)
+                    if self._release_pending.pop(sid, None) is not None:
+                        self._queue_keys_locked(previous, self._sample_keys[sid])
+                self._generation[sid] = gen
+                self._sample_keys[sid] = keys
+                self._sample_bytes[sid] = int(sample_ref.estimated_bytes or 0)
+                self._put_time[sid] = self._clock()
+                self._external_provisional.pop((sid, gen), None)
+
+    def stop_external_attempts(self, *, wait: bool = False) -> None:
+        """Stop admitting new external captures and optionally wait for discovery."""
+        with self._cond:
+            self._external_attempts_closed = True
+            if wait:
+                while self._inflight_external_attempts > 0:
+                    self._cond.wait()
 
     def track_external_attempt(
         self,
@@ -1043,19 +1132,33 @@ class MooncakeFeatureStore(FeatureStore):
         names = list(dict.fromkeys(str(name) for name in feature_names))
         if not names:
             raise ValueError("external capture attempt must name at least one feature")
-        with self._lock:
-            track = getattr(self._store, "track_capture_attempt", None)
-            if track is not None:
-                if server_url is None:
-                    raise ValueError("arena capture attempts require a server_url")
-                track(
-                    [
-                        self._tkey(str(sample_id), int(generation), name)
-                        for name in names
-                    ],
-                    server_url,
+        sid = str(sample_id)
+        gen = int(generation)
+        track = getattr(self._store, "track_capture_attempt", None)
+        if track is not None and server_url is None:
+            raise ValueError("arena capture attempts require a server_url")
+        with self._cond:
+            if self._closing or self._closed or self._external_attempts_closed:
+                raise RuntimeError(
+                    "Mooncake feature store is closed to new external capture attempts"
                 )
-            self._external_provisional[(str(sample_id), int(generation))] = names
+            self._inflight_external_attempts += 1
+            self._inflight_ops += 1
+        try:
+            if track is not None:
+                # /server_info HTTP discovery can block up to 30s; run outside _lock.
+                track([self._tkey(sid, gen, name) for name in names], server_url)
+            with self._cond:
+                if self._closing or self._closed or self._external_attempts_closed:
+                    raise RuntimeError(
+                        "Mooncake feature store closed during external capture discovery"
+                    )
+                self._external_provisional[(sid, gen)] = names
+        finally:
+            with self._cond:
+                self._inflight_external_attempts -= 1
+                self._inflight_ops -= 1
+                self._cond.notify_all()
 
     def discard_external_attempts(
         self, *, reason: str = "unadopted-external-capture"
@@ -1068,57 +1171,77 @@ class MooncakeFeatureStore(FeatureStore):
         shutdown path. Physical-remove failures remain visible to
         :meth:`drain_pending_removals`.
         """
-        with self._lock:
+        with self._cond:
+            while self._inflight_external_attempts > 0:
+                self._cond.wait()
+            if not self._external_provisional:
+                return 0
+            if self._closing or self._closed:
+                raise RuntimeError("Mooncake feature store is closed")
+            self._inflight_ops += 1
             attempts = list(self._external_provisional.items())
-
-        errors: Dict[str, str] = {}
-        discarded = 0
-        for (sample_id, generation), names in attempts:
-            with self._lock:
-                attempt_key = (sample_id, generation)
-                # A response can be adopted after the snapshot but before this
-                # attempt is visited. adopt() removes the provisional entry
-                # under the same lock, so never delete that now-live sample.
-                if attempt_key not in self._external_provisional:
-                    continue
-                current = self._generation.get(sample_id)
-                if current is not None:
-                    if current != generation:
-                        errors[sample_id] = (
-                            f"cannot discard provisional sample {sample_id!r} "
-                            f"generation {generation}: adopted generation is {current}"
-                        )
+        try:
+            errors: Dict[str, str] = {}
+            discarded = 0
+            for (sample_id, generation), names in attempts:
+                with self._lock:
+                    attempt_key = (sample_id, generation)
+                    # A response can be adopted after the snapshot but before this
+                    # attempt is visited. adopt() removes the provisional entry
+                    # under the same lock, so never delete that now-live sample.
+                    if attempt_key not in self._external_provisional:
                         continue
-                else:
-                    self._generation[sample_id] = generation
-                    self._sample_keys[sample_id] = {
-                        name: self._tkey(sample_id, generation, name) for name in names
-                    }
-                    self._sample_bytes[sample_id] = 0
-                    self._put_time[sample_id] = self._clock()
-                try:
-                    # RLock keeps adopt() from racing between the ownership
-                    # check above and this removal attempt. abort() reacquires
-                    # the same lock and either frees the keys or records them
-                    # in _release_pending for lifecycle drain.
-                    self.abort(sample_id, reason=reason)
-                except BaseException as exc:
-                    # Preserve both explicit provisional ownership and a
-                    # retryable removal entry.  Terminal drain can now reclaim
-                    # the keys even when a Mooncake metadata probe itself
-                    # failed, rather than losing every remaining snapshot item.
-                    self._release_pending.setdefault(sample_id, 0)
-                    errors[sample_id] = f"{type(exc).__name__}: {exc}"
-                    continue
-                self._external_provisional.pop(attempt_key, None)
-                discarded += 1
-        if errors:
-            raise RuntimeError(
-                "could not discard all provisional external captures: " f"{errors}"
-            )
-        return discarded
+                    current = self._generation.get(sample_id)
+                    if current is not None:
+                        if current != generation:
+                            errors[sample_id] = (
+                                f"cannot discard provisional sample {sample_id!r} "
+                                f"generation {generation}: adopted generation is {current}"
+                            )
+                            continue
+                    else:
+                        self._generation[sample_id] = generation
+                        self._sample_keys[sample_id] = {
+                            n: self._tkey(sample_id, generation, n) for n in names
+                        }
+                        self._sample_bytes[sample_id] = 0
+                        self._put_time[sample_id] = self._clock()
+                    try:
+                        # Already admitted under _inflight_ops and holding _lock
+                        # so adopt() cannot race between ownership check and free.
+                        self._abort_locked(sample_id, reason=reason)
+                    except BaseException as exc:
+                        # Preserve both explicit provisional ownership and a
+                        # retryable removal entry.  Terminal drain can now reclaim
+                        # the keys even when a Mooncake metadata probe itself
+                        # failed, rather than losing every remaining snapshot item.
+                        self._release_pending.setdefault(sample_id, 0)
+                        errors[sample_id] = f"{type(exc).__name__}: {exc}"
+                        continue
+                    self._external_provisional.pop(attempt_key, None)
+                    discarded += 1
+            if errors:
+                raise RuntimeError(
+                    "could not discard all provisional external captures: " f"{errors}"
+                )
+            return discarded
+        finally:
+            with self._cond:
+                self._inflight_ops -= 1
+                if self._inflight_ops == 0:
+                    self._cond.notify_all()
 
     # -- read --------------------------------------------------------------
+    def _check_not_freed_locked(self, identity: _ObjectId) -> None:
+        current = self._current_id_locked(identity.sample_id)
+        if identity in self._freed or (
+            current is not None and current != identity and current not in self._freed
+        ):
+            raise KeyError(
+                f"sample {identity.sample_id} generation {identity.generation} was "
+                "released/aborted or superseded; refusing use-after-free"
+            )
+
     def get(
         self,
         sample_ref: SampleRef,
@@ -1126,17 +1249,6 @@ class MooncakeFeatureStore(FeatureStore):
         device: "torch.device | str" = "cpu",
         names: Optional[List[str]] = None,
     ) -> Tuple[Dict[str, torch.Tensor], FeatureHandle]:
-        with self._lock:
-            if self._closing:
-                raise RuntimeError("Mooncake feature store is closing or closed")
-            self._active_get_calls += 1
-        try:
-            return self._get(sample_ref, device, names)
-        finally:
-            with self._lock:
-                self._active_get_calls -= 1
-
-    def _get(self, sample_ref, device, names):
         self.auth.check(self._credential)
         sid = sample_ref.sample_id
         ref_gen = sample_ref.metadata.get("generation")
@@ -1144,79 +1256,84 @@ class MooncakeFeatureStore(FeatureStore):
             raise KeyError(f"sample {sid} ref carries no generation; cannot locate")
         gen = int(ref_gen)
         keys = self._ref_keys(sample_ref, gen)
-        with self._lock:
-            if self._key_identity(sid, gen, keys) in self._freed:
-                # logically freed here; the remote bytes may still linger under
-                # Mooncake's read-lease, but this ref must not resolve (B5)
-                raise KeyError(
-                    f"sample {sid} generation {ref_gen} was released/aborted; "
-                    f"refusing use-after-free"
-                )
-        wanted = names or list(sample_ref.feature_keys.keys())
-        self._locate(sample_ref, keys)
-        out = self._get_tensors(sample_ref, wanted, device, keys)
-        # Pooled reads already placed every feature (integer features on the
-        # host); pageable reads land on the host and move here.
-        if self._receive_pool is None and str(device) != "cpu":
-            target = torch.device(device)
-            out = {
-                k: (v if v.device == target else v.to(target)) for k, v in out.items()
-            }
-        with self._lock:
-            self._counter += 1
-            # Consumer-side cache: a process that only get()s a sample (never
-            # put() it) still needs gen + feature names so its release()/abort()
-            # can free the per-tensor keys. setdefault keeps the producer's own
-            # entries authoritative when producer and consumer are one instance.
-            self._generation.setdefault(sid, gen)
-            if self._sample_keys.setdefault(sid, keys) != keys:
-                raise RuntimeError(f"Mooncake keys changed during read of {sid}")
-            handle = FeatureHandle(
-                sample_id=sid,
-                generation=gen,
-                lease_token=f"{sid}:{self._counter}",
-            )
-            self._active_leases[handle.lease_token] = handle
-        return out, handle
-
-    def _ref_keys(self, ref: SampleRef, gen: int) -> Dict[str, str]:
-        prefix = f"{self.store_id}/{ref.sample_id}/g{gen}/attempt/"
-        keys = ref.metadata.get("physical_keys")
-        if keys is None:
-            # Older attempt-v1 refs already published the exact keys in feature_keys.
-            if not any(key.startswith(prefix) for key in ref.feature_keys.values()):
-                return {
-                    name: self._tkey(ref.sample_id, gen, name)
-                    for name in ref.feature_keys
+        read_key = self._object_id(sid, gen, keys)
+        with self._cond:
+            if self._closing or self._closed:
+                raise RuntimeError("Mooncake feature store is closed")
+            self._check_not_freed_locked(read_key)
+            # Reserve this generation before _locate() so concurrent abort/re-put/gc
+            # defers physical reclamation until this read exits.
+            readers = self._inflight_reads.setdefault(read_key, _NativeReaders(keys))
+            readers.count += 1
+            self._inflight_ops += 1
+        try:
+            wanted = names or list(sample_ref.feature_keys.keys())
+            self._locate(sample_ref, keys)
+            out = self._get_tensors(sample_ref, read_key, keys, wanted, device)
+            # Pooled reads already placed every feature (integer features on the
+            # host); pageable reads land on the host and move here.
+            if self._receive_pool is None and str(device) != "cpu":
+                target = torch.device(device)
+                out = {
+                    k: (v if v.device == target else v.to(target))
+                    for k, v in out.items()
                 }
-            keys = ref.feature_keys
-        if keys != ref.feature_keys or any(
-            not key.startswith(prefix) or not key.endswith("/" + name)
-            for name, key in keys.items()
-        ):
-            raise ValueError(f"physical keys disagree with ref {ref.sample_id}")
-        return dict(keys)
+            with self._cond:
+                self._check_not_freed_locked(read_key)
+                self._counter += 1
+                # Consumer-side cache: a process that only get()s a sample (never
+                # put() it) still needs gen + feature names so its release()/abort()
+                # can free the per-tensor keys. setdefault keeps the producer's own
+                # entries authoritative when producer and consumer are one instance.
+                previous = self._current_id_locked(sid)
+                if previous is not None and previous != read_key:
+                    # A different attempt may still be waiting for a failed
+                    # physical remove. Transfer that debt before changing the
+                    # sample-id index used for the next optimizer ACK.
+                    if self._release_pending.pop(sid, None) is not None:
+                        self._queue_keys_locked(previous, self._sample_keys[sid])
+                    self._free_bookkeeping_locked(sid)
+                self._generation[sid] = gen
+                self._sample_keys[sid] = keys
+                handle = FeatureHandle(
+                    sample_id=sid,
+                    generation=gen,
+                    lease_token=f"{sid}:{self._counter}",
+                )
+                self._active_leases[handle.lease_token] = read_key
+            return out, handle
+        finally:
+            with self._cond:
+                readers.count -= 1
+                if readers.count == 0:
+                    del self._inflight_reads[read_key]
+                    try:
+                        if (
+                            sid in self._release_pending
+                            and self._current_id_locked(sid) == read_key
+                            and not self._still_leased_locked(read_key)
+                            and self._try_physical_free(sid)
+                        ):
+                            self._free_bookkeeping_locked(sid)
+                        if read_key in self._partial_put_pending:
+                            self._try_partial_put_free_locked(read_key)
+                    except Exception:
+                        logger.exception(
+                            "Deferred Mooncake free after read exit failed for %s",
+                            read_key,
+                        )
+                self._inflight_ops -= 1
+                if self._inflight_ops == 0:
+                    self._cond.notify_all()
 
-    @staticmethod
-    def _key_identity(sid, gen, keys):
-        # Distinct immutable attempts may both use g1 for the same sample.
-        return sid, gen, min(keys.values(), default="")
-
-    def _locate(self, sample_ref: SampleRef, keys: Dict[str, str]) -> None:
-        """Pass server-owned object locations to backends that need them.
-
-        The arena backend (``mooncake_arena.ArenaObjectClient``) has no
-        master to resolve keys; the capture server's addresses ride on the ref.
-        """
+    def _locate(self, ref: SampleRef, keys: Dict[str, str]) -> None:
         locate = getattr(self._store, "locate_ref_objects", None)
         if locate is not None:
-            locate(keys, sample_ref.metadata)
+            locate(keys, ref.metadata)
 
-    def _get_tensors(
-        self, ref: SampleRef, wanted: List[str], device, keys: Dict[str, str]
-    ) -> Dict[str, torch.Tensor]:
+    def _get_tensors(self, ref, identity, keys, wanted, device):
         """Read each feature straight into a spec-allocated tensor."""
-        sid = ref.sample_id
+        sid, gen, _ = identity
         out: Dict[str, torch.Tensor] = {}
         for n in wanted:
             spec = ref.feature_specs.get(n)
@@ -1226,23 +1343,38 @@ class MooncakeFeatureStore(FeatureStore):
             if not self._store_exists(key):
                 # freed (release/abort), superseded by a re-put, or never written
                 raise KeyError(
-                    f"sample {sid} feature {n!r} not available "
+                    f"sample {sid} gen {gen} feature {n!r} not available "
                     f"(freed, stale, or never written)"
                 )
             # fresh alloc (or a pooled slot copied out) -> clone-on-fetch for free (B5)
-            if "physical_keys" in ref.metadata:
-                out[n] = self._fetch_tensor_once(key, spec, device)
+            if identity.attempt_root:
+                # An HS transfer is single-shot, but uses the same close gate
+                # as each native attempt on the ordinary read path.
+                with self._admit_op():
+                    out[n] = self._fetch_tensor_once(key, spec, device)
             else:
                 out[n] = self._fetch_tensor(key, spec, device)
         return out
 
     # -- lifetime ----------------------------------------------------------
+    def _queue_keys_locked(self, identity: _ObjectId, keys: Dict[str, str]) -> None:
+        previous, attempts = self._partial_put_pending.get(identity, ([], 0))
+        pending = list(dict.fromkeys([*previous, *keys.values()]))
+        self._partial_put_pending[identity] = (pending, attempts)
+        self._try_partial_put_free_locked(identity)
+
     def _try_partial_put_free_locked(
-        self, attempt: Tuple[str, int], *, force: bool = False
+        self, attempt: _ObjectId, *, force: bool = False
     ) -> bool:
-        """Remove keys from an unpublished generation, retaining failed keys."""
+        """Remove retired physical keys once their final native reader exits."""
+        if attempt in self._inflight_reads:
+            return False
         keys, attempts = self._partial_put_pending[attempt]
-        remaining = [key for key in keys if not self._store_remove(key, force=force)]
+        remaining = [
+            key
+            for key in keys
+            if not self._store_remove(key, force=force or bool(attempt.attempt_root))
+        ]
         if remaining:
             self._partial_put_pending[attempt] = (remaining, attempts)
             return False
@@ -1265,13 +1397,14 @@ class MooncakeFeatureStore(FeatureStore):
         disable that probe because probing a still-live key would renew its
         lease and make every following remove fail again.
         """
-        gen = self._generation.get(sample_id)
-        if gen is None:
-            return True  # nothing tracked to remove (already freed)
+        identity = self._current_id_locked(sample_id)
+        if identity is None:
+            return True
+        if identity in self._inflight_reads:
+            return False
         ok = True
-        for name, key in self._sample_keys[sample_id].items():
-            immutable = key != self._tkey(sample_id, gen, name)
-            if self._store_remove(key, force=force or immutable):
+        for key in self._sample_keys[sample_id].values():
+            if self._store_remove(key, force=force or bool(identity.attempt_root)):
                 continue
             if confirm_absent_on_failure and not self._store_exists(key):
                 continue  # already gone (freed remotely) counts as freed
@@ -1290,74 +1423,82 @@ class MooncakeFeatureStore(FeatureStore):
             self._external_provisional.pop((sample_id, generation), None)
         return nbytes
 
-    def _still_leased_locked(self, sample_id: str, generation: Optional[int]) -> bool:
-        # generation-aware: a stale older-generation lease does not pin the
-        # current generation (matches LocalFeatureStore's invariant).
-        return any(
-            h.sample_id == sample_id and h.generation == generation
-            for h in self._active_leases.values()
-        )
+    def _still_leased_locked(self, identity: _ObjectId) -> bool:
+        return identity in self._active_leases.values()
 
     def release(self, handle: FeatureHandle, *, reason: str = "consumed") -> None:
         with self._lock:
-            if self._active_leases.pop(handle.lease_token, None) is None:
+            self._check_open_locked()
+            identity = self._active_leases.pop(handle.lease_token, None)
+            if identity is None or self.retain_on_release:
                 return
-            if self.retain_on_release:
-                return  # offline re-iterable set: keep for the next epoch
-            sid = handle.sample_id
-            cur = self._generation.get(sid)
-            if cur is not None and handle.generation != cur:
-                return  # stale lease -> no-op
-            if cur is None or self._still_leased_locked(sid, cur):
+            if identity != self._current_id_locked(
+                handle.sample_id
+            ) or self._still_leased_locked(identity):
                 return
-            self._freed.add(self._key_identity(sid, cur, self._sample_keys[sid]))  # immediate logical free
-            if self._try_physical_free(sid):
-                self._free_bookkeeping_locked(sid)
-            else:
-                # remote free deferred (lease) / failed -> gc() retries
-                self._release_pending.setdefault(sid, 0)
+            self._abort_locked(handle.sample_id, reason=reason)
 
     def forget_published(self, ref: SampleRef) -> None:
         """After channel handoff the consumer owns removal at its durable boundary."""
         keys = ref.metadata.get("physical_keys")
         with self._lock:
+            self._check_open_locked()
             if keys is not None and self._sample_keys.get(ref.sample_id) == keys:
-                self._free_bookkeeping_locked(ref.sample_id)
+                identity = self._current_id_locked(ref.sample_id)
+                sid = ref.sample_id
+                if (
+                    self.retain_on_release
+                    or sid in self._release_pending
+                    or identity in self._inflight_reads
+                    or self._still_leased_locked(identity)
+                ):
+                    # A colocated consumer still needs the index for its ACK.
+                    # Handoff ends producer residency and the age-GC deadline.
+                    self._put_time.pop(sid, None)
+                    self._sample_bytes.pop(sid, None)
+                else:
+                    self._free_bookkeeping_locked(sid)
 
     def abort_ref(self, ref: SampleRef, *, reason: str = "aborted") -> None:
-        """Reclaim only this published ref, including a tail this process never read."""
-        sid = ref.sample_id
-        if ref.metadata.get("generation") is None:
+        gen = ref.metadata.get("generation")
+        if gen is None:
             return
-        gen = int(ref.metadata["generation"])
-        keys = self._ref_keys(ref, gen)
+        sid = ref.sample_id
+        keys = self._ref_keys(ref, int(gen))
+        identity = self._object_id(sid, int(gen), keys)
         with self._lock:
-            current = self._sample_keys.get(sid)
-            if self._generation.get(sid) == gen and keys == current:
+            self._check_open_locked()
+            if identity == self._current_id_locked(sid):
+                # RLock keeps the chosen attempt current through the public hook.
                 self.abort(sid, reason=reason)
-            elif keys and next(iter(keys.values())).startswith(
-                f"{self.store_id}/{sid}/g{gen}/attempt/"
-            ):
-                # A terminal scan can see an already-consumed ref or a different
-                # attempt for the same ID. Only its immutable keys are ours.
-                remaining = [
-                    key for key in keys.values() if not self._store_remove(key, force=True)
-                ]
-                if remaining:
-                    prior, count = self._partial_put_pending.get((sid, gen), ([], 0))
-                    self._partial_put_pending[(sid, gen)] = (
-                        list(dict.fromkeys(prior + remaining)), count
-                    )
+            elif identity.attempt_root:
+                # May be a never-adopted tail, or an earlier attempt sharing g1.
+                self._freed.add(identity)
+                self._queue_keys_locked(identity, keys)
+
+    def _abort_locked(self, sample_id: str, *, reason: str) -> None:
+        current = self._current_id_locked(sample_id)
+        if current is None:
+            active = [i for i in self._inflight_reads if i.sample_id == sample_id]
+            if len(active) > 1:
+                raise RuntimeError(
+                    f"ambiguous Mooncake attempts for {sample_id}: abort a specific ref"
+                )
+            if active:
+                identity = active[0]
+                self._freed.add(identity)
+                self._queue_keys_locked(identity, self._inflight_reads[identity].keys)
+            return
+        self._freed.add(current)
+        if self._try_physical_free(sample_id):
+            self._free_bookkeeping_locked(sample_id)
+        else:
+            self._release_pending.setdefault(sample_id, 0)
 
     def abort(self, sample_id: str, *, reason: str = "aborted") -> None:
         with self._lock:
-            gen = self._generation.get(sample_id)
-            if gen is not None:
-                self._freed.add(self._key_identity(sample_id, gen, self._sample_keys[sample_id]))  # immediate logical free
-            if self._try_physical_free(sample_id):
-                self._free_bookkeeping_locked(sample_id)
-            else:
-                self._release_pending.setdefault(sample_id, 0)
+            self._check_open_locked()
+            self._abort_locked(sample_id, reason=reason)
 
     def drain_sample_removals(
         self,
@@ -1395,6 +1536,13 @@ class MooncakeFeatureStore(FeatureStore):
                 for sample_id in self._release_pending
                 if sample_id in target_ids
             ]
+            partial_pending = [
+                attempt
+                for attempt in self._partial_put_pending
+                if attempt[0] in target_ids
+            ]
+            if pending or partial_pending:
+                self._check_open_locked()
             for sample_id in pending:
                 physically_removed = self._try_physical_free(
                     sample_id,
@@ -1412,11 +1560,6 @@ class MooncakeFeatureStore(FeatureStore):
                         self.max_release_attempts,
                         self._release_pending.get(sample_id, 0) + 1,
                     )
-            partial_pending = [
-                attempt
-                for attempt in self._partial_put_pending
-                if attempt[0] in target_ids
-            ]
             for attempt in partial_pending:
                 if self._try_partial_put_free_locked(attempt, force=True):
                     removed += 1
@@ -1434,7 +1577,7 @@ class MooncakeFeatureStore(FeatureStore):
             ]
             remaining += [
                 sample_id
-                for sample_id, _ in self._partial_put_pending
+                for sample_id, _, _ in self._partial_put_pending
                 if sample_id in target_ids
             ]
         return {
@@ -1504,6 +1647,7 @@ class MooncakeFeatureStore(FeatureStore):
                         "release_pending": 0,
                         "attempts": attempt,
                     }
+                self._check_open_locked()
                 final_attempt = attempt + 1 == max_attempts
                 for sample_id in pending:
                     try:
@@ -1562,7 +1706,7 @@ class MooncakeFeatureStore(FeatureStore):
                 ]
                 remaining += [
                     f"{sid}/g{generation}"
-                    for sid, generation in self._partial_put_pending
+                    for sid, generation, _ in self._partial_put_pending
                     if target_ids is None or sid in target_ids
                 ]
             if not remaining:
@@ -1583,7 +1727,7 @@ class MooncakeFeatureStore(FeatureStore):
             ]
             remaining += [
                 f"{sid}/g{generation}"
-                for sid, generation in self._partial_put_pending
+                for sid, generation, _ in self._partial_put_pending
                 if target_ids is None or sid in target_ids
             ]
         preview = remaining[:16]
@@ -1598,15 +1742,17 @@ class MooncakeFeatureStore(FeatureStore):
         now = self._clock() if now is None else now
         freed = freed_bytes = 0
         with self._lock:
+            self._check_open_locked()
             # max-hold sweep: force-free abandoned samples (spare still-leased)
             if self.max_hold_age_s is not None:
                 stale = [
                     sid
                     for sid, t in list(self._put_time.items())
                     if now - t > self.max_hold_age_s
-                    and not self._still_leased_locked(sid, self._generation.get(sid))
+                    and not self._still_leased_locked(self._current_id_locked(sid))
                 ]
                 for sid in stale:
+                    self._freed.add(self._current_id_locked(sid))
                     if self._try_physical_free(sid, confirm_absent_on_failure=False):
                         freed_bytes += self._free_bookkeeping_locked(sid)
                         freed += 1

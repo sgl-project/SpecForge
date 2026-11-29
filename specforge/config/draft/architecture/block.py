@@ -23,6 +23,11 @@ class BlockProtocol(ABC):
         """Model slots supervised as draft predictions."""
 
     @property
+    def candidate_positions(self) -> tuple[int, ...]:
+        """Model slots proposed as draft tokens at serving time."""
+        return self.prediction_positions
+
+    @property
     @abstractmethod
     def num_draft_tokens(self) -> int:
         """Number of predictions, derived without materializing their positions."""

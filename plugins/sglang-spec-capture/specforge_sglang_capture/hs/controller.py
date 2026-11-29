@@ -197,7 +197,9 @@ class CaptureController:
                 or (reservation.N, reservation.L) != (N, L)
                 or rec.plan is not None
             ):
-                raise CaptureContractError("plan/reservation identity or range mismatch")
+                raise CaptureContractError(
+                    "plan/reservation identity or range mismatch"
+                )
             rec.plan = CapturePlan(
                 execution, namespace, tokens, N, L, lease, reservation
             )
@@ -235,7 +237,9 @@ class CaptureController:
     ) -> Future[MaterializedSample]:
         """Queue assembly of a full sample from its leased prefix and captured suffix."""
         if (span.execution, span.start, span.end) != (plan.execution, plan.L, plan.N):
-            raise CaptureContractError("captured span must be the plan's absolute [L,N)")
+            raise CaptureContractError(
+                "captured span must be the plan's absolute [L,N)"
+            )
         features = dict(span.features)
         self.schema.validate(features, plan.N - plan.L)
         devices = {tensor.device for tensor in features.values()}
@@ -325,7 +329,7 @@ class CaptureController:
                 }
                 self.cache.copy_prefix_into(plan.lease, plan.L, output)
                 for name in output:
-                    output[name][plan.L:].copy_(staging[name])
+                    output[name][plan.L :].copy_(staging[name])
             self.schema.validate(output, plan.N, "cpu")
             keys = ()
             if self.cache.capacity_bytes and plan.N >= self.cache.chunk_tokens:

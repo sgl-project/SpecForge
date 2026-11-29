@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import dataclass, field
+from typing import Any, Optional, Protocol
 
 import torch
 from torch import Tensor, nn
@@ -13,23 +14,76 @@ class ObjectiveResult:
     denominator: Tensor
     ratios: dict[str, tuple[Tensor, Tensor]] = field(default_factory=dict)
     sums: dict[str, Tensor] = field(default_factory=dict)
+    #: This rank's sums of each statistic the objective needs pooled over a
+    #: window, by name: replay statistics in a prepass, or declared
+    #: ``after_step_statistics`` in a training forward.
+    statistics: dict[str, Tensor] = field(default_factory=dict)
+    #: Under the ``microbatch`` reduction, in training: every loss term as
+    #: ``(coefficient, numerator, denominator)``, the last two this rank's.
+    #: The numerator and denominator above then hold the loss with every term
+    #: normalized on this rank alone. A term's denominator has the same dtype
+    #: on every rank, a rank without supervised tokens included: the ranks
+    #: reduce it together.
+    terms: tuple[tuple[float, Tensor, Tensor], ...] = ()
 
     @property
     def loss(self):
+        """Return this rank's local loss.
+
+        Under ``microbatch`` reduction, the step runner computes the backward
+        loss from :attr:`terms` using globally pooled denominators, so reading
+        this property on one rank reports only that rank's local value.
+        """
         return self.numerator / self.denominator.where(self.denominator > 0, 1)
 
 
-def microbatch_mean(result, *, global_denominator=False):
-    """Preserve mean-of-microbatch losses; DDP averages rank gradients."""
-    import torch.distributed as dist
+class SequenceParallelGroups(Protocol):
+    """The sequence-parallel axis an objective model is built with.
 
-    denominator = result.denominator.detach().clone()
-    world_size = 1
-    if global_denominator and dist.is_initialized():
-        world_size = dist.get_world_size()
-        dist.all_reduce(denominator)
-    loss = world_size * result.numerator / denominator.where(denominator > 0, 1)
-    return ObjectiveResult(loss, denominator.new_ones(()), result.ratios, result.sums)
+    Ranks of one group share a sequence, not samples. The training side builds
+    the value; a protocol reads these members and nothing else of it.
+    """
+
+    #: Group of the ring-attention exchange.
+    ring_group: Any
+    #: Group of the Ulysses all-to-all.
+    ulysses_group: Any
+
+    @property
+    def size(self) -> int:
+        """Number of ranks one sequence is split over."""
+
+    def reduce_statistics(self, accepted, count, denominator):
+        """Sum detached loss statistics over the ranks of one sequence."""
+
+
+def validate_anchor_sampling(name, training, anchor_sampling, anchor_seed):
+    """Refuse an anchor sampling an objective cannot honour, before any work.
+
+    Args:
+        name: The objective's name, for messages.
+        training: Its ``TrainingRequirements``.
+        anchor_sampling: "device" or "host".
+        anchor_seed: The run's seed for host draws.
+    """
+    if anchor_sampling not in ("device", "host"):
+        raise ValueError(f"unknown anchor_sampling: {anchor_sampling!r}")
+    if anchor_sampling == "device":
+        return
+    if not training.samples_anchors:
+        raise ValueError(
+            f"objective {name!r} samples no block anchors; "
+            "anchor_sampling='host' applies to block objectives only"
+        )
+    from .inputs import prepare_anchor_capacity
+
+    if training.host_inputs not in (None, prepare_anchor_capacity):
+        raise ValueError(
+            f"objective {name!r} derives host inputs besides the anchor capacity; "
+            "host-drawn anchors would replace them"
+        )
+    if anchor_seed is None:
+        raise ValueError("anchor_sampling='host' needs the run's anchor_seed")
 
 
 class ObjectiveModel(nn.Module):
@@ -51,6 +105,12 @@ class ObjectiveModel(nn.Module):
         weighting=None,
         frozen_parameters=(),
         execution=None,
+        frozen_modules=(),
+        attention_backend=None,
+        sequence_parallel: Optional[SequenceParallelGroups] = None,
+        anchor_sampling="device",
+        anchor_seed=None,
+        after_step_statistics=(),
     ):
         super().__init__()
         from .execution_options import LossExecution
@@ -66,6 +126,46 @@ class ObjectiveModel(nn.Module):
         self.loss_configuration = loss_configuration
         self.weighting = weighting
         self.frozen_parameters = tuple(frozen_parameters)
+        # Frozen modules a runner neither shards nor optimizes: target tables
+        # used only inside the loss, as whoever built this model declared them.
+        # Each once: the teacher may be the draft's own bound head.
+        self.frozen_modules = tuple(dict.fromkeys(frozen_modules))
+        own = {id(module) for module in self.modules()}
+        strangers = [
+            type(module).__name__
+            for module in self.frozen_modules
+            if id(module) not in own
+        ]
+        if strangers:
+            raise ValueError(
+                f"frozen_modules holds modules this model does not: {strangers}"
+            )
+        # Additive statistics emitted on training forwards and delivered after
+        # the optimizer update succeeds (e.g. MoE expert counts for bias updates).
+        declared_after_step = (
+            registration.training.after_step_statistics
+            if registration is not None
+            else ()
+        )
+        names = (*declared_after_step, *after_step_statistics)
+        if len(set(names)) != len(names):
+            raise ValueError(f"after_step_statistics declared more than once: {names}")
+        if names and not hasattr(objective, "apply_statistics"):
+            raise TypeError(
+                f"objective {name!r} declares after_step_statistics {names} and "
+                "defines no apply_statistics to receive them"
+            )
+        self.after_step_statistics = names
+        # The attention backend the run trains with, and the process groups of
+        # its sequence-parallel axis when it has one. A protocol that takes
+        # either reads it here; both are fixed for the model's lifetime.
+        self.attention_backend = attention_backend
+        self.sequence_parallel = sequence_parallel
+        # Where block anchors are drawn: "device" from the global generator in
+        # the forward, "host" before placement from (anchor_seed, sample id,
+        # epoch). Also fixed for the model's lifetime.
+        self.anchor_sampling = anchor_sampling
+        self.anchor_seed = anchor_seed
         if target_head is not None:
             target_head.requires_grad_(False)
             target_head.eval()
@@ -203,6 +303,11 @@ class ObjectiveModel(nn.Module):
         """
         protocol = self.draft_model.config.draft.spec_config.protocol
         slots = protocol.num_model_slots
+        slot_ids = torch.arange(slots, device=blocks.labels.device)
+        # compared, not indexed: a host index list is a synchronizing copy
+        acceptance_slots = torch.zeros_like(slot_ids, dtype=torch.bool)
+        for position in protocol.candidate_positions:
+            acceptance_slots |= slot_ids == position
         return self.predictions(
             output.hidden_states,
             batch,
@@ -210,15 +315,134 @@ class ObjectiveModel(nn.Module):
             mask=blocks.weights,
             labels=blocks.labels,
             unit_size=slots,
-            positions=torch.arange(slots, device=blocks.labels.device)
-            - protocol.prediction_positions[0],
+            positions=slot_ids - protocol.prediction_positions[0],
+            acceptance_slots=acceptance_slots,
             **options,
         )
 
-    def forward(self, batch, *, step, total_steps, **context):
+    def host_inputs(self, tensors, *, sample_ids, epoch):
+        """Extra batch tensors the objective derives on the host, before placement.
+
+        Args:
+            tensors: The batch tensors, on the host.
+            sample_ids: The batch's sample ids, one per row.
+            epoch: The epoch the batch belongs to.
+        """
+        training = self.registration.training if self.registration else None
+        if self.anchor_sampling == "host":
+            # The anchors replace the anchor capacity, the only host input an
+            # objective that samples anchors has (``validate_anchor_sampling``).
+            from .inputs import host_anchor_inputs
+
+            if epoch is None:
+                raise ValueError("host-drawn anchors need the batch's epoch")
+            return host_anchor_inputs(
+                tensors,
+                num_anchors=self.objective.num_anchors,
+                seed=self.anchor_seed,
+                sample_ids=sample_ids,
+                epoch=epoch,
+                draws_per_anchor=training.draws_per_anchor,
+            )
+        prepare = training.host_inputs if training else None
+        return (
+            {} if prepare is None else prepare(tensors, self.draft_model.config.draft)
+        )
+
+    def kernel_record(self):
+        """The loss kernels resolved so far, by the group they compute."""
+        return dict(self.loss_implementations.names)
+
+    def draft_state(self, state):
+        """The draft's entries of this module's state dict, under the draft's keys.
+
+        A parameter the draft holds under several names is kept under its
+        first name only.
+        """
+        seen, repeated = set(), set()
+        for key, value in self.draft_model.named_parameters(remove_duplicate=False):
+            if id(value) in seen:
+                repeated.add(key)
+            seen.add(id(value))
+        prefix = "draft_model."
+        return {
+            key[len(prefix) :]: value
+            for key, value in state.items()
+            if key.startswith(prefix) and key[len(prefix) :] not in repeated
+        }
+
+    def replay_arguments(self, replay_values, *, prepass=False):
+        """The forward's keyword argument that carries the declared window statistic.
+
+        Zero in a prepass. In a replay, the ratio of the statistic's sums over
+        the whole optimizer window and every rank, guarded against an empty
+        denominator and detached. Otherwise None: the objective then uses the
+        batch's own value. Empty for an objective without a statistic.
+
+        A runner calls this outside its wrapper so the division runs in the
+        precision the sums were pooled in, and hands the result to forward
+        uncast.
+
+        Args:
+            replay_values: The pooled sums by statistic name; empty outside a
+                replay.
+            prepass: Whether the forward only collects the statistic.
+        """
+        statistic = (
+            self.registration.training.window_statistic if self.registration else None
+        )
+        if statistic is None:
+            return {}
+        if prepass:
+            value = torch.zeros((), device=next(self.parameters()).device)
+        elif replay_values:
+            numerator, denominator = replay_values[statistic.argument_name]
+            denominator = denominator.where(denominator > 0, 1)
+            value = (numerator / denominator).detach()
+        else:
+            value = None
+        return {statistic.argument_name: value}
+
+    def apply_statistics(self, values):
+        """Apply pooled after-step statistics once an optimizer update succeeds.
+
+        Delegates to ``self.objective.apply_statistics(self, values)``; a
+        model that declares after-step statistics is built with an objective
+        that defines it. Issues no collective; every rank computes identical
+        buffer updates before any checkpoint snapshot.
+        """
+        return self.objective.apply_statistics(self, values)
+
+    def forward(self, batch, *, step, total_steps, prepass=False, **context):
+        """Run the objective on one batch.
+
+        Args:
+            batch: Captured batch tensors.
+            step: Optimizer updates applied so far.
+            total_steps: The schedule's horizon, or None.
+            prepass: Collect the window statistic only: the result carries
+                this rank's sums of it.
+            **context: Passed to the objective, with what ``replay_arguments``
+                returned for this call.
+        """
         from .inputs import valid_tokens
 
+        statistic = (
+            self.registration.training.window_statistic if self.registration else None
+        )
         valid_tokens(batch)
+        if self.anchor_sampling == "host":
+            missing = {"anchors", "anchor_keep"} | (
+                {"anchor_draws"}
+                if self.registration.training.draws_per_anchor
+                else set()
+            )
+            missing -= batch.keys()
+            if missing:
+                raise ValueError(
+                    f"this model draws anchors on the host; the batch lacks "
+                    f"{sorted(missing)}: pass it through host_inputs first"
+                )
         # Detach capture tensors centrally, including offline MTP features.
         batch = {
             key: value.detach() if isinstance(value, Tensor) else value
@@ -238,6 +462,16 @@ class ObjectiveModel(nn.Module):
         prepared = self.objective(
             self, batch, step=step, total_steps=total_steps, **context
         )
+        if self.registration is not None:
+            declared = self.registration.training.reduction
+            if (prepared.reduction == "global_microbatch") != (
+                declared == "microbatch"
+            ):
+                # In evaluation no runner is there to notice.
+                raise ValueError(
+                    f"{self.objective_name} declares the {declared!r} reduction and "
+                    f"returned a {prepared.reduction!r} prediction batch"
+                )
         result = execute_batch(
             prepared,
             None,
@@ -251,6 +485,10 @@ class ObjectiveModel(nn.Module):
                 ratios, sums = prepared.diagnostics()
             result.ratios.update(ratios)
             result.sums.update(sums)
+        if statistic is not None and prepass:
+            result.statistics[statistic.argument_name] = torch.stack(
+                result.ratios[statistic.ratio_name]
+            )
         return result
 
 

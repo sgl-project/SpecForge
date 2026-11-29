@@ -22,10 +22,12 @@ from .dflash import COMMON_MODULES
     "dspark",
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
+        samples_anchors=True,
         capture_method="dspark",
         minimum_loss_tokens=2,
         loss_mask_filter=has_consecutive_supervised_tokens,
         dataloader_workers=8,
+        reduction="microbatch",
     ),
     requires=("teacher_logits",),
     architectures=("DSparkDraftModel",),
