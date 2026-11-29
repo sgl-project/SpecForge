@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -78,17 +78,28 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
         scheduler_spec: Optional[SchedulerSpec] = None,
         max_grad_norm: Optional[float] = None,
         precision: PrecisionSpec,
+        cpu_offload: Optional[bool] = None,
     ) -> None:
         """
         Raises:
-            ValueError: An unknown sharding strategy, or a precision this runtime
-                does not hold: fp32 parameters as masters, fp32 or compute-dtype
+            ValueError: An unknown sharding strategy, a conflicting
+                ``cpu_offload`` setting, or a precision this runtime does not
+                hold: fp32 parameters as masters, fp32 or compute-dtype
                 gradients and fp32 floating buffers.
         """
         if parallel.sharding_strategy not in _RESHARD_AFTER_FORWARD:
             raise ValueError(
                 f"unknown sharding strategy {parallel.sharding_strategy!r}; "
                 f"expected one of {sorted(_RESHARD_AFTER_FORWARD)}"
+            )
+        if (
+            cpu_offload is not None
+            and optimizer_spec is not None
+            and bool(cpu_offload) != bool(optimizer_spec.offload_master)
+        ):
+            raise ValueError(
+                f"cpu_offload={bool(cpu_offload)} conflicts with "
+                f"optimizer_spec.offload_master={bool(optimizer_spec.offload_master)}"
             )
         super().__init__(
             parallel,
@@ -99,10 +110,29 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
             precision=precision,
         )
         self.compute_dtype = precision.compute_dtype
+        self._cpu_offload = (
+            bool(cpu_offload)
+            if cpu_offload is not None
+            else (
+                bool(optimizer_spec.offload_master)
+                if optimizer_spec is not None
+                else False
+            )
+        )
+        self._compute_device: Optional[torch.device] = None
         self._trainable: Tuple[nn.Parameter, ...] = ()
         self._artifact_dtypes: Dict[str, torch.dtype] = {}
         self._owned_groups: Tuple[Any, ...] = ()
         self._reference_layout: Optional[dict] = None
+        self._prefetch_chains: Tuple[Tuple[nn.Module, ...], ...] = ()
+
+    @property
+    def compute_device(self) -> Optional[torch.device]:
+        return self._compute_device
+
+    @property
+    def cpu_offload(self) -> bool:
+        return self._cpu_offload
 
     def _validate_precision(self, precision: PrecisionSpec) -> None:
         if not (
@@ -159,7 +189,11 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
             ValueError: A frozen module holds a trainable parameter, or
                 ``wrap`` is False.
         """
-        from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+        from torch.distributed.fsdp import (
+            CPUOffloadPolicy,
+            MixedPrecisionPolicy,
+            fully_shard,
+        )
 
         if not wrap:
             raise ValueError("the FSDP2 runtime requires wrap=True")
@@ -192,41 +226,60 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
             )
         else:
             self._reference_layout = None
+        compute_device = next(model.parameters()).device
         self._artifact_dtypes = _store_in_fp32(
             model,
             frozen_modules=frozen_modules,
             artifact_dtype=self.precision.artifact_dtype,
         )
-        mesh = self._mesh(next(model.parameters()).device)
+        mesh = self._mesh(compute_device)
+        if self.parallel_config.sharding_strategy == "NO_SHARD":
+            # Broadcast on the compute device before fully_shard so CPU offload
+            # does not hand CPU tensors to an NCCL replicate group.
+            _broadcast_replicas(model, mesh.get_group("replicate"))
         policy = MixedPrecisionPolicy(
             param_dtype=self.compute_dtype,
             reduce_dtype=self.precision.gradient_dtype,
             cast_forward_inputs=False,
         )
         reshard = _RESHARD_AFTER_FORWARD[self.parallel_config.sharding_strategy]
-        common_options = dict(
+        # Keep every frozen parameter (bound target tables plus training.frozen /
+        # protocol-frozen draft parameters) replicated in its built dtype instead
+        # of mixing bf16 non-trainable tensors into fp32 FSDP2 units.
+        ignored_params = {
+            p for module in frozen_modules for p in module.parameters()
+        } | {p for p in model.parameters() if not p.requires_grad}
+        common_options: Dict[str, Any] = dict(
             mesh=mesh,
             mp_policy=policy,
-            # Every unit, not only the root: a frozen table inside a block is
-            # otherwise taken by that block's unit before the root sees it.
-            ignored_params={
-                p for module in frozen_modules for p in module.parameters()
-            },
+            # Every unit, not only the root: a frozen parameter inside a block
+            # is otherwise taken by that block's unit before the root sees it.
+            ignored_params=ignored_params,
         )
-        # Wrap blocks bottom-up so nested _no_split_modules claim inner blocks
-        # before their enclosing modules, and keep root reshard_after_forward=False
-        # so FULL_SHARD does not immediately re-gather the root group for backward.
+        if self._cpu_offload:
+            common_options["offload_policy"] = CPUOffloadPolicy(
+                pin_memory=(compute_device.type == "cuda")
+            )
+        # Wrap trainable blocks bottom-up so nested _no_split_modules claim inner
+        # blocks before their enclosing modules, skip completely frozen blocks,
+        # and keep root reshard_after_forward=False so FULL_SHARD does not
+        # immediately re-gather the root group for backward.
         block_modules = [
             module
             for module in model.modules()
-            if module is not model and type(module) in block_classes
+            if module is not model
+            and type(module) in block_classes
+            and any(p.requires_grad for p in module.parameters())
         ]
         for module in reversed(block_modules):
             fully_shard(module, reshard_after_forward=reshard, **common_options)
         fully_shard(model, reshard_after_forward=False, **common_options)
-        if self.parallel_config.sharding_strategy == "NO_SHARD":
-            _broadcast_replicas(model, mesh.get_group("replicate"))
+        if self.parallel_config.sharding_strategy != "NO_SHARD":
+            self._prefetch_chains = _configure_prefetch(model, block_modules)
+        else:
+            self._prefetch_chains = ()
         self.module = model
+        self._compute_device = compute_device
         self._wrapped = True
         self._wrapper_kind = "fsdp2"
         self.auto_wrap_block_classes = block_classes
@@ -542,6 +595,31 @@ def _local_part(full: torch.Tensor, param) -> torch.Tensor:
             f"{tuple(param.to_local().shape)}"
         )
     return part.contiguous()
+
+
+def _configure_prefetch(
+    model: nn.Module, wrapped_blocks: Sequence[nn.Module]
+) -> Tuple[Tuple[nn.Module, ...], ...]:
+    """Wire explicit forward/backward all-gather prefetch along sibling block chains.
+
+    Grouping by direct parent handles sequential decoder stacks (including
+    heterogeneous sibling blocks such as P-EAGLE's ``EagleDecoderStage`` +
+    ``DecoderLayer``) while avoiding cross-wiring nested blocks.
+    """
+    wrapped_ids = {id(module) for module in wrapped_blocks}
+    chains = []
+    for parent in model.modules():
+        siblings = tuple(
+            child for child in parent.children() if id(child) in wrapped_ids
+        )
+        if len(siblings) < 2 or len({id(child) for child in siblings}) != len(siblings):
+            continue
+        for current, nxt in zip(siblings, siblings[1:]):
+            current.set_modules_to_forward_prefetch([nxt])
+        for prev, current in zip(siblings, siblings[1:]):
+            current.set_modules_to_backward_prefetch([prev])
+        chains.append(siblings)
+    return tuple(chains)
 
 
 def _broadcast_replicas(program: nn.Module, group) -> None:

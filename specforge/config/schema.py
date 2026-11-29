@@ -1098,8 +1098,10 @@ class TrainingConfig(StrictConfigModel):
     warmup_ratio: float = Field(default=0.015, ge=0.0, le=1.0)
     min_lr_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     max_grad_norm: float = Field(default=0.5, gt=0.0)
-    #: Keep FP32 Adam masters and moments on CPU while the trainable draft
-    #: remains on the accelerator.
+    #: Keep FP32 master parameters and optimizer state on CPU. Under ``fsdp``
+    #: this offloads ``BF16Optimizer``'s separate fp32 masters and moments;
+    #: under ``fsdp2`` it enables FSDP2's ``CPUOffloadPolicy`` (pinned host
+    #: memory on CUDA) for sharded parameters, gradients, and optimizer states.
     optimizer_cpu_offload: bool = False
     attention_backend: Literal["eager", "sdpa", "flex_attention", "fa", "usp"] = (
         "flex_attention"
@@ -1167,12 +1169,6 @@ class TrainingConfig(StrictConfigModel):
                 "training.attention_backend=usp"
             )
         if self.runtime == "fsdp2":
-            if self.optimizer_cpu_offload:
-                raise ValueError(
-                    "training.runtime=fsdp2 keeps the fp32 masters in the "
-                    "parameters; training.optimizer_cpu_offload has no copy to "
-                    "move to the host"
-                )
             if self.attention_backend == "usp":
                 raise ValueError(
                     "training.runtime=fsdp2 is untested with sequence "

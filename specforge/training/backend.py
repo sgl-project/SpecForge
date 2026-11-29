@@ -127,6 +127,17 @@ class TrainingBackend(abc.ABC):
     #: checkpoint then saves once.
     optimizer_state_is_replicated: bool = False
 
+    @property
+    def compute_device(self) -> Optional[torch.device]:
+        """The accelerator/host device forward passes and collectives run on.
+
+        ``None`` lets callers infer the device from module parameters. Runtimes
+        that offload sharded parameters to CPU (FSDP2 ``CPUOffloadPolicy``)
+        report their pre-offload compute device here so batch placement, RNG
+        forking, and NCCL reductions stay on the accelerator.
+        """
+        return None
+
     def learning_rate(self) -> Any:
         """The optimizer's current rate, or None when it does not report one."""
         return None
@@ -536,7 +547,9 @@ class FSDPTrainingBackend(TrainingBackend):
                 plain_params.append(param)
 
         result_device = (
-            local_tensor(params[0]).device if params else torch.device("cpu")
+            self.compute_device
+            if self.compute_device is not None
+            else (local_tensor(params[0]).device if params else torch.device("cpu"))
         )
         parts: List[torch.Tensor] = []
 
@@ -547,8 +560,15 @@ class FSDPTrainingBackend(TrainingBackend):
                 else torch.zeros((), dtype=torch.float32, device=bucket_device)
             )
             if dist.is_available() and dist.is_initialized():
-                for dim_idx in shard_dims:
-                    if mesh.size(dim_idx) > 1:
+                active_dims = [
+                    dim_idx for dim_idx in shard_dims if mesh.size(dim_idx) > 1
+                ]
+                if active_dims:
+                    if bucket_sq.device != result_device:
+                        bucket_sq = bucket_sq.to(
+                            device=result_device, dtype=torch.float32
+                        )
+                    for dim_idx in active_dims:
                         pg = mesh.get_group(dim_idx)
                         dist.all_reduce(bucket_sq, op=dist.ReduceOp.SUM, group=pg)
             parts.append(bucket_sq.to(device=result_device, dtype=torch.float32))
@@ -568,6 +588,8 @@ class FSDPTrainingBackend(TrainingBackend):
                 else torch.zeros((), dtype=torch.float32, device=plain_device)
             )
             if should_reduce_plain:
+                if plain_sq.device != result_device:
+                    plain_sq = plain_sq.to(device=result_device, dtype=torch.float32)
                 dist.all_reduce(
                     plain_sq, op=dist.ReduceOp.SUM, group=self.process_group
                 )
