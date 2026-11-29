@@ -245,6 +245,7 @@ def resolve_run(cfg, *, target_config=None):
     cfg = cfg.model_copy(update={"draft": encode_config(draft), "training": training})
     keys = resolved.required_inputs(draft)
     min_loss_tokens, loss_mask_filter = resolved.sample_requirements(draft)
+    varlen = cfg.training.batching == "varlen"
     normalizer = "canonical_unshifted_v1"
     storage = OfflineStorageContract(
         format="specforge_hidden_states_v1",
@@ -299,7 +300,7 @@ def resolve_run(cfg, *, target_config=None):
                 in ("fa", "flex_attention", "flex_flash")
             ),
         ),
-        build_collator=partial(canonical_data.build_collator, keys=keys),
+        build_collator=partial(canonical_data.build_collator, keys=keys, varlen=varlen),
         capture_layout=layout,
     )
     streaming = ()
@@ -332,6 +333,7 @@ def resolve_run(cfg, *, target_config=None):
     capabilities = AlgorithmCapabilities(
         attention_backends=requirements.attention_backends,
         required_batch_size=requirements.required_batch_size,
+        varlen_attention_backends=requirements.varlen_attention_backends,
         supports_vocab_mapping=vocab,
         supports_trim_loss_positions=True,
         supports_compact_teacher=vocab,
