@@ -139,6 +139,8 @@ def _build_program(
                 dtype=dtype,
             )
         )
+    if hasattr(draft, "initialize_transfer_space"):
+        draft.initialize_transfer_space()
     configure_kernels(draft, use_liger=use_liger, use_fused_conv=use_fused_conv)
     if gradient_checkpointing and hasattr(draft, "backbone"):
         draft.backbone.gradient_checkpointing = True
@@ -229,6 +231,27 @@ def _production_kernels_worker(rank, world, out_dir):
                 gradient_checkpointing=True,
                 extra_options={"ttt_length": 4},
             ),
+        ),
+        (
+            "domino_flex_liger_sgo_fp32",
+            _head_dim_16(by_arch["DominoDraftModel"]),
+            "SHARD_GRAD_OP",
+            torch.float32,
+            dict(backend="flex_attention", use_liger=_has_liger(), fused_loss=True),
+        ),
+        (
+            "dspine_flex_liger_full_bf16",
+            _head_dim_16(by_arch["DSpineDraftModel"]),
+            "FULL_SHARD",
+            torch.bfloat16,
+            dict(backend="flex_attention", use_liger=_has_liger(), fused_loss=True),
+        ),
+        (
+            "dspark_flex_liger_sgo_bf16",
+            _head_dim_16(by_arch["DSparkDraftModel"]),
+            "SHARD_GRAD_OP",
+            torch.bfloat16,
+            dict(backend="flex_attention", use_liger=_has_liger(), fused_loss=True),
         ),
     ]
     report = {}
