@@ -168,6 +168,59 @@ Then train offline with `specforge train` pointing `data.hidden_states_path` at
 `./cache/hidden_states/qwen3.6-27b-dmtp` and `draft` at
 `specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml`.
 
+### Dual-anchor DFlash2 training with a low-rank residual
+
+`DMTPResidualDraftModel` adds a separate DFlash2 training path. The existing
+`DMTPDraftModel` remains single-anchor with direct token/hidden fusion.
+The residual variant uses `[A, T1, MASK x 6]`, where T1 is the ground-truth
+next token during training. Only slots T2 through T7 receive token and
+selector supervision. Its T1 input is
+
+```text
+E(T1) + W_up W_down RMS(stopgrad(h_MTP))
+```
+
+RMS is parameter-free and computed in FP32 with epsilon `1e-6`. The default
+rank is 256. `W_down` uses the draft initializer (`std=0.02` in the preset)
+and `W_up` is zero-initialized. There is no activation between the two
+projections. A, MASK embeddings, target-context processing, DFlash2
+convolutions, and the selector are retained. The target and native MTP stay
+frozen while the draft, selector, and residual train together.
+
+The capture contract above is unchanged: for anchor `a`, read
+`mtp_hidden_states[a]`, which predicts `input_ids[a+1]`. Target context ends
+before A. This differs from a native Megatron array that stores the same MTP
+predictor state at `a-1`; do not shift already-captured features a second time.
+Training diagnostics describe the teacher-forced suffix, not end-to-end
+acceptance of an MTP-sampled T1.
+
+The Qwen3.8-27B preset keeps the DFlash2 2048-token sliding window, five draft
+layers, kernel-size-2/group-size-16 convolutions, and rank-256/top-16 selector:
+
+```bash
+specforge train -c examples/configs/offline/colocated/qwen3.8-27b-dmtp-residual.yaml
+```
+
+Set the target, feature, and checkpoint paths first. The example warm-starts
+from a **canonical DFlash2 checkpoint** via `initialization.weights_from`,
+preserving its backbone, convolutions, context projection, and selector;
+only `mtp_residual` is new. Convert an older public DFlash2 artifact first:
+
+```bash
+python scripts/convert_legacy_checkpoint.py \
+  --checkpoint /path/to/public-dflash2 \
+  --target-model /path/to/Qwen3.8-27B \
+  --output-dir /path/to/canonical-dflash2
+```
+
+The example uses 32K features, global batch 64 on eight trainers, 3634 steps,
+LR `1e-4`, about 100 warmup steps, and the standard DFlash2 token/selector
+losses. It is a training configuration, not a reproduced quality result.
+Online disaggregated training can use the same draft preset with the capture
+setup above, subject to the capture backend's existing model restrictions.
+This addition does not add DMTP speculative serving or SGLang checkpoint
+export; use a runtime that implements the matching dual-anchor residual.
+
 ## Inference
 
 DMTP adds an MTP step before parallel drafting. The runtime must coordinate

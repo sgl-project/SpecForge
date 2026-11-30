@@ -3,6 +3,7 @@
 from .dflash import DFlashDraftModel
 from .dflash2 import DFlash2DraftModel
 from .dmtp import DMTPDraftModel
+from .dmtp_residual import DMTPResidualDraftModel
 from .domino import DominoDraftModel
 from .dspark import DSparkDraftModel
 from .dspine import DSpineDraftModel
@@ -15,6 +16,7 @@ __all__ = [
     "DFlashDraftModel",
     "DFlash2DraftModel",
     "DMTPDraftModel",
+    "DMTPResidualDraftModel",
     "DominoDraftModel",
     "DSparkDraftModel",
     "DSpineDraftModel",

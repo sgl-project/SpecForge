@@ -93,6 +93,7 @@ class CanonicalDesignTest(unittest.TestCase):
                         "DominoDraftModel",
                         "DSpineDraftModel",
                         "DMTPDraftModel",
+                        "DMTPResidualDraftModel",
                     )
                     else 4
                 )
@@ -104,13 +105,19 @@ class CanonicalDesignTest(unittest.TestCase):
                     self.assertEqual(
                         _dataloader_num_workers(run.config, run.algorithm), workers
                     )
-                if draft.architecture in ("DFlash2DraftModel", "DMTPDraftModel"):
+                if draft.architecture in (
+                    "DFlash2DraftModel",
+                    "DMTPDraftModel",
+                    "DMTPResidualDraftModel",
+                ):
                     self.assertEqual(run.algorithm.name, "dflash")
                     self.assertEqual(
                         run.config.training.objective,
-                        {"DFlash2DraftModel": "dflash2", "DMTPDraftModel": "dmtp"}[
-                            draft.architecture
-                        ],
+                        {
+                            "DFlash2DraftModel": "dflash2",
+                            "DMTPDraftModel": "dmtp",
+                            "DMTPResidualDraftModel": "dmtp_residual",
+                        }[draft.architecture],
                     )
 
     def test_target_metadata_is_raw_and_shared_with_capture(self):

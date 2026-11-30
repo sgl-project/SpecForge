@@ -104,7 +104,8 @@ class DFlash2Objective:
             return 0.0
         return min((step - warmup + 1) / ramp, 1.0) if ramp else 1.0
 
-    def __call__(self, runtime, batch, *, step, total_steps, **context):
+    def forward_blocks(self, runtime, batch):
+        """Prepare model inputs independently of the shared CE/selector objective."""
         model = runtime.draft_model
         blocks = prepare_blocks(
             model.config.draft,
@@ -117,6 +118,11 @@ class DFlash2Objective:
             blocks.layer_inputs,
             output_logits=False,
         )
+        return blocks, output
+
+    def __call__(self, runtime, batch, *, step, total_steps, **context):
+        model = runtime.draft_model
+        blocks, output = self.forward_blocks(runtime, batch)
         scale = self.selector_scale(step, total_steps)
 
         def compute(calc):

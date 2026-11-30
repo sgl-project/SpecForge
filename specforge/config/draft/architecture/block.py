@@ -106,3 +106,25 @@ class ExternalFirstBlockSpec(BlockProtocol):
     @property
     def num_external_candidates(self) -> int:
         return 1
+
+
+@dataclass(frozen=True, kw_only=True)
+class DualAnchorBlockSpec(BlockProtocol):
+    """DMTP residual: [A, external T1, draft T2...]."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.block_size < 3:
+            raise ValueError("dual-anchor block_size must be at least 3")
+
+    @property
+    def num_draft_tokens(self) -> int:
+        return self.block_size - 2
+
+    @property
+    def prediction_positions(self) -> tuple[int, ...]:
+        return tuple(range(2, self.block_size))
+
+    @property
+    def num_external_candidates(self) -> int:
+        return 1
