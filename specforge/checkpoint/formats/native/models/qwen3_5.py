@@ -50,8 +50,15 @@ def validate_target(config, target):
             raise ValueError(f"target {name} must be explicit")
         if actual != value:
             raise ValueError(f"target {name} disagrees with draft")
+    for key, decoded in _decoded_target_ropes(target):
+        if decoded != rope:
+            raise ValueError(f"target {key} disagrees with draft")
+
+
+def _decoded_target_ropes(target):
     if target.get("rope_parameters") is None and target.get("rope_scaling") is None:
         raise ValueError("target must state rope_parameters or rope_scaling")
+    decoded = []
     for key in ("rope_parameters", "rope_scaling"):
         if target.get(key) is None:
             continue
@@ -73,8 +80,18 @@ def validate_target(config, target):
                 raise ValueError(f"target {key}.{name} disagrees with top-level {name}")
             values[name] = value
         values.setdefault("interleaved", False)
-        if decode_component("rope", values) != rope:
-            raise ValueError(f"target {key} disagrees with draft")
+        decoded.append((key, decode_component("rope", values)))
+    return decoded
+
+
+def decode_target_rope(target):
+    """Parse and validate native Qwen3.5/3.6 RoPE parameters into one canonical RopeSpec."""
+    decoded = _decoded_target_ropes(target)
+    first_key, rope = decoded[0]
+    for key, other in decoded[1:]:
+        if other != rope:
+            raise ValueError(f"target {key} disagrees with {first_key}")
+    return rope
 
 
 def _fields(config):

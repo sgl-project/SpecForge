@@ -93,6 +93,7 @@ class ServerCaptureSchema:
     last_hidden_feature: Optional[str]
     passthrough: Tuple[Tuple[str, str, Tuple[int, ...]], ...]
     attention_mask_feature: Optional[str] = None
+    mtp_hidden_feature: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -262,6 +263,18 @@ class SGLangServerCaptureAdapter:
                 self.server_capture = detect_server_capture(
                     info, server_url=self.base_url
                 )
+                if self.schema.mtp_hidden_feature is not None:
+                    states = info.get("internal_states") or []
+                    if not any(
+                        isinstance(state, Mapping)
+                        and state.get("spec_capture_mtp_hidden") is True
+                        for state in states
+                    ):
+                        raise RuntimeError(
+                            f"{self.base_url} does not advertise mtp_hidden capture "
+                            "in /server_info; set SPECFORGE_MTP_MODEL_PATH on the "
+                            "capture server"
+                        )
                 logger.info(
                     "%s runs spec capture via the %s",
                     self.base_url,
@@ -304,6 +317,8 @@ class SGLangServerCaptureAdapter:
             features["aux"] = self.schema.aux_feature
         if self.schema.last_hidden_feature is not None:
             features["last_hidden"] = self.schema.last_hidden_feature
+        if self.schema.mtp_hidden_feature is not None:
+            features["mtp_hidden"] = self.schema.mtp_hidden_feature
         passthrough: List[Dict[str, Any]] = []
         for feature_name, payload_key, trailing in self.schema.passthrough:
             if payload_key == "input_ids":
@@ -573,6 +588,7 @@ class SGLangServerCaptureAdapter:
                     ),
                     aux_feature_name=self.schema.aux_feature or "hidden_state",
                     target_feature_name=self.schema.last_hidden_feature or "target",
+                    mtp_feature_name=self.schema.mtp_hidden_feature,
                 )
             except CaptureMismatchError as exc:
                 # Loud boundary failure; free the server-written keys so a

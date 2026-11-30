@@ -40,7 +40,11 @@ Torch 2.14.1 and Transformers 5.19.0. SpecForge does not install SGLang as a
 package dependency. They can run in the same environment;
 the server remains a separate process. Separate environments are also supported
 through `capture_servers[].python_executable`. The plugin itself does not import
-the main SpecForge package. CI uses a separate `sf-capture` environment for
+the main SpecForge package for ordinary capture. Optional `mtp_hidden` capture
+additionally uses `specforge.inference.mtp_capture` from this checkout; install
+it with `--no-deps` to preserve the server stack. See
+[DMTP training](../../docs/sections/concepts/DMTP.md#training) for setup and the
+shifted `mtp_hidden` tensor contract. CI uses a separate `sf-capture` environment for
 the live server. Both CI environments install the revision specified by
 `SGLANG_COMMIT` in `.github/workflows/test.yaml`.
 

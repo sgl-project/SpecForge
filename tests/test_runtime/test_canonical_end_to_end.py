@@ -434,8 +434,6 @@ class BundledRecipeTest(unittest.TestCase):
                 colocated = deployment["mode"] == "local_colocated"
                 self.assertEqual(plan["role"], "all" if colocated else "both")
                 families.update(draft["architectures"])
-        # DSpine and DMTP ship no recipe; every other architecture must stay planned.
+        # DSpine ships no recipe; every other architecture must stay planned.
         expected = {draft.architecture for draft in drafts()}
-        self.assertLessEqual(
-            expected - {"DSpineDraftModel", "DMTPDraftModel"}, families
-        )
+        self.assertLessEqual(expected - {"DSpineDraftModel"}, families)

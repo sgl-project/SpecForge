@@ -732,11 +732,17 @@ def _build_online(
                 cfg, algorithm
             )
             layout = resolve_server_capture_layout(algorithm, cfg, modality=modality)
+            mtp_hidden_size = (
+                draft_config.spec_config.mtp_features.hidden_size
+                if layout.mtp_hidden_feature is not None
+                else None
+            )
             capture_schema = ServerCaptureSchema(
                 aux_feature=layout.aux_feature,
                 last_hidden_feature=layout.last_hidden_feature,
                 passthrough=layout.passthrough,
                 attention_mask_feature=layout.attention_mask_feature,
+                mtp_hidden_feature=layout.mtp_hidden_feature,
             )
             adapters = [
                 SGLangServerCaptureAdapter(
@@ -768,6 +774,7 @@ def _build_online(
                 draft_vocab_size=draft_vocab,
                 target_repr=target_repr,
                 aux_hidden_state_layer_ids=layers,
+                mtp_hidden_size=mtp_hidden_size,
                 prompt_epochs=cfg.training.num_epochs,
                 prompt_seed=_online_prompt_seed(cfg),
                 lease=cfg.runtime.producer_lease,

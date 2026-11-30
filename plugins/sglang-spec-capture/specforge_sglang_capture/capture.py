@@ -48,6 +48,7 @@ import torch
 from specforge_sglang_capture.sink import (
     ARTIFACT_AUX,
     ARTIFACT_LAST_HIDDEN,
+    ARTIFACT_MTP_HIDDEN,
     Sample,
     SpecCaptureSink,
     arena_bytes,
@@ -61,6 +62,8 @@ logger = logging.getLogger(__name__)
 SPEC_CAPTURE_KEY = "spec_capture"
 #: Bound on scheduler batches whose rows the sink still holds.
 MAX_PENDING_BATCHES_ENV = "SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES"
+#: Optional target checkpoint path enabling frozen native MTP feature capture.
+MTP_MODEL_PATH_ENV = "SPECFORGE_MTP_MODEL_PATH"
 
 _UNPARSED = object()
 
@@ -169,8 +172,12 @@ class CaptureObserver:
         available = {
             ARTIFACT_AUX: aux is not None,
             ARTIFACT_LAST_HIDDEN: last_hidden is not None,
+            ARTIFACT_MTP_HIDDEN: (
+                self.runtime.mtp_capture is not None and last_hidden is not None
+            ),
         }
         checked = []
+        reqs = {req.rid: req for req in batch.reqs}
         for item in items:
             if item.error is None:
                 if batch_error is not None:
@@ -181,29 +188,62 @@ class CaptureObserver:
                         error=(
                             f"the server did not capture {missing}; launch with "
                             "--enable-return-aux-hidden-states and "
-                            "--return-hidden-states-mode full"
+                            "--return-hidden-states-mode full; mtp_hidden additionally "
+                            f"requires {MTP_MODEL_PATH_ENV}"
                         ),
                     )
+                elif (
+                    ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
+                    and getattr(reqs[item.rid], "multimodal_inputs", None) is not None
+                ):
+                    item = dataclasses.replace(
+                        item, error="mtp_hidden capture supports text-only requests"
+                    )
             checked.append(item)
+        mtp_hidden = None
+        requested = [
+            item
+            for item in checked
+            if item.error is None
+            and ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
+        ]
+        if requested:
+            mtp_hidden = torch.zeros_like(last_hidden)
+            for item in requested:
+                req = reqs[item.rid]
+                ids = torch.tensor(
+                    req.origin_input_ids, device=last_hidden.device, dtype=torch.long
+                )
+                rows = slice(item.start, item.start + item.length)
+                mtp_hidden[rows] = self.runtime.mtp_capture(ids, last_hidden[rows])
         return CaptureDeviceOutput.from_rows(
-            self.runtime, checked, aux, last_hidden, copy=can_run_graph
+            self.runtime, checked, aux, last_hidden, mtp_hidden, copy=can_run_graph
         )
 
 
 def _select_rows(
-    items: List[CaptureItem], tensors: Sequence[Optional[torch.Tensor]], *, copy: bool
+    items: List[CaptureItem],
+    tensors: Sequence[Optional[torch.Tensor]],
+    *,
+    copy: bool,
+    copy_mask: Optional[Sequence[bool]] = None,
 ) -> Tuple[List[CaptureItem], List[Optional[torch.Tensor]]]:
     """Keep only the rows of capturable items, re-based onto the kept rows.
 
-    ``copy`` forces new storage, since graph outputs are overwritten by later
-    replays; gathering already allocates it.
+    ``copy`` forces new storage for tensors marked in ``copy_mask`` (all by
+    default), since graph outputs are overwritten by later replays; gathering
+    already allocates it.
     """
     spans = [(item.start, item.length) for item in items if item.error is None]
     present = [t for t in tensors if t is not None]
     if not spans or not present:
         return items, [None for _ in tensors]
     if _covers_all_rows(spans, present[0].shape[0]):
-        return items, [t.clone() if copy and t is not None else t for t in tensors]
+        should_copy = copy_mask if copy_mask is not None else (copy,) * len(tensors)
+        return items, [
+            t.clone() if flag and t is not None else t
+            for t, flag in zip(tensors, should_copy, strict=True)
+        ]
     index = torch.cat(
         [torch.arange(start, start + n, device=present[0].device) for start, n in spans]
     )
@@ -230,16 +270,23 @@ def _covers_all_rows(spans: List[Tuple[int, int]], num_rows: int) -> bool:
 class CaptureDeviceOutput:
     """DeviceAuxiliaryOutput holding a forward's capture rows on the device."""
 
-    def __init__(self, runtime, items, aux, last_hidden):
+    def __init__(self, runtime, items, aux, last_hidden, mtp_hidden=None):
         self.runtime = runtime
         self.items = items
         self.aux = aux
         self.last_hidden = last_hidden
+        self.mtp_hidden = mtp_hidden
 
     @classmethod
-    def from_rows(cls, runtime, items, aux, last_hidden, *, copy):
-        items, (aux, last_hidden) = _select_rows(items, (aux, last_hidden), copy=copy)
-        return cls(runtime, items, aux, last_hidden)
+    def from_rows(cls, runtime, items, aux, last_hidden, mtp_hidden=None, *, copy):
+        # mtp_hidden is freshly allocated per forward and never aliases graph outputs.
+        items, (aux, last_hidden, mtp_hidden) = _select_rows(
+            items,
+            (aux, last_hidden, mtp_hidden),
+            copy=copy,
+            copy_mask=(copy, copy, False),
+        )
+        return cls(runtime, items, aux, last_hidden, mtp_hidden)
 
     def copy_to_host(self, copy_tensor):
         if self.runtime.gpu_put:
@@ -247,24 +294,33 @@ class CaptureDeviceOutput:
             ready = torch.cuda.Event()
             ready.record()
             return CaptureHostOutput(
-                self.runtime, self.items, self.aux, self.last_hidden, ready_event=ready
+                self.runtime,
+                self.items,
+                self.aux,
+                self.last_hidden,
+                self.mtp_hidden,
+                ready_event=ready,
             )
         return CaptureHostOutput(
             self.runtime,
             self.items,
             copy_tensor(self.aux) if self.aux is not None else None,
             copy_tensor(self.last_hidden) if self.last_hidden is not None else None,
+            copy_tensor(self.mtp_hidden) if self.mtp_hidden is not None else None,
         )
 
 
 class CaptureHostOutput:
     """HostAuxiliaryOutput: publish finished capture requests, then hold them."""
 
-    def __init__(self, runtime, items, aux, last_hidden, *, ready_event=None):
+    def __init__(
+        self, runtime, items, aux, last_hidden, mtp_hidden=None, *, ready_event=None
+    ):
         self.runtime = runtime
         self.items = items
         self.aux = aux
         self.last_hidden = last_hidden
+        self.mtp_hidden = mtp_hidden
         self.ready_event = ready_event
 
     def _rows(self, tensor, item):
@@ -289,18 +345,29 @@ class CaptureHostOutput:
                 # Not held: the error result streams with this batch.
                 self.runtime.results[req.rid] = error_result(item.spec, error)
                 continue
-            samples.append(
-                (
-                    item.spec,
-                    self._rows(self.aux, item),
-                    self._rows(self.last_hidden, item),
+            if self.mtp_hidden is None:
+                samples.append(
+                    (
+                        item.spec,
+                        self._rows(self.aux, item),
+                        self._rows(self.last_hidden, item),
+                    )
                 )
-            )
+            else:
+                samples.append(
+                    (
+                        item.spec,
+                        self._rows(self.aux, item),
+                        self._rows(self.last_hidden, item),
+                        self._rows(self.mtp_hidden, item),
+                    )
+                )
             held.append(req)
         if not samples:
             return
         future = self.runtime.pending.submit(samples, ready_event=self.ready_event)
-        for index, (req, (spec, _, _)) in enumerate(zip(held, samples, strict=True)):
+        for index, (req, sample) in enumerate(zip(held, samples, strict=True)):
+            spec = sample[0]
             self.runtime.defer_response(
                 req,
                 CaptureCompletion(
@@ -432,6 +499,7 @@ class CaptureRuntime:
         # rid -> result dict, read by the streamer when the request streams.
         self.results: Dict[str, Dict[str, Any]] = {}
         self.pending = PendingCaptures(self, max_pending_batches)
+        self.mtp_capture = None
         self.observer = CaptureObserver(self)
 
 
@@ -485,6 +553,24 @@ def install(scheduler) -> CaptureRuntime:
     )
     method = features.aux_hidden_state_capture
     runtime.capture_method = str(getattr(method, "name", method)).lower()
+    mtp_model_path = os.environ.get(MTP_MODEL_PATH_ENV)
+    if mtp_model_path:
+        target_path = model_runner.model_config.model_path
+        if mtp_model_path != target_path and os.path.realpath(
+            mtp_model_path
+        ) != os.path.realpath(target_path):
+            raise RuntimeError(
+                f"{MTP_MODEL_PATH_ENV}={mtp_model_path!r} must match the server's "
+                f"--model-path {target_path!r}"
+            )
+        if runtime.is_writer:
+            from specforge.inference.mtp_capture import FrozenMTPCapture
+
+            runtime.mtp_capture = FrozenMTPCapture.from_pretrained(
+                mtp_model_path,
+                device=model_runner.device,
+                dtype=model_runner.dtype,
+            )
     model_runner.forward_observer = runtime.observer
     scheduler.output_streamer.spec_capture_results = runtime.results
     scheduler._specforge_capture_runtime = runtime

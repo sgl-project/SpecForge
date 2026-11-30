@@ -154,6 +154,7 @@ _OWNED_SERVER_ENV = {
     "ROCR_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "SGLANG_SPEC_CAPTURE_GPU_PUT": "capture_servers[].gpu_put",
     "SPECFORGE_SPEC_CAPTURE": "deployment.disaggregated.server_capture",
+    "SPECFORGE_MTP_MODEL_PATH": "the capture launcher",
     "SGLANG_SPEC_CAPTURE_ARENA_BYTES": "mooncake.arena_bytes",
     "FLASHINFER_DISABLE_VERSION_CHECK": "the capture launcher",
 }

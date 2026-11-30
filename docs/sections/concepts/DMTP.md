@@ -77,15 +77,96 @@ The unknown continuation positions receive draft prediction supervision.
 The MTP predictor state is detached, so the draft loss does not fine-tune
 the target's MTP module.
 
-For DMTP training, use the SpecForge implementation
-[branch](https://github.com/sgl-project/SpecForge/tree/feat/dmtp-plugin).
-Follow its [training guide](https://github.com/sgl-project/SpecForge/blob/feat/dmtp-plugin/docs/sections/advanced_features/dmtp.md)
-for capture-plugin setup, MTP feature preparation, and online or offline
-training. A [Qwen3.6-27B example configuration](https://github.com/sgl-project/SpecForge/blob/feat/dmtp-plugin/examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml)
-is provided on that branch; update the model and dataset paths and server URL
-for your environment. The guide documents supported target architectures,
-dependencies, and feature-alignment requirements. Its example layout and
-fusion interface should be read alongside the checkpoint you intend to train.
+### Capture contract
+
+The optional `mtp_hidden` server artifact is stored under the canonical
+`mtp_hidden_states` feature key with shape `[1, sequence_length, hidden_size]`.
+Its shifted alignment is:
+
+```text
+mtp_hidden_states[a] = MTP(input_ids[a], target_last_hidden[a - 1], causal MTP history)
+T1                   = input_ids[a + 1]
+```
+
+- Captured tensors are taken after the native MTP final RMSNorm, before `lm_head`.
+- Row `0` is zero padding and is never selected as a training anchor.
+- Target context visible to a block ends before anchor `a` (`context_end_offset = -1`).
+- Native MTP uses SGLang's shifted-prefill positions (`0 .. L - 2` for rows `1 .. L - 1`)
+  and retains causal history across the entire single-document request.
+- Multimodal capture and packed multi-document requests are not supported.
+
+The capture plugin executes `FrozenMTPCapture` (backed by canonical
+`MTPDraftModel` and selective safetensors loading) inside `CaptureObserver`
+after target prefill. It does not enable speculative decoding or modify SGLang
+source files, and drops `lm_head` before loading weights to avoid unnecessary
+GPU memory overhead.
+
+### Capture server setup
+
+Install the plugin and SpecForge (`--no-deps`) in the SGLang capture environment
+so the server's Torch/SGLang pins remain intact:
+
+```bash
+pip install --no-deps plugins/sglang-spec-capture
+pip install --no-deps -e .
+```
+
+Launch the target server with `SPECFORGE_SPEC_CAPTURE=1` and
+`SPECFORGE_MTP_MODEL_PATH` pointing to the same unquantized dense Qwen3.5/3.6
+checkpoint as `--model-path` (in `managed_local` mode, the SpecForge launcher
+sets `SPECFORGE_MTP_MODEL_PATH` automatically):
+
+```bash
+export SGLANG_PLUGINS=specforge_spec_capture
+export SPECFORGE_SPEC_CAPTURE=1
+export SPECFORGE_MTP_MODEL_PATH=/path/to/Qwen3.6-27B
+export MOONCAKE_MASTER_SERVER_ADDR=127.0.0.1:35551
+export MOONCAKE_METADATA_SERVER=http://127.0.0.1:35880/metadata
+export MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
+export MOONCAKE_PROTOCOL=tcp
+
+python -m sglang.launch_server \
+  --model-path /path/to/Qwen3.6-27B \
+  --speculative-algorithm DFLASH \
+  --enable-return-aux-hidden-states \
+  --return-aux-hidden-state-layer-ids 1 16 31 46 61 \
+  --return-hidden-states-mode full \
+  --chunked-prefill-size -1 \
+  --port 30000
+```
+
+When enabled, `/server_info` advertises `spec_capture_mtp_hidden: true`.
+
+### Online disaggregated training
+
+Run canonical `specforge train` against the capture server using the bundled
+preset (`specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml`) and example
+configuration (`examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml`):
+
+```bash
+specforge train -c examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml
+```
+
+### Offline preparation and training
+
+DMTP uses the standard `scripts/prepare_hidden_states.py` entrypoint with a
+DMTP draft preset. Each saved `.ckpt` record contains `input_ids`, `loss_mask`,
+`hidden_states`, and `mtp_hidden_states`:
+
+```bash
+python scripts/prepare_hidden_states.py \
+  --target-model-path /path/to/Qwen3.6-27B \
+  --draft specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml \
+  --data-path ./cache/dataset/nemotron_v2_train.jsonl \
+  --output-path ./cache/hidden_states/qwen3.6-27b-dmtp \
+  --chat-template qwen3.5 \
+  --max-length 4096 \
+  --server-urls http://127.0.0.1:30000
+```
+
+Then train offline with `specforge train` pointing `data.hidden_states_path` at
+`./cache/hidden_states/qwen3.6-27b-dmtp` and `draft` at
+`specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml`.
 
 ## Inference
 
@@ -103,8 +184,8 @@ native MTP implementation all affect the result.
 
 ## Using DMTP in SpecForge
 
-Use the training branch linked above for its supported training workflow,
-and a checkpoint-compatible serving implementation for inference. The
+Follow the training workflow above for online or offline DMTP training,
+and use a checkpoint-compatible serving implementation for inference. The
 following release details identify the two published drafts and their
 runtime requirements.
 

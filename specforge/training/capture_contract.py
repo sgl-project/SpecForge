@@ -16,6 +16,7 @@ class ServerCaptureContract:
     target_hidden_size: int
     target_vocab_size: int
     draft_vocab_size: int
+    mtp_hidden_size: int | None = None
 
 
 def resolve_server_capture_contract(
@@ -51,6 +52,11 @@ def resolve_server_capture_contract(
             f"resolved server capture layer ids must be unique, got {layers!r}"
         )
 
+    mtp_hidden_size = (
+        int(draft_cfg["spec_config"]["mtp_features"]["hidden_size"])
+        if streaming.layout.mtp_hidden_feature is not None
+        else None
+    )
     return ServerCaptureContract(
         method=streaming.capture_method,
         aux_layer_ids=tuple(layers),
@@ -59,6 +65,7 @@ def resolve_server_capture_contract(
         draft_vocab_size=int(
             draft_cfg.get("draft_vocab_size") or draft_cfg["vocab_size"]
         ),
+        mtp_hidden_size=mtp_hidden_size,
     )
 
 

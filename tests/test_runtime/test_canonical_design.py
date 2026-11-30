@@ -92,6 +92,7 @@ class CanonicalDesignTest(unittest.TestCase):
                         "DSparkDraftModel",
                         "DominoDraftModel",
                         "DSpineDraftModel",
+                        "DMTPDraftModel",
                     )
                     else 4
                 )
