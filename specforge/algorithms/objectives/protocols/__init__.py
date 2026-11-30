@@ -4,6 +4,7 @@ from . import (  # noqa: F401
     dflash,
     dflash2,
     dmtp,
+    dmtp_residual,
     domino,
     dspark,
     dspine,

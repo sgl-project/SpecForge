@@ -190,6 +190,8 @@ def prepare_blocks(
     input_offset=0,
     context_offset=0,
     prefix=False,
+    known_prefix_tokens=1,
+    min_anchor=0,
 ):
     """Sample adjacent supervised anchors and isolate each independent draft block.
 
@@ -205,16 +207,20 @@ def prepare_blocks(
     if "lengths" in batch and batch["lengths"].numel() > ids.shape[0]:
         raise ValueError("block objectives require unpacked sequences")
     valid = supervised[:, :-1] & supervised[:, 1:]
+    valid = valid & (torch.arange(valid.shape[1], device=ids.device) >= min_anchor)
     if "anchors" in batch:
         anchors, keep = batch["anchors"], batch["anchor_keep"]
         if anchors.shape != keep.shape or anchors.shape[0] != ids.shape[0]:
             raise ValueError("host anchors must be [batch, count] with their keep mask")
+        keep = keep & (anchors >= min_anchor)
     else:
         capacity = batch.get("anchor_capacity")
         anchors, keep = sample_anchors(
             valid, num_anchors, None if capacity is None else capacity.numel()
         )
     spec, size = config.spec_config, config.spec_config.protocol.num_model_slots
+    if not 1 <= known_prefix_tokens <= size:
+        raise ValueError("known_prefix_tokens must fit within the model block")
     slots = torch.arange(size, device=ids.device)
     positions = anchors[..., None] + input_offset + slots
     label_positions = anchors[..., None] + label_offset + slots
@@ -233,9 +239,9 @@ def prepare_blocks(
         allowed = (allowed | ~prediction).long().cumprod(-1).bool() & allowed
     weights = (allowed & prediction).float()
     noisy = torch.full_like(labels, spec.target_features.mask_token_id)
-    noisy[..., 0] = gather(ids, anchors + input_offset).masked_fill(
-        ~keep, spec.target_features.mask_token_id
-    )
+    noisy[..., :known_prefix_tokens] = gather(
+        ids, positions[..., :known_prefix_tokens]
+    ).masked_fill(~keep[..., None], spec.target_features.mask_token_id)
     query = positions.flatten(1)
     context = torch.arange(ids.shape[1], device=ids.device).expand(ids.shape[0], -1)
     keys = torch.cat((context, query), dim=1)

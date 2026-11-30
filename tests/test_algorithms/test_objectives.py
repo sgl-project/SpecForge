@@ -14,6 +14,7 @@ from specforge.algorithms.objectives.inputs import prepare_blocks
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.layers.attention.masks import dense_attention_mask
 from tests.test_config.draft_fixtures import draft_config
+from tests.test_config.test_draft_dmtp_residual_spec import residual_config
 from tests.test_config.test_draft_mtp_spec import mtp_config
 from tests.test_modeling.test_canonical_dflash2 import dflash2_config
 from tests.test_modeling.test_canonical_dmtp import model_config as dmtp_config
@@ -32,6 +33,7 @@ def configurations():
         domino_config(),
         dspine_config(),
         dmtp_config(),
+        residual_config(),
         mtp_config(target_bindings=(), target_logit_transform=None),
         eagle_config(),
         peagle_config(),
@@ -128,7 +130,7 @@ class ObjectiveTest(unittest.TestCase):
                     self.assertTrue(
                         all(t.grad is None for t in batch.values() if t.requires_grad)
                     )
-        self.assertEqual(len(objective_registrations()), 9)
+        self.assertEqual(len(objective_registrations()), 10)
 
     def test_block_alignment_and_empty_supervision(self):
         config = dmtp_config()

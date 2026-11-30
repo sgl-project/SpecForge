@@ -10,6 +10,7 @@ from .architecture import (
     ArchitectureSpec,
     DFlash2Spec,
     DFlashSpec,
+    DMTPResidualSpec,
     DMTPSpec,
     DominoSpec,
     DSparkSpec,
@@ -254,3 +255,4 @@ register_spec("Eagle3DraftModel", Eagle3Spec, validate_eagle3)
 register_spec("PEagleDraftModel", PEagleSpec, validate_peagle)
 register_spec("MTPDraftModel", MTPSpec, validate_mtp)
 register_spec("DMTPDraftModel", DMTPSpec, validate_target_context)
+register_spec("DMTPResidualDraftModel", DMTPResidualSpec, validate_dflash2)

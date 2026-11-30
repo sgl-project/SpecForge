@@ -1,5 +1,14 @@
 {
  "recipes": {
+  "offline/colocated/qwen3.8-27b-dmtp-residual.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 8,
+   "fused_conv": true,
+   "fused_loss": true,
+   "liger": true,
+   "loss_checkpoint": true,
+   "loss_chunk": 128
+  },
   "offline/colocated/deepseek-v3-671b-eagle3.yaml": {
    "attention_backend": "flex_attention",
    "dataloader_workers": 4,
