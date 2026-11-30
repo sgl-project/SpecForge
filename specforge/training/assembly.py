@@ -177,10 +177,11 @@ def _training_runtime(cfg: Config) -> TrainingRuntime:
         else None
     )
     return TrainingRuntime.resolve(
-        cfg.training.runtime,
+        cfg.training.runtime_name,
         model_dtype=getattr(torch, cfg.model.torch_dtype),
         sharding_strategy=cfg.training.fsdp_sharding,
         gradient_dtype=gradient_dtype,
+        named=cfg.training.runtime is not None,
     )
 
 

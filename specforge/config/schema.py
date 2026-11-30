@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import warnings
 from typing import Dict, List, Literal, Mapping, Optional
 from urllib.parse import urlparse
 
@@ -1073,14 +1074,16 @@ class TrainingConfig(StrictConfigModel):
     batch_size: int = Field(default=1, gt=0)
     accumulation_steps: int = Field(default=1, gt=0)
     fsdp_sharding: Literal["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"] = "SHARD_GRAD_OP"
-    #: The data-parallel runtime. ``fsdp`` (DDP for ``NO_SHARD``, FSDP1
-    #: otherwise) stores the trainable draft in ``model.torch_dtype``,
-    #: accumulates and reduces gradients in it, and keeps fp32 masters in the
-    #: optimizer. ``fsdp2`` stores the trainable draft in fp32 (the masters),
-    #: computes in ``model.torch_dtype``, and accumulates and reduces gradients in
-    #: fp32 by default (or ``model.torch_dtype`` via ``training.gradient_dtype``),
-    #: driving registry-built optimizers directly.
-    runtime: Literal["fsdp", "fsdp2"] = "fsdp"
+    #: The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which
+    #: stores the trainable draft in fp32 (the masters), computes in
+    #: ``model.torch_dtype``, and accumulates and reduces gradients in fp32 by
+    #: default (or ``model.torch_dtype`` via ``training.gradient_dtype``),
+    #: driving registry-built optimizers directly. ``fsdp`` (DDP for
+    #: ``NO_SHARD``, FSDP1 otherwise) is the previous runtime: it stores the
+    #: trainable draft in ``model.torch_dtype``, accumulates and reduces
+    #: gradients in it, and keeps fp32 masters in the optimizer. A run that
+    #: resumes an ``fsdp`` checkpoint has to name one of the two.
+    runtime: Optional[Literal["fsdp", "fsdp2"]] = None
     #: Optional gradient accumulation and reduction dtype override. ``None``
     #: follows the runtime default (``model.torch_dtype`` for ``fsdp``,
     #: ``float32`` for ``fsdp2``). Under ``fsdp2``, setting this to
@@ -1166,13 +1169,26 @@ class TrainingConfig(StrictConfigModel):
                 "training.sp_ulysses_size/sp_ring_size require "
                 "training.attention_backend=usp"
             )
-        if self.runtime == "fsdp2" and self.optimizer_cpu_offload:
+        if self.runtime_name == "fsdp2" and self.optimizer_cpu_offload:
             raise ValueError(
                 "training.runtime=fsdp2 keeps the fp32 masters in the "
                 "parameters; training.optimizer_cpu_offload has no copy to "
-                "move to the host"
+                "move to the host. Set training.runtime=fsdp to keep the offload."
+            )
+        if self.runtime == "fsdp":
+            warnings.warn(
+                "training.runtime=fsdp is the previous runtime, kept for platforms "
+                "where fsdp2 is not validated yet, and will be removed. Leave "
+                "training.runtime unset to train on fsdp2.",
+                FutureWarning,
+                stacklevel=2,
             )
         return self
+
+    @property
+    def runtime_name(self) -> str:
+        """The runtime in effect: the one named, else the default."""
+        return self.runtime or "fsdp2"
 
 
 class Config(StrictConfigModel):
@@ -1259,7 +1275,7 @@ class Config(StrictConfigModel):
             )
         if self.training.gradient_dtype is not None:
             if (
-                self.training.runtime == "fsdp"
+                self.training.runtime_name == "fsdp"
                 and self.training.gradient_dtype != self.model.torch_dtype
             ):
                 raise ValueError(
@@ -1268,7 +1284,7 @@ class Config(StrictConfigModel):
                     f"training.gradient_dtype={self.training.gradient_dtype}"
                 )
             if (
-                self.training.runtime == "fsdp2"
+                self.training.runtime_name == "fsdp2"
                 and self.training.gradient_dtype
                 not in ("float32", self.model.torch_dtype)
             ):

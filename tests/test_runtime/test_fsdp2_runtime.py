@@ -7,6 +7,7 @@ import copy
 import os
 import tempfile
 import unittest
+import warnings
 from dataclasses import replace
 from unittest import mock
 
@@ -938,6 +939,38 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
         # 4. fsdp2 -> fsdp is refused before wrapping.
         with self.assertRaisesRegex(ValueError, "runtime=fsdp2"):
             build_trainer(fsdp_bf16, fsdp2_state, sharding="SHARD_GRAD_OP")
+
+        # 5. A default is not a decision to migrate: an fsdp checkpoint (or a
+        # legacy one) under an unnamed fsdp2 is refused, a named one is logged.
+        by_default = replace(fsdp2_bf16, named=False)
+        for state in (base_state, legacy_state):
+            with self.assertRaisesRegex(ValueError, "leaves training.runtime"):
+                build_trainer(by_default, state)
+        build_trainer(by_default, fsdp2_state)
+        with self.assertLogs("specforge.training.trainer", "WARNING") as logged:
+            build_trainer(fsdp2_bf16, base_state)
+        self.assertIn("migrating /tmp/ckpt", logged.output[0])
+
+    def test_an_unnamed_runtime_is_fsdp2_and_stays_unnamed_in_a_role_config(self):
+        """A worker revalidates a full dump; the default must not read as a choice there."""
+        from specforge.cli import _config_for_role
+        from specforge.training.assembly import _training_runtime
+
+        base = {
+            "model": {"target_model_path": "target"},
+            "data": {"hidden_states_path": "features"},
+            "draft": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
+        }
+        for named, expected in ((None, "fsdp2"), ("fsdp2", "fsdp2"), ("fsdp", "fsdp")):
+            with self.subTest(runtime=named), warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                training = {} if named is None else {"runtime": named}
+                cfg = _config_for_role(
+                    Config.model_validate({**base, "training": training}), "all"
+                )
+                runtime = _training_runtime(cfg)
+                self.assertEqual(runtime.name, expected)
+                self.assertEqual(runtime.named, named is not None)
 
     def test_config_and_backend_gradient_dtype_opt_in(self):
         from specforge.training.assembly import _training_runtime

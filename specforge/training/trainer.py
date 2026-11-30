@@ -341,6 +341,21 @@ class Trainer:
                 None,
                 "fsdp",
             )
+            if resuming_from_fsdp:
+                if not runtime.named:
+                    raise ValueError(
+                        f"checkpoint {resume_from} was written by "
+                        "training.runtime=fsdp and this config leaves "
+                        "training.runtime to its default, fsdp2. Set "
+                        "training.runtime=fsdp to continue on the runtime that wrote "
+                        "it, or training.runtime=fsdp2 to migrate it: fsdp cannot "
+                        "resume an fsdp2 checkpoint."
+                    )
+                logging.getLogger(__name__).warning(
+                    "migrating %s from training.runtime=fsdp to fsdp2: fsdp cannot "
+                    "resume the checkpoints this run writes",
+                    resume_from,
+                )
             saved_options = state.get("canonical_objective_options")
             if "canonical_objective" in resume_contract and isinstance(
                 saved_options, dict
