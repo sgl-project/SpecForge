@@ -292,8 +292,16 @@ process exited. Cross-entropy fell for all three between steps 5 and 100:
 EAGLE3 27.2 to 6.6, DFlash 20.4 to 6.1, DSpark 35.1 to 16.2. With three
 drafters the store held about 30 GB at the default watermarks.
 
+Seven drafters. A second test filled one node with eight B200 GPUs:
+Kimi-Linear-48B-A3B-Base as the target on GPU 0 and seven DSpark drafters with
+the same layers on GPUs 1 to 7 (SGLang captures Kimi Linear only through its
+DSpark hook). About 15 runs of 4,000 to 4,800 samples each trained all seven from
+one `specforge train -c`; their speed is in
+[Many drafters on one store](#many-drafters-on-one-store).
+
 Not tested yet: acceptance length after a full run, a long run against solo
-runs, targets other than Qwen3, and drafters whose trainers use several GPUs.
+runs, drafters with different layers on targets other than Qwen3, and drafters
+whose trainers use several GPUs.
 
 ## Capture speed
 
@@ -493,6 +501,77 @@ help once the GPU is busy, because
 makes each request wait longer (0.37 s to 0.64 s with two drafters from `c = 4`
 to `c = 8`) and lets the store pass the high watermark by up to `c x b`
 samples.
+
+## Many drafters on one store
+
+With many drafters the reads matter as much as the writes. Every trainer
+fetches its samples from the store segment of the capture server that wrote
+them, and a sample stays in the store, counted against the watermarks, until
+the optimizer step that used it is acknowledged.
+
+Measured on one node with eight B200 GPUs: Kimi-Linear-48B-A3B-Base on GPU 0
+(TP 1), seven DSpark drafters with the same layers on GPUs 1 to 7, batch size
+1, `c = 4`, `b = 8`, about 1,000 tokens per prompt, so 27.5 MB per sample and
+drafter. Capture never limited these runs: one request wrote 1.36 GB in about
+130 ms and the capture GPU was 5-35% busy.
+
+### Reads
+
+```text
+steps/s per drafter              prefetch 1   prefetch 2   prefetch 4   prefetch 16   fetch per sample
+one drafter alone                     -            -          20.6           -          12 ms
+7 drafters, Mooncake defaults       18.8           -          17.0         16.5         39-122 ms
+7 drafters, 16 TCP threads          20.6         20.9         20.9           -          11-12 ms
+```
+
+Prefetch is `data.dataloader_num_workers`: how many batches each trainer
+fetches ahead.
+
+- With the defaults, seven trainers read from one segment at about 3.5 GB/s
+  together, less than the 4 GB/s they need. A deeper prefetch only queues more
+  reads: each fetch gets slower, and more of them outlive Mooncake's 500 ms
+  read lease (`-707`, retried after 2 s): 0, 34 and 415 times at prefetch 1, 4
+  and 16.
+- `MC_NUM_TCP_IO_THREADS=16` and `MC_TCP_LANES_PER_PEER=16`, set for the whole
+  run, bring every drafter back to its solo speed: 7 x 20.9, about 146 samples/s
+  from one capture GPU. Leave out `MC_STORE_MEMCPY=0` when writes keep up, as
+  they did here: with it, 40 puts failed with `-800` in one of three runs.
+- Prefetch only has to cover the fetch:
+  `prefetch >= fetch time x batches/s per trainer`, rounded up. Here a fetch
+  takes 11 ms against a 47 ms step, so prefetch 1 is enough. A deeper prefetch
+  only adds refs that count against the watermarks.
+
+### Watermarks
+
+A trainer running at full speed holds about `3A + prefetch` refs in flight,
+where `A` is its refs per optimizer step (ranks x batch size x accumulation
+steps): the window it trains, the previous window while its ack runs in the
+background, and the next window, which round-robin dispatch opens only once all
+`A` refs are published. When the producer resumes at the low watermark, new
+refs arrive one poll (0.1 s on average) and one request (about 0.4 s here)
+later.
+
+```text
+low    >=  3A + prefetch + samples/s per trainer x (poll + request time)
+high   >=  low + c x b
+store  <=  drafters x (high + c x b + A) x sample size
+```
+
+```text
+A    high/low   samples/s per drafter    store peak
+1    256/192    20.9                     42 GB
+1     64/32     20.6                     11 GB
+1     32/16     20.0   (-3%)             10 GB
+1     16/8      17.6   (-15%)             6 GB
+32   128/96     23.3   (5% waiting)      26 GB
+32    64/40     19.3   (-17%)            18 GB
+```
+
+With prefetch 4 the rule asks for a low watermark of about 17 at `A = 1` and
+about 112 at `A = 32`, where the speed starts to drop. The producer pauses on
+the fullest channel, so with drafters of equal speed every channel can reach
+the high watermark, and the store grows with the number of drafters and with
+the sample size.
 
 ## Limits of this version
 
