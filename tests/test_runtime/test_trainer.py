@@ -599,6 +599,30 @@ class TestTrainerController(unittest.TestCase):
 
         self.assertEqual(batch_token_counts(padded_batch()), (5, 8, 4))
         self.assertEqual(batch_token_counts(_batch()), (0, 0, 0))
+        unmasked = padded_batch()
+        del unmasked.tensors["attention_mask"]
+        self.assertEqual(batch_token_counts(unmasked), (8, 8, 5))
+        del unmasked.tensors["loss_mask"]
+        self.assertEqual(batch_token_counts(unmasked), (8, 8, 0))
+        program = TinyProgram()
+        unlogged = _controller(
+            program, FakeBackend(program), run_id="r", max_steps=1, num_epochs=1
+        )
+        unlogged.fit([padded_batch()])
+        self.assertEqual(unlogged._perf.positions, 0)
+        # batches without input_ids compute no positions: report no padding
+        no_ids = []
+        program = TinyProgram()
+        _controller(
+            program,
+            FakeBackend(program),
+            run_id="r",
+            max_steps=1,
+            num_epochs=1,
+            log_interval=1,
+            logger=lambda metrics, step: no_ids.append(dict(metrics)),
+        ).fit([_batch()])
+        self.assertEqual(no_ids[0]["perf/padding_fraction"], 0.0)
         program = TinyProgram()
         backend = FakeBackend(program)
         logged = []
