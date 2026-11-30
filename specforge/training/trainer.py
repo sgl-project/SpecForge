@@ -34,7 +34,7 @@ from specforge.algorithms.common.providers import (
 )
 from specforge.runtime.data_plane import FeatureDataLoader, FeatureStore
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
-from specforge.training.checkpoint import CheckpointManager
+from specforge.training.checkpoint import CheckpointManager, unnamed_migration
 from specforge.training.contracts import (
     RUNTIMES,
     OptimizerSpec,
@@ -343,14 +343,7 @@ class Trainer:
             )
             if resuming_from_fsdp:
                 if not runtime.named:
-                    raise ValueError(
-                        f"checkpoint {resume_from} was written by "
-                        "training.runtime=fsdp and this config leaves "
-                        "training.runtime to its default, fsdp2. Set "
-                        "training.runtime=fsdp to continue on the runtime that wrote "
-                        "it, or training.runtime=fsdp2 to migrate it: fsdp cannot "
-                        "resume an fsdp2 checkpoint."
-                    )
+                    raise unnamed_migration(resume_from)
                 logging.getLogger(__name__).warning(
                     "migrating %s from training.runtime=fsdp to fsdp2: fsdp cannot "
                     "resume the checkpoints this run writes",

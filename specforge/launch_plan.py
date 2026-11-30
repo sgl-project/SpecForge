@@ -938,6 +938,27 @@ def _validate_consumer_database(
         )
 
 
+def _refuse_unnamed_migration(cfg: Config) -> None:
+    """Refuse a resume the trainer would refuse, before a worker starts.
+
+    An online consumer that fails publishes its failure, and the producer then
+    drops every capture of the attempt: the run could no longer follow the
+    advice in the error.
+    """
+    resume_from = cfg.resume_path
+    if resume_from is None or cfg.training.runtime is not None:
+        return
+    from specforge.training.checkpoint import CheckpointManager, unnamed_migration
+
+    try:
+        saved_runtime = CheckpointManager.recorded_runtime(resume_from)
+    except FileNotFoundError:
+        # planned on a host without the checkpoint: the trainer reads it
+        return
+    if saved_runtime in (None, "fsdp"):
+        raise unnamed_migration(resume_from)
+
+
 def _validate_capture_urls(
     cfg: Config,
     *,
@@ -1087,6 +1108,7 @@ def build_launch_plan(
             consumer_env[_MANAGED_CHILD_ENV] = "1"
 
     _validate_capture_urls(cfg, role=role, base_env=base_env)
+    _refuse_unnamed_migration(cfg)
     _validate_consumer_database(
         cfg,
         role=role,

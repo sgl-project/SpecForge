@@ -13,11 +13,13 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
 
+import torch
 from pydantic import ValidationError
 
 from specforge.cli import _config_for_role, main
@@ -2197,6 +2199,35 @@ class LaunchPlanTest(unittest.TestCase):
                     requested_role="consumer",
                     env=MOONCAKE_ENV,
                 )
+
+    def test_unnamed_runtime_refuses_an_fsdp_checkpoint_before_a_worker_starts(self):
+        """A consumer that fails after it starts costs the attempt its captures."""
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = os.path.join(root, "run-step10")
+            os.makedirs(checkpoint)
+            state = os.path.join(checkpoint, "training_state.pt")
+            open(os.path.join(root, "consumer.sqlite"), "a", encoding="utf-8").close()
+            raw = _config(mode="disaggregated").model_dump()
+            raw["deployment"]["disaggregated"]["control_dir"] = root
+            raw["training"]["resume_from"] = checkpoint
+
+            def plan(runtime):
+                raw["training"]["runtime"] = runtime
+                return build_launch_plan(
+                    Config.model_validate(raw), config_path="run.yaml", env=MOONCAKE_ENV
+                )
+
+            # {}: a checkpoint older than the recorded runtime
+            for recorded in ({"runtime": "fsdp"}, {}):
+                torch.save(recorded, state)
+                with self.assertRaisesRegex(ValueError, "runtime=fsdp to continue"):
+                    plan(None)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", FutureWarning)
+                    self.assertEqual(plan("fsdp").role, "consumer")
+                self.assertEqual(plan("fsdp2").role, "consumer")
+            torch.save({"runtime": "fsdp2"}, state)
+            self.assertEqual(plan(None).role, "consumer")
 
     def test_online_disaggregated_schema_rejects_shared_directory_store(self):
         raw = _config(mode="disaggregated").model_dump()
