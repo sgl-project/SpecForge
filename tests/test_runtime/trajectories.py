@@ -25,7 +25,7 @@ import re
 import struct
 import sys
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -191,6 +191,7 @@ def every_case(ranks=()):
         for architecture, world in _RECIPE_CASES
     )
     selected.append(_USP_CASE)
+    selected.append(replace(_USP_CASE, runtime="fsdp2"))
     selected.append(Case("DFlashDraftModel", accumulation_steps=2, batch_size=2))
     selected.append(
         Case("DFlashDraftModel", **_TWO_RANKS, evaluated=True, empty_eval_rank=1)
