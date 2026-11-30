@@ -20,9 +20,13 @@ def expected_acceptance(predictions, outputs, supervision):
 
 
 def depth_accuracy(predictions, outputs, supervision, *, depths):
-    """Return one chunk's correct and supervised position counts by depth."""
-    supervised = supervision.mask > 0
-    correct = (outputs["logits"].argmax(-1) == supervision.labels) & supervised
+    """Return one chunk's correct and supervised position counts by depth.
+
+    A teacher token outside the draft vocabulary counts as a miss, as in serving.
+    """
+    supervised = predictions.mask > 0
+    in_vocab = supervision.mask > 0
+    correct = (outputs["logits"].argmax(-1) == supervision.labels) & in_vocab
     depth = predictions.positions.flatten()
     counts = torch.zeros(depths, device=depth.device)
     return {

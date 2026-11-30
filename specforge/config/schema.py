@@ -1497,7 +1497,8 @@ def apply_overrides(config: Config, overrides: List[str]) -> Config:
 
     Only the file's own fields and the overridden ones count as set afterwards.
     Keys under an untyped mapping (``training.objective_options`` and the like)
-    may be new, and their values are parsed as YAML. ``null`` clears a section.
+    may be new, and their values are parsed as YAML. ``null`` (or ``~``) clears
+    an optional field or section; a required field rejects it.
     """
     import yaml
 
@@ -1526,13 +1527,9 @@ def apply_overrides(config: Config, overrides: List[str]) -> Config:
         current = _override_field(owner, keys[-1], path)
         untyped = isinstance(owner, dict)
         structured = isinstance(current, (BaseModel, dict, list)) or current is None
-        # null clears a section, e.g. a recipe's initialization when resuming
-        if untyped or (
-            structured
-            and (
-                value.lstrip().startswith(("[", "{")) or value.strip() in ("null", "~")
-            )
-        ):
+        if value.strip() in ("null", "~"):
+            value = None
+        elif untyped or (structured and value.lstrip().startswith(("[", "{"))):
             try:
                 value = yaml.safe_load(value)
             except yaml.YAMLError as exc:

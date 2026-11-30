@@ -170,6 +170,16 @@ class CanonicalReviewTest(unittest.TestCase):
             raw.update(draft=None, resume="first")
             cfg = apply_overrides(Config.model_validate(raw), ["resume=second"])
             self.assertEqual(cfg.resume_path, "second")
+            # null clears a set optional scalar instead of storing "null"
+            named = raw | {"tracking": {"wandb_project": "p", "wandb_name": "n"}}
+            cleared = apply_overrides(
+                Config.model_validate(named),
+                ["tracking.wandb_project=null", "tracking.wandb_name=~"],
+            )
+            self.assertIsNone(cleared.tracking.wandb_project)
+            self.assertIsNone(cleared.tracking.wandb_name)
+            with self.assertRaisesRegex(ValueError, "wandb_offline"):
+                apply_overrides(cfg, ["tracking.wandb_offline=null"])
             self.assertIsNone(cfg.training.resume_from)
             self.assertIsNone(
                 Config.model_validate(

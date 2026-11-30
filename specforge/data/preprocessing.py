@@ -129,7 +129,9 @@ def preprocess_conversations(
                 f"conversations length ({len(conversations)})"
             )
         for i, value in enumerate(value_list):
-            kwargs_list[i][key] = value
+            # null: the row never set this column, so the template default applies
+            if value is not None:
+                kwargs_list[i][key] = value
     for source, tool, kwargs_item in zip(conversations, tools, kwargs_list):
         if not source:
             # if the source is None, skip it
