@@ -112,6 +112,7 @@ def _build_program(
     config,
     *,
     device,
+    dtype=torch.bfloat16,
     backend="sdpa",
     use_liger=False,
     use_fused_conv=False,
@@ -120,9 +121,7 @@ def _build_program(
     extra_options=None,
 ):
     model_backend = "sdpa" if backend == "fa" else backend
-    draft = build_draft_model(
-        config, backend=model_backend, device=device, dtype=torch.bfloat16
-    )
+    draft = build_draft_model(config, backend=model_backend, device=device, dtype=dtype)
     if hasattr(draft, "vocabulary"):
         selected = torch.arange(config.draft_vocab_size, device=device)
         draft.vocabulary.load_mapping(
@@ -137,7 +136,7 @@ def _build_program(
                 config.vocab_size,
                 config.hidden_size,
                 device=device,
-                dtype=torch.bfloat16,
+                dtype=dtype,
             )
         )
     configure_kernels(draft, use_liger=use_liger, use_fused_conv=use_fused_conv)
@@ -147,9 +146,7 @@ def _build_program(
     if extra_options:
         options.update(extra_options)
     width = training_batch(config)["target_last_hidden_states"].shape[-1]
-    head = nn.Linear(
-        width, config.vocab_size, bias=False, device=device, dtype=torch.bfloat16
-    )
+    head = nn.Linear(width, config.vocab_size, bias=False, device=device, dtype=dtype)
     return build_objective_model(
         draft,
         options=options,
@@ -283,6 +280,70 @@ def _production_kernels_worker(rank, world, out_dir):
             if backend is not None:
                 backend.close()
     return report
+
+
+def _cudnn_gru_worker(rank, world, out_dir):
+    del world, out_dir
+    from specforge.optimizer import local_tensor
+
+    device = torch.device("cuda", rank)
+    cfg = next(c for c in drafts() if c.architecture == "DominoDraftModel")
+    backend = None
+    try:
+        torch.manual_seed(21)
+        torch.cuda.manual_seed_all(21)
+        # fp32: cuDNN runs no bf16 GRU
+        prog = _build_program(cfg, device=device, dtype=torch.float32)
+        backend = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy="SHARD_GRAD_OP", fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=OptimizerSpec(kind="adamw", lr=5e-3),
+            scheduler_spec=SchedulerSpec(kind="cosine", total_steps=10),
+            max_grad_norm=1.0,
+            precision=PrecisionSpec.resolve(runtime="fsdp2", model_dtype=torch.float32),
+        )
+        spec = program_spec(prog)
+        wrapped = backend.prepare_model(
+            prog,
+            optimizer_target=prog.draft_model,
+            frozen_modules=prog.frozen_modules,
+            blocks=spec.partition.blocks,
+        )
+        runner = DataParallelRunner(wrapped, backend, spec)
+        gru = next(m for m in prog.modules() if isinstance(m, nn.GRU))
+        read = []
+        gru.register_forward_pre_hook(
+            lambda module, args: read.append(
+                [local_tensor(w).detach().clone() for w in module._flat_weights]
+            )
+        )
+
+        def window(step):
+            fx.train_window(
+                runner,
+                _make_batches(cfg, 2, seed=100 + rank, device=device),
+                ctx=StepContext(global_step=step, total_steps=10, accumulation_steps=2),
+            )
+
+        window(0)
+        first = read[0]
+        # two updates: the GRU's first gradient is zero
+        window(1)
+        masters = [p.full_tensor() for p in gru.parameters()]
+        read.clear()
+        window(2)
+        return {
+            "updated": all(
+                not torch.equal(m.to(w.dtype), w) for m, w in zip(masters, first)
+            ),
+            "read_the_update": all(
+                torch.equal(m.to(w.dtype), w) for m, w in zip(masters, read[0])
+            ),
+        }
+    finally:
+        if backend is not None:
+            backend.close()
 
 
 def _nccl_fsdp1_to_fsdp2_worker(rank, world, out_dir):
@@ -445,6 +506,12 @@ class FSDP2CudaTest(unittest.TestCase):
                     math.isfinite(info["grad_norm"]) and info["grad_norm"] > 0
                 )
                 self.assertTrue(info["fused"])
+
+    def test_cudnn_gru_reads_the_weights_the_optimizer_updated(self):
+        """A GRU that keeps reading its first weights trains nothing and looks fine."""
+        for res in _spawn_nccl(_cudnn_gru_worker, world=2):
+            self.assertTrue(res["updated"])
+            self.assertTrue(res["read_the_update"])
 
     def test_live_nccl_fsdp1_to_fsdp2_migration(self):
         reports = _spawn_nccl(_nccl_fsdp1_to_fsdp2_worker, world=2)
