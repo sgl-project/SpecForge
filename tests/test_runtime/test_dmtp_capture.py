@@ -533,6 +533,8 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
                 resolved.config,
                 algorithm=resolved.algorithm,
                 config_path=str(root / "cfg.yaml"),
+                env={},
+                capture_module_probe=lambda _command, _modules: [],
             )
             server_services = [
                 s
