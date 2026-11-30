@@ -369,6 +369,54 @@ def _cudnn_gru_worker(rank, world, out_dir):
             backend.close()
 
 
+def _window_syncs_worker(rank, world, out_dir):
+    del rank, world, out_dir
+    from tests.test_runtime.test_dflash_host_syncs import (
+        _CountSyncs,
+        _WeightedProgram,
+        _x_batch,
+    )
+
+    counts = {}
+    for sharding in ("NO_SHARD", "SHARD_GRAD_OP", "FULL_SHARD"):
+        for gradient_dtype in (torch.float32, torch.bfloat16):
+            torch.manual_seed(0)
+            program = _WeightedProgram(4.0).to("cuda", torch.bfloat16)
+            backend = FSDP2TrainingBackend(
+                ParallelConfig(
+                    sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+                ),
+                optimizer_spec=OptimizerSpec(kind="adamw", lr=1e-3),
+                scheduler_spec=SchedulerSpec(kind="cosine", total_steps=10),
+                max_grad_norm=0.05,
+                precision=PrecisionSpec.resolve(
+                    runtime="fsdp2",
+                    model_dtype=torch.bfloat16,
+                    gradient_dtype=gradient_dtype,
+                ),
+            )
+            try:
+                runner = DataParallelRunner(
+                    backend.prepare_model(program),
+                    backend,
+                    fx.fake_spec("x", name="weighted"),
+                )
+                ctx = StepContext(accumulation_steps=2)
+                for _ in range(2):  # warm up fused AdamW state and the allocator
+                    fx.train_window(runner, [_x_batch(), _x_batch()])
+                batches = [_x_batch(), _x_batch()]
+                with _CountSyncs() as inside:
+                    runner.forward_backward(batches[0], ctx, is_boundary=False)
+                with _CountSyncs() as boundary:
+                    runner.apply_step(
+                        runner.forward_backward(batches[1], ctx, is_boundary=True)
+                    )
+                counts[f"{sharding} {gradient_dtype}"] = (inside.count, boundary.count)
+            finally:
+                backend.close()
+    return counts
+
+
 def _nccl_fsdp1_to_fsdp2_worker(rank, world, out_dir):
     del world, out_dir
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
@@ -535,6 +583,13 @@ class FSDP2CudaTest(unittest.TestCase):
         for res in _spawn_nccl(_cudnn_gru_worker, world=2):
             self.assertTrue(res["updated"])
             self.assertTrue(res["read_the_update"])
+
+    def test_an_optimizer_window_synchronizes_the_host_once(self):
+        """The gradient collective and the fp32 accumulators add no host read."""
+        for counts in _spawn_nccl(_window_syncs_worker, world=2):
+            for case, syncs in counts.items():
+                with self.subTest(case=case):
+                    self.assertEqual(syncs, (0, 1))
 
     def test_live_nccl_fsdp1_to_fsdp2_migration(self):
         reports = _spawn_nccl(_nccl_fsdp1_to_fsdp2_worker, world=2)
