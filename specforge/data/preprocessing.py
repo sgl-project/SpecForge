@@ -182,7 +182,8 @@ def build_eagle3_dataset(
         shuffle_seed: The seed for shuffling the dataset.
         num_proc: The number of processes to use for multiprocessing.
         cache_dir: The directory to use for caching the processed dataset.
-        cache_key: The key to use for caching the processed dataset.
+        cache_key: Namespace for the processed dataset cache. Each truncation
+                   side has its own file.
         is_preformatted: Whether the dataset contains preformatted text of the conversation
                         (e.g. includes system prompt, user and assistant start and end tokens)
                         and doesn't need to have the chat template applied.
@@ -287,8 +288,13 @@ def build_eagle3_dataset(
     # Process dataset only once
     if cache_dir and cache_key:
         load_from_cache_file = True
-        os.makedirs(cache_dir, exist_ok=True)
-        cache_file_name = os.path.join(cache_dir, f"{cache_key}.pkl")
+        parent, name = os.path.split(os.path.join(cache_dir, cache_key))
+        truncate_left = getattr(tokenizer, "truncation_side", "right") == "left"
+        cache_path = os.path.join(
+            parent, "tokenized-v2", "left" if truncate_left else "right", f"key-{name}"
+        )
+        os.makedirs(cache_path, exist_ok=True)
+        cache_file_name = os.path.join(cache_path, "data.arrow")
         print(f"dataset is cached at {cache_file_name}")
     elif cache_dir is None and cache_key is None:
         load_from_cache_file = False

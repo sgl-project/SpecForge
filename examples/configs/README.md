@@ -111,7 +111,7 @@ the capture server.
 | `data.build_dataset_num_proc` | `8` | Positive CPU process count for dataset preprocessing. |
 | `data.dataloader_num_workers` | `null` | Ordered feature-loader workers. `null` preserves strategy defaults: EAGLE/P-EAGLE 4, DFlash-family 8; canonical runs use 4. Use 0 for synchronous loading. |
 | `data.cache_dir` | `./cache` | Prepared dataset and derived vocabulary-mapping cache. |
-| `data.cache_key` | `null` | Optional explicit namespace when multiple preparations share the same source. |
+| `data.cache_key` | `null` | Optional explicit namespace for prepared prompts. Left and right truncation use separate cache files within it. |
 | `data.max_prompts` | `null` | Optional non-negative prompt cap, useful for smoke tests. |
 
 ### `training`: optimization, strategy, and parallelism
