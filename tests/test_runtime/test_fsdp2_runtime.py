@@ -576,6 +576,16 @@ def _toy_worker(rank, world, out_dir, sharding):
         backend.close()
         report["owned_groups_after_close"] = len(backend._owned_groups)
         report["world_still_alive"] = dist.is_initialized()
+        # Non-fp32 factor scaling and NO_SHARD reuse after close() (size-1 shard dim).
+        reused = None
+        try:
+            again2, reused = _wrapped_toy(sharding, weights)
+            reused.backward(again2(inputs[0].to(torch.bfloat16)).float().pow(2).mean())
+            reused.scale_gradients(torch.tensor(1.0, dtype=torch.float64))
+            report["reused_grad_norm_finite"] = bool(torch.isfinite(reused.step()))
+        finally:
+            if reused is not None:
+                reused.close()
         if sharding == "NO_SHARD":
             # Replicating over part of the job is refused.
             part = dist.new_group([0])
@@ -604,6 +614,7 @@ class FSDP2LayoutTest(unittest.TestCase):
                     self.assertEqual(report["replicated"], sharding == "NO_SHARD")
                     self.assertEqual(report["owned_groups_after_close"], 0)
                     self.assertTrue(report["world_still_alive"])
+                    self.assertTrue(report["reused_grad_norm_finite"])
                     for name, value in report["continued"].items():
                         self.assertTrue(
                             torch.equal(report["resumed"][name], value), name

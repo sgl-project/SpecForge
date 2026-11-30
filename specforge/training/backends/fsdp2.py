@@ -21,6 +21,7 @@ from specforge.optimizer import FSDP2_OPTIMIZER_FORMAT_KEY, local_tensor
 from specforge.training.backend import (
     FSDPTrainingBackend,
     ParallelConfig,
+    _foreach_scale_,
     _optimizer_params,
 )
 from specforge.training.contracts import (
@@ -307,7 +308,7 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
         grads = [local_tensor(p.grad) for p in self._trainable if p.grad is not None]
         if grads:
             with torch.no_grad():
-                torch._foreach_mul_(grads, factor.to(grads[0].device))
+                _foreach_scale_(grads, factor.to(grads[0].device))
 
     def _optimizer_state_dict(self) -> Any:
         if self.optimizer is None:
