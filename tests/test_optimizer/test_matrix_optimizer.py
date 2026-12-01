@@ -374,6 +374,23 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             OptimizerSpec(kind="moonlight", lr=1e-4, weight_decay=0.05)
         )
 
+        # The preset fixes adjust_lr_fn; the option may only restate it.
+        validate_optimizer_spec(
+            OptimizerSpec(kind="moonlight", extra={"adjust_lr_fn": "match_rms_adamw"})
+        )
+        for kind, other_rule in (
+            ("muon", "match_rms_adamw"),
+            ("moonlight", "original"),
+        ):
+            with self.assertRaisesRegex(ValueError, "fixes adjust_lr_fn"):
+                validate_optimizer_spec(
+                    OptimizerSpec(
+                        kind=kind,
+                        lr=1e-4,
+                        extra={"matrix_lr": 0.02, "adjust_lr_fn": other_rule},
+                    )
+                )
+
         # Unknown option, bad ns_dtype, bad ns_steps, bad momentum.
         with self.assertRaisesRegex(ValueError, "unknown optimizer_options"):
             validate_optimizer_spec(OptimizerSpec(kind="moonlight", extra={"bogus": 1}))
