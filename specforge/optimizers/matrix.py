@@ -495,24 +495,23 @@ def muon_matrix_param_groups(
     else:
         logger.info("%s", summary)
     if not matrix_params:
-        logger.warning(
-            "optimizer=%r matched zero matrix parameters under muon_matrix; "
-            "all trainable parameters will update with auxiliary AdamW",
-            cfg.kind,
+        raise ValueError(
+            f"optimizer={cfg.kind!r} found no matrix parameter: muon_matrix takes "
+            "2-D hidden weights inside layers.<i>. or midlayer., and none of this "
+            "model's trainable parameters is one. Every parameter would train "
+            "with AdamW; use optimizer='adamw'."
         )
 
-    groups: List[Dict[str, Any]] = []
-    if matrix_params:
-        groups.append(
-            {
-                "name": "matrix",
-                "is_matrix": True,
-                "params": matrix_params,
-                "param_names": matrix_names,
-                "lr": cfg.matrix_lr,
-                "weight_decay": cfg.matrix_weight_decay,
-            }
-        )
+    groups: List[Dict[str, Any]] = [
+        {
+            "name": "matrix",
+            "is_matrix": True,
+            "params": matrix_params,
+            "param_names": matrix_names,
+            "lr": cfg.matrix_lr,
+            "weight_decay": cfg.matrix_weight_decay,
+        }
+    ]
     if decay_params:
         groups.append(
             {

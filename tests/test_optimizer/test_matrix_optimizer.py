@@ -442,6 +442,17 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
                 OptimizerSpec(kind="adamw", param_group_policy="muon_matrix")
             )
 
+    def test_a_model_without_matrix_parameters_is_refused(self):
+        class _Blocks(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.blocks = nn.ModuleList([nn.Linear(4, 4, bias=False)])
+
+        for kind in ("muon", "moonlight"):
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(ValueError, "no matrix parameter"):
+                    build_optimizer(_Blocks(), _preset_spec(kind))
+
     def test_validate_optimizer_resume_metadata_blocks_option_drift(self):
         base_spec = _preset_spec("muon")
         saved = {
