@@ -1085,11 +1085,13 @@ def _distributed_parity_worker(
             backend.close()
 
 
-def _replica_drift_worker(rank: int, world_size: int, _out_dir: str):
+def _replica_drift_worker(
+    rank: int, world_size: int, _out_dir: str, device: str = "cpu"
+):
     backend = None
     try:
         torch.manual_seed(19)
-        model = _SyntheticDraftModel().to(torch.bfloat16)
+        model = _SyntheticDraftModel().to(device, torch.bfloat16)
         opt_spec = _preset_spec("muon", lr=1e-3, extra={"replica_check_interval": 1})
         sched_spec = SchedulerSpec(kind="constant", total_steps=6, warmup_ratio=0.0)
         backend = FSDP2TrainingBackend(
@@ -1113,7 +1115,7 @@ def _replica_drift_worker(rank: int, world_size: int, _out_dir: str):
             with torch.no_grad():
                 w = model.backbone.layers[0].self_attn.q_proj.weight.to_local()
                 w[0, 0] = torch.nextafter(
-                    w[0, 0], torch.tensor(float("inf"), dtype=w.dtype)
+                    w[0, 0], torch.tensor(float("inf"), dtype=w.dtype, device=w.device)
                 )
 
         # Next step runs replica consistency check; EVERY rank must raise together.
@@ -1382,6 +1384,11 @@ def _cuda_parity_worker(rank: int, world_size: int, _out_dir: str):
 
 @unittest.skipUnless(CUDA and NGPU >= 2, "requires >=2 CUDA GPUs")
 class FSDP2MatrixOptimizerCudaTest(unittest.TestCase):
+    def test_no_shard_replica_drift_raises_on_both_nccl_ranks(self):
+        for report in _spawn_nccl(_replica_drift_worker, "cuda", world=2):
+            self.assertIn("replica drift", report["caught"])
+            self.assertIn("backbone.layers.0.self_attn.q_proj.weight", report["caught"])
+
     def test_two_nccl_ranks_match_one_gpu_without_a_host_sync(self):
         references = {
             kind: _reference_single_rank_steps(kind, num_steps=3, device="cuda")
