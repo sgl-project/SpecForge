@@ -146,10 +146,6 @@ class MatrixOptimizerConfig:
     ns_eps: float
     adjust_lr_fn: str
 
-    @property
-    def ns_dtype(self) -> torch.dtype:
-        return _NS_DTYPE_BY_NAME[self.ns_dtype_name]
-
 
 def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfig:
     """Validate and resolve a matrix optimizer :class:`OptimizerSpec`.
@@ -560,12 +556,6 @@ def newton_schulz_orthogonalize(
         raise ValueError(
             f"Newton-Schulz requires a 2-D matrix, got shape {tuple(matrix.shape)}"
         )
-    if len(ns_coefficients) != 3:
-        raise ValueError(
-            f"ns_coefficients must have length 3, got {len(ns_coefficients)}"
-        )
-    if not (1 <= ns_steps < 100):
-        raise ValueError(f"ns_steps must be in [1, 99], got {ns_steps}")
     a, b, c = ns_coefficients
     ortho = matrix.to(ns_dtype) if matrix.dtype != ns_dtype else matrix.clone()
     transposed = ortho.size(0) > ortho.size(1)
@@ -639,40 +629,14 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
       ``ns_dtype="float32"`` optional), and FP32 decoupled weight decay / writeback.
     * Auxiliary groups (``is_matrix=False``) update all remaining trainable
       parameters with FP32 AdamW (using fused CUDA kernels on CUDA tensors).
+
+    ``config`` comes from :func:`resolve_matrix_optimizer_config`, the one
+    place the hyperparameters are validated.
     """
 
     def __init__(
-        self,
-        params: Sequence[Dict[str, Any]],
-        *,
-        lr: float = 1e-4,
-        weight_decay: float = 0.0,
-        betas: Tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        momentum: float = DEFAULT_MOMENTUM,
-        nesterov: bool = True,
-        ns_steps: int = DEFAULT_NS_STEPS,
-        ns_dtype: str = "bfloat16",
-        ns_coefficients: Tuple[float, float, float] = DEFAULT_NS_COEFFICIENTS,
-        ns_eps: float = DEFAULT_NS_EPS,
-        adjust_lr_fn: str = "original",
-        fused_adamw: Optional[bool] = None,
+        self, params: Sequence[Dict[str, Any]], config: MatrixOptimizerConfig
     ) -> None:
-        if ns_dtype not in _NS_DTYPE_BY_NAME:
-            raise ValueError(
-                f"ns_dtype must be one of {sorted(_NS_DTYPE_BY_NAME)}, got {ns_dtype!r}"
-            )
-        if adjust_lr_fn not in _STANDARD_ADJUST_LR_FNS:
-            raise ValueError(
-                f"adjust_lr_fn must be one of {list(_STANDARD_ADJUST_LR_FNS)}, "
-                f"got {adjust_lr_fn!r}"
-            )
-
-        if not (0.0 <= momentum < 1.0):
-            raise ValueError(f"momentum must be in [0.0, 1.0), got {momentum!r}")
-        if not (1 <= ns_steps < 100):
-            raise ValueError(f"ns_steps must be in [1, 99], got {ns_steps!r}")
-
         # Extract optional parameter names before Optimizer.__init__ stores groups
         # so checkpoint param_groups stay compact and standard.
         self._param_names: Dict[int, str] = {}
@@ -702,21 +666,17 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             cleaned_groups.append(group)
 
         defaults: Dict[str, Any] = {
-            "lr": float(lr),
-            "weight_decay": float(weight_decay),
-            "betas": (float(betas[0]), float(betas[1])),
-            "eps": float(eps),
-            "momentum": float(momentum),
-            "nesterov": bool(nesterov),
-            "ns_steps": int(ns_steps),
-            "ns_dtype": str(ns_dtype),
-            "ns_coefficients": (
-                float(ns_coefficients[0]),
-                float(ns_coefficients[1]),
-                float(ns_coefficients[2]),
-            ),
-            "ns_eps": float(ns_eps),
-            "adjust_lr_fn": str(adjust_lr_fn),
+            "lr": config.adamw_lr,
+            "weight_decay": config.adamw_weight_decay,
+            "betas": config.betas,
+            "eps": config.adamw_eps,
+            "momentum": config.momentum,
+            "nesterov": config.nesterov,
+            "ns_steps": config.ns_steps,
+            "ns_dtype": config.ns_dtype_name,
+            "ns_coefficients": config.ns_coefficients,
+            "ns_eps": config.ns_eps,
+            "adjust_lr_fn": config.adjust_lr_fn,
         }
         super().__init__(cleaned_groups, defaults)
 
@@ -749,7 +709,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                     )
 
         self._fused_adamw: Optional[bool] = None
-        self.restore_kernel_state(fused=fused_adamw)
+        self.restore_kernel_state()
 
     def _param_name(self, param: torch.Tensor) -> str:
         return self._param_names.get(id(param), f"param_{id(param)}")
@@ -978,18 +938,4 @@ def build_matrix_optimizer(
     param_groups: List[Dict[str, Any]], spec: OptimizerSpec
 ) -> HybridMatrixOptimizer:
     """Registry builder for ``muon`` and ``moonlight``."""
-    cfg = resolve_matrix_optimizer_config(spec)
-    return HybridMatrixOptimizer(
-        param_groups,
-        lr=cfg.adamw_lr,
-        weight_decay=cfg.adamw_weight_decay,
-        betas=cfg.betas,
-        eps=cfg.adamw_eps,
-        momentum=cfg.momentum,
-        nesterov=cfg.nesterov,
-        ns_steps=cfg.ns_steps,
-        ns_dtype=cfg.ns_dtype_name,
-        ns_coefficients=cfg.ns_coefficients,
-        ns_eps=cfg.ns_eps,
-        adjust_lr_fn=cfg.adjust_lr_fn,
-    )
+    return HybridMatrixOptimizer(param_groups, resolve_matrix_optimizer_config(spec))
