@@ -29,22 +29,31 @@ _SHAREGPT_ROLES = {
 }
 
 
-def _normalize_tool_calls(tool_calls: Any) -> Any:
+def _normalize_tool_calls(tool_calls: Any, source: str) -> List[Dict[str, Any]]:
     """Decode JSON-string ``function.arguments`` into dicts for HF chat templates."""
     if not isinstance(tool_calls, list):
-        return tool_calls
-    normalized = []
+        raise ValueError(f"{source}: 'tool_calls' must be a list")
+    normalized: List[Dict[str, Any]] = []
     for call in tool_calls:
-        if isinstance(call, dict) and isinstance(call.get("function"), dict):
+        if not isinstance(call, dict):
+            raise ValueError(f"{source}: each tool_call must be a JSON object")
+        if isinstance(call.get("function"), dict):
             fn = dict(call["function"])
             args = fn.get("arguments")
             if isinstance(args, str):
                 try:
                     parsed = json.loads(args)
-                except json.JSONDecodeError:
-                    parsed = None
-                if isinstance(parsed, dict):
-                    fn["arguments"] = parsed
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"{source}: invalid JSON in tool_calls.function.arguments: "
+                        f"{exc.msg}"
+                    ) from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError(
+                        f"{source}: tool_calls.function.arguments must decode to a "
+                        "JSON object"
+                    )
+                fn["arguments"] = parsed
             normalized.append({**call, "function": fn})
         else:
             normalized.append(call)
@@ -59,7 +68,7 @@ def _normalize_message(raw: Dict[str, Any], source: str) -> Dict[str, Any]:
             raise ValueError(f"{source}: unknown message role {role!r}")
         msg = dict(raw)
         if "tool_calls" in msg:
-            msg["tool_calls"] = _normalize_tool_calls(msg["tool_calls"])
+            msg["tool_calls"] = _normalize_tool_calls(msg["tool_calls"], source)
         return msg
     if "from" in raw and "value" in raw:
         raw_role = str(raw["from"]).lower()

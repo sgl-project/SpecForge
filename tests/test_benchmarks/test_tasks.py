@@ -363,6 +363,60 @@ class DatasetTaskTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"bad\.jsonl:2: invalid JSON"):
                 JsonlTask(path=bad_json_path).samples()
 
+            # Malformed tool_calls and function.arguments fail fast with file:line.
+            bad_tc_path = os.path.join(tmpdir, "bad_tc.jsonl")
+            with open(bad_tc_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "conversations": [
+                                {"role": "user", "content": "hi"},
+                                {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "type": "function",
+                                            "function": {
+                                                "name": "ping",
+                                                "arguments": "{bad json",
+                                            },
+                                        }
+                                    ],
+                                },
+                            ]
+                        }
+                    )
+                    + "\n"
+                )
+            with self.assertRaisesRegex(
+                ValueError,
+                r"bad_tc\.jsonl:1: invalid JSON in tool_calls\.function\.arguments",
+            ):
+                JsonlTask(path=bad_tc_path).samples()
+
+            bad_tc_type_path = os.path.join(tmpdir, "bad_tc_type.jsonl")
+            with open(bad_tc_type_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "conversations": [
+                                {"role": "user", "content": "hi"},
+                                {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": "oops",
+                                },
+                            ]
+                        }
+                    )
+                    + "\n"
+                )
+            with self.assertRaisesRegex(
+                ValueError, r"bad_tc_type\.jsonl:1: 'tool_calls' must be a list"
+            ):
+                JsonlTask(path=bad_tc_type_path).samples()
+
             # Custom field option.
             custom_path = os.path.join(tmpdir, "custom.jsonl")
             with open(custom_path, "w", encoding="utf-8") as handle:
