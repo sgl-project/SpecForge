@@ -258,7 +258,16 @@ class DatasetTaskTest(unittest.TestCase):
                     {
                         "role": "assistant",
                         "content": "",
-                        "tool_calls": [{"id": "c1", "type": "function"}],
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "ping",
+                                    "arguments": '{"host": "localhost"}',
+                                },
+                            }
+                        ],
                     },
                     {"role": "tool", "tool_call_id": "c1", "content": "ok"},
                     {"role": "assistant", "content": "done"},
@@ -294,6 +303,12 @@ class DatasetTaskTest(unittest.TestCase):
             self.assertEqual(
                 [m["role"] for m in samples[2].request_messages[1]],
                 ["system", "user", "assistant", "tool"],
+            )
+            self.assertEqual(
+                samples[2].request_messages[1][2]["tool_calls"][0]["function"][
+                    "arguments"
+                ],
+                {"host": "localhost"},
             )
             # ShareGPT with trailing human turn produces two recorded prefixes.
             self.assertEqual(len(samples[3].request_messages), 2)

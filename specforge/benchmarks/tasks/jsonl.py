@@ -29,13 +29,38 @@ _SHAREGPT_ROLES = {
 }
 
 
+def _normalize_tool_calls(tool_calls: Any) -> Any:
+    """Decode JSON-string ``function.arguments`` into dicts for HF chat templates."""
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    normalized = []
+    for call in tool_calls:
+        if isinstance(call, dict) and isinstance(call.get("function"), dict):
+            fn = dict(call["function"])
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    parsed = json.loads(args)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    fn["arguments"] = parsed
+            normalized.append({**call, "function": fn})
+        else:
+            normalized.append(call)
+    return normalized
+
+
 def _normalize_message(raw: Dict[str, Any], source: str) -> Dict[str, Any]:
     """Normalize OpenAI or ShareGPT message dicts into chat-template format."""
     if "role" in raw:
         role = str(raw["role"])
         if role not in _VALID_ROLES:
             raise ValueError(f"{source}: unknown message role {role!r}")
-        return dict(raw)
+        msg = dict(raw)
+        if "tool_calls" in msg:
+            msg["tool_calls"] = _normalize_tool_calls(msg["tool_calls"])
+        return msg
     if "from" in raw and "value" in raw:
         raw_role = str(raw["from"]).lower()
         role = _SHAREGPT_ROLES.get(raw_role)
