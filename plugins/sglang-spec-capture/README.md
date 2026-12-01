@@ -206,7 +206,7 @@ the series in order and install the patched source.
     test "$(git rev-parse HEAD)" = "c19e9c7d19a873498c4fee1d789596c1a2b6e6f0"
     test -z "$(git status --porcelain)"
     git am "$plugin_dir"/patches/sglang/c19e9c7d/000[1-3]-*.patch
-    test "$(git rev-parse 'HEAD^{tree}')" = "7b4777b7a9081e8767b1794df1b56cda1db84a58"
+    test "$(git rev-parse 'HEAD^{tree}')" = "9716fb843ab0fff1a1f3895b9300b00f4a142521"
     uv pip install --no-build-isolation --prerelease=allow -e ./python
     uv pip install --no-deps -e "$plugin_dir"
 )
@@ -268,7 +268,7 @@ store; `test_hs_controller_parallel_cuda` requires actual CUDA/pinned copies.
 CPU fixtures do not certify numerical model, real Mooncake, scheduler TP or
 training equivalence.
 
-The native scheduler coordinates admission and rollback across TP ranks.
+The scheduler rolls back an individual request when TP admission declines. Once a batch is admitted, a construction or commit failure stops all TP ranks.
 Writer-local capture failures are recorded until the next coordinated poll,
 so every rank can fail together. Cancellation of one sample waits for its
 in-flight shared write before deleting that sample's keys. The read-only

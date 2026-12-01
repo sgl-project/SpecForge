@@ -1,30 +1,30 @@
-From d1e5107d3443030ac2a2228d9f0df1ba742aed46 Mon Sep 17 00:00:00 2001
+From bf7d0f16c1a8571127a551d4ada8f63debc4e09e Mon Sep 17 00:00:00 2001
 From: SpecForge HS migration <specforge-hs-migration@localhost>
-Date: Wed, 25 Nov 2026 11:11:46 +0800
+Date: Tue, 1 Dec 2026 17:36:47 +0800
 Subject: [PATCH 3/3] Retire globally unschedulable HS capture requests
 
 ---
  .../sglang/srt/managers/prefix_admission.py   |  3 +++
  python/sglang/srt/managers/scheduler.py       |  6 ++++-
- .../unit/managers/test_prefix_admission.py    | 23 +++++++++++++++++++
- 3 files changed, 31 insertions(+), 1 deletion(-)
+ .../unit/managers/test_prefix_admission.py    | 22 +++++++++++++++++++
+ 3 files changed, 30 insertions(+), 1 deletion(-)
 
 diff --git a/python/sglang/srt/managers/prefix_admission.py b/python/sglang/srt/managers/prefix_admission.py
-index dc7ab36801..0bfd1f63a0 100644
+index 82c2d6e92d..d4899a611c 100644
 --- a/python/sglang/srt/managers/prefix_admission.py
 +++ b/python/sglang/srt/managers/prefix_admission.py
-@@ -586,6 +586,9 @@ class PrefixAdmissionCoordinator:
-                             if len({v[4] for v in votes}) == 1
+@@ -436,6 +436,9 @@ class PrefixAdmissionCoordinator:
+                             if all(v[4] == votes[0][4] for v in votes)
                              else AddReqResult.OTHER
                          )
 +                    if any(v[4] == "UNSCHEDULABLE" for v in votes):
 +                        reason = "native_admission_unschedulable"
 +                        return AddReqResult.UNSCHEDULABLE
                      reason = "native_admission_declined"
-             except Exception as exc:
-                 reason = str(exc)
+                     return AddReqResult.OTHER
+                 reason = "capture_budget_declined"
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 7d4ced2509..a979ae6c7f 100644
+index cde76aad44..b140006943 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -534,6 +534,7 @@ class Scheduler(
@@ -32,7 +32,7 @@ index 7d4ced2509..a979ae6c7f 100644
      # The alignment a truncated prefill chunk is cut to; None leaves it free.
      truncation_align_size: Optional[int] = None
 +    prefix_admission_observer = None
-
+ 
      # Class-level default so on_idle's stall gate works even if a fork
      # overrides init_load_publisher (which would otherwise not set it).
 @@ -556,7 +557,6 @@ class Scheduler(
@@ -45,7 +45,7 @@ index 7d4ced2509..a979ae6c7f 100644
          # init_soft_watchdog starts a daemon thread that reads these on its first tick.
 @@ -3989,6 +3989,10 @@ class Scheduler(
          self.request_retirer.abort(req, reason=reason, finished_reason=reason.to_json())
-
+ 
      def _abort_unavailable(self, req: Req, *, message: str) -> None:
 +        if self.prefix_admission_observer is not None:
 +            self.prefix_admission_coordinator.lifecycle(
@@ -55,21 +55,13 @@ index 7d4ced2509..a979ae6c7f 100644
              req,
              reason=FINISH_ABORT(message, HTTPStatus.SERVICE_UNAVAILABLE),
 diff --git a/test/registered/unit/managers/test_prefix_admission.py b/test/registered/unit/managers/test_prefix_admission.py
-index 49a01fbf98..9f19937964 100644
+index a9373af282..cc4a3b04b7 100644
 --- a/test/registered/unit/managers/test_prefix_admission.py
 +++ b/test/registered/unit/managers/test_prefix_admission.py
-@@ -28,6 +28,7 @@ class Result(Enum):
-     CONTINUE = 1
-     OTHER = 2
-     NO_TOKEN = 3
-+    UNSCHEDULABLE = 4
-
-
- class Budget:
-@@ -458,6 +459,28 @@ class PrefixAdmissionTests(unittest.TestCase):
+@@ -282,6 +282,28 @@ class PrefixAdmissionTests(unittest.TestCase):
              results = [future.result(timeout=8) for future in futures]
          return replicas, results
-
+ 
 +    def test_tp_terminal_decline_rolls_back_every_rank_without_retry(self):
 +        def run(rank, coordinator, observer, req, adder):
 +            original = adder.add_one_req
@@ -95,3 +87,6 @@ index 49a01fbf98..9f19937964 100644
      def test_tp_match_disagreement_rolls_back_every_rank(self):
          def run(rank, c, observer, req, adder):
              req.match_len += rank
+-- 
+2.34.1
+
