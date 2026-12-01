@@ -269,11 +269,13 @@ def resolve_objective(
     if weighting is None:
         weighting = getattr(objective, "default_weighting", None) or {}
     position_weighting = PositionWeighting(**weighting)
-    if position_weighting.kind == "dpal" and entry.training.supports_vocab_mapping:
-        raise ValueError(
-            "D-PAL weighting is not supported for protocols with vocabulary mapping"
-        )
     if "teacher_logits" in position_weighting.requires:
+        if entry.training.supports_vocab_mapping:
+            raise ValueError(
+                f"{position_weighting.chain_name} weighting is not supported for "
+                "protocols with vocabulary mapping: its weights would read a "
+                "teacher renormalized over the draft vocabulary"
+            )
         entry = replace(entry, requires=entry.requires | {"teacher_logits"})
     if execution.teacher_chunk_size and not entry.training.supports_vocab_mapping:
         raise ValueError("compact teacher requires a vocabulary-aware protocol")
