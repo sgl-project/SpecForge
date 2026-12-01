@@ -22,6 +22,14 @@ __all__ = [
 ]
 
 
+def require_right_truncation(tokenizer: PreTrainedTokenizer) -> None:
+    side = getattr(tokenizer, "truncation_side", "right")
+    if side != "right":
+        raise ValueError(
+            f"Training preprocessing requires tokenizer.truncation_side='right', got {side!r}."
+        )
+
+
 class Parser(ABC):
 
     accepted_dataset_columns: frozenset[str] = frozenset()
@@ -31,6 +39,7 @@ class Parser(ABC):
         tokenizer: PreTrainedTokenizer,
         chat_template: ChatTemplate,
     ):
+        require_right_truncation(tokenizer)
         self.tokenizer = tokenizer
         self.chat_template = chat_template
         self.standard_keys = {"role", "content", "tool_calls"}
@@ -360,43 +369,26 @@ class GeneralParser(Parser):
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.tokenizer.unk_token_id
 
-        left_truncation = getattr(self.tokenizer, "truncation_side", "right") == "left"
-        if left_truncation and max_length is None:
-            max_length = self.tokenizer.model_max_length
-        encode_kwargs = {
-            "add_special_tokens": False,
-            "truncation": not left_truncation,
-            "max_length": max_length,
-        }
+        encode_kwargs = dict(
+            max_length=max_length, truncation=True, add_special_tokens=False
+        )
         input_ids = self.tokenizer(
             conversation, return_tensors="pt", **encode_kwargs
         ).input_ids[0]
-        window_start = 0
-        if left_truncation:
-            window_start = max(0, len(input_ids) - max_length)
-            if window_start:
-                input_ids = input_ids[window_start:].clone()
         loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
 
-        def token_index(char_index):
-            # Prefix lengths are measured from the start of the full conversation.
-            prefix = self.tokenizer.encode(conversation[:char_index], **encode_kwargs)
-            return max(0, len(prefix) - window_start)
-
         def set_loss_span(start_char, end_char, value):
-            # Check the discarded edge before encoding the other end of the span.
-            if window_start:
-                end = token_index(end_char)
-                if end:
-                    loss_mask[token_index(start_char) : end] = value
-            else:
-                start = token_index(start_char)
-                if start < len(input_ids):
-                    loss_mask[start : token_index(end_char)] = value
+            start = len(
+                self.tokenizer.encode(conversation[:start_char], **encode_kwargs)
+            )
+            if start < len(input_ids):
+                end = len(
+                    self.tokenizer.encode(conversation[:end_char], **encode_kwargs)
+                )
+                loss_mask[start:end] = value
 
         matches = list(re.finditer(self.assistant_pattern, conversation, re.DOTALL))
-        matches = self._select_matches(matches, conversation, train_only_last_turn)
-        for match in matches:
+        for match in self._select_matches(matches, conversation, train_only_last_turn):
             set_loss_span(match.start(1), match.end(1), 1)
 
         for token in self.chat_template.ignore_token or []:

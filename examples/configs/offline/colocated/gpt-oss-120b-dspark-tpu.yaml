@@ -15,6 +15,8 @@ data:
   cache_dir: ./cache
 
 training:
+  # fsdp2 is not validated on TPU yet
+  runtime: fsdp
   num_epochs: 6
   max_steps: 10000
   batch_size: 1

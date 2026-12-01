@@ -319,6 +319,21 @@ class PreprocessingTest(unittest.TestCase):
             _ = ds[0]["image"]
         self.assertEqual(len(self._build(ds, DummyTokenizer())), 1)
 
+    def test_left_truncation_rejected_before_reusing_cached_dataset(self):
+        dataset = Dataset.from_list([{"conversations": _PLAIN}])
+        tokenizer = _offline_hf_tokenizer()
+        with tempfile.TemporaryDirectory() as cache_dir:
+            self._build(dataset, tokenizer, cache_dir=cache_dir, cache_key="same")
+            tokenizer.truncation_side = "left"
+            for key in ("same", "new"):
+                with (
+                    self.subTest(key=key),
+                    self.assertRaisesRegex(
+                        ValueError, "truncation_side='right', got 'left'"
+                    ),
+                ):
+                    self._build(dataset, tokenizer, cache_dir=cache_dir, cache_key=key)
+
     def test_build_eagle3_dataset_partial_cache_args_warn_instead_of_crashing(self):
         ds = Dataset.from_list([{"conversations": _PLAIN}])
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -346,32 +361,10 @@ class PreprocessingTest(unittest.TestCase):
         ds = Dataset.from_list(
             [{"conversations": _PLAIN}, {"conversations": [_PLAIN[0]]}]
         )
-        with tempfile.TemporaryDirectory() as cache_dir:
-            for side, length, kept in (
-                ("right", 128, 1),
-                ("right", 8, 0),
-                ("left", 8, 1),
-            ):
-                with self.subTest(side=side, length=length):
-                    tok = _offline_hf_tokenizer()
-                    tok.truncation_side = side
-                    observed.clear()
-                    processed = self._build(
-                        ds,
-                        tok,
-                        max_length=length,
-                        cache_dir=cache_dir,
-                        cache_key=f"raw-{length}",
-                        loss_mask_filter=supervised_last,
-                    )
-                    self.assertEqual(len(processed), kept)
-                    self.assertEqual(sorted(map(sum, observed)), [0, 8 if kept else 0])
-                    if side == "right" and length == 8:
-                        # A legacy user key named "raw-8.left" stored this prefix here.
-                        legacy = Path(cache_dir, "raw-8.left.pkl")
-                        legacy.write_bytes(
-                            Path(processed.cache_files[0]["filename"]).read_bytes()
-                        )
+        self.assertEqual(
+            len(self._build(ds, DummyTokenizer(), loss_mask_filter=supervised_last)), 1
+        )
+        self.assertEqual(len(observed), 2)
 
         observed.clear()
         with tempfile.TemporaryDirectory() as tmp_dir:
