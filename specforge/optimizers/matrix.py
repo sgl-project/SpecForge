@@ -708,11 +708,10 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                         id(p), f"aux_group{g_idx}_param{p_idx}"
                     )
 
-        self._fused_adamw: Optional[bool] = None
         self.restore_kernel_state()
 
     def _param_name(self, param: torch.Tensor) -> str:
-        return self._param_names.get(id(param), f"param_{id(param)}")
+        return self._param_names[id(param)]
 
     def restore_kernel_state(self, *, fused: Optional[bool] = None) -> None:
         """Re-apply device-appropriate aux AdamW ``fused`` flag and scalar devices.
@@ -724,7 +723,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         aux_params = [
             p
             for group in self.param_groups
-            if not group.get("is_matrix", False)
+            if not group["is_matrix"]
             for p in group["params"]
         ]
         if fused is None:
@@ -733,10 +732,9 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             )
         else:
             resolved_fused = bool(fused)
-        self._fused_adamw = resolved_fused
 
         for group in self.param_groups:
-            if group.get("is_matrix", False):
+            if group["is_matrix"]:
                 continue
             group["fused"] = resolved_fused
             for p in group["params"]:
@@ -754,7 +752,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         """Return current ``lr_matrix`` and ``lr_adamw`` when present."""
         rates: Dict[str, float] = {}
         for group in self.param_groups:
-            if group.get("is_matrix", False):
+            if group["is_matrix"]:
                 rates.setdefault("lr_matrix", float(group["lr"]))
             else:
                 rates.setdefault("lr_adamw", float(group["lr"]))
@@ -827,7 +825,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         weight_decay = float(group["weight_decay"])
         beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
         eps = float(group["eps"])
-        use_fused = bool(group.get("fused", self._fused_adamw))
+        use_fused = bool(group["fused"])
 
         active_params = [p for p in group["params"] if p.grad is not None]
         if not active_params:
@@ -926,7 +924,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                 loss = closure()
 
         for group in self.param_groups:
-            if group.get("is_matrix", False):
+            if group["is_matrix"]:
                 self._step_matrix_group(group)
             else:
                 self._step_aux_adamw_group(group)
