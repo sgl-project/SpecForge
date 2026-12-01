@@ -10,7 +10,7 @@ D-PAL trains a draft model (validated on DFlash) using teacher–draft agreement
 | CE+TV | `{kind: ce_l1, options: {ce_weight: 0.1, l1_weight: 0.45}}` | 0.1 CE + 0.9 TV, where TV is half the L1 distance |
 | KL+TV | `{kind: lk}` | λ KL(p ∥ q) + (1 − λ) TV(p, q) with detached λ = exp(−η · overlap) |
 
-Here p is the frozen teacher distribution and q is the draft distribution. CE uses the recorded token. All four use the same position weighting:
+Here p is the frozen teacher distribution and q is the draft distribution. CE uses the recorded token. Every variant uses the same position weighting:
 
 ```yaml
 training:
