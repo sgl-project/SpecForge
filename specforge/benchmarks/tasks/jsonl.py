@@ -67,7 +67,10 @@ def _normalize_message(raw: Dict[str, Any], source: str) -> Dict[str, Any]:
         if role not in _VALID_ROLES:
             raise ValueError(f"{source}: unknown message role {role!r}")
         msg = dict(raw)
-        if "tool_calls" in msg:
+        # OpenAI exports write ``"tool_calls": null`` on plain assistant turns
+        if msg.get("tool_calls") is None:
+            msg.pop("tool_calls", None)
+        else:
             msg["tool_calls"] = _normalize_tool_calls(msg["tool_calls"], source)
         return msg
     if "from" in raw and "value" in raw:

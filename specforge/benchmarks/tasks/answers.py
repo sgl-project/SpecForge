@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import uuid
 from typing import Optional
 
@@ -122,16 +123,21 @@ def extract_choice(text: str, choices: str = "ABCD") -> Optional[str]:
     return matches[-1] if matches else None
 
 
+def _dedent_block(code: str) -> Optional[str]:
+    # str.strip() would unindent only the first line of an indented body
+    cleaned = textwrap.dedent(code).strip("\r\n")
+    return cleaned if cleaned.strip() else None
+
+
 def extract_python_code(text: str) -> Optional[str]:
     """Return the first fenced Python block, else the first function, else all."""
     blocks = _CODE_BLOCK.findall(text)
     if blocks:
-        return blocks[0].strip() or None
+        return _dedent_block(blocks[0])
     match = _FUNCTION.search(text)
     if match:
         return match.group(1).strip()
-    stripped = text.strip()
-    return stripped or None
+    return _dedent_block(text)
 
 
 def run_python_tests(program: str, timeout_seconds: float = 10.0) -> bool:
@@ -143,25 +149,29 @@ def run_python_tests(program: str, timeout_seconds: float = 10.0) -> bool:
     isolates the benchmark from infinite loops and crashes, but it is not a
     security sandbox: only run scored code tasks in an isolated environment.
     """
-    marker = f"__SPECFORGE_PASS_{uuid.uuid4().hex}__"
     with tempfile.TemporaryDirectory(prefix="specforge-bench-") as workdir:
         path = os.path.join(workdir, "program.py")
+        # a file, not stdout: generated code may print without bound
+        marker = os.path.join(workdir, f"passed-{uuid.uuid4().hex}")
         with open(path, "w", encoding="utf-8") as handle:
-            handle.write(f"{program}\nprint('\\n' + {marker!r})\n")
+            handle.write(
+                f"{program}\n"
+                "import pathlib as _specforge_pathlib\n"
+                f"_specforge_pathlib.Path({marker!r}).touch()\n"
+            )
         try:
             completed = subprocess.run(
                 [sys.executable, path],
                 cwd=workdir,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
-                text=True,
                 timeout=timeout_seconds,
                 check=False,
             )
         except subprocess.TimeoutExpired:
             return False
-    return completed.returncode == 0 and marker in completed.stdout.splitlines()
+        return completed.returncode == 0 and os.path.exists(marker)
 
 
 __all__ = [

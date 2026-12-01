@@ -75,6 +75,10 @@ class AnswerHelpersTest(unittest.TestCase):
         bare = "Here:\ndef g(x):\n    return x\nDone."
         self.assertEqual(answers.extract_python_code(bare), "def g(x):\n    return x")
         self.assertIsNone(answers.extract_python_code("   "))
+        body = "    total = 0\n    for x in xs:\n        total += x\n    return total\n"
+        dedented = "total = 0\nfor x in xs:\n    total += x\nreturn total"
+        self.assertEqual(answers.extract_python_code(f"```python\n{body}```"), dedented)
+        self.assertEqual(answers.extract_python_code(body), dedented)
 
     def test_run_python_tests_reports_pass_fail_timeout_and_early_exit(self):
         self.assertTrue(answers.run_python_tests("assert 1 + 1 == 2\n"))
@@ -86,6 +90,19 @@ class AnswerHelpersTest(unittest.TestCase):
             answers.run_python_tests("while True:\n    pass\n", timeout_seconds=0.5)
         )
 
+    def test_run_python_tests_does_not_read_program_output(self):
+        """Program output of any size or encoding must not reach the benchmark."""
+        self.assertTrue(
+            answers.run_python_tests(
+                "import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\nprint('x' * 100000)\n"
+            )
+        )
+        with mock.patch.object(
+            answers.subprocess, "run", wraps=answers.subprocess.run
+        ) as run:
+            answers.run_python_tests("print('chatty')\n")
+        self.assertIs(run.call_args.kwargs["stdout"], answers.subprocess.DEVNULL)
+
 
 class CodeTaskScoringTest(unittest.TestCase):
     def test_humaneval_scores_body_only_and_full_function_outputs(self):
@@ -96,6 +113,9 @@ class CodeTaskScoringTest(unittest.TestCase):
             "entry_point": "add",
         }
         self.assertTrue(task.score("    return sum(a)", label))
+        multi_line_body = "    total = 0\n    for x in a:\n        total += x\n    return total\n"
+        self.assertTrue(task.score(f"```python\n{multi_line_body}```", label))
+        self.assertTrue(task.score(multi_line_body, label))
         # Full function output without repeating prompt imports still passes.
         self.assertTrue(
             task.score(
@@ -105,6 +125,14 @@ class CodeTaskScoringTest(unittest.TestCase):
         )
         self.assertFalse(
             task.score("def add(a: List[int]) -> int:\n    return 0", label)
+        )
+        # A __future__ import in the output stays ahead of the prompt's imports.
+        self.assertTrue(
+            task.score(
+                "```python\nfrom __future__ import annotations\n\n"
+                "def add(a: List[int]) -> int:\n    return sum(a)\n```",
+                label,
+            )
         )
         # Wrong solution ending with unittest.main() must not pass before check() runs.
         self.assertFalse(
@@ -246,6 +274,25 @@ class DatasetTaskTest(unittest.TestCase):
         self.assertIn("2024: $10M", fin_samples[0].turns[0])
         self.assertEqual(fin_samples[1].turns, ["Plain?"])
         self.assertFalse(FinanceQATask().scored)
+
+    def test_jsonl_drops_null_tool_calls(self):
+        """A plain assistant turn exported with ``"tool_calls": null`` must load."""
+        row = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello", "tool_calls": None},
+                {"role": "user", "content": "more"},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "null_tc.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(row) + "\n")
+            (sample,) = JsonlTask(path=path).samples()
+        self.assertEqual(len(sample.request_messages), 2)
+        self.assertEqual(
+            sample.request_messages[1][1], {"role": "assistant", "content": "hello"}
+        )
 
     def test_jsonl_supports_single_turn_and_multi_turn_conversations(self):
         rows = [
