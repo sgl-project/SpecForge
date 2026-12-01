@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import warnings
 from typing import Dict, List, Literal, Mapping, Optional
 from urllib.parse import urlparse
 
@@ -1174,14 +1173,6 @@ class TrainingConfig(StrictConfigModel):
                 "training.runtime=fsdp2 keeps the fp32 masters in the "
                 "parameters; training.optimizer_cpu_offload has no copy to "
                 "move to the host. Set training.runtime=fsdp to keep the offload."
-            )
-        if self.runtime == "fsdp":
-            warnings.warn(
-                "training.runtime=fsdp is the previous runtime, kept for platforms "
-                "where fsdp2 is not validated yet, and will be removed. Leave "
-                "training.runtime unset to train on fsdp2.",
-                FutureWarning,
-                stacklevel=2,
             )
         return self
 

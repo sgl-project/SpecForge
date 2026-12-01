@@ -962,8 +962,11 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
             "draft": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
         }
         for named, expected in ((None, "fsdp2"), ("fsdp2", "fsdp2"), ("fsdp", "fsdp")):
-            with self.subTest(runtime=named), warnings.catch_warnings():
-                warnings.simplefilter("ignore", FutureWarning)
+            with (
+                self.subTest(runtime=named),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always")
                 training = {} if named is None else {"runtime": named}
                 cfg = _config_for_role(
                     Config.model_validate({**base, "training": training}), "all"
@@ -971,6 +974,38 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
                 runtime = _training_runtime(cfg)
                 self.assertEqual(runtime.name, expected)
                 self.assertEqual(runtime.named, named is not None)
+                # validation runs in every process of a run: it announces nothing
+                self.assertFalse(
+                    [w for w in caught if "training.runtime" in str(w.message)]
+                )
+
+    def test_the_previous_runtime_is_announced_once_by_rank_zero(self):
+        from specforge.distributed import Topology
+        from specforge.training.assembly import _warn_previous_runtime
+
+        base = {
+            "model": {"target_model_path": "target"},
+            "data": {"hidden_states_path": "features"},
+            "draft": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
+        }
+
+        def notices(topology, **training):
+            cfg = Config.model_validate({**base, "training": training})
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                _warn_previous_runtime(cfg, topology)
+            self.assertTrue(all(w.category is FutureWarning for w in caught))
+            return [str(w.message) for w in caught]
+
+        (notice,) = notices(Topology(), runtime="fsdp")
+        self.assertIn("can leave training.runtime unset", notice)
+        # An offloading run has nowhere else to go: it is not told to leave.
+        (notice,) = notices(Topology(), runtime="fsdp", optimizer_cpu_offload=True)
+        self.assertIn("optimizer_cpu_offload", notice)
+        self.assertNotIn("unset", notice)
+        self.assertEqual(notices(Topology(rank=1, world_size=2), runtime="fsdp"), [])
+        self.assertEqual(notices(Topology(), runtime="fsdp2"), [])
+        self.assertEqual(notices(Topology()), [])
 
     def test_config_and_backend_gradient_dtype_opt_in(self):
         from specforge.training.assembly import _training_runtime

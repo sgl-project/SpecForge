@@ -13,7 +13,6 @@ import sys
 import tempfile
 import time
 import unittest
-import warnings
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -2222,9 +2221,7 @@ class LaunchPlanTest(unittest.TestCase):
                 torch.save(recorded, state)
                 with self.assertRaisesRegex(ValueError, "runtime=fsdp to continue"):
                     plan(None)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", FutureWarning)
-                    self.assertEqual(plan("fsdp").role, "consumer")
+                self.assertEqual(plan("fsdp").role, "consumer")
                 self.assertEqual(plan("fsdp2").role, "consumer")
             torch.save({"runtime": "fsdp2"}, state)
             self.assertEqual(plan(None).role, "consumer")
