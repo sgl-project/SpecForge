@@ -17,6 +17,7 @@ from unittest import mock
 import psutil
 import requests
 
+from specforge.benchmarks import runner as runner_module
 from specforge.benchmarks.client import Generation, PromptRenderer, SGLangClient
 from specforge.benchmarks.config import BenchmarkConfig
 from specforge.benchmarks.report import (
@@ -25,7 +26,6 @@ from specforge.benchmarks.report import (
     TaskMetrics,
     format_summary,
 )
-from specforge.benchmarks import runner as runner_module
 from specforge.benchmarks.runner import (
     TaskRunner,
     build_task,
@@ -914,12 +914,19 @@ class ReportTest(unittest.TestCase):
             )
             for num_failed, exit_code in ((0, 0), (3, 1)):
                 stdout = io.StringIO()
-                with mock.patch.object(
-                    runner_module, "run_benchmark", return_value=report_with(num_failed)
-                ), contextlib.redirect_stdout(stdout):
+                with (
+                    mock.patch.object(
+                        runner_module,
+                        "run_benchmark",
+                        return_value=report_with(num_failed),
+                    ),
+                    contextlib.redirect_stdout(stdout),
+                ):
                     self.assertEqual(runner_module.main(config), exit_code)
                 self.assertEqual(len(os.listdir(out)), 1, "report must be written")
-                self.assertEqual("3 sample(s) failed" in stdout.getvalue(), bool(num_failed))
+                self.assertEqual(
+                    "3 sample(s) failed" in stdout.getvalue(), bool(num_failed)
+                )
 
 
 if __name__ == "__main__":

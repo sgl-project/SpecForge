@@ -82,7 +82,10 @@ class BenchmarkCliTest(unittest.TestCase):
         # A missing config file or plugin module is a usage error too.
         for argv, fragment in (
             (["--config", "/no/such/benchmark.yaml"], "No such file"),
-            (["--model", "m", "--task", "gsm8k", "plugins=[no_such_mod]"], "no_such_mod"),
+            (
+                ["--model", "m", "--task", "gsm8k", "plugins=[no_such_mod]"],
+                "no_such_mod",
+            ),
         ):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
