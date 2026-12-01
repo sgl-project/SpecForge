@@ -364,7 +364,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                 ("ce", "dpal"),
                 ("renyi_half", "dpal"),
             ):
-                with self.subTest(loss=kind):
+                with self.subTest(loss=kind, weighting=weighting):
                     loss = {"kind": kind}
                     if kind == "lk_lambda":
                         loss["options"] = {"target": "teacher", "kl_scale": 0.7}
