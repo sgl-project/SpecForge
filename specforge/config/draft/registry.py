@@ -18,7 +18,11 @@ from .architecture import (
     MTPSpec,
     PEagleSpec,
 )
-from .architecture.constraints import validate_dflash2, validate_target_context
+from .architecture.constraints import (
+    validate_dflash2,
+    validate_dmtp,
+    validate_target_context,
+)
 from .architecture.dspine import validate_dspine
 from .architecture.eagle3 import validate_eagle3
 from .architecture.mtp import validate_mtp
@@ -253,4 +257,4 @@ register_spec("DominoDraftModel", DominoSpec, validate_target_context)
 register_spec("Eagle3DraftModel", Eagle3Spec, validate_eagle3)
 register_spec("PEagleDraftModel", PEagleSpec, validate_peagle)
 register_spec("MTPDraftModel", MTPSpec, validate_mtp)
-register_spec("DMTPDraftModel", DMTPSpec, validate_target_context)
+register_spec("DMTPDraftModel", DMTPSpec, validate_dmtp)

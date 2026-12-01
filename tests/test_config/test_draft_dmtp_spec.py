@@ -18,9 +18,18 @@ def dmtp_config(**overrides):
     return draft_config(
         architecture="DMTPDraftModel",
         spec_config=DMTPSpec(
-            block=ExternalFirstBlockSpec(block_size=7),
+            block=ExternalFirstBlockSpec(block_size=7, mtp_drop_anchor=True),
             target_features=draft_config().spec_config.target_features,
-            mtp_features=MTPFeatureSpec(hidden_size=48),
+            mtp_features=MTPFeatureSpec(
+                hidden_size=48,
+                conditioning="replace",
+                residual_rank=None,
+                residual_eps=None,
+            ),
+            selector_rank=None,
+            selector_top_k=None,
+            output_multiplier=1.0,
+            final_logit_softcapping=None,
         ),
         **overrides,
     )
@@ -43,6 +52,7 @@ class DMTPSpecTest(unittest.TestCase):
         self.assertEqual(restored, config)
         self.assertEqual(hash(restored), hash(config))
         self.assertNotIn("context_end_offset", payload["spec_config"])
+        self.assertNotIn("mtp_t1_input_slot", payload["spec_config"]["block"])
         self.assertNotIn("token_offset", payload["spec_config"]["mtp_features"])
         with self.assertRaises(FrozenInstanceError):
             spec.mtp_features.hidden_size = 32
@@ -66,7 +76,12 @@ class DMTPSpecTest(unittest.TestCase):
     def test_invalid_nodes_and_widths(self):
         for width in (0, -1, True, 1.5):
             with self.assertRaisesRegex(ValueError, "hidden_size"):
-                MTPFeatureSpec(hidden_size=width)
+                MTPFeatureSpec(
+                    hidden_size=width,
+                    conditioning="replace",
+                    residual_rank=None,
+                    residual_eps=None,
+                )
         spec = dmtp_config().spec_config
         for field, value in (
             ("block", AnchoredBlockSpec(block_size=7)),
@@ -76,7 +91,61 @@ class DMTPSpecTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, field):
                 replace(spec, **{field: value})
         with self.assertRaises(ValueError):
-            replace(spec, block=ExternalFirstBlockSpec(block_size=1))
+            replace(
+                spec,
+                block=ExternalFirstBlockSpec(block_size=1, mtp_drop_anchor=True),
+            )
+        # Dual-anchor layout + residual_lowrank + selector round-trip & validation.
+        dual = replace(
+            spec,
+            block=ExternalFirstBlockSpec(block_size=8, mtp_drop_anchor=False),
+            mtp_features=MTPFeatureSpec(
+                hidden_size=48,
+                conditioning="residual_lowrank",
+                residual_rank=16,
+                residual_eps=1e-6,
+            ),
+            selector_rank=16,
+            selector_top_k=8,
+        )
+        self.assertEqual(dual.protocol.mtp_t1_input_slot, 1)
+        self.assertEqual(dual.protocol.known_prefix_tokens, 2)
+        self.assertEqual(dual.protocol.input_offset, 0)
+        self.assertEqual(dual.context_end_offset, 0)
+        self.assertEqual(dual.protocol.prediction_positions, (2, 3, 4, 5, 6, 7))
+        self.assertEqual(dual.protocol.verify_window, 8)
+        self.assertEqual(dual.mtp_features.fusion_input_width(32), 48)
+        with self.assertRaisesRegex(ValueError, "residual_rank"):
+            MTPFeatureSpec(
+                hidden_size=32,
+                conditioning="residual_lowrank",
+                residual_rank=None,
+                residual_eps=1e-6,
+            )
+        with self.assertRaisesRegex(ValueError, "residual_eps"):
+            MTPFeatureSpec(
+                hidden_size=32,
+                conditioning="residual_lowrank",
+                residual_rank=16,
+                residual_eps=None,
+            )
+        with self.assertRaisesRegex(ValueError, "residual_rank"):
+            MTPFeatureSpec(
+                hidden_size=32,
+                conditioning="residual_fusion",
+                residual_rank=16,
+                residual_eps=None,
+            )
+        for mode in ("replace", "residual_fusion"):
+            with self.assertRaisesRegex(ValueError, "residual_eps"):
+                MTPFeatureSpec(
+                    hidden_size=32,
+                    conditioning=mode,
+                    residual_rank=None,
+                    residual_eps=1e-6,
+                )
+        with self.assertRaisesRegex(ValueError, "selector_rank and selector_top_k"):
+            replace(spec, selector_rank=16, selector_top_k=None)
 
     def test_context_constraints_and_explicit_predictor_width(self):
         config = dmtp_config()

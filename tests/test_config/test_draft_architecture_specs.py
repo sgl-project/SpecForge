@@ -33,7 +33,22 @@ class ArchitectureSpecsTest(unittest.TestCase):
         cases = (
             (AnchoredBlockSpec(block_size=16), 16, 15, 0, 16, tuple(range(1, 16))),
             (DraftOnlyBlockSpec(block_size=7), 7, 7, 0, 8, tuple(range(7))),
-            (ExternalFirstBlockSpec(block_size=7), 7, 6, 1, 8, tuple(range(1, 7))),
+            (
+                ExternalFirstBlockSpec(block_size=7, mtp_drop_anchor=True),
+                7,
+                6,
+                1,
+                8,
+                tuple(range(1, 7)),
+            ),
+            (
+                ExternalFirstBlockSpec(block_size=8, mtp_drop_anchor=False),
+                8,
+                6,
+                1,
+                8,
+                tuple(range(2, 8)),
+            ),
         )
         for node, slots, predictions, external, window, positions in cases:
             with self.subTest(node=node):
@@ -44,16 +59,36 @@ class ArchitectureSpecsTest(unittest.TestCase):
                 self.assertEqual(node.prediction_positions, positions)
 
     def test_invalid_block_sizes_are_rejected(self):
-        for schema in (AnchoredBlockSpec, DraftOnlyBlockSpec, ExternalFirstBlockSpec):
+        factories = (
+            lambda size: AnchoredBlockSpec(block_size=size),
+            lambda size: DraftOnlyBlockSpec(block_size=size),
+            lambda size: ExternalFirstBlockSpec(block_size=size, mtp_drop_anchor=True),
+            lambda size: ExternalFirstBlockSpec(block_size=size, mtp_drop_anchor=False),
+        )
+        for make in factories:
             for value in (True, 0, -1, 2.0, "2", None):
-                with (
-                    self.subTest(schema=schema, value=value),
-                    self.assertRaisesRegex(ValueError, "block_size"),
-                ):
-                    schema(block_size=value)
-        for schema in (AnchoredBlockSpec, DraftOnlyBlockSpec, ExternalFirstBlockSpec):
+                with self.assertRaisesRegex(ValueError, "block_size"):
+                    make(value)
+        for make in factories[:3]:
             with self.assertRaisesRegex(ValueError, "at least 2"):
-                schema(block_size=1)
+                make(1)
+        with self.assertRaisesRegex(ValueError, "at least 3"):
+            factories[3](2)
+        self.assertEqual(
+            ExternalFirstBlockSpec(
+                block_size=7, mtp_drop_anchor=True
+            ).mtp_t1_input_slot,
+            0,
+        )
+        self.assertEqual(
+            ExternalFirstBlockSpec(
+                block_size=8, mtp_drop_anchor=False
+            ).mtp_t1_input_slot,
+            1,
+        )
+        for bad in (0, 1, "true", None):
+            with self.assertRaisesRegex(ValueError, "mtp_drop_anchor"):
+                ExternalFirstBlockSpec(block_size=8, mtp_drop_anchor=bad)
 
     def test_target_feature_order_and_width(self):
         node = TargetFeatureSpec(
@@ -108,7 +143,7 @@ class ArchitectureSpecsTest(unittest.TestCase):
     def test_mismatched_protocols_and_raw_children_are_rejected(self):
         for block in (
             DraftOnlyBlockSpec(block_size=16),
-            ExternalFirstBlockSpec(block_size=16),
+            ExternalFirstBlockSpec(block_size=16, mtp_drop_anchor=True),
             {"block_size": 16},
         ):
             with self.assertRaisesRegex(ValueError, "AnchoredBlockSpec"):

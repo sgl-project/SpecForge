@@ -47,4 +47,18 @@ def has_consecutive_supervised_tokens(loss_mask: Any) -> bool:
     )
 
 
-__all__ = ["has_consecutive_supervised_tokens", "normalize_loss_mask_1d"]
+def has_dmtp_supervised_tokens(loss_mask: Any) -> bool:
+    """Return whether one sample has a valid DMTP anchor (a >= 1 with a, a+1, a+2 supervised)."""
+
+    values = _unwrap_1d(loss_mask)
+    return any(
+        bool(values[i]) and bool(values[i + 1]) and bool(values[i + 2])
+        for i in range(1, len(values) - 2)
+    )
+
+
+__all__ = [
+    "has_consecutive_supervised_tokens",
+    "has_dmtp_supervised_tokens",
+    "normalize_loss_mask_1d",
+]

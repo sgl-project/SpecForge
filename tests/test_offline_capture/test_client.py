@@ -93,6 +93,7 @@ class OfflineCaptureTest(unittest.TestCase):
                         len(ids), 8
                     ),
                     torch.ones(len(ids), 4),
+                    None,
                 )
             )
         results = self.sink.put_samples(samples)

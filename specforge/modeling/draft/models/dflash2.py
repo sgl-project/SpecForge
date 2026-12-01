@@ -3,7 +3,6 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-import torch
 from torch import Tensor
 from transformers.utils import ModelOutput
 
@@ -14,6 +13,7 @@ from ..pretrained import DraftPreTrainedModel
 from .assembly import build_target_context_modules
 from .context import prepare_context_inputs
 from .registry import register_draft_model
+from .unary_logits import transform_unary_logits, unary_logits_transform_is_identity
 
 
 @dataclass
@@ -56,18 +56,10 @@ class DFlash2DraftModel(DraftPreTrainedModel):
 
     def unary_logits_transform_is_identity(self) -> bool:
         """Losses skip the FP32 logit copy when the transform only upcasts."""
-        spec = self.config.draft.spec_config
-        return spec.output_multiplier == 1 and spec.final_logit_softcapping is None
+        return unary_logits_transform_is_identity(self.config.draft.spec_config)
 
     def transform_unary_logits(self, logits: Tensor) -> Tensor:
-        spec = self.config.draft.spec_config
-        if self.unary_logits_transform_is_identity():
-            return logits.float()
-        logits = logits.float() * spec.output_multiplier
-        if spec.final_logit_softcapping is not None:
-            cap = spec.final_logit_softcapping
-            logits = torch.tanh(logits / cap) * cap
-        return logits
+        return transform_unary_logits(logits, self.config.draft.spec_config)
 
     def compute_logits(self, hidden: Tensor) -> Tensor:
         return self.transform_unary_logits(self.lm_head(hidden))

@@ -78,12 +78,30 @@ class TrainingRequirements:
     #: Uniform numbers the objective draws per anchor besides the anchors
     #: (DSpine's replacement draw); a host draw provides them with the anchors.
     draws_per_anchor: int = 0
+    #: Earliest sequence index eligible as a block anchor (1 for DMTP so row 0
+    #: zero padding is never selected even when loss_mask[0] == 1).
+    min_anchor: int = 0
+    #: Consecutive supervised tokens required starting at an anchor (2 for DFlash
+    #: [A, T1]; 3 for DMTP [A, T1, T2] so every kept block supervises at least T2).
+    anchor_span: int = 2
 
     def __post_init__(self):
         if self.reduction not in ("window", "microbatch"):
             raise ValueError(f"unknown reduction: {self.reduction!r}")
         if self.draws_per_anchor and not self.samples_anchors:
             raise ValueError("draws_per_anchor needs an objective that samples anchors")
+        if self.min_anchor < 0:
+            raise ValueError(
+                f"min_anchor must be non-negative, got {self.min_anchor!r}"
+            )
+        if self.min_anchor and not self.samples_anchors:
+            raise ValueError("min_anchor needs an objective that samples anchors")
+        if self.anchor_span < 2:
+            raise ValueError(
+                f"anchor_span must be at least 2, got {self.anchor_span!r}"
+            )
+        if self.anchor_span > 2 and not self.samples_anchors:
+            raise ValueError("anchor_span > 2 needs an objective that samples anchors")
         if len(set(self.after_step_statistics)) != len(self.after_step_statistics):
             raise ValueError(
                 f"duplicate after_step_statistics: {self.after_step_statistics!r}"
@@ -386,6 +404,8 @@ def build_objective_model(
         weighting=weighting,
     )
     name, entry, objective = resolved.name, resolved.registration, resolved.objective
+    if hasattr(objective, "validate_model"):
+        objective.validate_model(draft_model, loss=loss)
     # Before anything below changes the supplied draft (freezing).
     validate_anchor_sampling(name, entry.training, anchor_sampling, anchor_seed)
     if (

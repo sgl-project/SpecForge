@@ -640,7 +640,7 @@ def _capture_flags(server_capture: str, contract) -> tuple[str, ...]:
         raise ValueError(f"Unsupported server capture backend: {server_capture!r}")
     # With aux capture enabled, the algorithm names the capture convention only;
     # SGLang resets it so no draft runs.
-    return (
+    flags = [
         "--speculative-algorithm",
         contract.method.upper(),
         "--enable-return-aux-hidden-states",
@@ -648,7 +648,10 @@ def _capture_flags(server_capture: str, contract) -> tuple[str, ...]:
         *(str(layer) for layer in contract.aux_layer_ids),
         "--return-hidden-states-mode",
         "full",
-    )
+    ]
+    if contract.mtp_hidden_size is not None:
+        flags.append("--enable-return-mtp-hidden-states")
+    return tuple(flags)
 
 
 def _managed_local_services(
@@ -665,6 +668,16 @@ def _managed_local_services(
     """
     deployment = cfg.deployment.disaggregated
     assert deployment is not None and deployment.managed_local is not None
+    if (
+        server_capture is not None
+        and contract is not None
+        and contract.mtp_hidden_size is not None
+        and not cfg.model.sglang_disable_radix_cache
+    ):
+        raise ValueError(
+            "mtp_hidden capture requires --disable-radix-cache "
+            "(set model.sglang_disable_radix_cache=true)"
+        )
     managed = deployment.managed_local
     mooncake = managed.mooncake
     control_dir = Path(deployment.control_dir)
@@ -1187,6 +1200,7 @@ def build_launch_plan(
                     server_capture=None,
                 ),
                 capture_module_probe or _missing_capture_modules,
+                mtp_hidden=contract.mtp_hidden_size is not None,
             )
         if server_capture != "auto":
             # The managed producer reads the resolution instead of re-probing.
@@ -1320,6 +1334,7 @@ _SERVER_CAPTURE_REQUIREMENTS = {
         "sglang.srt.managers.deferred_output:ResponseCompletion",
     ),
 }
+_MTP_CAPTURE_REQUIREMENTS = ("sglang.srt.state_capturer.mtp_hidden:MTPHiddenCapturer",)
 _SERVER_CAPTURE_INSTALL = {
     "plugin": (
         "the specforge-sglang-capture plugin (pip install --no-deps "
@@ -1327,6 +1342,20 @@ _SERVER_CAPTURE_INSTALL = {
         "observers and deferred outputs"
     ),
 }
+
+
+def _capture_requirements(backend: str, *, mtp_hidden: bool = False) -> tuple[str, ...]:
+    requirements = _SERVER_CAPTURE_REQUIREMENTS[backend]
+    if mtp_hidden:
+        return (*requirements, *_MTP_CAPTURE_REQUIREMENTS)
+    return requirements
+
+
+def _capture_install_hint(backend: str, *, mtp_hidden: bool = False) -> str:
+    hint = _SERVER_CAPTURE_INSTALL[backend]
+    if mtp_hidden:
+        return f"{hint} and --enable-return-mtp-hidden-states support"
+    return hint
 
 
 def _module_available(name: str) -> bool:
@@ -1405,9 +1434,11 @@ def requested_server_capture(cfg: Config, env: Mapping[str, str]) -> str:
 def _detect_server_capture(
     services: Sequence[ServiceSpec],
     probe: Callable[[CommandSpec, Sequence[str]], list[str]],
+    *,
+    mtp_hidden: bool = False,
 ) -> tuple[str, Optional[str]]:
     """Resolve ``auto`` only when every capture server supports the plugin."""
-    requirements = _SERVER_CAPTURE_REQUIREMENTS["plugin"]
+    requirements = _capture_requirements("plugin", mtp_hidden=mtp_hidden)
     detected = False
     for service in services:
         command = service.command
@@ -1421,7 +1452,8 @@ def _detect_server_capture(
             return "auto", (
                 "deployment.disaggregated.server_capture=auto found no capture "
                 f"backend for {command.label} using {command.argv[0]!r}; "
-                f"install {_SERVER_CAPTURE_INSTALL['plugin']}; missing {missing}"
+                f"install {_capture_install_hint('plugin', mtp_hidden=mtp_hidden)}; "
+                f"missing {missing}"
             )
         detected = True
     if not detected:
@@ -1497,12 +1529,15 @@ def _managed_preflight(plan: LaunchPlan) -> None:
     for service in capture_services:
         if not service.command.label.startswith("capture-server-"):
             continue
+        mtp_hidden = "--enable-return-mtp-hidden-states" in service.command.argv
         missing = _missing_capture_modules(
-            service.command, _SERVER_CAPTURE_REQUIREMENTS[plan.server_capture]
+            service.command,
+            _capture_requirements(plan.server_capture, mtp_hidden=mtp_hidden),
         )
         if missing:
             raise RuntimeError(
-                f"managed_local requires {_SERVER_CAPTURE_INSTALL[plan.server_capture]} "
+                "managed_local requires "
+                f"{_capture_install_hint(plan.server_capture, mtp_hidden=mtp_hidden)} "
                 f"for {service.command.label} using {service.command.argv[0]!r}; "
                 f"missing {missing}"
             )

@@ -8,7 +8,10 @@ from tempfile import TemporaryDirectory
 import torch
 
 from specforge.config.draft.architecture.block import ExternalFirstBlockSpec
+from specforge.config.draft.architecture.dmtp import MTPFeatureSpec
 from specforge.config.draft.codec import decode_config, encode_config
+from specforge.config.draft.conv import GroupedCausalConvSpec
+from specforge.config.draft.layer import LayerSpec
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.layers.attention.masks import AttentionLayout
 from specforge.modeling.draft.layers.inputs import LayerInputs
@@ -22,7 +25,8 @@ def model_config(*, bound=False, causal=False):
     return replace(
         base,
         spec_config=replace(
-            base.spec_config, block=ExternalFirstBlockSpec(block_size=4)
+            base.spec_config,
+            block=ExternalFirstBlockSpec(block_size=4, mtp_drop_anchor=True),
         ),
         attention_configs={
             "full": replace(base.attention_configs["full"], is_causal=causal)
@@ -211,6 +215,207 @@ class CanonicalDMTPTest(unittest.TestCase):
         )
         tied = build_draft_model(replace(config, tie_word_embeddings=True))
         self.assertIs(tied.embed_tokens.weight, tied.lm_head.weight)
+
+    def test_dual_anchor_residual_conditioners_start_at_identity_and_condition_slot_one(
+        self,
+    ):
+        base = model_config()
+        for conditioning, rank, eps in (
+            ("residual_lowrank", 8, 1e-6),
+            ("residual_fusion", None, None),
+        ):
+            with self.subTest(conditioning=conditioning):
+                cfg = replace(
+                    base,
+                    spec_config=replace(
+                        base.spec_config,
+                        block=ExternalFirstBlockSpec(
+                            block_size=4, mtp_drop_anchor=False
+                        ),
+                        mtp_features=MTPFeatureSpec(
+                            hidden_size=48,
+                            conditioning=conditioning,
+                            residual_rank=rank,
+                            residual_eps=eps,
+                        ),
+                    ),
+                )
+                model = build_draft_model(cfg)
+                zero_weight = (
+                    model.mtp_fusion.up.weight
+                    if conditioning == "residual_lowrank"
+                    else model.mtp_fusion.fc.weight
+                )
+                self.assertTrue(torch.equal(zero_weight, torch.zeros_like(zero_weight)))
+
+                args, mtp, keep = model_inputs(cfg)
+                captured = []
+                hook = model.backbone.register_forward_pre_hook(
+                    lambda _, values: captured.append(values[0].detach().clone())
+                )
+                try:
+                    model(
+                        *args,
+                        mtp_features=mtp,
+                        block_keep_mask=keep,
+                        output_logits=False,
+                    )
+                finally:
+                    hook.remove()
+
+                original = model.embed_tokens(args[0]).reshape(2, 2, 4, 32)
+                # Zero-initialized residual adapter starts strictly at identity.
+                torch.testing.assert_close(
+                    captured[0].reshape_as(original), original, rtol=0, atol=0
+                )
+
+                # Once non-zero, only slot 1 (T1) on kept blocks is modified.
+                with torch.no_grad():
+                    zero_weight.fill_(0.1)
+                captured.clear()
+                hook = model.backbone.register_forward_pre_hook(
+                    lambda _, values: captured.append(values[0].detach().clone())
+                )
+                try:
+                    model(
+                        *args,
+                        mtp_features=mtp,
+                        block_keep_mask=keep,
+                        output_logits=False,
+                    )
+                finally:
+                    hook.remove()
+                assembled = captured[0].reshape_as(original)
+                torch.testing.assert_close(
+                    assembled[..., 0, :], original[..., 0, :], rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    assembled[..., 2:, :], original[..., 2:, :], rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    assembled[..., 1, :][~keep],
+                    original[..., 1, :][~keep],
+                    rtol=0,
+                    atol=0,
+                )
+                expected_t1 = model.mtp_fusion(original[..., 1, :], mtp)
+                torch.testing.assert_close(
+                    assembled[..., 1, :][keep], expected_t1[keep], rtol=1e-6, atol=1e-6
+                )
+                if conditioning == "residual_lowrank":
+                    # Compare directly against MTPT1Residual reference math.
+                    h = mtp.float()
+                    normed = (
+                        h * torch.rsqrt(h.square().mean(-1, keepdim=True) + 1e-6)
+                    ).to(mtp.dtype)
+                    ref_t1 = original[..., 1, :] + model.mtp_fusion.up(
+                        torch.nn.functional.silu(model.mtp_fusion.down(normed))
+                    )
+                    torch.testing.assert_close(
+                        expected_t1, ref_t1, rtol=1e-6, atol=1e-6
+                    )
+
+                # Round-trip save/load must preserve trained non-zero residual weights.
+                with TemporaryDirectory() as path:
+                    model.save_pretrained(path)
+                    restored = DMTPDraftModel.from_pretrained(path)
+                torch.testing.assert_close(
+                    restored(*args, mtp_features=mtp, block_keep_mask=keep).logits,
+                    model(*args, mtp_features=mtp, block_keep_mask=keep).logits,
+                    rtol=0,
+                    atol=0,
+                )
+
+    def test_dual_anchor_dflash2_conv_and_selector_round_trip(self):
+        base = model_config()
+        cfg = replace(
+            base,
+            conv_configs={"conv": GroupedCausalConvSpec(kernel_size=2, group_size=8)},
+            layer_configs={
+                "full_dense": LayerSpec(
+                    attention="full", mlp="dense", sublayer_conv="conv"
+                )
+            },
+            spec_config=replace(
+                base.spec_config,
+                block=ExternalFirstBlockSpec(block_size=4, mtp_drop_anchor=False),
+                mtp_features=MTPFeatureSpec(
+                    hidden_size=48,
+                    conditioning="residual_lowrank",
+                    residual_rank=8,
+                    residual_eps=1e-6,
+                ),
+                selector_rank=8,
+                selector_top_k=4,
+            ),
+        )
+        model = build_draft_model(cfg)
+        self.assertIsNotNone(model.candidate_selector)
+        args, mtp, keep = model_inputs(cfg)
+        with TemporaryDirectory() as path:
+            model.save_pretrained(path)
+            restored = DMTPDraftModel.from_pretrained(path)
+        torch.testing.assert_close(
+            restored(*args, mtp_features=mtp, block_keep_mask=keep).logits,
+            model(*args, mtp_features=mtp, block_keep_mask=keep).logits,
+            rtol=0,
+            atol=0,
+        )
+
+    def test_selector_options_and_loss_are_rejected_without_candidate_selector(self):
+        from specforge.algorithms.objectives import build_objective_model
+
+        model = build_draft_model(model_config())
+        self.assertIsNone(model.candidate_selector)
+
+        # Default loss=None and explicit zero selector coefficient stay valid.
+        build_objective_model(model)
+        build_objective_model(model, loss={"terms": {"selector": {"coefficient": 0.0}}})
+
+        for options in (
+            {"selector_warmup_steps": 2},
+            {"selector_ramp_ratio": 0.1},
+            {"selector_stop_gradient": True},
+        ):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(ValueError, "candidate_selector"):
+                    build_objective_model(model, options=options)
+
+        from specforge.config.schema import LossConfig, LossTermConfig
+
+        for bad_loss in (
+            {"terms": {"selector": {"coefficient": 0.5}}},
+            {"terms": {"selector": {"kind": "kl", "coefficient": 0.0}}},
+            LossConfig(terms={"selector": LossTermConfig(coefficient=0.5)}),
+        ):
+            with self.subTest(bad_loss=bad_loss):
+                with self.assertRaisesRegex(ValueError, "candidate_selector"):
+                    build_objective_model(model, loss=bad_loss)
+
+    def test_non_identity_output_multiplier_and_softcapping(self):
+        base = model_config()
+        for selector_kwargs in (
+            {"selector_rank": None, "selector_top_k": None},
+            {"selector_rank": 8, "selector_top_k": 4},
+        ):
+            with self.subTest(**selector_kwargs):
+                cfg = replace(
+                    base,
+                    spec_config=replace(
+                        base.spec_config,
+                        output_multiplier=1.5,
+                        final_logit_softcapping=2.0,
+                        **selector_kwargs,
+                    ),
+                )
+                model = build_draft_model(cfg, dtype=torch.bfloat16)
+                self.assertFalse(model.unary_logits_transform_is_identity())
+                args, mtp, keep = model_inputs(cfg, dtype=torch.bfloat16)
+                out = model(*args, mtp_features=mtp, block_keep_mask=keep)
+                raw = model.lm_head(out.hidden_states).float() * 1.5
+                expected = torch.tanh(raw / 2.0) * 2.0
+                self.assertEqual(out.logits.dtype, torch.float32)
+                torch.testing.assert_close(out.logits, expected, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":

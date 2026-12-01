@@ -80,12 +80,16 @@ class Blocks:
     layer_inputs: tuple[LayerInputs, ...]
 
 
-def prepare_anchor_capacity(batch, config):
+def prepare_anchor_capacity(
+    batch, config, *, min_anchor: int = 0, anchor_span: int = 2
+):
     """Encode the host-side valid-anchor count in a tensor shape before H2D."""
     if batch["loss_mask"].device.type != "cpu":
         return {}
     valid = valid_tokens(batch)
-    count = batch_shapes.anchor_capacity(valid)
+    count = batch_shapes.anchor_capacity(
+        valid, min_anchor=min_anchor, anchor_span=anchor_span
+    )
     return {"anchor_capacity": torch.empty(count, dtype=torch.bool)}
 
 
@@ -125,7 +129,15 @@ def sample_seed(seed, sample_id, epoch):
 
 
 def host_anchor_inputs(
-    batch, *, num_anchors, seed, sample_ids, epoch, draws_per_anchor=0
+    batch,
+    *,
+    num_anchors,
+    seed,
+    sample_ids,
+    epoch,
+    draws_per_anchor=0,
+    min_anchor=0,
+    anchor_span=2,
 ):
     """Anchors drawn on the host, with one generator per visit of a sample.
 
@@ -155,7 +167,9 @@ def host_anchor_inputs(
         if name in batch:
             batch[name] = batch[name].cpu()
     supervised = valid_tokens(batch)
-    valid = supervised[:, :-1] & supervised[:, 1:]
+    valid = batch_shapes.eligible_anchors(
+        supervised, min_anchor=min_anchor, anchor_span=anchor_span
+    )
     if len(sample_ids) != valid.shape[0]:
         raise ValueError(
             f"{len(sample_ids)} sample ids for a batch of {valid.shape[0]} rows"
@@ -190,6 +204,9 @@ def prepare_blocks(
     input_offset=0,
     context_offset=0,
     prefix=False,
+    min_anchor=0,
+    anchor_span=2,
+    known_prefix_tokens=1,
 ):
     """Sample adjacent supervised anchors and isolate each independent draft block.
 
@@ -204,7 +221,9 @@ def prepare_blocks(
     supervised = valid_tokens(batch)
     if "lengths" in batch and batch["lengths"].numel() > ids.shape[0]:
         raise ValueError("block objectives require unpacked sequences")
-    valid = supervised[:, :-1] & supervised[:, 1:]
+    valid = batch_shapes.eligible_anchors(
+        supervised, min_anchor=min_anchor, anchor_span=anchor_span
+    )
     if "anchors" in batch:
         anchors, keep = batch["anchors"], batch["anchor_keep"]
         if anchors.shape != keep.shape or anchors.shape[0] != ids.shape[0]:
@@ -233,9 +252,10 @@ def prepare_blocks(
         allowed = (allowed | ~prediction).long().cumprod(-1).bool() & allowed
     weights = (allowed & prediction).float()
     noisy = torch.full_like(labels, spec.target_features.mask_token_id)
-    noisy[..., 0] = gather(ids, anchors + input_offset).masked_fill(
-        ~keep, spec.target_features.mask_token_id
-    )
+    for slot in range(known_prefix_tokens):
+        noisy[..., slot] = gather(ids, anchors + input_offset + slot).masked_fill(
+            ~keep, spec.target_features.mask_token_id
+        )
     query = positions.flatten(1)
     context = torch.arange(ids.shape[1], device=ids.device).expand(ids.shape[0], -1)
     keys = torch.cat((context, query), dim=1)

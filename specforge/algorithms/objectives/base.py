@@ -343,11 +343,20 @@ class ObjectiveModel(nn.Module):
                 sample_ids=sample_ids,
                 epoch=epoch,
                 draws_per_anchor=training.draws_per_anchor,
+                min_anchor=training.min_anchor,
+                anchor_span=training.anchor_span,
             )
         prepare = training.host_inputs if training else None
-        return (
-            {} if prepare is None else prepare(tensors, self.draft_model.config.draft)
-        )
+        if prepare is None:
+            return {}
+        if training.min_anchor or training.anchor_span != 2:
+            return prepare(
+                tensors,
+                self.draft_model.config.draft,
+                min_anchor=training.min_anchor,
+                anchor_span=training.anchor_span,
+            )
+        return prepare(tensors, self.draft_model.config.draft)
 
     def kernel_record(self):
         """The loss kernels resolved so far, by the group they compute."""

@@ -41,6 +41,7 @@ class CaptureConfig:
     target_vocab_size: Optional[int] = None
     draft_vocab_size: Optional[int] = None
     vocab_map_version: Optional[str] = None
+    mtp_hidden_size: Optional[int] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -54,6 +55,7 @@ class CaptureConfig:
         target_vocab_size: Optional[int] = None,
         draft_vocab_size: Optional[int] = None,
         vocab_map_version: Optional[str] = None,
+        mtp_hidden_size: Optional[int] = None,
     ) -> "CaptureConfig":
         return cls(
             feature_names=frozenset(required_features),
@@ -63,6 +65,7 @@ class CaptureConfig:
             target_vocab_size=target_vocab_size,
             draft_vocab_size=draft_vocab_size,
             vocab_map_version=vocab_map_version,
+            mtp_hidden_size=mtp_hidden_size,
         )
 
     @property
@@ -87,6 +90,7 @@ def _verify_capture_shapes(
     recorded_aux_layer_ids: Optional[Tuple[int, ...]] = None,
     aux_feature_name: str = "hidden_state",
     target_feature_name: str = "target",
+    mtp_feature_name: Optional[str] = None,
 ) -> None:
     # (1) all requested feature names present
     missing = sorted(n for n in capture.feature_names if n not in shapes)
@@ -141,6 +145,26 @@ def _verify_capture_shapes(
                 f"vocab_map_version so the trainer-side mapping is gated"
             )
 
+    # (5) optional MTP hidden feature has shape [1, sequence, expected_mtp]
+    if mtp_feature_name is not None and mtp_feature_name in shapes:
+        shape = tuple(shapes[mtp_feature_name])
+        if len(shape) != 3 or int(shape[0]) != 1:
+            raise CaptureMismatchError(
+                f"[{sample_id}] mtp feature {mtp_feature_name!r} shape {shape} "
+                "must be [1, sequence, hidden_size]"
+            )
+        if capture.mtp_hidden_size is None:
+            raise CaptureMismatchError(
+                f"[{sample_id}] mtp feature {mtp_feature_name!r} captured without "
+                "capture.mtp_hidden_size configured"
+            )
+        dim = int(shape[-1])
+        if dim != capture.mtp_hidden_size:
+            raise CaptureMismatchError(
+                f"[{sample_id}] mtp last-dim {dim} != expected "
+                f"{capture.mtp_hidden_size}"
+            )
+
 
 def verify_capture(
     tensors: Dict[str, Any],
@@ -150,6 +174,7 @@ def verify_capture(
     recorded_aux_layer_ids: Optional[Tuple[int, ...]] = None,
     aux_feature_name: str = "hidden_state",
     target_feature_name: str = "target",
+    mtp_feature_name: Optional[str] = None,
 ) -> None:
     """Loud, pre-put validation that extracted ``tensors`` match ``capture``.
 
@@ -163,6 +188,7 @@ def verify_capture(
         recorded_aux_layer_ids=recorded_aux_layer_ids,
         aux_feature_name=aux_feature_name,
         target_feature_name=target_feature_name,
+        mtp_feature_name=mtp_feature_name,
     )
 
 
@@ -174,6 +200,7 @@ def verify_capture_specs(
     recorded_aux_layer_ids: Optional[Tuple[int, ...]] = None,
     aux_feature_name: str = "hidden_state",
     target_feature_name: str = "target",
+    mtp_feature_name: Optional[str] = None,
 ) -> None:
     """Validate ``FeatureSpec`` metadata against ``capture`` without tensors."""
     _verify_capture_shapes(
@@ -183,6 +210,7 @@ def verify_capture_specs(
         recorded_aux_layer_ids=recorded_aux_layer_ids,
         aux_feature_name=aux_feature_name,
         target_feature_name=target_feature_name,
+        mtp_feature_name=mtp_feature_name,
     )
 
 
@@ -192,3 +220,20 @@ __all__ = [
     "verify_capture",
     "verify_capture_specs",
 ]
+
+
+def validate_mtp_hidden_size(
+    mtp_hidden_size: int,
+    target_hidden_size: int,
+    *,
+    context: str = "server capture",
+) -> int:
+    """Validate that native MTP capture width matches target hidden_size."""
+    mtp_width = int(mtp_hidden_size)
+    target_width = int(target_hidden_size)
+    if mtp_width != target_width:
+        raise ValueError(
+            f"{context} requires mtp_features.hidden_size ({mtp_width}) "
+            f"to match target hidden_size ({target_width})"
+        )
+    return mtp_width

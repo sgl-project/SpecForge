@@ -344,8 +344,17 @@ class CanonicalTrainingTest(unittest.TestCase):
                     layout = resolved.algorithm.providers.offline_for(
                         "text"
                     ).capture_layout
+                    self.assertIsNotNone(layout)
                     self.assertEqual(
-                        layout is None, draft.architecture == "DMTPDraftModel"
+                        layout.mtp_hidden_feature == "mtp_hidden_states",
+                        draft.architecture == "DMTPDraftModel",
+                    )
+                    server_layout = resolved.algorithm.providers.server_streaming_for(
+                        "text"
+                    ).layout
+                    self.assertEqual(
+                        server_layout.mtp_hidden_feature == "mtp_hidden_states",
+                        draft.architecture == "DMTPDraftModel",
                     )
                     self.assertEqual(
                         bundle.strategy_kwargs.resume_contract["canonical_objective"],

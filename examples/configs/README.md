@@ -20,8 +20,8 @@ training:
 
 Left unset, the execution settings resolve to what the recipes were tuned with:
 fused loss kernels and, for DFlash2, the fused convolution on a CUDA/ROCm
-trainer (the reference elsewhere), Liger for DFlash/DFlash2, and for the block
-objectives 128 blocks per batch row per checkpointed loss chunk.
+trainer (the reference elsewhere), Liger for DFlash/DFlash2/DMTP, and for the
+block objectives 128 blocks per batch row per checkpointed loss chunk.
 
 The architecture selects its default objective. Set `training.objective` to
 choose another registered objective compatible with that architecture.
@@ -59,7 +59,7 @@ the capture server.
 | `model.shard_target_output` | `false` | Retained for config migration; leave it false on the online disaggregated path. |
 | `model.trust_remote_code` | `false` | Enable only for model repositories that require custom loading code. |
 | `model.use_fused_conv` | `null` (auto) | Triton kernel for grouped convolutions (DFlash2). Auto uses it on a CUDA/ROCm trainer when the draft's group sizes support it and keeps the eager convolution elsewhere; `true` fails where it cannot run; `false` forces eager. Independent of Liger. |
-| `model.use_liger_kernel` | `null` (auto) | Liger RMSNorm and SiLU-gated SwiGLU. Auto turns them on for the DFlash and DFlash2 objectives on a CUDA/ROCm trainer with a `silu`/`swish` draft and keeps PyTorch kernels elsewhere; `true` enables them for any objective and fails before training where they cannot run; `false` disables them. The choice is recorded for resume and does not change checkpoint parameters. |
+| `model.use_liger_kernel` | `null` (auto) | Liger RMSNorm and SiLU-gated SwiGLU. Auto turns them on for the DFlash, DFlash2, and DMTP objectives on a CUDA/ROCm trainer with a `silu`/`swish` draft and keeps PyTorch kernels elsewhere; `true` enables them for any objective and fails before training where they cannot run; `false` disables them. The choice is recorded for resume and does not change checkpoint parameters. |
 | `model.embedding_key` | `model.embed_tokens.weight` | Target checkpoint key copied into or used by the draft embedding. |
 | `model.lm_head_key` | `lm_head.weight` | Target checkpoint key used for the frozen output head. |
 | `model.vocab_mapping_path` | `""` | Target-to-draft vocabulary mapping. EAGLE3 disaggregated runs require an explicit shared file. |

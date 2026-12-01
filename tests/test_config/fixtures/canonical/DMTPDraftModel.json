@@ -66,7 +66,8 @@
   },
   "spec_config": {
     "block": {
-      "block_size": 7
+      "block_size": 7,
+      "mtp_drop_anchor": true
     },
     "target_features": {
       "hidden_size": 32,
@@ -77,8 +78,15 @@
       ]
     },
     "mtp_features": {
-      "hidden_size": 48
-    }
+      "hidden_size": 48,
+      "conditioning": "replace",
+      "residual_rank": null,
+      "residual_eps": null
+    },
+    "selector_rank": null,
+    "selector_top_k": null,
+    "output_multiplier": 1.0,
+    "final_logit_softcapping": null
   },
   "target_bindings": [
     "embed_tokens",

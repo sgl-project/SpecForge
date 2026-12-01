@@ -26,6 +26,11 @@ def block_diagnostics(
     top_k=16,
     selector=None,
     selector_alpha=None,
+    metric_prefix="dflash",
+    selector_prefix="dflash2",
+    length_tag="",
+    walk_step=1,
+    prediction_start=1,
 ):
     """Build a deferred report; no projection occurs when diagnostics are disabled.
 
@@ -44,6 +49,11 @@ def block_diagnostics(
         selector=selector,
         selector_alpha=selector_alpha,
         teacher_metrics=teacher_metrics,
+        metric_prefix=metric_prefix,
+        selector_prefix=selector_prefix,
+        length_tag=length_tag,
+        walk_step=walk_step,
+        prediction_start=prediction_start,
     )
 
 
@@ -102,6 +112,11 @@ def collect_block_metrics(
     selector,
     selector_alpha=None,
     teacher_metrics=True,
+    metric_prefix="dflash",
+    selector_prefix="dflash2",
+    length_tag="",
+    walk_step=1,
+    prediction_start=1,
 ):
     """Project bounded chunks and return additive ratios/counts without changing loss."""
     units, size = predictions.mask.shape
@@ -136,6 +151,7 @@ def collect_block_metrics(
             target_ids=labels,
             weight_mask=mask,
             position_den=position_den,
+            prediction_start=prediction_start,
         )
         teacher_logits = (
             p.teacher.logits().unsqueeze(0)
@@ -149,6 +165,7 @@ def collect_block_metrics(
             aligned_target_hidden=teacher_logits,
             weight_mask=mask,
             position_den=position_den,
+            prediction_start=prediction_start,
         )
         chunk = reduce_dflash_metric_terms(
             unary=unary,
@@ -161,6 +178,7 @@ def collect_block_metrics(
             position_den=position_den,
             block_index=torch.arange(part.start, part.stop, device=hidden.device)[None],
             total_blocks=units,
+            prediction_start=prediction_start,
         )
         terms = (
             chunk
@@ -199,6 +217,11 @@ def collect_block_metrics(
         has_teacher=teacher_metrics and predictions.teacher is not None,
         selector_alpha=selector_alpha,
         kl_weight=kl_weight,
+        prefix=metric_prefix,
+        selector_prefix=selector_prefix,
+        length_tag=length_tag,
+        step_offset=walk_step,
+        prediction_start=prediction_start,
     )
 
 

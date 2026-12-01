@@ -100,6 +100,18 @@ class ShapesTest(unittest.TestCase):
                 _, keep = sample_anchors(valid[:, :-1] & valid[:, 1:], 8, capacity)
                 self.assertEqual(keep.numel(), expected_length - 1)
                 self.assertEqual(keep.sum().item(), valid_count)
+            self.assertEqual(
+                prepare_anchor_capacity(batch, None, min_anchor=1)[
+                    "anchor_capacity"
+                ].numel(),
+                expected_length - 2,
+            )
+            self.assertEqual(
+                prepare_anchor_capacity(batch, None, min_anchor=1, anchor_span=3)[
+                    "anchor_capacity"
+                ].numel(),
+                expected_length - 3,
+            )
 
     def test_length_past_the_largest_bucket_raises(self):
         with self.assertRaises(ValueError):
