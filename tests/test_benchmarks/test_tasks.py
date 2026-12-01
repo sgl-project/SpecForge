@@ -275,6 +275,25 @@ class DatasetTaskTest(unittest.TestCase):
         self.assertEqual(fin_samples[1].turns, ["Plain?"])
         self.assertFalse(FinanceQATask().scored)
 
+    def test_jsonl_drops_null_tool_calls(self):
+        """A plain assistant turn exported with ``"tool_calls": null`` must load."""
+        row = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello", "tool_calls": None},
+                {"role": "user", "content": "more"},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "null_tc.jsonl")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(row) + "\n")
+            (sample,) = JsonlTask(path=path).samples()
+        self.assertEqual(len(sample.request_messages), 2)
+        self.assertEqual(
+            sample.request_messages[1][1], {"role": "assistant", "content": "hello"}
+        )
+
     def test_jsonl_supports_single_turn_and_multi_turn_conversations(self):
         rows = [
             {"prompt": "hello"},
