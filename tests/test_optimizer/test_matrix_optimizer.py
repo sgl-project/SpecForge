@@ -974,7 +974,7 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 4. Multi-Rank FSDP2 Distributed Parity & Resume Tests (Gloo)
+# 4. Multi-Rank FSDP2 Distributed Parity, Replica Check, & Resume Tests (Gloo)
 # ---------------------------------------------------------------------------
 
 
@@ -1037,6 +1037,7 @@ def _distributed_parity_worker(
             lr=2e-3,
             weight_decay=0.02,
             ns_dtype=ns_dtype,
+            extra={"replica_check_interval": 1} if sharding == "NO_SHARD" else None,
         )
         sched_spec = SchedulerSpec(kind="cosine", total_steps=10, warmup_ratio=0.2)
         precision = _FSDP2_BF16_GRAD if grad_bf16 else _FSDP2_BF16
@@ -1066,6 +1067,50 @@ def _distributed_parity_worker(
                         backend.optimizer.state[p]["sphere_radius"].item()
                     )
         return {"rank": rank, "params": full_params, "radii": radii}
+    finally:
+        if backend is not None:
+            backend.close()
+
+
+def _replica_drift_worker(rank: int, world_size: int, _out_dir: str):
+    backend = None
+    try:
+        torch.manual_seed(19)
+        model = _SyntheticDraftModel().to(torch.bfloat16)
+        opt_spec = _preset_spec("muon", lr=1e-3, extra={"replica_check_interval": 1})
+        sched_spec = SchedulerSpec(kind="constant", total_steps=6, warmup_ratio=0.0)
+        backend = FSDP2TrainingBackend(
+            ParallelConfig(
+                world_size=world_size,
+                sharding_strategy="NO_SHARD",
+                fsdp_process_group=dist.group.WORLD,
+            ),
+            optimizer_spec=opt_spec,
+            scheduler_spec=sched_spec,
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        backend.prepare_model(model)
+        # Step 0: clean, must pass replica consistency check.
+        _assign_deterministic_grads(model, 0)
+        backend.step()
+
+        # Inject a 1-ULP single-element drift on rank 1 only.
+        if rank == 1:
+            with torch.no_grad():
+                w = model.backbone.layers[0].self_attn.q_proj.weight.to_local()
+                w[0, 0] = torch.nextafter(
+                    w[0, 0], torch.tensor(float("inf"), dtype=w.dtype)
+                )
+
+        # Next step runs replica consistency check; EVERY rank must raise together.
+        _assign_deterministic_grads(model, 1)
+        caught = ""
+        try:
+            backend.step()
+        except RuntimeError as exc:
+            caught = str(exc)
+        return {"rank": rank, "caught": caught}
     finally:
         if backend is not None:
             backend.close()
@@ -1203,6 +1248,12 @@ class FSDP2MatrixOptimizerDistributedTest(unittest.TestCase):
         for kind in ("muon", "moonlight", "muonH"):
             with self.subTest(kind=kind):
                 self._assert_parity(kind=kind, sharding="NO_SHARD", world_size=2)
+
+    def test_no_shard_replica_drift_detection_raises_on_all_ranks(self):
+        reports = spawn_gloo(_replica_drift_worker, world=2)
+        for report in reports:
+            self.assertIn("replica drift", report["caught"])
+            self.assertIn("backbone.layers.0.self_attn.q_proj.weight", report["caught"])
 
     def test_sharded_2rank_parity_shard_grad_op_and_full_shard_all_presets(self):
         for sharding in ("SHARD_GRAD_OP", "FULL_SHARD"):

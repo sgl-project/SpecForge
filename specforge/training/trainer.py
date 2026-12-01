@@ -591,6 +591,11 @@ class Trainer:
         if resuming_from_fsdp:
             prepare_kwargs["retain_reference_layout"] = True
         wrapped = backend.prepare_model(model, **prepare_kwargs)
+        set_replica_check = getattr(
+            getattr(backend, "optimizer", None), "set_replica_check_interval", None
+        )
+        if callable(set_replica_check):
+            set_replica_check(log_interval, only_if_unset=True)
         runner = DataParallelRunner(wrapped, backend, program_spec)
         if resume is not None:
             # A rank whose own state does not restore tells the others, which
