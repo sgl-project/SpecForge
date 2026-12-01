@@ -553,11 +553,8 @@ def record(selected, *, around_training=None):
                     f"model.torch_dtype={case.dtype}",
                     f"deployment.trainer.nproc_per_node={world_size}",
                     f"training.fsdp_sharding={case.sharding}",
-                    *(
-                        [f"training.runtime={case.runtime}"]
-                        if case.runtime != "fsdp"
-                        else []
-                    ),
+                    # named for the reference too: a case must not follow the default
+                    f"training.runtime={case.runtime}",
                     f"training.batch_size={case.batch_size}",
                     f"training.accumulation_steps={case.accumulation_steps}",
                     f"training.num_epochs={EPOCHS}",
