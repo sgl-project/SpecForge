@@ -126,6 +126,14 @@ class CodeTaskScoringTest(unittest.TestCase):
         self.assertFalse(
             task.score("def add(a: List[int]) -> int:\n    return 0", label)
         )
+        # A __future__ import in the output stays ahead of the prompt's imports.
+        self.assertTrue(
+            task.score(
+                "```python\nfrom __future__ import annotations\n\n"
+                "def add(a: List[int]) -> int:\n    return sum(a)\n```",
+                label,
+            )
+        )
         # Wrong solution ending with unittest.main() must not pass before check() runs.
         self.assertFalse(
             task.score(

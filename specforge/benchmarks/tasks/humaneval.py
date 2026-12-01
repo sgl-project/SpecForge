@@ -22,6 +22,8 @@ PROMPT = (
     "the tests:\n```python\n{prompt}\n```"
 )
 
+_FUTURE_IMPORT = re.compile(r"^from\s+__future__\s+import\s+[^\n]+\n?", re.M)
+
 
 def assemble_program(code: str, label: Dict[str, Any]) -> str:
     """Combine generated code with the HumanEval prompt and test harness.
@@ -36,7 +38,11 @@ def assemble_program(code: str, label: Dict[str, Any]) -> str:
     if re.search(entry_pattern, code, re.M):
         prompt_match = re.search(entry_pattern, label["prompt"], re.M)
         preamble = label["prompt"][: prompt_match.start()] if prompt_match else ""
-        program = preamble + code
+        # __future__ imports must stay the first statements of the module
+        future_imports = "".join(
+            line.rstrip("\n") + "\n" for line in _FUTURE_IMPORT.findall(code)
+        )
+        program = future_imports + preamble + _FUTURE_IMPORT.sub("", code)
     else:
         body = textwrap.indent(textwrap.dedent(code), "    ")
         program = label["prompt"].rstrip("\n") + "\n" + body
