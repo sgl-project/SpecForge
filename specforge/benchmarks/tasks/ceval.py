@@ -45,7 +45,7 @@ def format_question(question: str, options: List[str]) -> str:
 @TASKS.register
 class CEvalTask(BenchmarkTask):
     name = "ceval"
-    description = "C-Eval validation split; multiple-choice accuracy per subject subset"
+    description = "C-Eval test split; multiple-choice accuracy per subject subset"
     supports_subsets = True
 
     def __init__(self, *args, **kwargs):
@@ -63,8 +63,7 @@ class CEvalTask(BenchmarkTask):
 
         def rows():
             for subject in subjects:
-                # The test split withholds answers; validation is the scored one.
-                yield from load_dataset("ceval/ceval-exam", subject, split="val")
+                yield from load_dataset("ceval/ceval-exam", subject, split="test")
 
         for row in self.limit(rows()):
             options = [row[letter] for letter in "ABCD"]

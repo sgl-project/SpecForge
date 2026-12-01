@@ -47,10 +47,13 @@ class Sample:
     #: Ground truth passed back to :meth:`BenchmarkTask.score`; ``None`` when
     #: the task is not scored.
     label: Any = None
-    #: Local image path for multimodal tasks.
+    #: Local image path for multimodal tasks (paired with ``{"type": "image"}``
+    #: content parts in ``request_messages``).
     image: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.turns, str):
+            raise ValueError("Sample.turns must be a list of strings, not a str")
         has_turns = bool(self.turns)
         has_messages = self.request_messages is not None
         if has_turns == has_messages:
@@ -59,6 +62,10 @@ class Sample:
             )
         if has_messages and not self.request_messages:
             raise ValueError("Sample.request_messages must not be empty")
+        if self.image is not None and not has_messages:
+            raise ValueError(
+                "Sample with 'image' must use 'request_messages' with an image content part"
+            )
 
 
 class BenchmarkTask(ABC):

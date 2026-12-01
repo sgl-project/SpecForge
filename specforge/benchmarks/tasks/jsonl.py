@@ -15,11 +15,14 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
 
+_VALID_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
+
 _SHAREGPT_ROLES = {
     "human": "user",
     "user": "user",
     "gpt": "assistant",
     "assistant": "assistant",
+    "function_call": "assistant",
     "system": "system",
     "tool": "tool",
     "observation": "tool",
@@ -29,9 +32,15 @@ _SHAREGPT_ROLES = {
 def _normalize_message(raw: Dict[str, Any], source: str) -> Dict[str, Any]:
     """Normalize OpenAI or ShareGPT message dicts into chat-template format."""
     if "role" in raw:
+        role = str(raw["role"])
+        if role not in _VALID_ROLES:
+            raise ValueError(f"{source}: unknown message role {role!r}")
         return dict(raw)
     if "from" in raw and "value" in raw:
-        role = _SHAREGPT_ROLES.get(str(raw["from"]).lower(), str(raw["from"]).lower())
+        raw_role = str(raw["from"]).lower()
+        role = _SHAREGPT_ROLES.get(raw_role)
+        if role is None:
+            raise ValueError(f"{source}: unknown ShareGPT role {raw['from']!r}")
         return {"role": role, "content": raw["value"]}
     raise ValueError(f"{source}: message must contain 'role' or 'from'/'value'")
 
@@ -160,8 +169,12 @@ class JsonlTask(BenchmarkTask):
                     if not stripped:
                         continue
                     source = f"{self.path}:{lineno}"
+                    try:
+                        row = json.loads(stripped)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"{source}: invalid JSON: {exc.msg}") from exc
                     yield _sample_from_row(
-                        json.loads(stripped),
+                        row,
                         self._history_mode,
                         self._field_name,
                         source,

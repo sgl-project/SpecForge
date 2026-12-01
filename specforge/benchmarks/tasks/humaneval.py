@@ -27,12 +27,16 @@ def assemble_program(code: str, label: Dict[str, Any]) -> str:
     """Combine generated code with the HumanEval prompt and test harness.
 
     Models either emit the whole function or just its body.  When the entry
-    point is not defined in the output, the original signature is prepended.
+    point is already defined in ``code``, module-level imports/helpers before
+    its signature in the prompt are preserved; otherwise the full prompt
+    signature is prepended.
     """
     entry_point = label["entry_point"]
-    defines_entry = re.search(rf"^\s*def\s+{re.escape(entry_point)}\s*\(", code, re.M)
-    if defines_entry:
-        program = code
+    entry_pattern = rf"^\s*def\s+{re.escape(entry_point)}\s*\("
+    if re.search(entry_pattern, code, re.M):
+        prompt_match = re.search(entry_pattern, label["prompt"], re.M)
+        preamble = label["prompt"][: prompt_match.start()] if prompt_match else ""
+        program = preamble + code
     else:
         body = textwrap.indent(textwrap.dedent(code), "    ")
         program = label["prompt"].rstrip("\n") + "\n" + body

@@ -13,10 +13,14 @@ from specforge.benchmarks.tasks import (
     humaneval,
     mbpp,
 )
+from specforge.benchmarks.tasks.aime import AIMETask
 from specforge.benchmarks.tasks.ceval import CEvalTask
+from specforge.benchmarks.tasks.financeqa import FinanceQATask
+from specforge.benchmarks.tasks.gpqa import GPQATask
 from specforge.benchmarks.tasks.gsm8k import GSM8KTask
 from specforge.benchmarks.tasks.jsonl import JsonlTask
-from specforge.benchmarks.tasks.mmstar import count_options
+from specforge.benchmarks.tasks.mmlu import MMLUTask
+from specforge.benchmarks.tasks.mmstar import MMStarTask, count_options
 from specforge.benchmarks.tasks.mtbench import MTBenchTask
 
 
@@ -45,6 +49,21 @@ class AnswerHelpersTest(unittest.TestCase):
 
     def test_choice_prefers_explicit_markers(self):
         self.assertEqual(answers.extract_choice("A and B... Answer: C"), "C")
+        self.assertEqual(answers.extract_choice("Option B fails.\n**Answer:** C"), "C")
+        self.assertEqual(answers.extract_choice("Option B fails.\n**Answer**: C"), "C")
+        self.assertEqual(
+            answers.extract_choice("Option D fails.\nThe answer is: C"), "C"
+        )
+        self.assertEqual(
+            answers.extract_choice(
+                "This is a classic question. The correct answer is **C**."
+            ),
+            "C",
+        )
+        self.assertEqual(
+            answers.extract_choice("This is a classic question. I pick (C)."), "C"
+        )
+        self.assertEqual(answers.extract_choice(r"So \boxed{C}."), "C")
         self.assertEqual(answers.extract_choice("答案：D"), "D")
         self.assertEqual(answers.extract_choice("I pick (B)."), "B")
         self.assertEqual(answers.extract_choice("Answer: E", "ABCDE"), "E")
@@ -57,9 +76,12 @@ class AnswerHelpersTest(unittest.TestCase):
         self.assertEqual(answers.extract_python_code(bare), "def g(x):\n    return x")
         self.assertIsNone(answers.extract_python_code("   "))
 
-    def test_run_python_tests_reports_pass_fail_and_timeout(self):
+    def test_run_python_tests_reports_pass_fail_timeout_and_early_exit(self):
         self.assertTrue(answers.run_python_tests("assert 1 + 1 == 2\n"))
         self.assertFalse(answers.run_python_tests("assert 1 + 1 == 3\n"))
+        self.assertFalse(
+            answers.run_python_tests("import sys\nsys.exit(0)\nassert False\n")
+        )
         self.assertFalse(
             answers.run_python_tests("while True:\n    pass\n", timeout_seconds=0.5)
         )
@@ -69,15 +91,31 @@ class CodeTaskScoringTest(unittest.TestCase):
     def test_humaneval_scores_body_only_and_full_function_outputs(self):
         task = humaneval.HumanEvalTask()
         label = {
-            "prompt": "def add(a, b):\n",
-            "test": "def check(candidate):\n    assert candidate(2, 3) == 5\n",
+            "prompt": "from typing import List\n\ndef add(a: List[int]) -> int:\n",
+            "test": "def check(candidate):\n    assert candidate([2, 3]) == 5\n",
             "entry_point": "add",
         }
-        self.assertTrue(task.score("    return a + b", label))
+        self.assertTrue(task.score("    return sum(a)", label))
+        # Full function output without repeating prompt imports still passes.
         self.assertTrue(
-            task.score("```python\ndef add(a, b):\n    return a + b\n```", label)
+            task.score(
+                "```python\ndef add(a: List[int]) -> int:\n    return sum(a)\n```",
+                label,
+            )
         )
-        self.assertFalse(task.score("def add(a, b):\n    return a - b", label))
+        self.assertFalse(
+            task.score("def add(a: List[int]) -> int:\n    return 0", label)
+        )
+        # Wrong solution ending with unittest.main() must not pass before check() runs.
+        self.assertFalse(
+            task.score(
+                "```python\nimport unittest\n"
+                "def add(a: List[int]) -> int:\n    return 0\n"
+                "class T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(add([]), 0)\n"
+                "if __name__ == '__main__':\n    unittest.main()\n```",
+                label,
+            )
+        )
 
     def test_mbpp_runs_setup_then_asserts(self):
         task = mbpp.MBPPTask()
@@ -109,10 +147,105 @@ class DatasetTaskTest(unittest.TestCase):
         self.assertFalse(MTBenchTask().scored)
         self.assertTrue(GSM8KTask().scored)
 
-    def test_mmstar_option_counting(self):
-        question = "What?\nOptions: A. x\nB. y\nC. z\nD. w\nE. v"
+    def test_mmstar_loads_multimodal_messages_and_cleans_up(self):
+        class _FakeImage:
+            def convert(self, mode):
+                return self
+
+            def save(self, path, fmt):
+                with open(path, "wb") as handle:
+                    handle.write(b"fake-jpeg")
+
+        question = "What?\nOptions:\nA. x\nB. y\nC. z\nD. w\nE. v"
         self.assertEqual(count_options(question), 5)
         self.assertEqual(count_options("no options"), 0)
+
+        rows = [{"image": _FakeImage(), "question": question, "answer": "e"}]
+        with mock.patch("datasets.load_dataset", return_value=rows):
+            with MMStarTask(num_samples=1) as task:
+                samples = task.samples()
+                self.assertEqual(len(samples), 1)
+                sample = samples[0]
+                self.assertEqual(
+                    sample.request_messages,
+                    [
+                        [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "image"},
+                                    {"type": "text", "text": question},
+                                ],
+                            }
+                        ]
+                    ],
+                )
+                self.assertEqual(sample.label, {"answer": "E", "choices": "ABCDE"})
+                self.assertTrue(os.path.isfile(sample.image))
+                self.assertTrue(task.score("Answer: E", sample.label))
+                saved_path = sample.image
+        self.assertFalse(os.path.exists(saved_path))
+
+    def test_dataset_row_loading_and_label_mapping(self):
+        gpqa_rows = [
+            {
+                "Question": "Physics Q?",
+                "Correct Answer": "right",
+                "Incorrect Answer 1": "w1",
+                "Incorrect Answer 2": "w2",
+                "Incorrect Answer 3": "w3",
+            }
+        ]
+        with mock.patch("datasets.load_dataset", return_value=gpqa_rows):
+            gpqa_samples = GPQATask(seed=0).samples()
+        self.assertEqual(len(gpqa_samples), 1)
+        self.assertIn(f"{gpqa_samples[0].label}) right", gpqa_samples[0].turns[0])
+        self.assertTrue(
+            GPQATask().score(f"Answer: {gpqa_samples[0].label}", gpqa_samples[0].label)
+        )
+
+        mmlu_rows = [
+            {"question": "Q?", "choices": ["c0", "c1", "c2", "c3"], "answer": 2}
+        ]
+        with mock.patch("datasets.load_dataset", return_value=mmlu_rows) as load_mock:
+            mmlu_samples = MMLUTask(subset=["abstract_algebra"]).samples()
+        load_mock.assert_called_once_with("cais/mmlu", "abstract_algebra", split="test")
+        self.assertEqual(mmlu_samples[0].label, "C")
+        self.assertTrue(MMLUTask().score("Answer: C", mmlu_samples[0].label))
+
+        ceval_rows = [
+            {
+                "question": "题?",
+                "A": "甲",
+                "B": "乙",
+                "C": "丙",
+                "D": "丁",
+                "answer": "b",
+            }
+        ]
+        with mock.patch("datasets.load_dataset", return_value=ceval_rows) as load_mock:
+            ceval_samples = CEvalTask(subset=["accountant"]).samples()
+        load_mock.assert_called_once_with(
+            "ceval/ceval-exam", "accountant", split="test"
+        )
+        self.assertEqual(ceval_samples[0].label, "B")
+        self.assertTrue(CEvalTask().score("答案：B", ceval_samples[0].label))
+
+        aime_rows = [{"Problem": "Find x.", "Answer": 42}]
+        with mock.patch("datasets.load_dataset", return_value=aime_rows):
+            aime_samples = AIMETask().samples()
+        self.assertEqual(aime_samples[0].label, "42")
+        self.assertTrue(AIMETask().score(r"\boxed{42}", aime_samples[0].label))
+
+        fin_rows = [
+            {"question": "Rev?", "context": "2024: $10M"},
+            {"question": "Plain?"},
+        ]
+        with mock.patch("datasets.load_dataset", return_value=fin_rows):
+            fin_samples = FinanceQATask().samples()
+        self.assertIn("2024: $10M", fin_samples[0].turns[0])
+        self.assertEqual(fin_samples[1].turns, ["Plain?"])
+        self.assertFalse(FinanceQATask().scored)
 
     def test_jsonl_supports_single_turn_and_multi_turn_conversations(self):
         rows = [
@@ -175,6 +308,45 @@ class DatasetTaskTest(unittest.TestCase):
             self.assertEqual(live[3].system_prompt, "sg-sys")
             self.assertEqual(live[3].turns, ["h1", "h2"])
             self.assertIsNone(live[3].request_messages)
+
+            # ShareGPT function_call maps to assistant and is preserved before observation.
+            fc_path = os.path.join(tmpdir, "fc.jsonl")
+            with open(fc_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "conversations": [
+                                {"from": "human", "value": "weather?"},
+                                {"from": "function_call", "value": '{"name":"get_w"}'},
+                                {"from": "observation", "value": "sunny"},
+                                {"from": "gpt", "value": "It is sunny."},
+                            ]
+                        }
+                    )
+                    + "\n"
+                )
+            fc_samples = JsonlTask(path=fc_path).samples()
+            self.assertEqual(len(fc_samples[0].request_messages), 2)
+            self.assertEqual(
+                [m["role"] for m in fc_samples[0].request_messages[1]],
+                ["user", "assistant", "tool"],
+            )
+
+            # Unknown roles and malformed JSON include file path and line number.
+            bad_role_path = os.path.join(tmpdir, "bad_role.jsonl")
+            with open(bad_role_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps({"conversations": [{"from": "mystery", "value": "hi"}]})
+                    + "\n"
+                )
+            with self.assertRaisesRegex(ValueError, "unknown ShareGPT role"):
+                JsonlTask(path=bad_role_path).samples()
+
+            bad_json_path = os.path.join(tmpdir, "bad.jsonl")
+            with open(bad_json_path, "w", encoding="utf-8") as handle:
+                handle.write('{"prompt": "ok"}\n{not json\n')
+            with self.assertRaisesRegex(ValueError, r"bad\.jsonl:2: invalid JSON"):
+                JsonlTask(path=bad_json_path).samples()
 
             # Custom field option.
             custom_path = os.path.join(tmpdir, "custom.jsonl")
@@ -275,6 +447,10 @@ class RegistryTest(unittest.TestCase):
             Sample(turns=["hi"], request_messages=[[{"role": "user", "content": "hi"}]])
         with self.assertRaisesRegex(ValueError, "must not be empty"):
             Sample(request_messages=[])
+        with self.assertRaisesRegex(ValueError, "not a str"):
+            Sample(turns="hello")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "image"):
+            Sample(turns=["describe"], image="/tmp/a.jpg")
 
     def test_registry_rejects_non_task_classes(self):
         registry = TaskRegistry()

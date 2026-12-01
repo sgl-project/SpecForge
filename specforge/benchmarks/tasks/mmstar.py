@@ -50,7 +50,17 @@ class MMStarTask(BenchmarkTask):
             question = row["question"]
             choices = "ABCDEFGHIJ"[: max(count_options(question), 4)]
             yield Sample(
-                turns=[question],
+                request_messages=[
+                    [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image"},
+                                {"type": "text", "text": question},
+                            ],
+                        }
+                    ]
+                ],
                 label={
                     "answer": str(row["answer"]).strip().upper(),
                     "choices": choices,

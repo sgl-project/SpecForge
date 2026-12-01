@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import uuid
 from typing import Optional
 
 REASON_STEP_BY_STEP = (
@@ -102,21 +103,23 @@ def math_answers_equal(prediction: Optional[str], label: Optional[str]) -> bool:
 def extract_choice(text: str, choices: str = "ABCD") -> Optional[str]:
     """Return the selected multiple-choice letter.
 
-    Explicit ``Answer: X`` style markers win; otherwise the first standalone
-    letter from ``choices`` is used.
+    Explicit ``\\boxed{X}`` and ``Answer: X`` style markers win; otherwise the
+    last standalone uppercase letter from ``choices`` is used.
     """
     letters = re.escape(choices)
     explicit = [
-        rf"answer\s*(?:is|:|：)?\s*\(?\s*([{letters}])\b",
-        rf"答案\s*(?:是|为|:|：)?\s*\(?\s*([{letters}])\b",
-        rf"\\boxed\{{\s*([{letters}])\s*\}}",
+        rf"\\boxed\{{\s*(?:\\text\{{\s*)?([{letters}])(?:\s*\}})?\s*\}}",
+        rf"(?:(?i:answer)|答案)\s*(?:\*\*|__|\*)?\s*"
+        rf"(?:(?i:is)|为|是|[:：])"
+        rf"(?:\s*(?:(?i:is)|为|是|[:：]|\*\*|__|\*|`|\(|\[))*\s*"
+        rf"([{letters}])(?![A-Za-z])",
     ]
     for pattern in explicit:
-        matches = re.findall(pattern, text, re.IGNORECASE)
+        matches = re.findall(pattern, text)
         if matches:
-            return matches[-1].upper()
-    match = re.search(rf"(?<![A-Za-z])([{letters}])(?![A-Za-z])", text.upper())
-    return match.group(1) if match else None
+            return matches[-1]
+    matches = re.findall(rf"(?<![A-Za-z])([{letters}])(?![A-Za-z])", text)
+    return matches[-1] if matches else None
 
 
 def extract_python_code(text: str) -> Optional[str]:
@@ -132,29 +135,33 @@ def extract_python_code(text: str) -> Optional[str]:
 
 
 def run_python_tests(program: str, timeout_seconds: float = 10.0) -> bool:
-    """Run ``program`` in a fresh interpreter and report whether it exited cleanly.
+    """Run ``program`` in a fresh interpreter and verify it reaches the end marker.
 
-    The program is model-generated code plus test assertions.  A subprocess
+    The program is model-generated code plus test assertions.  Checking an
+    end-of-script marker prevents model code that exits early with status 0
+    (e.g. ``unittest.main()``) from skipping the test harness.  A subprocess
     isolates the benchmark from infinite loops and crashes, but it is not a
     security sandbox: only run scored code tasks in an isolated environment.
     """
+    marker = f"__SPECFORGE_PASS_{uuid.uuid4().hex}__"
     with tempfile.TemporaryDirectory(prefix="specforge-bench-") as workdir:
         path = os.path.join(workdir, "program.py")
         with open(path, "w", encoding="utf-8") as handle:
-            handle.write(program)
+            handle.write(f"{program}\nprint('\\n' + {marker!r})\n")
         try:
             completed = subprocess.run(
                 [sys.executable, path],
                 cwd=workdir,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
+                text=True,
                 timeout=timeout_seconds,
                 check=False,
             )
         except subprocess.TimeoutExpired:
             return False
-    return completed.returncode == 0
+    return completed.returncode == 0 and marker in completed.stdout.splitlines()
 
 
 __all__ = [
