@@ -51,7 +51,6 @@ _FSDP2_BF16 = PrecisionSpec.resolve(runtime="fsdp2", model_dtype=torch.bfloat16)
 _FSDP2_BF16_GRAD = PrecisionSpec.resolve(
     runtime="fsdp2", model_dtype=torch.bfloat16, gradient_dtype=torch.bfloat16
 )
-_FSDP2_FP32 = PrecisionSpec.resolve(runtime="fsdp2", model_dtype=torch.float32)
 
 
 # ---------------------------------------------------------------------------
