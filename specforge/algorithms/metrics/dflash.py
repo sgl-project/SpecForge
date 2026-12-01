@@ -226,7 +226,7 @@ def reduce_dflash_metric_terms(
     teacher: _DFlashTeacherTerms,
     target_ids: torch.Tensor,
     weight_mask: torch.Tensor,
-    loss_weights: Optional[torch.Tensor],
+    loss_weights: torch.Tensor,
     position_den: torch.Tensor,
     block_index: Optional[torch.Tensor],
     total_blocks: int,
@@ -286,9 +286,7 @@ def reduce_dflash_metric_terms(
         selector_conditional_correct_num=selector_conditional_correct_num,
         selector_covered_den=covered_mask.sum(dim=(0, 1)),
         selector_greedy_correct_num=greedy.correct_num,
-        loss_weight_num=(
-            position_zeros if loss_weights is None else loss_weights.sum(dim=(0, 1))
-        ),
+        loss_weight_num=loss_weights.sum(dim=(0, 1)),
         teacher_expected_acceptance_num=teacher.expected_acceptance_num,
         teacher_unary_top1_agreement_num=teacher.unary_top1_agreement_num,
         teacher_unary_topk_mass_num=teacher.unary_topk_mass_num,

@@ -16,7 +16,7 @@ Upstream kernel documentation (speculators losses/fused.py):
 
 One kernel pair serves every fused loss: forward streams the selected
 reduction from online-softmax statistics; backward recomputes probabilities
-from five saved scalars per row and applies the closed-form gradient. No
+from up to six saved scalars per row and applies the closed-form gradient. No
 ``[T, V]`` intermediate is ever materialized or saved -- the memory win over
 the eager losses. ``OP`` picks the reduction at Triton specialization time;
 ``nla`` and ``lk_hybrid`` are ``[1, T]`` torch compositions of the primitives
@@ -25,10 +25,14 @@ instead of kernel branches.
 Per-row gradients (dp = softmax(logits), draft; tp = softmax(targets),
 treated as constant), L the row loss:
 
-    kl_div  dp - tp
-    rkl     dp * (log dp - log tp - L)
-    jsd     0.5 * dp * (log(dp / mix) - KL(dp || mix)),  mix = (dp + tp) / 2
-    tv      -dp * (1[dp <= tp] - s_s),  s_s = sum of dp where dp <= tp
+    kl_div           dp - tp
+    rkl              dp * (log dp - log tp - L)
+    jsd              0.5 * dp * (log(dp / mix) - KL(dp || mix)),  mix = (dp + tp) / 2
+    tv               -dp * (1[dp <= tp] - s_s),  s_s = sum of dp where dp <= tp
+    renyi_half       dp - sqrt(dp * tp) / sum_j sqrt(dp_j * tp_j)
+    neg_log_overlap  dp * s_d - take_d * min(dp, tp) / sum_j min(dp_j, tp_j),
+                     take_d = 1[dp < tp] + 0.5 * 1[dp == tp],
+                     s_d = sum_j take_d_j * min(dp_j, tp_j) / sum_j min(dp_j, tp_j)
 """
 
 # Triton kernels idiomatically use uppercase constexpr/dim names (B, T, V,
@@ -130,7 +134,9 @@ def _calculate_settings(n, device):
     return BLOCK_SIZE, num_warps
 
 
-# The kernel bodies below are verbatim from speculators losses/fused.py. Their
+# The kernel bodies below derive from speculators losses/fused.py, extended
+# for SpecForge with renyi_half / neg_log_overlap ops and -inf-safe tile
+# shifting (plus tp > 0 guard in KL). Their
 # ``@triton.jit`` decorators are applied lazily by ``_require_triton()`` below
 # (which also publishes ``tl`` and the constexpr-wrapped globals the bodies
 # resolve at compile time), so importing this module never requires Triton.

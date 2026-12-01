@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from specforge.losses import fused as fused_loss
+from specforge.losses.position_weights import DPACE_LOSS_TYPES
 
 from .base import check_options
 
@@ -605,9 +606,6 @@ class TokenLoss:
         return result if isinstance(result, LossOutput) else LossOutput(result)
 
 
-LK_LOSSES = frozenset({"lk", "lk_alpha", "lk_tv", "lk_lambda"})
-
-
 @torch.no_grad()
 def _hard_token_probability(logits, labels, teacher):
     return logits.float().softmax(-1).gather(-1, labels[..., None]).squeeze(-1)
@@ -627,25 +625,19 @@ class ChainWeightingSpec:
     credit_mode: str
     probability: Callable
     extra_requires: frozenset[str] = frozenset()
-    incompatible_losses: frozenset[str] = frozenset()
 
 
 _CHAIN_SPECS = {
-    "dpace": ChainWeightingSpec("D-PACE", 0.5, "dpace", _hard_token_probability),
-    "dpace-cumulative-confidence-only": ChainWeightingSpec(
-        "D-PACE", 0.5, "dpace-cumulative-confidence-only", _hard_token_probability
-    ),
-    "dpace-continuation-value-only": ChainWeightingSpec(
-        "D-PACE", 0.5, "dpace-continuation-value-only", _hard_token_probability
-    ),
+    **{
+        kind: ChainWeightingSpec("D-PACE", 0.5, kind, _hard_token_probability)
+        for kind in DPACE_LOSS_TYPES
+    },
     "dpal": ChainWeightingSpec(
         "D-PAL",
         0.3,
         "dpace",
         _overlap_probability,
         extra_requires=frozenset({"teacher_logits"}),
-        # LK losses apply their own acceptance-based weighting/scaling.
-        incompatible_losses=LK_LOSSES,
     ),
 }
 
@@ -707,23 +699,6 @@ class PositionWeighting:
     def chain_probability(self, logits, labels, teacher):
         """Return per-slot acceptance for the configured chain weighting."""
         return self.chain_spec.probability(logits, labels, teacher)
-
-    def validate_losses(self, terms) -> None:
-        spec = self.chain_spec
-        if spec is None or not spec.incompatible_losses:
-            return
-        incompatible = sorted(
-            {
-                term.loss.kind
-                for term in terms
-                if term.loss.kind in spec.incompatible_losses
-            }
-        )
-        if incompatible:
-            raise ValueError(
-                f"{spec.display_name} weighting cannot be combined with losses: "
-                f"{incompatible}"
-            )
 
     def __call__(self, weights, positions):
         if self.is_chain:

@@ -6,8 +6,9 @@ D-PAL trains a draft model (validated on DFlash) using teacher–draft agreement
 |---|---|---|
 | Rényi | `{kind: renyi_half}` | −2 log Σ√(pq) |
 | KL | `{kind: kl}` | KL(p ∥ q) |
-| LA | `{kind: neg_log_overlap}` | −log Σ min(p, q), evaluated in log space without the epsilon floor used by `nla` |
+| LA | `{kind: neg_log_overlap}` | −log Σ min(p, q), evaluated in log space without the `1e-5` clamp used by `nla` |
 | CE+TV | `{kind: ce_l1, options: {ce_weight: 0.1, l1_weight: 0.45}}` | 0.1 CE + 0.9 TV, where TV is half the L1 distance |
+| KL+TV | `{kind: lk}` | λ KL(p ∥ q) + (1 − λ) TV(p, q) with detached λ = exp(−η · overlap) |
 
 Here p is the frozen teacher distribution and q is the draft distribution. CE uses the recorded token. All four use the same position weighting:
 
@@ -24,5 +25,10 @@ The smoothing floor `alpha` (ρ in the paper) defaults to 0.3. Each valid slot c
 ## Teacher features
 
 For offline training, use the same edited DFlash training YAML for [capture](/basic_usage/offline_capture) and training. If a cache contains only auxiliary features, capture again into a fresh directory and set `data.hidden_states_path` to that directory. Online training requests final teacher hidden states automatically.
+
+## Scope and `nla` note
+
+- **Supported protocols**: D-PAL is validated on DFlash. Protocols with draft vocabulary mapping (EAGLE3 / P-EAGLE) are refused because teacher renormalization over the draft vocabulary changes the overlap definition. Other chain protocols (DFlash2, Domino, DSpark, DSpine, DMTP) resolve `kind: dpal` but are not yet validated against the paper's assumptions.
+- **`neg_log_overlap` vs `nla`**: `nla` clamps `Σ min(p, q)` from below at `1e-5`, so at large vocabularies with a peaked teacher and near-uniform draft it saturates at `−log(1e-5) ≈ 11.51` with zero gradient. Use `neg_log_overlap` for D-PAL[LA] to keep gradients live in log space.
 
 [Wu et al., Beyond the Point Mass](https://arxiv.org/abs/2610.28355).

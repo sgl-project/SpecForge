@@ -11,7 +11,7 @@ from .base import ObjectiveResult
 from .computation import LossComputation
 from .execution_options import LossExecution
 from .implementations.registry import ExecutionRequest, ExecutionSelection, TermInputs
-from .losses import LossContext
+from .losses import LossContext, PositionWeighting
 from .reductions import PlanResult, combine_results
 
 
@@ -171,7 +171,9 @@ def evaluate_predictions(
     """
     p = predictions
     selection = selection or ExecutionSelection()
-    projected = projected or prepare_supervision(p, loss, weighting, execution)
+    projected = projected or prepare_supervision(
+        p, loss, weighting if weights is None else PositionWeighting(), execution
+    )
     losses = selected_losses(p, loss)
     default_weights = (
         weighting(projected.mask.float(), p.positions) if weights is None else weights

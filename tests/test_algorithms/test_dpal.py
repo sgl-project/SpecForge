@@ -47,14 +47,18 @@ class DPALTest(unittest.TestCase):
                     weights[i, : j + 1] += prefix * row[: j + 1]
         weights[:2] /= 2  # sequence 0 has two valid anchors
         ce = -q.log().gather(-1, labels[..., None]).squeeze(-1)
+        kl = (p * (p.log() - q.log())).sum(-1)
+        tv = 0.5 * (p - q).abs().sum(-1)
+        lk_lam = torch.exp(-3.0 * overlap.detach())
         for loss, actor in (
-            (TokenLoss("kl"), (p * (p.log() - q.log())).sum(-1)),
+            (TokenLoss("kl"), kl),
             (TokenLoss("neg_log_overlap"), -overlap.log()),
             (TokenLoss("renyi_half"), -2 * (p * q).sqrt().sum(-1).log()),
             (
                 TokenLoss("ce_l1", {"ce_weight": 0.1, "l1_weight": 0.45}),
                 0.1 * ce + 0.45 * (p - q).abs().sum(-1),
             ),
+            (TokenLoss("lk"), lk_lam * kl + (1.0 - lk_lam) * tv),
         ):
             reference = (actor * weights).sum() / 2
             (grad,) = torch.autograd.grad(reference, logits, retain_graph=True)
@@ -96,9 +100,9 @@ class DPALTest(unittest.TestCase):
         )
 
         torch.manual_seed(11)
-        # V > MAX_FUSED_SIZE (131072) exercises multi-tile online rescaling and tail masking.
-        normal_logits = torch.randn(1, 2, 135000, device="cuda")
-        normal_teacher = torch.randn_like(normal_logits)
+        # Normal, bf16, saturated, go==0, compile and V=151936 legs live in
+        # tests/test_utils/test_fused_loss.py; keep the -inf teacher edge cases
+        # (including V > MAX_FUSED_SIZE all-(-inf) tiles) here.
         extreme_logits = torch.tensor(
             [[[1000.0, -1000.0]]], device="cuda", dtype=torch.float32
         )
@@ -118,13 +122,6 @@ class DPALTest(unittest.TestCase):
                 zero_mass_teacher,
             ),
             (
-                "renyi_normal",
-                renyi_half_loss,
-                fused_renyi_half_loss,
-                normal_logits,
-                normal_teacher,
-            ),
-            (
                 "renyi_zero_mass",
                 renyi_half_loss,
                 fused_renyi_half_loss,
@@ -137,13 +134,6 @@ class DPALTest(unittest.TestCase):
                 fused_renyi_half_loss,
                 extreme_logits,
                 extreme_teacher,
-            ),
-            (
-                "nlo_normal",
-                neg_log_overlap_loss,
-                fused_neg_log_overlap_loss,
-                normal_logits,
-                normal_teacher,
             ),
             (
                 "nlo_zero_mass",
@@ -204,72 +194,32 @@ class DPALTest(unittest.TestCase):
         )
         self.assertIsNone(batch["target_last_hidden_states"].grad)
 
-    def test_diagnostics_projects_once_per_slice_for_dpal(self):
+    def test_ce_dpal_skips_teacher_projection_on_second_pass(self):
         from unittest import mock
 
         cfg, runtime = build_runtime(
             "DFlashDraftModel",
-            options={"teacher_metrics": True, "num_anchors": 3},
+            options={"teacher_metrics": False, "num_anchors": 3},
             loss={
-                "terms": {"token": {"kind": "renyi_half"}},
-                "execution": {"chunk_size": 1},
+                "terms": {"token": {"kind": "ce"}},
+                "execution": {"chunk_size": 1, "checkpoint": True},
             },
             weighting={"kind": "dpal"},
         )
         batch = training_batch(cfg, "cpu")
-        with (
-            mock.patch.object(
-                runtime.draft_model,
-                "project",
-                wraps=runtime.draft_model.project,
-            ) as draft_project,
-            mock.patch.object(
-                runtime.target_head,
-                "forward",
-                wraps=runtime.target_head.forward,
-            ) as teacher_forward,
-        ):
-            runtime(batch, step=0, total_steps=1, collect_detailed_metrics=False)
-            loss_draft_calls = draft_project.call_count
-            loss_teacher_calls = teacher_forward.call_count
-
-            draft_project.reset_mock()
-            teacher_forward.reset_mock()
-            runtime(batch, step=0, total_steps=1, collect_detailed_metrics=True)
-            diag_draft_calls = draft_project.call_count - loss_draft_calls
-            diag_teacher_calls = teacher_forward.call_count - loss_teacher_calls
-
-        # Single-pass diagnostics projects draft and teacher once per chunk (vs 2x with two passes).
+        with mock.patch.object(
+            runtime.target_head,
+            "forward",
+            wraps=runtime.target_head.forward,
+        ) as teacher_forward:
+            result = runtime(
+                batch, step=0, total_steps=1, collect_detailed_metrics=False
+            )
+            result.loss.backward()
+        # Only pass 1 (overlap weight computation) projects teacher: 1 call per chunk,
+        # not repeated in pass 2 forward or checkpoint replay.
         expected_chunks = batch["input_ids"].shape[0] * 3
-        self.assertEqual(diag_draft_calls, expected_chunks)
-        self.assertEqual(diag_teacher_calls, expected_chunks)
-
-    def test_diagnostic_weights_respects_vocab_mask(self):
-        from types import SimpleNamespace
-
-        from specforge.algorithms.objectives.diagnostics import diagnostic_weights
-
-        torch.manual_seed(13)
-        vocab_mask = torch.tensor([True, False, True, False, True])
-        logits = torch.randn(2, 3, 3)
-        teacher = torch.randn(2, 3, 5)
-        labels = torch.randint(3, (2, 3))
-        mask = torch.ones(2, 3, dtype=torch.long)
-        prediction = Predictions(
-            hidden=logits,
-            projection=Projection(lambda x: {"logits": x}),
-            teacher=Teacher(teacher),
-            labels=labels,
-            mask=mask,
-            positions=torch.arange(3).expand_as(labels),
-            chain_ids=torch.arange(2)[:, None].expand_as(labels),
-            sequence_ids=torch.arange(2)[:, None].expand_as(labels),
-            vocab_mask=vocab_mask,
-        )
-        runtime = SimpleNamespace(weighting=PositionWeighting("dpal"))
-        weights = diagnostic_weights(runtime, prediction, [slice(0, 1), slice(1, 2)])
-        self.assertEqual(weights.shape, mask.shape)
-        self.assertTrue(torch.isfinite(weights).all())
+        self.assertEqual(teacher_forward.call_count, expected_chunks)
 
     def test_incompatible_selections(self):
         from specforge.algorithms.objectives.registry import (
@@ -278,15 +228,20 @@ class DPALTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "lacks required capabilities"):
             resolve_objective("MTPDraftModel", weighting={"kind": "dpal"})
-        with self.assertRaisesRegex(ValueError, "cannot be combined with losses.*lk"):
-            resolve_objective(
-                "DFlashDraftModel",
-                loss={"terms": {"token": {"kind": "lk"}}},
-                weighting={"kind": "dpal"},
-            )
+        for arch in ("Eagle3DraftModel", "PEagleDraftModel"):
+            with self.subTest(architecture=arch):
+                with self.assertRaisesRegex(ValueError, "vocabulary mapping"):
+                    resolve_objective(arch, weighting={"kind": "dpal"})
         with self.assertRaisesRegex(ValueError, "D-PAL weighting is not supported"):
             refuse_chain_weighting_over_sequence_shards(
                 PositionWeighting("dpal"), sp_size=2
             )
+        # LK + D-PAL (paper's D-PAL[KL+TV]) and DFlash2 + D-PAL resolve cleanly.
+        lk_resolved = resolve_objective(
+            "DFlashDraftModel",
+            loss={"terms": {"token": {"kind": "lk"}}},
+            weighting={"kind": "dpal"},
+        )
+        self.assertEqual(lk_resolved.weighting.kind, "dpal")
         resolved = resolve_objective("DFlash2DraftModel", weighting={"kind": "dpal"})
         self.assertEqual(resolved.weighting.kind, "dpal")

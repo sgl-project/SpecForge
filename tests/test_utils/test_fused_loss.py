@@ -60,6 +60,8 @@ CASES = [
     ("jsd", "js_div_loss", "fused_js_div_loss"),
     ("tv", "tv_loss", "fused_tv_loss"),
     ("nla", "neg_log_acceptance_loss", "fused_nla_loss"),
+    ("renyi_half", "renyi_half_loss", "fused_renyi_half_loss"),
+    ("neg_log_overlap", "neg_log_overlap_loss", "fused_neg_log_overlap_loss"),
     ("lk_hybrid", "lk_hybrid_loss", "fused_lk_hybrid_loss"),
 ]
 

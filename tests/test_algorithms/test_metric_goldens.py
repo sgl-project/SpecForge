@@ -50,7 +50,7 @@ class Case:
     kind: str
     shifted: bool = False
     teacher_metrics: bool = True
-    dpace: bool = False
+    weighting: str | None = None
     lk_lambda: bool = False
     selector: bool = True
     confidence: bool = True
@@ -60,13 +60,14 @@ class Case:
 
 CASES = (
     Case("dflash", "dflash"),
-    Case("dflash dpace", "dflash", dpace=True),
+    Case("dflash dpace", "dflash", weighting="dpace"),
+    Case("dflash dpal", "dflash", weighting="dpal"),
     Case("dflash2", "dflash2"),
     Case(
         "dflash2 lk_lambda dpace",
         "dflash2",
         teacher_metrics=False,
-        dpace=True,
+        weighting="dpace",
         lk_lambda=True,
     ),
     Case("dflash2 without a selector objective", "dflash2", selector=False),
@@ -196,11 +197,12 @@ def configure(case, runtime):
         runtime.objective.selector_warmup_ratio = 0.2
         runtime.objective.selector_ramp_ratio = 0.5
     # uniform weights would hide a metric that forgot its loss weights
-    runtime.weighting = (
-        PositionWeighting(kind="dpace", alpha=0.5)
-        if case.dpace
-        else PositionWeighting(kind="exponential", gamma=4.0)
-    )
+    if case.weighting == "dpace":
+        runtime.weighting = PositionWeighting(kind="dpace", alpha=0.5)
+    elif case.weighting == "dpal":
+        runtime.weighting = PositionWeighting(kind="dpal", alpha=0.3)
+    else:
+        runtime.weighting = PositionWeighting(kind="exponential", gamma=4.0)
     if not case.confidence:
         runtime.draft_model.confidence_head = None
 
