@@ -86,6 +86,19 @@ class AnswerHelpersTest(unittest.TestCase):
             answers.run_python_tests("while True:\n    pass\n", timeout_seconds=0.5)
         )
 
+    def test_run_python_tests_does_not_read_program_output(self):
+        """Program output of any size or encoding must not reach the benchmark."""
+        self.assertTrue(
+            answers.run_python_tests(
+                "import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\nprint('x' * 100000)\n"
+            )
+        )
+        with mock.patch.object(
+            answers.subprocess, "run", wraps=answers.subprocess.run
+        ) as run:
+            answers.run_python_tests("print('chatty')\n")
+        self.assertIs(run.call_args.kwargs["stdout"], answers.subprocess.DEVNULL)
+
 
 class CodeTaskScoringTest(unittest.TestCase):
     def test_humaneval_scores_body_only_and_full_function_outputs(self):
