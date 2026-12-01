@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 from specforge.algorithms.contracts import FeatureMode
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.config import Config
@@ -51,8 +53,39 @@ def _validate_algorithm_capabilities(
             f"{training.attention_backend!r}; supported: "
             f"{sorted(capabilities.attention_backends)}"
         )
+    varlen = training.batching == "varlen"
+    if varlen:
+        if not capabilities.varlen_attention_backends:
+            raise ValueError(
+                f"algorithm {algorithm.name!r} does not support "
+                "training.batching=varlen"
+            )
+        if training.attention_backend not in capabilities.varlen_attention_backends:
+            raise ValueError(
+                f"algorithm {algorithm.name!r} does not support "
+                f"training.batching=varlen with attention_backend="
+                f"{training.attention_backend!r}; supported: "
+                f"{sorted(capabilities.varlen_attention_backends)}"
+            )
+        if mode is not FeatureMode.OFFLINE:
+            raise ValueError(
+                "training.batching=varlen currently requires offline features "
+                "(data.hidden_states_path)"
+            )
+        if training.attention_backend in ("eager", "sdpa"):
+            data = getattr(cfg, "data", None)
+            tokens = training.batch_size * getattr(data, "max_length", 0)
+            warnings.warn(
+                f"varlen with attention_backend={training.attention_backend!r} "
+                f"builds a dense mask over up to {tokens} tokens (quadratic "
+                "memory); use flex_attention or lower batch_size and raise "
+                "accumulation_steps",
+                RuntimeWarning,
+                stacklevel=2,
+            )
     if (
-        capabilities.required_batch_size is not None
+        not varlen
+        and capabilities.required_batch_size is not None
         and training.batch_size != capabilities.required_batch_size
     ):
         raise ValueError(

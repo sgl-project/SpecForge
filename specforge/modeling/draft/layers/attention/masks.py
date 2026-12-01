@@ -140,6 +140,9 @@ class AttentionLayout:
     visibility: Tensor | MaskMod | None = None
     active_queries: Tensor | None = None
     context_blocks: ContextBlocks | None = None
+    #: Callable visibility that ignores its head argument: backends prepare one
+    #: mask shared by every head instead of one per head.
+    shared_heads: bool = False
 
     def __post_init__(self):
         q, k = self.query_positions, self.key_positions
@@ -235,7 +238,9 @@ class AttentionLayout:
 
     def mask_heads(self, num_heads: int) -> int | None:
         """Share metadata across heads only when visibility guarantees it."""
-        if isinstance(self.visibility, (PaddingMask, ContextBlocks)):
+        if self.shared_heads or isinstance(
+            self.visibility, (PaddingMask, ContextBlocks)
+        ):
             return None
         if isinstance(self.visibility, Tensor):
             return None if self.visibility.shape[1] == 1 else num_heads

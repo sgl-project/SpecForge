@@ -97,11 +97,73 @@ def build_normalizer(
     )
 
 
-def collate(features, *, keys, pad_to_length=None):
+def pack(features, *, keys):
+    """Pack a micro-batch's samples into one ``[1, total]`` row without padding.
+
+    Each sample keeps its normalized (already truncated) tokens. The row
+    records where samples and documents end so objectives can isolate them:
+
+    * ``lengths``: document lengths in row order. A sample without its own
+      ``lengths`` is one document; a pre-packed record keeps its documents.
+    * ``sample_lengths``: tokens per sample, the unit of loss normalization.
+    * ``position_ids``: positions restarting at zero for every sample, the
+      positions the sample has when it is a micro-batch of its own.
+    """
+    import torch
+
+    if not features:
+        raise ValueError("cannot pack an empty feature batch")
+    columns = {key: [] for key in keys}
+    documents, samples = [], []
+    for feature in features:
+        if "position_ids" in feature:
+            raise ValueError(
+                "varlen packing assigns positions itself; records with "
+                "position_ids (sequence-parallel shards) cannot be packed"
+            )
+        ids = feature["input_ids"]
+        if ids.ndim != 2 or ids.shape[0] != 1:
+            raise ValueError("varlen packing requires [1, length] sample records")
+        length = ids.shape[1]
+        if "attention_mask" in feature:
+            # A right-padded record contributes only its real tokens.
+            real = feature["attention_mask"].reshape(-1).bool()
+            length = int(real.sum())
+            if not real[:length].all():
+                raise ValueError("varlen packing requires right-padded records")
+        if length < 1:
+            raise ValueError("varlen packing requires nonempty samples")
+        for key in keys:
+            value = feature[key]
+            if value.shape[:2] != ids.shape:
+                raise ValueError(f"{key} must align with input_ids [1, length]")
+            columns[key].append(value[:, :length])
+        if "lengths" in feature:
+            own = feature["lengths"].reshape(-1).long()
+            starts = own.cumsum(0) - own
+            own = own.minimum(length - starts)[starts < length]
+            if own.sum() != length or (own <= 0).any():
+                raise ValueError("sample document lengths must partition the sample")
+            documents.append(own)
+        else:
+            documents.append(torch.tensor([length]))
+        samples.append(length)
+    result = {key: torch.cat(columns[key], dim=1) for key in keys}
+    total = sum(samples)
+    result["attention_mask"] = torch.ones(1, total, dtype=torch.bool)
+    result["position_ids"] = torch.cat([torch.arange(n) for n in samples])[None]
+    result["lengths"] = torch.cat(documents)
+    result["sample_lengths"] = torch.tensor(samples)
+    return result
+
+
+def collate(features, *, keys, pad_to_length=None, varlen=False):
     import torch
 
     from specforge.algorithms.common.collation import pad_and_concatenate_features
 
+    if varlen:
+        return pack(features, keys=keys)
     # Streaming records already have a batch dimension; add their real length
     # mask before padding. Padding tokens must never become context keys.
     features = [
@@ -132,11 +194,14 @@ def collate(features, *, keys, pad_to_length=None):
     return result
 
 
-def build_collator(*, keys):
+def build_collator(*, keys, varlen=False):
     from specforge.algorithms.common import batch_shapes
 
     return partial(
-        collate, keys=keys, pad_to_length=batch_shapes.padded_sequence_length
+        collate,
+        keys=keys,
+        pad_to_length=batch_shapes.padded_sequence_length,
+        varlen=varlen,
     )
 
 

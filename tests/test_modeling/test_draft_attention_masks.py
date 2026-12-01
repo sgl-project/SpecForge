@@ -242,6 +242,34 @@ def prepare_blocks_visibility(anchors, keep, padding, size, offset):
     return visible[:, None], keep.repeat_interleave(size, dim=1)
 
 
+class SharedHeadsTest(unittest.TestCase):
+    def test_one_mask_serves_every_head(self):
+        documents = torch.tensor([[0, 0, 0, 1, 1]])
+
+        def same_document_causal(b, h, q, k):
+            return (documents[b, q] == documents[b, k]) & (k <= q)
+
+        positions = torch.arange(5)[None]
+        active = torch.ones(1, 5, dtype=torch.bool)
+        shared = AttentionLayout(
+            query_positions=positions,
+            key_positions=positions,
+            visibility=same_document_causal,
+            active_queries=active,
+            shared_heads=True,
+        )
+        self.assertIsNone(shared.mask_heads(8))
+        # without the flag a mask_mod may read its head index: one mask per head
+        per_head = dataclasses.replace(shared, shared_heads=False)
+        self.assertEqual(per_head.mask_heads(8), 8)
+        mask = dense_attention_mask(
+            shared, is_causal=False, sliding_window=None, batch_size=1, num_heads=8
+        )
+        q, k = torch.arange(5)[:, None], torch.arange(5)[None]
+        self.assertEqual(mask.shape, (1, 1, 5, 5))
+        self.assertTrue(torch.equal(mask[0, 0], same_document_causal(0, 0, q, k)))
+
+
 class ContextBlocksTest(unittest.TestCase):
     def test_block_layout_equals_the_inline_prepare_blocks_mask(self):
         generator = torch.Generator().manual_seed(0)
