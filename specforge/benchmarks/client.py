@@ -43,7 +43,9 @@ class PromptRenderer:
         }
         try:
             return self._tokenizer.apply_chat_template(messages, **kwargs)
-        except TypeError:
+        except TypeError as exc:
+            if "enable_thinking" not in str(exc):
+                raise
             # Templates without a thinking switch reject the extra kwarg.
             kwargs.pop("enable_thinking")
             return self._tokenizer.apply_chat_template(messages, **kwargs)

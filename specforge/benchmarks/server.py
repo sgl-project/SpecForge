@@ -106,6 +106,8 @@ class ManagedServer:
             signals.append(signal.SIGHUP)
 
         def _unwind(signum, _frame):
+            for installed in self._signal_handlers:
+                signal.signal(installed, signal.SIG_IGN)
             raise SystemExit(128 + signum)
 
         for signum in signals:

@@ -17,11 +17,93 @@ like ``specforge train``.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional
+import types
+from typing import Any, Dict, List, Mapping, Optional, Type, Union, get_args, get_origin
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from specforge.config.schema import apply_dotted_overrides
+
+def _unwrap_optional(annotation: Any) -> Any:
+    if get_origin(annotation) in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(non_none) == 1:
+            return non_none[0]
+    return annotation
+
+
+def _is_mapping_annotation(annotation: Any) -> bool:
+    return annotation is dict or get_origin(annotation) in (dict, Mapping)
+
+
+def _is_structured_annotation(annotation: Any) -> bool:
+    if annotation is Any:
+        return True
+    if isinstance(annotation, type) and issubclass(annotation, (BaseModel, dict, list)):
+        return True
+    return get_origin(annotation) in (dict, list, Mapping)
+
+
+def _schema_field_annotation(schema: Any, key: str, path: str) -> Any:
+    if isinstance(schema, type) and issubclass(schema, BaseModel):
+        if key not in schema.model_fields:
+            raise ValueError(f"override path {path!r} does not exist")
+        return _unwrap_optional(schema.model_fields[key].annotation)
+    if _is_mapping_annotation(schema):
+        args = get_args(schema)
+        return _unwrap_optional(args[1]) if len(args) == 2 else Any
+    raise ValueError(f"override path {path!r} does not exist")
+
+
+def apply_dotted_overrides(
+    raw: dict,
+    overrides: List[str],
+    *,
+    model_cls: Type[BaseModel],
+) -> dict:
+    """Apply dotted ``section.field=value`` items to a plain config mapping.
+
+    Paths are validated against ``model_cls`` so overrides can be applied
+    before full validation (including populating omitted optional sections).
+    ``null`` (or ``~``) clears a field to ``None``; structured values that look
+    like YAML/JSON are parsed with ``yaml.safe_load``.
+    """
+    import yaml
+
+    for item in overrides:
+        if "=" not in item:
+            raise ValueError(f"override {item!r} is not of the form path=value")
+        path, value = item.split("=", 1)
+        keys = path.split(".")
+        node = raw
+        schema: Any = model_cls
+        for key in keys[:-1]:
+            schema = _schema_field_annotation(schema, key, path)
+            is_model = isinstance(schema, type) and issubclass(schema, BaseModel)
+            if not (is_model or _is_mapping_annotation(schema)):
+                raise ValueError(f"override path {path!r} does not exist")
+            existing = node.get(key)
+            if existing is None:
+                node[key] = {}
+            elif not isinstance(existing, dict):
+                raise ValueError(f"override path {path!r} does not exist")
+            node = node[key]
+
+        untyped = _is_mapping_annotation(schema)
+        leaf_schema = _schema_field_annotation(schema, keys[-1], path)
+        structured = _is_structured_annotation(leaf_schema)
+        parse_untyped = untyped and leaf_schema is not str
+
+        if value.strip() in ("null", "~"):
+            value = None
+        elif parse_untyped or (structured and value.lstrip().startswith(("[", "{"))):
+            try:
+                value = yaml.safe_load(value)
+            except yaml.YAMLError as exc:
+                raise ValueError(
+                    f"override {path!r} contains an invalid structured value"
+                ) from exc
+        node[keys[-1]] = value
+    return raw
 
 
 class StrictModel(BaseModel):

@@ -15,7 +15,7 @@ from unittest import mock
 import psutil
 import requests
 
-from specforge.benchmarks.client import Generation, SGLangClient
+from specforge.benchmarks.client import Generation, PromptRenderer, SGLangClient
 from specforge.benchmarks.config import BenchmarkConfig
 from specforge.benchmarks.report import (
     BenchmarkReport,
@@ -784,6 +784,61 @@ class ManagedServerLifecycleTest(unittest.TestCase):
                     driver.kill()
                     driver.wait()
             self.assertFalse(psutil.pid_exists(server_pid))
+
+    def test_signal_unwind_ignores_repeat_signals_and_restores_on_stop(self):
+        client = SGLangClient(f"http://127.0.0.1:{_free_port()}")
+        server = ManagedServer(client, args=[])
+        prev = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        try:
+            server._install_signal_handlers()
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertNotEqual(handler, signal.SIG_DFL)
+            with self.assertRaises(SystemExit) as ctx:
+                handler(signal.SIGTERM, None)
+            self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+            server.stop()
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        finally:
+            signal.signal(signal.SIGTERM, prev)
+
+
+class PromptRendererTest(unittest.TestCase):
+    def _renderer(self, apply_fn, enable_thinking=False):
+        tok = mock.Mock()
+        tok.apply_chat_template.side_effect = apply_fn
+        with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=tok):
+            return PromptRenderer("fake-model", enable_thinking=enable_thinking), tok
+
+    def test_passes_enable_thinking_and_retries_only_when_unsupported(self):
+        calls = []
+
+        def no_thinking(messages, **kwargs):
+            calls.append(dict(kwargs))
+            if "enable_thinking" in kwargs:
+                raise TypeError("unexpected keyword argument 'enable_thinking'")
+            return "rendered"
+
+        renderer, _ = self._renderer(no_thinking, enable_thinking=True)
+        self.assertEqual(
+            renderer.render([{"role": "user", "content": "hi"}]), "rendered"
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["enable_thinking"])
+        self.assertNotIn("enable_thinking", calls[1])
+
+    def test_does_not_swallow_unrelated_template_type_error(self):
+        calls = []
+
+        def template_bug(messages, **kwargs):
+            calls.append(dict(kwargs))
+            raise TypeError("Can only get item pairs from a mapping.")
+
+        renderer, _ = self._renderer(template_bug, enable_thinking=False)
+        with self.assertRaisesRegex(TypeError, "mapping"):
+            renderer.render([{"role": "user", "content": "hi"}])
+        self.assertEqual(len(calls), 1)
 
 
 class ReportTest(unittest.TestCase):
