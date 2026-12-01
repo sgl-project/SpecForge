@@ -1012,7 +1012,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             return
         by_group: Dict[int, Tuple[Any, List[torch.Tensor]]] = {}
         for group in self.param_groups:
-            if not group.get("is_matrix", False):
+            if not group["is_matrix"]:
                 continue
             for p in group["params"]:
                 placement = _inspect_matrix_placement(p)
