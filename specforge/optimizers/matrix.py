@@ -758,53 +758,59 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                 rates.setdefault("lr_adamw", float(group["lr"]))
         return rates
 
-    def _step_matrix_group_replicated(
-        self,
-        group: Dict[str, Any],
-        params: Sequence[torch.Tensor],
+    def _momentum_update(
+        self, group: Dict[str, Any], param: torch.Tensor
+    ) -> torch.Tensor:
+        """Advance ``param``'s FP32 momentum; return this rank's FP32 update rows."""
+        p_local = _local_tensor(param)
+        if p_local.dtype != torch.float32:
+            raise ValueError(
+                f"HybridMatrixOptimizer requires FP32 master parameter for "
+                f"{self._param_name(param)!r}, got {p_local.dtype}"
+            )
+        grad = _local_tensor(param.grad)
+        grad_fp32 = grad if grad.dtype == torch.float32 else grad.to(torch.float32)
+        state = self.state[param]
+        if "momentum_buffer" not in state:
+            state["momentum_buffer"] = torch.zeros_like(
+                param, dtype=torch.float32, memory_format=torch.preserve_format
+            )
+        buf = _local_tensor(state["momentum_buffer"])
+        momentum = float(group["momentum"])
+        buf.lerp_(grad_fp32, 1.0 - momentum)
+        return grad_fp32.lerp(buf, momentum) if group["nesterov"] else buf
+
+    @staticmethod
+    def _orthogonalize(group: Dict[str, Any], update: torch.Tensor) -> torch.Tensor:
+        """Newton-Schulz of one whole update matrix, with the group's settings."""
+        return newton_schulz_orthogonalize(
+            update,
+            ns_coefficients=tuple(group["ns_coefficients"]),
+            ns_steps=int(group["ns_steps"]),
+            eps=float(group["ns_eps"]),
+            ns_dtype=_NS_DTYPE_BY_NAME[group["ns_dtype"]],
+        )
+
+    @staticmethod
+    def _apply_orthogonal_update(
+        group: Dict[str, Any], param: torch.Tensor, ortho: torch.Tensor
     ) -> None:
+        """Decoupled weight decay, then the orthogonalized step, on FP32 rows."""
         lr = float(group["lr"])
         weight_decay = float(group["weight_decay"])
-        momentum = float(group["momentum"])
-        nesterov = bool(group["nesterov"])
-        ns_steps = int(group["ns_steps"])
-        ns_dtype = _NS_DTYPE_BY_NAME[group["ns_dtype"]]
-        ns_coefficients = tuple(group["ns_coefficients"])
-        ns_eps = float(group["ns_eps"])
-        adjust_lr_fn = str(group["adjust_lr_fn"])
+        p_local = _local_tensor(param)
+        if weight_decay != 0.0:
+            p_local.mul_(1.0 - lr * weight_decay)
+        adjusted_lr = adjust_matrix_lr(lr, str(group["adjust_lr_fn"]), param.shape)
+        p_local.add_(ortho.to(torch.float32), alpha=-adjusted_lr)
 
+    def _step_whole_matrices(
+        self, group: Dict[str, Any], params: Sequence[torch.Tensor]
+    ) -> None:
+        """Update matrices this rank holds whole: orthogonalize and apply locally."""
         for p in params:
-            p_local = _local_tensor(p)
-            g_local = _local_tensor(p.grad)
-            if p_local.dtype != torch.float32:
-                raise ValueError(
-                    f"HybridMatrixOptimizer requires FP32 master parameter for "
-                    f"{self._param_name(p)!r}, got {p_local.dtype}"
-                )
-            grad_fp32 = (
-                g_local if g_local.dtype == torch.float32 else g_local.to(torch.float32)
-            )
-            state = self.state[p]
-            if "momentum_buffer" not in state:
-                state["momentum_buffer"] = torch.zeros_like(
-                    p, dtype=torch.float32, memory_format=torch.preserve_format
-                )
-            buf_local = _local_tensor(state["momentum_buffer"])
-            buf_local.lerp_(grad_fp32, 1.0 - momentum)
-            update_fp32 = grad_fp32.lerp(buf_local, momentum) if nesterov else buf_local
-
-            ortho = newton_schulz_orthogonalize(
-                update_fp32,
-                ns_coefficients=ns_coefficients,
-                ns_steps=ns_steps,
-                eps=ns_eps,
-                ns_dtype=ns_dtype,
-            )
-
-            adjusted_lr = adjust_matrix_lr(lr, adjust_lr_fn, p.shape)
-            if weight_decay != 0.0:
-                p_local.mul_(1.0 - lr * weight_decay)
-            p_local.add_(ortho.to(torch.float32), alpha=-adjusted_lr)
+            update = self._momentum_update(group, p)
+            self._apply_orthogonal_update(group, p, self._orthogonalize(group, update))
 
     def _step_matrix_group(self, group: Dict[str, Any]) -> None:
         params_with_grad: List[torch.Tensor] = []
@@ -816,9 +822,8 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                     "HybridMatrixOptimizer does not support sparse gradients"
                 )
             params_with_grad.append(p)
-        if not params_with_grad:
-            return
-        self._step_matrix_group_replicated(group, params_with_grad)
+        if params_with_grad:
+            self._step_whole_matrices(group, params_with_grad)
 
     def _step_aux_adamw_group(self, group: Dict[str, Any]) -> None:
         lr = float(group["lr"])
