@@ -1,8 +1,9 @@
-"""Tests for Phase 2 FSDP2 matrix optimizers (Muon, Moonlight)."""
+"""Tests for Phase 2 FSDP2 matrix optimizers (Muon, Moonlight, MuonH)."""
 
 from __future__ import annotations
 
 import copy
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -289,7 +290,7 @@ def _preset_spec(
     extra: Mapping[str, object] | None = None,
 ) -> OptimizerSpec:
     opts: Dict[str, object] = {"ns_dtype": ns_dtype}
-    if kind == "muon":
+    if kind in ("muon", "muonH"):
         opts["matrix_lr"] = 2e-2
     if extra:
         opts.update(extra)
@@ -360,18 +361,55 @@ def _gather_full_params(model: nn.Module) -> Dict[str, torch.Tensor]:
 class MatrixOptimizerValidationTest(unittest.TestCase):
     def test_registrations_present(self):
         opts = registered_optimizers()
-        for kind in ("adamw", "muon", "moonlight"):
+        for kind in ("adamw", "muon", "moonlight", "muonH"):
             self.assertIn(kind, opts)
         self.assertIn("muon_matrix", registered_param_group_policies())
 
     def test_required_and_forbidden_options(self):
-        # muon requires explicit matrix_lr.
-        with self.assertRaisesRegex(ValueError, "matrix_lr"):
-            validate_optimizer_spec(OptimizerSpec(kind="muon", lr=1e-4))
+        # muon and muonH require explicit matrix_lr.
+        for kind in ("muon", "muonH"):
+            with self.assertRaisesRegex(ValueError, "matrix_lr"):
+                validate_optimizer_spec(OptimizerSpec(kind=kind, lr=1e-4))
         # moonlight defaults matrix_lr to spec.lr.
         validate_optimizer_spec(
             OptimizerSpec(kind="moonlight", lr=1e-4, weight_decay=0.05)
         )
+
+        # muonH forbids non-zero matrix_weight_decay and non-hyperball adjust_lr_fn.
+        with self.assertRaisesRegex(ValueError, "matrix_weight_decay=0.0"):
+            validate_optimizer_spec(
+                OptimizerSpec(
+                    kind="muonH",
+                    lr=1e-4,
+                    extra={"matrix_lr": 0.02, "matrix_weight_decay": 0.01},
+                )
+            )
+        validate_optimizer_spec(
+            OptimizerSpec(
+                kind="muonH",
+                lr=1e-4,
+                extra={"matrix_lr": 0.02, "matrix_weight_decay": 0.0},
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "adjust_lr_fn='hyperball'"):
+            validate_optimizer_spec(
+                OptimizerSpec(
+                    kind="muonH",
+                    lr=1e-4,
+                    extra={"matrix_lr": 0.02, "adjust_lr_fn": "original"},
+                )
+            )
+
+        # sphere_radius_mode is muonH-only.
+        for kind in ("muon", "moonlight"):
+            with self.assertRaisesRegex(ValueError, "sphere_radius_mode"):
+                validate_optimizer_spec(
+                    OptimizerSpec(
+                        kind=kind,
+                        lr=1e-4,
+                        extra={"matrix_lr": 0.02, "sphere_radius_mode": "init_norm"},
+                    )
+                )
 
         # Unknown option, bad ns_dtype, bad ns_steps, bad momentum.
         with self.assertRaisesRegex(ValueError, "unknown optimizer_options"):
@@ -395,7 +433,7 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
 
     def test_rejects_fsdp1_and_cpu_offload_and_bad_policies(self):
         # Schema rejects runtime=fsdp and optimizer_cpu_offload=True for all 3 presets.
-        for kind in ("muon", "moonlight"):
+        for kind in ("muon", "moonlight", "muonH"):
             with self.assertRaisesRegex(ValueError, "fsdp2-only"):
                 TrainingConfig(runtime="fsdp", optimizer=kind)
             with self.assertRaisesRegex(ValueError, "optimizer_cpu_offload"):
@@ -443,7 +481,7 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             )
 
     def test_validate_optimizer_resume_metadata_blocks_option_drift(self):
-        base_spec = _preset_spec("muon")
+        base_spec = _preset_spec("muonH", extra={"sphere_radius_mode": "init_norm"})
         saved = {
             "optimizer_type": base_spec.kind,
             "param_group_policy": base_spec.param_group_policy,
@@ -451,12 +489,24 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
         }
         validate_optimizer_resume_metadata(saved, optimizer_spec=base_spec)
 
-        # Switching optimizer preset, ns_dtype or matrix_lr fails.
+        # Switching optimizer preset, ns_dtype, matrix_lr, or sphere_radius_mode fails.
         for bad_spec in (
+            _preset_spec("muon"),
             _preset_spec("moonlight"),
             OptimizerSpec(kind="adamw"),
-            _preset_spec("muon", ns_dtype="float32"),
-            _preset_spec("muon", extra={"matrix_lr": 0.05}),
+            _preset_spec(
+                "muonH",
+                ns_dtype="float32",
+                extra={"sphere_radius_mode": "init_norm"},
+            ),
+            _preset_spec(
+                "muonH",
+                extra={"matrix_lr": 0.05, "sphere_radius_mode": "init_norm"},
+            ),
+            _preset_spec(
+                "muonH",
+                extra={"sphere_radius_mode": "sqrt_fan_out"},
+            ),
         ):
             with self.assertRaises(ValueError):
                 validate_optimizer_resume_metadata(saved, optimizer_spec=bad_spec)
@@ -668,6 +718,73 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
                                     f"max_diff={(p_ours - p_ref).abs().max().item()}",
                                 )
 
+    def test_muonh_hyperball_invariants_modes_and_zero_init_guard(self):
+        # 1. Zero-initialized matrix fails loudly with parameter name.
+        torch.manual_seed(0)
+        bad_model = _SyntheticDraftModel()
+        with torch.no_grad():
+            bad_model.backbone.layers[0].self_attn.v_proj.weight.zero_()
+        opt_bad = build_optimizer(bad_model, _preset_spec("muonH"))
+        _assign_deterministic_grads(bad_model, 0)
+        with self.assertRaisesRegex(
+            ValueError, r"backbone\.layers\.0\.self_attn\.v_proj\.weight"
+        ):
+            opt_bad.step()
+
+        # 2. All sphere_radius_mode variants maintain exact FP32 target radius R.
+        for mode in (
+            "init_norm",
+            "sqrt_fan_out",
+            "sqrt_min_dim",
+            "sqrt_max_dim",
+            "unit",
+        ):
+            with self.subTest(sphere_radius_mode=mode):
+                torch.manual_seed(42)
+                model = _SyntheticDraftModel()
+                initial_norms = {
+                    name: p.detach().float().norm().item()
+                    for name, p in model.named_parameters()
+                    if p.requires_grad
+                }
+                opt = build_optimizer(
+                    model,
+                    _preset_spec("muonH", extra={"sphere_radius_mode": mode}),
+                )
+                matrix_params = [
+                    (name, p)
+                    for name, p in model.named_parameters()
+                    if p.requires_grad
+                    and any(
+                        p is mp
+                        for g in opt.param_groups
+                        if g["is_matrix"]
+                        for mp in g["params"]
+                    )
+                ]
+                for step in range(12):
+                    _assign_deterministic_grads(model, step)
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    for name, p in matrix_params:
+                        m, n = p.shape
+                        expected_r = {
+                            "init_norm": initial_norms[name],
+                            "sqrt_fan_out": math.sqrt(m),
+                            "sqrt_min_dim": math.sqrt(min(m, n)),
+                            "sqrt_max_dim": math.sqrt(max(m, n)),
+                            "unit": 1.0,
+                        }[mode]
+                        stored_r = float(opt.state[p]["sphere_radius"].item())
+                        self.assertAlmostEqual(stored_r, expected_r, places=5)
+                        actual_norm = float(p.detach().float().norm().item())
+                        self.assertTrue(
+                            math.isclose(
+                                actual_norm, expected_r, rel_tol=1e-6, abs_tol=1e-6
+                            ),
+                            f"step {step} {name}: norm={actual_norm} != R={expected_r}",
+                        )
+
     def test_ns_dtype_bf16_vs_fp32_error_band_and_tiny_lr_fp32_writeback(self):
         torch.manual_seed(9)
         g = torch.randn(16, 12, dtype=torch.float32)
@@ -757,7 +874,7 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
             min_lr_ratio=0.1,
             extra={"decay_ratio": 0.5, "decay_style": "linear"},
         )
-        for kind in ("muon", "moonlight"):
+        for kind in ("muon", "moonlight", "muonH"):
             with self.subTest(kind=kind):
                 opt_spec = _preset_spec(kind, lr=2e-3, weight_decay=0.02)
 
@@ -896,7 +1013,16 @@ def _distributed_parity_worker(
             _assign_deterministic_grads(model, step)
             backend.step()
         full_params = _gather_full_params(model)
-        return {"rank": rank, "params": full_params}
+        radii: Dict[str, float] = {}
+        if kind == "muonH":
+            for name, p in model.named_parameters():
+                if p.requires_grad and "sphere_radius" in backend.optimizer.state.get(
+                    p, {}
+                ):
+                    radii[name] = float(
+                        backend.optimizer.state[p]["sphere_radius"].item()
+                    )
+        return {"rank": rank, "params": full_params, "radii": radii}
     finally:
         if backend is not None:
             backend.close()
@@ -937,14 +1063,21 @@ class FSDP2MatrixOptimizerDistributedTest(unittest.TestCase):
                     f"{kind}/{sharding}/w{world_size}/{ns_dtype} param {name} not "
                     f"bitwise equal: max_diff={(got_tensor - ref_tensor).abs().max().item()}",
                 )
+            if kind == "muonH":
+                for name, target_r in report["radii"].items():
+                    actual_r = float(got[name].float().norm().item())
+                    self.assertTrue(
+                        math.isclose(actual_r, target_r, rel_tol=1e-6, abs_tol=1e-6),
+                        f"{sharding} {name}: norm={actual_r} != R={target_r}",
+                    )
 
     def test_no_shard_2rank_bitwise_parity_all_presets(self):
-        for kind in ("muon", "moonlight"):
+        for kind in ("muon", "moonlight", "muonH"):
             with self.subTest(kind=kind):
                 self._assert_parity(kind=kind, sharding="NO_SHARD", world_size=2)
 
     def test_a_matrix_sharded_across_ranks_is_refused(self):
-        for kind in ("muon", "moonlight"):
+        for kind in ("muon", "moonlight", "muonH"):
             with self.subTest(kind=kind):
                 with self.assertRaisesRegex(Exception, "sharded across 2 ranks"):
                     spawn_gloo(
@@ -974,6 +1107,11 @@ class CanonicalEndToEndMatrixOptimizerTest(unittest.TestCase):
             (
                 "DFlash2DraftModel",
                 "muon",
+                ["training.optimizer_options.matrix_lr=0.02"],
+            ),
+            (
+                "DFlash2DraftModel",
+                "muonH",
                 ["training.optimizer_options.matrix_lr=0.02"],
             ),
             ("Eagle3DraftModel", "moonlight", []),

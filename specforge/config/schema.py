@@ -1168,7 +1168,7 @@ class TrainingConfig(StrictConfigModel):
                 "training.sp_ulysses_size/sp_ring_size require "
                 "training.attention_backend=usp"
             )
-        if self.optimizer in ("muon", "moonlight"):
+        if self.optimizer in ("muon", "moonlight", "muonH"):
             if self.runtime_name != "fsdp2":
                 raise ValueError(
                     f"training.optimizer={self.optimizer!r} is fsdp2-only and "
