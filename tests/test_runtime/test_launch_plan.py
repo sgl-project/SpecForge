@@ -2216,6 +2216,11 @@ class LaunchPlanTest(unittest.TestCase):
                     Config.model_validate(raw), config_path="run.yaml", env=MOONCAKE_ENV
                 )
 
+            # A plan renders on a host without the checkpoint: the trainer reads it.
+            raw["training"]["resume_from"] = os.path.join(root, "on-another-host")
+            self.assertEqual(plan(None).role, "consumer")
+            raw["training"]["resume_from"] = checkpoint
+
             # {}: a checkpoint older than the recorded runtime
             for recorded in ({"runtime": "fsdp"}, {}):
                 torch.save(recorded, state)

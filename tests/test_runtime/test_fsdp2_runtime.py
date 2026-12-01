@@ -769,6 +769,13 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
                     "training": {"runtime": "fsdp2", "optimizer_cpu_offload": True},
                 }
             )
+        # The default is fsdp2 too, and the refusal names the way out.
+        with self.assertRaisesRegex(ValueError, "training.runtime=fsdp to keep"):
+            Config.model_validate({**base, "training": {"optimizer_cpu_offload": True}})
+        offloaded = Config.model_validate(
+            {**base, "training": {"runtime": "fsdp", "optimizer_cpu_offload": True}}
+        )
+        self.assertTrue(offloaded.training.optimizer_cpu_offload)
         cfg = Config.model_validate(
             {
                 **base,
@@ -1030,6 +1037,14 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
             Config.model_validate(
                 {**base, "training": {"runtime": "fsdp2", "gradient_dtype": "float16"}}
             )
+        # The same rules hold when the runtime is left to its default.
+        by_default = _training_runtime(
+            Config.model_validate({**base, "training": {"gradient_dtype": "bfloat16"}})
+        )
+        self.assertEqual(by_default.name, "fsdp2")
+        self.assertEqual(by_default.precision.gradient_dtype, torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "training.gradient_dtype"):
+            Config.model_validate({**base, "training": {"gradient_dtype": "float16"}})
         with self.assertRaisesRegex(ValueError, "model.torch_dtype"):
             Config.model_validate(
                 {**base, "training": {"runtime": "fsdp", "gradient_dtype": "float32"}}
