@@ -79,6 +79,17 @@ class BenchmarkCliTest(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("unknown C-Eval subjects", bad_subset_err.getvalue())
 
+        # A missing config file or plugin module is a usage error too.
+        for argv, fragment in (
+            (["--config", "/no/such/benchmark.yaml"], "No such file"),
+            (["--model", "m", "--task", "gsm8k", "plugins=[no_such_mod]"], "no_such_mod"),
+        ):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                status = main(["benchmark", *argv])
+            self.assertEqual(status, 2)
+            self.assertIn(fragment, err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

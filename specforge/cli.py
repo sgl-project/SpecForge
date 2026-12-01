@@ -381,7 +381,8 @@ def benchmark(
     try:
         config = build_config(config_path, flags, list(tasks), list(overrides))
         validate_tasks(config)
-    except (ValueError, KeyError) as error:
+    except (ValueError, KeyError, OSError, ImportError) as error:
+        # OSError: unreadable --config; ImportError: a module listed in plugins
         message = (
             error.args[0] if isinstance(error, KeyError) and error.args else str(error)
         )
