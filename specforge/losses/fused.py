@@ -647,7 +647,8 @@ def fused_ce_l1_loss(
 
 
 # ---------------------------------------------------------------------------
-# Eager reference implementations (verbatim from speculators losses/eager.py).
+# Eager reference implementations (verbatim from speculators losses/eager.py,
+# except renyi_half_loss and neg_log_overlap_loss, which SpecForge adds).
 # They are the numerical-validation reference for the fused kernels and the
 # fallback for hosts without Triton; note they materialize full [B, T, V]
 # probabilities, so wide vocabularies can easily OOM with the eager path.

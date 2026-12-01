@@ -69,7 +69,7 @@ def diagnostic_slices(runtime, predictions, chunk_size):
 
 
 def diagnostic_weights(runtime, predictions, slices):
-    """Reuse objective weighting, including complete-chain D-PACE statistics."""
+    """Reuse objective weighting, including complete-chain acceptance statistics."""
     from .execution import ChainStatistics, chain_weights
 
     if not slices:

@@ -3,7 +3,8 @@
 ``tests/fixtures/metric_goldens.json`` holds every metric a logging step hands
 to the tracker, for each case below. The values were recorded while the legacy
 training wrappers still existed and agreed with them key by key, so they keep
-that reference now that the wrappers are gone. A changed value means a metric
+that reference now that the wrappers are gone; ``dflash dpal`` came later and
+records the implementation itself. A changed value means a metric
 changed: regenerate with
 ``SPECFORGE_UPDATE_GOLDENS=1`` and say in the commit what moved and why.
 """
