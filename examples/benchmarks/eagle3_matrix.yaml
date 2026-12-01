@@ -26,7 +26,6 @@ matrix:
 sampling:
   temperature: 0.0
   top_p: 1.0
-  top_k: 1
 
 concurrency: 1
 output:

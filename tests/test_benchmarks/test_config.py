@@ -5,6 +5,7 @@ import unittest
 
 from specforge.benchmarks.config import (
     BenchmarkConfig,
+    SamplingConfig,
     SpeculativeConfig,
     TaskConfig,
     build_config,
@@ -86,6 +87,20 @@ class SpeculativeConfigTest(unittest.TestCase):
             SpeculativeConfig(algorithm="DFLASH", block_size=16, draft_tokens=16)
         with self.assertRaisesRegex(ValueError, "algorithm"):
             SpeculativeConfig(block_size=16)
+
+
+class SamplingConfigTest(unittest.TestCase):
+    def test_temperature_override_is_not_pinned_to_greedy(self):
+        """top_k=1 decodes greedily whatever the temperature is."""
+        config = build_config(
+            None, {"model": "m"}, ["gsm8k"], ["sampling.temperature=0.6"]
+        )
+        self.assertEqual(config.sampling.top_k, -1)
+
+    def test_top_k_zero_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "top_k must be -1"):
+            SamplingConfig(top_k=0)
+        self.assertEqual(SamplingConfig(top_k=40).top_k, 40)
 
 
 class BenchmarkConfigValidationTest(unittest.TestCase):

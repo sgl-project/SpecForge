@@ -81,7 +81,7 @@ output:
 | `tasks[]` | `name`, `num_samples`, `subset`, `max_new_tokens`, `path` (for `jsonl` / file-backed tasks), `options` (task-specific kwargs) |
 | `server` | `base_url`, `launch`, `launch_timeout_seconds`, `request_timeout_seconds`, `args` (verbatim `sglang.launch_server` flags), `env` |
 | `matrix[]` | `label`, `batch_size`, `algorithm` (`EAGLE`, `EAGLE3`, `DFLASH`, `DSPARK`), `draft_model` (per-entry override), `steps`, `topk`, `draft_tokens` (EAGLE-family), `block_size` (DFlash/DSpark), `args` (per-entry SGLang flags); an entry without `algorithm`/`steps` is the target-only baseline |
-| `sampling` | `temperature`, `top_p`, `top_k`, `max_new_tokens` (global override replacing each task's default when set; per-task `tasks[].max_new_tokens` still wins) |
+| `sampling` | `temperature`, `top_p`, `top_k` (default `-1`, disabled; `1` is greedy at any temperature), `max_new_tokens` (global override replacing each task's default when set; per-task `tasks[].max_new_tokens` still wins) |
 | `output` | `dir`, `name` |
 
 `matrix` requires `server.launch: true` (setting `matrix` with `server.launch: false`

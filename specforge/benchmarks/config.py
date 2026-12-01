@@ -20,7 +20,7 @@ import json
 import types
 from typing import Any, Dict, List, Mapping, Optional, Type, Union, get_args, get_origin
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def _unwrap_optional(annotation: Any) -> Any:
@@ -154,9 +154,18 @@ class SamplingConfig(StrictModel):
 
     temperature: float = Field(default=0.0, ge=0.0)
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
-    top_k: int = Field(default=1, ge=-1)
+    #: ``-1`` disables top-k.  ``1`` is greedy at every temperature; SGLang
+    #: already decodes greedily when ``temperature`` is 0.
+    top_k: int = Field(default=-1, ge=-1)
     #: Global override replacing each task's default ``max_new_tokens`` when set.
     max_new_tokens: Optional[int] = Field(default=None, gt=0)
+
+    @field_validator("top_k")
+    @classmethod
+    def _reject_zero_top_k(cls, value: int) -> int:
+        if value == 0:
+            raise ValueError("top_k must be -1 (disabled) or at least 1")
+        return value
 
 
 class ServerConfig(StrictModel):
