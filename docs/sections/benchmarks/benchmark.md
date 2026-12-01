@@ -31,10 +31,10 @@ Every run prints a summary table and writes a JSON report to
 `output.dir/<output.name>_<timestamp>.json`.
 
 ```text
-config              task            samples     tokens      tok/s  accept_macro  accept_micro   accuracy
---------------------------------------------------------------------------------------------------------
-baseline            gsm8k               200     61234      812.3             -             -      92.5%
-eagle3-s3-k1-d4     gsm8k               200     61102     2154.7         3.485         3.412      92.0%
+config              task            samples  failed     tokens      tok/s  accept_macro  accept_micro   accuracy
+----------------------------------------------------------------------------------------------------------------
+baseline            gsm8k               200       0      61234      812.3             -             -      92.5%
+eagle3-s3-k1-d4     gsm8k               200       0      61102     2154.7         3.485         3.412      92.0%
 ```
 
 ## Configuration
@@ -181,6 +181,10 @@ tasks:
   `sum_i(R_i * tau_i) / sum_i(R_i)`) across requests with `spec_verify_ct > 0`.
   Both fields are blank when the server reports no speculation.
 - **accuracy** is the fraction of scored samples the task marked correct.
+- **failed** counts samples whose request errored or timed out. They are left
+  out of tokens, acceptance and accuracy, so a row with failures describes only
+  the samples that succeeded. The report is still written and the command
+  exits with status 1.
 
 ## Comparing results
 

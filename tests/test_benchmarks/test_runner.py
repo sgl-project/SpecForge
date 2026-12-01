@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import signal
@@ -23,6 +25,7 @@ from specforge.benchmarks.report import (
     TaskMetrics,
     format_summary,
 )
+from specforge.benchmarks import runner as runner_module
 from specforge.benchmarks.runner import (
     TaskRunner,
     build_task,
@@ -867,6 +870,7 @@ class ReportTest(unittest.TestCase):
         )
         table = format_summary(report)
         self.assertIn("server", table)
+        self.assertIn("failed", table.splitlines()[0])
         self.assertIn("accept_macro", table)
         self.assertIn("accept_micro", table)
         self.assertIn("3.500", table)
@@ -880,6 +884,42 @@ class ReportTest(unittest.TestCase):
             report.to_dict()["runs"][0]["metrics"]["accept_length_micro"], 2.857
         )
         self.assertEqual(report.to_dict()["runs"][0]["config"], None)
+
+    def test_failed_samples_make_the_exit_code_non_zero(self):
+        """A run whose requests failed must not look like a clean one."""
+
+        def report_with(num_failed):
+            report = BenchmarkReport(
+                model="m", draft_model=None, sampling={}, concurrency=1
+            )
+            report.runs.append(
+                RunRecord(
+                    config=None,
+                    task={"name": "gsm8k"},
+                    metrics=TaskMetrics(
+                        num_samples=4,
+                        num_requests=4 - num_failed,
+                        output_tokens=10,
+                        latency_seconds=1.0,
+                        throughput_tokens_per_second=10.0,
+                        num_failed=num_failed,
+                    ),
+                )
+            )
+            return report
+
+        with tempfile.TemporaryDirectory() as out:
+            config = BenchmarkConfig.model_validate(
+                {"model": "m", "tasks": [{"name": "gsm8k"}], "output": {"dir": out}}
+            )
+            for num_failed, exit_code in ((0, 0), (3, 1)):
+                stdout = io.StringIO()
+                with mock.patch.object(
+                    runner_module, "run_benchmark", return_value=report_with(num_failed)
+                ), contextlib.redirect_stdout(stdout):
+                    self.assertEqual(runner_module.main(config), exit_code)
+                self.assertEqual(len(os.listdir(out)), 1, "report must be written")
+                self.assertEqual("3 sample(s) failed" in stdout.getvalue(), bool(num_failed))
 
 
 if __name__ == "__main__":

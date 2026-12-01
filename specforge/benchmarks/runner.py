@@ -364,6 +364,11 @@ def main(config: BenchmarkConfig) -> int:
     print(format_summary(report))
     path = report.write(config.output.dir, config.output.name)
     print(f"\nReport written to {path}")
+    num_failed = sum(run.metrics.num_failed for run in report.runs)
+    if num_failed:
+        # tok/s and accuracy above cover only the samples that succeeded
+        print(f"{num_failed} sample(s) failed; see the 'failed' column.")
+        return 1
     return 0
 
 
