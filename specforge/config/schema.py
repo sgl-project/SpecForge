@@ -1071,6 +1071,7 @@ class TrainingConfig(StrictConfigModel):
     max_steps: Optional[int] = Field(default=None, gt=0)
     total_steps: Optional[int] = Field(default=None, gt=0)
     batch_size: int = Field(default=1, gt=0)
+    batching: Literal["padded", "varlen"] = "padded"
     accumulation_steps: int = Field(default=1, gt=0)
     fsdp_sharding: Literal["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"] = "SHARD_GRAD_OP"
     #: The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which
@@ -1155,6 +1156,11 @@ class TrainingConfig(StrictConfigModel):
     def _validate_training_shape(self):
         sp_size = self.sp_ulysses_size * self.sp_ring_size
         if self.attention_backend == "usp":
+            if self.batching == "varlen":
+                raise ValueError(
+                    "training.batching=varlen does not support attention_backend=usp; "
+                    "use fa or flex_attention"
+                )
             if self.batch_size != 1:
                 raise ValueError(
                     "USP attention currently requires training.batch_size=1"

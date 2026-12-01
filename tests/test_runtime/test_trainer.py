@@ -580,6 +580,50 @@ class TestTrainerController(unittest.TestCase):
             [False, True],
         )
 
+    def test_training_log_reports_token_throughput_and_padding(self):
+        from specforge.training.controller import batch_token_counts
+
+        def padded_batch():
+            # two rows padded to four positions: five real tokens, three supervised
+            return TrainBatch(
+                sample_ids=["a", "b"],
+                strategy="fake",
+                tensors={
+                    "x": torch.ones(2),
+                    "input_ids": torch.zeros(2, 4, dtype=torch.long),
+                    "attention_mask": torch.tensor([[1, 1, 1, 1], [1, 0, 0, 0]]),
+                    "loss_mask": torch.tensor([[0, 1, 1, 1], [1, 0, 1, 0]]),
+                },
+                metadata={},
+            )
+
+        self.assertEqual(batch_token_counts(padded_batch()), (5, 8, 4))
+        self.assertEqual(batch_token_counts(_batch()), (0, 0, 0))
+        program = TinyProgram()
+        backend = FakeBackend(program)
+        logged = []
+        with tempfile.TemporaryDirectory() as d:
+            ctrl = _controller(
+                program,
+                backend,
+                run_id="r",
+                output_dir=d,
+                max_steps=2,
+                num_epochs=1,
+                log_interval=2,
+                logger=lambda metrics, step: logged.append(dict(metrics)),
+            )
+            ctrl.fit([padded_batch(), padded_batch()])
+        metrics = logged[0]
+        self.assertAlmostEqual(metrics["perf/padding_fraction"], 3 / 8)
+        elapsed = 2 * metrics["perf/optimizer_step_time_s"]
+        for name, count in (
+            ("perf/global_tokens_per_second", 10),
+            ("perf/global_positions_per_second", 16),
+            ("perf/global_supervised_tokens_per_second", 8),
+        ):
+            self.assertAlmostEqual(metrics[name] * elapsed, count, places=3)
+
     def test_loader_fetch_seconds_metric_is_per_sample(self):
         class PerfData(list):
             def perf_counters_snapshot(self, reset=False):
