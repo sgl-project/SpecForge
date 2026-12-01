@@ -69,15 +69,20 @@ TOPOLOGIES = (
     _TWO_RANKS | _SHARDED | dict(evaluated=True),
     dict(world_size=4, accumulation_steps=2, dtype="bfloat16") | _SHARDED,
 )
-# The FSDP2 runtime (fp32 masters, bf16 compute, fp32 gradients) under the
-# reference's bf16 topologies: replicated and sharded. Their trajectories are
-# their own; each is compared with its reference twin within a tolerance.
+# The FSDP2 runtime (fp32 masters, fp32 gradients). In bfloat16 its
+# trajectories are its own. In float32 nothing but the order of operations
+# separates it from the reference, so each of those is held to its twin.
 FSDP2_TOPOLOGIES = (
     _TWO_RANKS | dict(dtype="bfloat16", runtime="fsdp2"),
     _TWO_RANKS | _SHARDED | dict(dtype="bfloat16", runtime="fsdp2"),
     _TWO_RANKS | dict(sharding="FULL_SHARD", dtype="bfloat16", runtime="fsdp2"),
     dict(world_size=4, accumulation_steps=2, dtype="bfloat16", runtime="fsdp2")
     | _SHARDED,
+    dict(runtime="fsdp2"),
+    _TWO_RANKS | dict(runtime="fsdp2"),
+    _TWO_RANKS | dict(evaluated=True, runtime="fsdp2"),
+    _TWO_RANKS | _SHARDED | dict(runtime="fsdp2"),
+    _TWO_RANKS | _SHARDED | dict(evaluated=True, runtime="fsdp2"),
 )
 # What a checkpoint's shared file says about the run's progress and weights.
 SHARED_STATE = (
@@ -553,11 +558,8 @@ def record(selected, *, around_training=None):
                     f"model.torch_dtype={case.dtype}",
                     f"deployment.trainer.nproc_per_node={world_size}",
                     f"training.fsdp_sharding={case.sharding}",
-                    *(
-                        [f"training.runtime={case.runtime}"]
-                        if case.runtime != "fsdp"
-                        else []
-                    ),
+                    # named for the reference too: a case must not follow the default
+                    f"training.runtime={case.runtime}",
                     f"training.batch_size={case.batch_size}",
                     f"training.accumulation_steps={case.accumulation_steps}",
                     f"training.num_epochs={EPOCHS}",

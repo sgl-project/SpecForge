@@ -34,7 +34,7 @@ from specforge.algorithms.common.providers import (
 )
 from specforge.runtime.data_plane import FeatureDataLoader, FeatureStore
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
-from specforge.training.checkpoint import CheckpointManager
+from specforge.training.checkpoint import CheckpointManager, unnamed_migration
 from specforge.training.contracts import (
     RUNTIMES,
     OptimizerSpec,
@@ -341,6 +341,8 @@ class Trainer:
                 None,
                 "fsdp",
             )
+            if resuming_from_fsdp and not runtime.named:
+                raise unnamed_migration(resume_from)
             saved_options = state.get("canonical_objective_options")
             if "canonical_objective" in resume_contract and isinstance(
                 saved_options, dict
@@ -455,6 +457,12 @@ class Trainer:
                         f"{key}={comparison_current}; "
                         f"resume with the original configuration"
                     )
+            if resuming_from_fsdp and topology.rank == 0:
+                logging.getLogger(__name__).warning(
+                    "migrating %s from training.runtime=fsdp to fsdp2: fsdp cannot "
+                    "resume the checkpoints this run writes",
+                    resume_from,
+                )
             saved_weights = state["draft_state_dict"]
             if "canonical_draft_config" in algorithm_checkpoint_extra:
                 # Canonical artifacts store shared parameters once. Expand only
