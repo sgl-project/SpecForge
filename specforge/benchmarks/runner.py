@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib
 import statistics
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -51,6 +52,7 @@ class SampleOutcome:
 
     final_output: str
     requests: List[RequestStats] = field(default_factory=list)
+    failed: bool = False
 
     @property
     def output_tokens(self) -> int:
@@ -95,9 +97,12 @@ class TaskRunner:
 
     def _run_batch(self, samples: List[Sample], timed: bool) -> List[SampleOutcome]:
         outcomes: List[Optional[SampleOutcome]] = [None] * len(samples)
-        with ThreadPoolExecutor(max_workers=self.concurrency) as executor:
+        stop_event = threading.Event()
+        executor = ThreadPoolExecutor(max_workers=self.concurrency)
+        interrupted = False
+        try:
             futures = {
-                executor.submit(self._run_sample, sample): index
+                executor.submit(self._run_sample, sample, stop_event): index
                 for index, sample in enumerate(samples)
             }
             iterator = as_completed(futures)
@@ -108,17 +113,58 @@ class TaskRunner:
                 iterator = tqdm(iterator, total=len(futures), desc=label, leave=False)
             for future in iterator:
                 outcomes[futures[future]] = future.result()
+        except BaseException:
+            interrupted = True
+            stop_event.set()
+            raise
+        finally:
+            executor.shutdown(wait=not interrupted, cancel_futures=interrupted)
         return outcomes  # type: ignore[return-value]
 
-    def _run_sample(self, sample: Sample) -> SampleOutcome:
+    def _run_sample(
+        self, sample: Sample, stop_event: Optional[threading.Event] = None
+    ) -> SampleOutcome:
+        import requests
+
         outcome = SampleOutcome(final_output="")
-        if sample.request_messages is not None:
-            for prefix in sample.request_messages:
+        try:
+            if sample.request_messages is not None:
+                for prefix in sample.request_messages:
+                    if stop_event is not None and stop_event.is_set():
+                        return outcome
+                    generation = self.client.generate(
+                        self.renderer.render(prefix),
+                        self.sampling_params,
+                        image_path=sample.image,
+                    )
+                    outcome.final_output = generation.text
+                    outcome.requests.append(
+                        RequestStats(
+                            completion_tokens=generation.completion_tokens,
+                            spec_verify_count=generation.spec_verify_count,
+                            spec_accept_length=generation.spec_accept_length,
+                        )
+                    )
+                return outcome
+
+            messages: List[Dict[str, Any]] = []
+            system_prompt = (
+                sample.system_prompt
+                if sample.system_prompt is not None
+                else self.task.system_prompt
+            )
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            for turn in sample.turns:
+                if stop_event is not None and stop_event.is_set():
+                    return outcome
+                messages.append({"role": "user", "content": turn})
                 generation = self.client.generate(
-                    self.renderer.render(prefix),
+                    self.renderer.render(messages),
                     self.sampling_params,
                     image_path=sample.image,
                 )
+                messages.append({"role": "assistant", "content": generation.text})
                 outcome.final_output = generation.text
                 outcome.requests.append(
                     RequestStats(
@@ -128,37 +174,21 @@ class TaskRunner:
                     )
                 )
             return outcome
-
-        messages: List[Dict[str, Any]] = []
-        system_prompt = (
-            sample.system_prompt
-            if sample.system_prompt is not None
-            else self.task.system_prompt
-        )
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        for turn in sample.turns:
-            messages.append({"role": "user", "content": turn})
-            generation = self.client.generate(
-                self.renderer.render(messages),
-                self.sampling_params,
-                image_path=sample.image,
-            )
-            messages.append({"role": "assistant", "content": generation.text})
-            outcome.final_output = generation.text
-            outcome.requests.append(
-                RequestStats(
-                    completion_tokens=generation.completion_tokens,
-                    spec_verify_count=generation.spec_verify_count,
-                    spec_accept_length=generation.spec_accept_length,
-                )
-            )
-        return outcome
+        except requests.RequestException as exc:
+            print(f"Warning: request failed in {self.task.name}: {exc}")
+            outcome.failed = True
+            return outcome
 
     def _aggregate(
         self, samples: List[Sample], outcomes: List[SampleOutcome], elapsed: float
     ) -> TaskMetrics:
-        all_requests = [req for outcome in outcomes for req in outcome.requests]
+        num_failed = sum(1 for outcome in outcomes if outcome.failed)
+        all_requests = [
+            req
+            for outcome in outcomes
+            if not outcome.failed
+            for req in outcome.requests
+        ]
         output_tokens = sum(req.completion_tokens for req in all_requests)
 
         macro_values: List[float] = []
@@ -193,6 +223,7 @@ class TaskRunner:
             verdicts = [
                 self.task.score(outcome.final_output, sample.label)
                 for sample, outcome in zip(samples, outcomes)
+                if not outcome.failed
             ]
             scored = [verdict for verdict in verdicts if verdict is not None]
             num_scored = len(scored)
@@ -209,6 +240,7 @@ class TaskRunner:
             num_requests_with_acceptance_stats=len(macro_values),
             accuracy=accuracy,
             num_scored=num_scored,
+            num_failed=num_failed,
         )
 
 
@@ -231,8 +263,15 @@ def build_task(spec: TaskConfig, seed: int) -> BenchmarkTask:
     return TASKS.get(spec.name)(**kwargs)
 
 
+def validate_tasks(config: BenchmarkConfig) -> None:
+    """Load configured plugins and construct every task to fail fast on bad specs."""
+    load_plugins(config.plugins)
+    for spec in config.tasks:
+        build_task(spec, config.seed)
+
+
 def sampling_params_for(config: BenchmarkConfig, spec: TaskConfig, task: BenchmarkTask):
-    """Per-task cap wins over the global cap, which wins over the task default."""
+    """Per-task override wins over the global override, which wins over task default."""
     max_new_tokens = (
         spec.max_new_tokens or config.sampling.max_new_tokens or task.max_new_tokens
     )
@@ -286,11 +325,7 @@ def run_tasks(
 
 def run_benchmark(config: BenchmarkConfig, progress: bool = True) -> BenchmarkReport:
     """Execute the whole config: every matrix entry, every task."""
-    load_plugins(config.plugins)
-    for spec in config.tasks:
-        # Construct every task upfront so unknown names, unsupported options,
-        # bad subsets, or missing paths fail before any server work.
-        build_task(spec, config.seed)
+    validate_tasks(config)
     client = SGLangClient(config.server.base_url, config.server.request_timeout_seconds)
     renderer = PromptRenderer(
         config.model,
@@ -342,4 +377,5 @@ __all__ = [
     "run_benchmark",
     "run_tasks",
     "sampling_params_for",
+    "validate_tasks",
 ]

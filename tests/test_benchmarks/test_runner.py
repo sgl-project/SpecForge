@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from typing import Optional
 from unittest import mock
 
 import psutil
+import requests
 
 from specforge.benchmarks.client import Generation, SGLangClient
 from specforge.benchmarks.config import BenchmarkConfig
@@ -33,7 +35,18 @@ from specforge.benchmarks.tasks import BenchmarkTask, Sample
 
 class FakeRenderer:
     def render(self, messages):
-        return " | ".join(f"{m['role']}:{m['content']}" for m in messages)
+        parts = []
+        for msg in messages:
+            content = msg["content"]
+            if isinstance(content, list):
+                rendered = "".join(
+                    "<image>" if item.get("type") == "image" else item.get("text", "")
+                    for item in content
+                )
+            else:
+                rendered = content
+            parts.append(f"{msg['role']}:{rendered}")
+        return " | ".join(parts)
 
 
 class FakeClient:
@@ -49,6 +62,7 @@ class FakeClient:
         self._responses = list(responses) if responses is not None else None
         self._response_index = 0
         self.prompts = []
+        self.image_paths = []
         self.flushes = 0
 
     def flush_cache(self):
@@ -57,9 +71,12 @@ class FakeClient:
 
     def generate(self, prompt, sampling_params, image_path=None):
         self.prompts.append(prompt)
+        self.image_paths.append(image_path)
         if self._responses is not None:
             response = self._responses[self._response_index]
             self._response_index += 1
+            if isinstance(response, BaseException):
+                raise response
             return response
         return Generation(
             text=self.reply,
@@ -298,6 +315,75 @@ class TaskRunnerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no samples"):
             _runner(NumberTask([]), FakeClient()).run()
 
+    def test_single_request_failure_is_recorded_without_aborting_task(self):
+        samples = [Sample(turns=["q1"], label="4"), Sample(turns=["q2"], label="4")]
+        client = FakeClient(
+            responses=[
+                requests.ReadTimeout("timed out"),
+                Generation(text="reply 4", completion_tokens=5, spec_verify_count=2),
+            ]
+        )
+        metrics = _runner(
+            NumberTask(samples), client, concurrency=1, warmup=False
+        ).run()
+        self.assertEqual(metrics.num_samples, 2)
+        self.assertEqual(metrics.num_failed, 1)
+        self.assertEqual(metrics.num_requests, 1)
+        self.assertEqual(metrics.output_tokens, 5)
+        self.assertEqual(metrics.num_scored, 1)
+        self.assertEqual(metrics.accuracy, 1.0)
+
+    def test_interrupt_cancels_queued_samples(self):
+        started = threading.Event()
+        release = threading.Event()
+        executed = []
+
+        class BlockingClient(FakeClient):
+            def generate(self, prompt, sampling_params, image_path=None):
+                executed.append(prompt)
+                started.set()
+                release.wait(timeout=2.0)
+                return Generation(text="ok", completion_tokens=1)
+
+        samples = [Sample(turns=[f"q{i}"]) for i in range(6)]
+        client = BlockingClient()
+
+        def interrupt_first(futures):
+            started.wait(timeout=2.0)
+            raise KeyboardInterrupt
+
+        with mock.patch("specforge.benchmarks.runner.as_completed", interrupt_first):
+            with self.assertRaises(KeyboardInterrupt):
+                _runner(NumberTask(samples), client, concurrency=1, warmup=False).run()
+        release.set()
+        self.assertEqual(len(executed), 1)
+
+    def test_multimodal_mmstar_renders_image_placeholder_and_passes_image_path(self):
+        from specforge.benchmarks.tasks.mmstar import MMStarTask
+
+        class _FakeImage:
+            def convert(self, mode):
+                return self
+
+            def save(self, path, fmt):
+                with open(path, "wb") as handle:
+                    handle.write(b"fake")
+
+        rows = [
+            {
+                "image": _FakeImage(),
+                "question": "Color?\nOptions:\nA. Red\nB. Blue",
+                "answer": "B",
+            }
+        ]
+        client = FakeClient(reply="Answer: B")
+        with mock.patch("datasets.load_dataset", return_value=rows):
+            with MMStarTask(num_samples=1) as task:
+                metrics = _runner(task, client, concurrency=1, warmup=False).run()
+        self.assertEqual(metrics.accuracy, 1.0)
+        self.assertIn("<image>", client.prompts[0])
+        self.assertIsNotNone(client.image_paths[0])
+
 
 class SamplingParamsTest(unittest.TestCase):
     def test_precedence_task_override_then_global_then_task_default(self):
@@ -450,6 +536,25 @@ class ServerArgsTest(unittest.TestCase):
             args[-4:],
             ["--tp-size", "2", "--speculative-dspark-sps-table-path", "/tmp/sps.json"],
         )
+
+    def test_base_url_without_port_uses_consistent_launch_and_probe_port(self):
+        from specforge.benchmarks.server import _server_endpoint
+
+        for url, expected_port in (
+            ("http://127.0.0.1", 80),
+            ("https://127.0.0.1", 443),
+        ):
+            config = BenchmarkConfig.model_validate(
+                {
+                    "model": "target",
+                    "tasks": [{"name": "gsm8k"}],
+                    "server": {"launch": True, "base_url": url},
+                }
+            )
+            args = build_server_args(config, config.matrix[0])
+            _, probed_port = _server_endpoint(url)
+            self.assertEqual(probed_port, expected_port)
+            self.assertEqual(args[args.index("--port") + 1], str(expected_port))
 
 
 class RunBenchmarkTest(unittest.TestCase):
@@ -631,6 +736,54 @@ class ManagedServerLifecycleTest(unittest.TestCase):
             server.stop()
             self.assertIsNone(server._process)
             self.assertFalse(psutil.pid_exists(child_pid))
+
+    def test_sigterm_stops_managed_server_process_group(self):
+        port = _free_port()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "server.pid")
+            server_code = (
+                "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+                "import os\n"
+                f"open({pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "class H(BaseHTTPRequestHandler):\n"
+                "    def do_GET(self):\n"
+                "        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+                "    def log_message(self, *a): pass\n"
+                f"HTTPServer(('127.0.0.1', {port}), H).serve_forever()\n"
+            )
+            driver_code = (
+                "import sys, time\n"
+                "from unittest import mock\n"
+                "from specforge.benchmarks.client import SGLangClient\n"
+                "from specforge.benchmarks.server import ManagedServer\n"
+                f"client = SGLangClient('http://127.0.0.1:{port}')\n"
+                "server = ManagedServer(client, args=[], launch_timeout_seconds=5.0, poll_seconds=0.05)\n"
+                f"cmd = [sys.executable, '-c', {server_code!r}]\n"
+                "with mock.patch.object(ManagedServer, 'command', new_callable=mock.PropertyMock, return_value=cmd):\n"
+                "    with server:\n"
+                "        time.sleep(30)\n"
+            )
+            driver = subprocess.Popen(
+                [sys.executable, "-c", driver_code], start_new_session=True
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not os.path.exists(pid_file) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                server_pid = int(open(pid_file).read().strip())
+                # Wait until server is actually serving /health before sending SIGTERM.
+                client = SGLangClient(f"http://127.0.0.1:{port}")
+                while not client.is_ready() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(client.is_ready())
+
+                os.killpg(driver.pid, signal.SIGTERM)
+                driver.wait(timeout=10)
+            finally:
+                if driver.poll() is None:
+                    driver.kill()
+                    driver.wait()
+            self.assertFalse(psutil.pid_exists(server_pid))
 
 
 class ReportTest(unittest.TestCase):

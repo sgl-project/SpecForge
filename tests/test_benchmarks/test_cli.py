@@ -66,6 +66,19 @@ class BenchmarkCliTest(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("model", stderr.getvalue())
 
+        # Unknown task names and invalid task specs report usage errors, not tracebacks.
+        task_err = io.StringIO()
+        with contextlib.redirect_stderr(task_err):
+            status = main(["benchmark", "--model", "m", "--task", "mt-bench"])
+        self.assertEqual(status, 2)
+        self.assertIn("unknown task 'mt-bench'", task_err.getvalue())
+
+        bad_subset_err = io.StringIO()
+        with contextlib.redirect_stderr(bad_subset_err):
+            status = main(["benchmark", "--model", "m", "--task", "ceval:5:nope"])
+        self.assertEqual(status, 2)
+        self.assertIn("unknown C-Eval subjects", bad_subset_err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

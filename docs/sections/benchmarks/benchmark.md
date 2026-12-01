@@ -81,12 +81,12 @@ output:
 | `tasks[]` | `name`, `num_samples`, `subset`, `max_new_tokens`, `path` (for `jsonl` / file-backed tasks), `options` (task-specific kwargs) |
 | `server` | `base_url`, `launch`, `launch_timeout_seconds`, `request_timeout_seconds`, `args` (verbatim `sglang.launch_server` flags), `env` |
 | `matrix[]` | `label`, `batch_size`, `algorithm` (`EAGLE`, `EAGLE3`, `DFLASH`, `DSPARK`), `draft_model` (per-entry override), `steps`, `topk`, `draft_tokens` (EAGLE-family), `block_size` (DFlash/DSpark), `args` (per-entry SGLang flags); an entry without `algorithm`/`steps` is the target-only baseline |
-| `sampling` | `temperature`, `top_p`, `top_k`, `max_new_tokens` (global cap over task defaults) |
+| `sampling` | `temperature`, `top_p`, `top_k`, `max_new_tokens` (global override replacing each task's default when set; per-task `tasks[].max_new_tokens` still wins) |
 | `output` | `dir`, `name` |
 
-`matrix` is only consulted with `server.launch: true`. A running server is
-measured as-is and its rows are labeled `server`; the benchmark never changes a
-server it did not start.
+`matrix` requires `server.launch: true` (setting `matrix` with `server.launch: false`
+is rejected). A running server is measured as-is and its rows are labeled `server`;
+the benchmark never changes a server it did not start.
 
 On the command line, `--task NAME[:N[:SUBSET,...]]` is repeatable and replaces
 the file's task list, so `--task ceval:50:accountant,law` is the same as the
@@ -101,7 +101,7 @@ YAML entry above. `--list-tasks` prints the registry.
 | `aime` | Maxwell-Jia/AIME_2024 (32k-token cap) | integer answer |
 | `humaneval` | openai/openai_humaneval | runs the unit tests |
 | `mbpp` | google-research-datasets/mbpp sanitized | runs the asserts |
-| `ceval` | ceval/ceval-exam validation, `subset` = subjects | choice letter |
+| `ceval` | ceval/ceval-exam test, `subset` = subjects | choice letter |
 | `mmlu` | cais/mmlu test, `subset` = HF config names | choice letter |
 | `gpqa` | Idavidrein/gpqa main, seeded choice order | choice letter |
 | `mmstar` | Lin-Chen/MMStar val (image input) | choice letter |
@@ -113,8 +113,9 @@ YAML entry above. `--list-tasks` prints the registry.
 
 Prompts are rendered client-side with the target tokenizer's chat template and
 sent to `/generate`, the endpoint that returns speculative-decoding telemetry.
-Multi-turn tasks replay each assistant reply into the next turn. `mmstar` needs
-a vision-language chat template and passes the image path as `image_data`.
+Multi-turn tasks replay each assistant reply into the next turn. `mmstar` emits
+multimodal `{"type": "image"}` content blocks for vision-language chat templates
+and passes the image path as `image_data`.
 
 ### Benchmarking a local JSONL file
 

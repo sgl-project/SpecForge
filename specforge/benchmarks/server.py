@@ -41,12 +41,12 @@ def build_server_args(config: BenchmarkConfig, entry: SpeculativeConfig) -> List
     ``server.args`` and ``entry.args`` verbatim, so every SGLang flag stays
     available without being mirrored here.
     """
-    url = urlparse(config.server.base_url)
+    host, port = _server_endpoint(config.server.base_url)
     batch_size = entry.batch_size or config.concurrency
     args = [
         "--model-path", config.model,
-        "--host", url.hostname or "127.0.0.1",
-        "--port", str(url.port or 30000),
+        "--host", host,
+        "--port", str(port),
         "--cuda-graph-max-bs-decode", str(batch_size),
         "--max-running-requests", str(batch_size),
     ]  # fmt: skip
@@ -91,10 +91,34 @@ class ManagedServer:
         self._poll_seconds = poll_seconds
         self._process: Optional[subprocess.Popen] = None
         self._pgid: Optional[int] = None
+        self._signal_handlers: Dict[int, object] = {}
 
     @property
     def command(self) -> List[str]:
         return [sys.executable, "-m", "sglang.launch_server", *self._args]
+
+    def _install_signal_handlers(self) -> None:
+        """Translate default SIGTERM/SIGHUP into stack unwinding so stop() runs."""
+        if os.name != "posix":
+            return
+        signals = [signal.SIGTERM]
+        if hasattr(signal, "SIGHUP"):
+            signals.append(signal.SIGHUP)
+
+        def _unwind(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        for signum in signals:
+            try:
+                if signal.getsignal(signum) == signal.SIG_DFL:
+                    self._signal_handlers[signum] = signal.signal(signum, _unwind)
+            except ValueError:
+                break
+
+    def _restore_signal_handlers(self) -> None:
+        for signum, previous in self._signal_handlers.items():
+            signal.signal(signum, previous)
+        self._signal_handlers.clear()
 
     def __enter__(self) -> "ManagedServer":
         host, port = _server_endpoint(self._client.base_url)
@@ -104,12 +128,13 @@ class ManagedServer:
                 "is already in use by another process"
             )
         print("Launching server:", " ".join(self.command))
+        self._install_signal_handlers()
         popen_kwargs = {"env": self._env}
         if os.name == "posix":
             popen_kwargs["start_new_session"] = True
-        self._process = subprocess.Popen(self.command, **popen_kwargs)
-        self._pgid = self._process.pid if os.name == "posix" else None
         try:
+            self._process = subprocess.Popen(self.command, **popen_kwargs)
+            self._pgid = self._process.pid if os.name == "posix" else None
             self._wait_until_ready()
         except BaseException:
             self.stop()
@@ -142,17 +167,20 @@ class ManagedServer:
     def stop(self) -> None:
         process = self._process
         pgid = self._pgid
-        if process is None:
-            return
         self._process = None
         self._pgid = None
-        _terminate_tree(process.pid, pgid=pgid)
-        if process.poll() is None:
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        try:
+            if process is None:
+                return
+            _terminate_tree(process.pid, pgid=pgid)
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        finally:
+            self._restore_signal_handlers()
 
 
 def _server_endpoint(base_url: str) -> Tuple[str, int]:

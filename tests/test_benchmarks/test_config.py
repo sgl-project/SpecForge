@@ -59,6 +59,8 @@ class SpeculativeConfigTest(unittest.TestCase):
             SpeculativeConfig(
                 algorithm="EAGLE", steps=3, topk=1, draft_tokens=4, block_size=8
             )
+        with self.assertRaisesRegex(ValueError, "block_size is only supported"):
+            SpeculativeConfig(algorithm="NEXTN", block_size=8)
 
     def test_dflash_and_dspark_entries(self):
         dflash = SpeculativeConfig(algorithm="dflash")

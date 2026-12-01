@@ -73,7 +73,7 @@ class SamplingConfig(StrictModel):
     temperature: float = Field(default=0.0, ge=0.0)
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
     top_k: int = Field(default=1, ge=-1)
-    #: Global cap applied on top of each task's default when set.
+    #: Global override replacing each task's default ``max_new_tokens`` when set.
     max_new_tokens: Optional[int] = Field(default=None, gt=0)
 
 
@@ -152,12 +152,12 @@ class SpeculativeConfig(StrictModel):
             else:
                 return self
 
+        if self.block_size is not None and self.algorithm not in DFLASH_ALGORITHMS:
+            raise ValueError(
+                "block_size is only supported for DFlash-family algorithms, "
+                f"not {self.algorithm}"
+            )
         if self.algorithm in EAGLE_ALGORITHMS:
-            if self.block_size is not None:
-                raise ValueError(
-                    "block_size is only supported for DFlash-family algorithms, "
-                    f"not {self.algorithm}"
-                )
             if steps <= 0:
                 raise ValueError(
                     f"{self.algorithm} speculative entries need positive steps, "
@@ -206,8 +206,6 @@ class SpeculativeConfig(StrictModel):
             parts.append(f"s{self.steps}")
         if self.topk:
             parts.append(f"k{self.topk}")
-        if self.block_size is not None:
-            parts.append(f"b{self.block_size}")
         if self.draft_tokens:
             parts.append(f"d{self.draft_tokens}")
         return "-".join(parts)
@@ -229,8 +227,8 @@ class BenchmarkConfig(StrictModel):
     #: Draft model path; required to launch a speculative server.
     draft_model: Optional[str] = None
     tasks: List[TaskConfig] = Field(min_length=1)
-    #: Server configurations to sweep.  Only consulted with ``server.launch``;
-    #: a running server is measured as-is.
+    #: Server configurations to sweep.  Requires ``server.launch: true``;
+    #: rejected when measuring an already-running server.
     matrix: Optional[List[SpeculativeConfig]] = None
     server: ServerConfig = Field(default_factory=ServerConfig)
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)

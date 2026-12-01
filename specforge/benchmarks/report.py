@@ -38,6 +38,8 @@ class TaskMetrics:
     #: Fraction of scored samples that were correct; ``None`` for unscored tasks.
     accuracy: Optional[float] = None
     num_scored: int = 0
+    #: Samples that failed due to an HTTP/request error and were excluded from scoring.
+    num_failed: int = 0
 
 
 @dataclass

@@ -376,12 +376,21 @@ def benchmark(
         return 0
     from specforge.benchmarks.config import build_config
     from specforge.benchmarks.runner import main as run_benchmark
+    from specforge.benchmarks.runner import validate_tasks
 
     try:
         config = build_config(config_path, flags, list(tasks), list(overrides))
+        validate_tasks(config)
     except (ValueError, KeyError) as error:
-        raise click.UsageError(str(error))
-    return run_benchmark(config)
+        message = (
+            error.args[0] if isinstance(error, KeyError) and error.args else str(error)
+        )
+        raise click.UsageError(message)
+    try:
+        with _worker_signal_unwind():
+            return run_benchmark(config)
+    except _WorkerTermination as received:
+        return 128 + received.signum
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
