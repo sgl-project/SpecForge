@@ -133,6 +133,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                 world_size=1,
             )
             self.addCleanup(torch.distributed.destroy_process_group)
+        return Topology(world_group=torch.distributed.group.WORLD)
 
     def test_loss_execution_reaches_runtime_and_resume_contract(self):
         with TemporaryDirectory() as temp:
@@ -529,8 +530,7 @@ class CanonicalTrainingTest(unittest.TestCase):
     def _train_and_resume(self, tied, mtp=False, *, fsdp_sharding="SHARD_GRAD_OP"):
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            self._init_group(root)
-            topology = Topology(world_group=torch.distributed.group.WORLD)
+            topology = self._init_group(root)
             target = target_directory(root)
             draft = draft_config(
                 tie_word_embeddings=tied,
@@ -668,12 +668,12 @@ class CanonicalTrainingTest(unittest.TestCase):
                 resolve_run(Config.model_validate(raw))
 
     def _train_and_resume_moe(self, root):
-        self._init_group(root)
+        topology = self._init_group(root)
         target = target_directory(root)
         draft = moe_draft_config()
         write_features(root, draft)
         cfg = moe_run_config(target, draft)
-        build_application_run(cfg).run()
+        build_application_run(cfg, topology=topology).run()
         checkpoint = root / "output" / "specforge-run-step1"
         model = load_draft(checkpoint, target=target, dtype=torch.float32)
         (layer,) = [m for m in model.modules() if isinstance(m, MoEFFN)]
@@ -684,7 +684,7 @@ class CanonicalTrainingTest(unittest.TestCase):
         raw = cfg.model_dump()
         raw.update(draft=None, resume=str(checkpoint))
         raw["training"]["max_steps"] = 2
-        build_application_run(Config.model_validate(raw)).run()
+        build_application_run(Config.model_validate(raw), topology=topology).run()
         final = root / "output" / "specforge-run-step2"
         state = torch.load(
             final / "training_state.pt", map_location="cpu", weights_only=True
@@ -703,7 +703,7 @@ class CanonicalTrainingTest(unittest.TestCase):
         """Dense drafts write the contract pre-MoE runs wrote, so their checkpoints still resume."""
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            self._init_group(root)
+            topology = self._init_group(root)
             target = target_directory(root)
             draft = draft_config()
             write_features(root, draft)
@@ -720,7 +720,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                     "objective_options": {"num_anchors": 2},
                 },
             )
-            build_application_run(cfg).run()
+            build_application_run(cfg, topology=topology).run()
             checkpoint = root / "output" / "specforge-run-step1"
             state = torch.load(
                 checkpoint / "training_state.pt", map_location="cpu", weights_only=True
@@ -728,7 +728,7 @@ class CanonicalTrainingTest(unittest.TestCase):
             raw = cfg.model_dump()
             raw.update(draft=None, resume=str(checkpoint))
             raw["training"]["max_steps"] = 2
-            build_application_run(Config.model_validate(raw)).run()
+            build_application_run(Config.model_validate(raw), topology=topology).run()
             final = torch.load(
                 root / "output" / "specforge-run-step2" / "training_state.pt",
                 map_location="cpu",
