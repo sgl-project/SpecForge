@@ -159,10 +159,6 @@ class MatrixOptimizerConfig:
     adjust_lr_fn: str
     sphere_radius_mode: Optional[str] = None
 
-    @property
-    def ns_dtype(self) -> torch.dtype:
-        return _NS_DTYPE_BY_NAME[self.ns_dtype_name]
-
 
 def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfig:
     """Validate and resolve a matrix optimizer :class:`OptimizerSpec`.
@@ -546,24 +542,23 @@ def muon_matrix_param_groups(
     else:
         logger.info("%s", summary)
     if not matrix_params:
-        logger.warning(
-            "optimizer=%r matched zero matrix parameters under muon_matrix; "
-            "all trainable parameters will update with auxiliary AdamW",
-            cfg.kind,
+        raise ValueError(
+            f"optimizer={cfg.kind!r} found no matrix parameter: muon_matrix takes "
+            "2-D hidden weights inside layers.<i>. or midlayer., and none of this "
+            "model's trainable parameters is one. Every parameter would train "
+            "with AdamW; use optimizer='adamw'."
         )
 
-    groups: List[Dict[str, Any]] = []
-    if matrix_params:
-        groups.append(
-            {
-                "name": "matrix",
-                "is_matrix": True,
-                "params": matrix_params,
-                "param_names": matrix_names,
-                "lr": cfg.matrix_lr,
-                "weight_decay": cfg.matrix_weight_decay,
-            }
-        )
+    groups: List[Dict[str, Any]] = [
+        {
+            "name": "matrix",
+            "is_matrix": True,
+            "params": matrix_params,
+            "param_names": matrix_names,
+            "lr": cfg.matrix_lr,
+            "weight_decay": cfg.matrix_weight_decay,
+        }
+    ]
     if decay_params:
         groups.append(
             {
@@ -612,12 +607,6 @@ def newton_schulz_orthogonalize(
         raise ValueError(
             f"Newton-Schulz requires a 2-D matrix, got shape {tuple(matrix.shape)}"
         )
-    if len(ns_coefficients) != 3:
-        raise ValueError(
-            f"ns_coefficients must have length 3, got {len(ns_coefficients)}"
-        )
-    if not (1 <= ns_steps < 100):
-        raise ValueError(f"ns_steps must be in [1, 99], got {ns_steps}")
     a, b, c = ns_coefficients
     ortho = matrix.to(ns_dtype) if matrix.dtype != ns_dtype else matrix.clone()
     transposed = ortho.size(0) > ortho.size(1)
@@ -705,56 +694,14 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
       and (for ``muonH``) FP32 Hyperball Frobenius-sphere pullback.
     * Auxiliary groups (``is_matrix=False``) update all remaining trainable
       parameters with FP32 AdamW (using fused CUDA kernels on CUDA tensors).
+
+    ``config`` comes from :func:`resolve_matrix_optimizer_config`, the one
+    place the hyperparameters are validated.
     """
 
     def __init__(
-        self,
-        params: Sequence[Dict[str, Any]],
-        *,
-        lr: float = 1e-4,
-        weight_decay: float = 0.0,
-        betas: Tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        momentum: float = DEFAULT_MOMENTUM,
-        nesterov: bool = True,
-        ns_steps: int = DEFAULT_NS_STEPS,
-        ns_dtype: str = "bfloat16",
-        ns_coefficients: Tuple[float, float, float] = DEFAULT_NS_COEFFICIENTS,
-        ns_eps: float = DEFAULT_NS_EPS,
-        adjust_lr_fn: str = "original",
-        sphere_radius_mode: Optional[str] = None,
-        fused_adamw: Optional[bool] = None,
+        self, params: Sequence[Dict[str, Any]], config: MatrixOptimizerConfig
     ) -> None:
-        if ns_dtype not in _NS_DTYPE_BY_NAME:
-            raise ValueError(
-                f"ns_dtype must be one of {sorted(_NS_DTYPE_BY_NAME)}, got {ns_dtype!r}"
-            )
-        if adjust_lr_fn == "hyperball":
-            sphere_mode = (
-                "init_norm" if sphere_radius_mode is None else sphere_radius_mode
-            )
-            if sphere_mode not in _SPHERE_RADIUS_MODES:
-                raise ValueError(
-                    f"sphere_radius_mode must be one of {list(_SPHERE_RADIUS_MODES)}, "
-                    f"got {sphere_mode!r}"
-                )
-        else:
-            if sphere_radius_mode is not None:
-                raise ValueError(
-                    "sphere_radius_mode is only valid when adjust_lr_fn='hyperball'"
-                )
-            if adjust_lr_fn not in _STANDARD_ADJUST_LR_FNS:
-                raise ValueError(
-                    f"adjust_lr_fn must be one of {list(_STANDARD_ADJUST_LR_FNS)}, "
-                    f"got {adjust_lr_fn!r}"
-                )
-            sphere_mode = None
-
-        if not (0.0 <= momentum < 1.0):
-            raise ValueError(f"momentum must be in [0.0, 1.0), got {momentum!r}")
-        if not (1 <= ns_steps < 100):
-            raise ValueError(f"ns_steps must be in [1, 99], got {ns_steps!r}")
-
         # Extract optional parameter names before Optimizer.__init__ stores groups
         # so checkpoint param_groups stay compact and standard.
         self._param_names: Dict[int, str] = {}
@@ -784,22 +731,18 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             cleaned_groups.append(group)
 
         defaults: Dict[str, Any] = {
-            "lr": float(lr),
-            "weight_decay": float(weight_decay),
-            "betas": (float(betas[0]), float(betas[1])),
-            "eps": float(eps),
-            "momentum": float(momentum),
-            "nesterov": bool(nesterov),
-            "ns_steps": int(ns_steps),
-            "ns_dtype": str(ns_dtype),
-            "ns_coefficients": (
-                float(ns_coefficients[0]),
-                float(ns_coefficients[1]),
-                float(ns_coefficients[2]),
-            ),
-            "ns_eps": float(ns_eps),
-            "adjust_lr_fn": str(adjust_lr_fn),
-            "sphere_radius_mode": sphere_mode,
+            "lr": config.adamw_lr,
+            "weight_decay": config.adamw_weight_decay,
+            "betas": config.betas,
+            "eps": config.adamw_eps,
+            "momentum": config.momentum,
+            "nesterov": config.nesterov,
+            "ns_steps": config.ns_steps,
+            "ns_dtype": config.ns_dtype_name,
+            "ns_coefficients": config.ns_coefficients,
+            "ns_eps": config.ns_eps,
+            "adjust_lr_fn": config.adjust_lr_fn,
+            "sphere_radius_mode": config.sphere_radius_mode,
         }
         super().__init__(cleaned_groups, defaults)
 
@@ -839,11 +782,10 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                         id(p), f"aux_group{g_idx}_param{p_idx}"
                     )
 
-        self._fused_adamw: Optional[bool] = None
-        self.restore_kernel_state(fused=fused_adamw)
+        self.restore_kernel_state()
 
     def _param_name(self, param: torch.Tensor) -> str:
-        return self._param_names.get(id(param), f"param_{id(param)}")
+        return self._param_names[id(param)]
 
     def restore_kernel_state(self, *, fused: Optional[bool] = None) -> None:
         """Re-apply device-appropriate aux AdamW ``fused`` flag and scalar devices.
@@ -855,7 +797,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         aux_params = [
             p
             for group in self.param_groups
-            if not group.get("is_matrix", False)
+            if not group["is_matrix"]
             for p in group["params"]
         ]
         if fused is None:
@@ -864,10 +806,9 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             )
         else:
             resolved_fused = bool(fused)
-        self._fused_adamw = resolved_fused
 
         for group in self.param_groups:
-            if group.get("is_matrix", False):
+            if group["is_matrix"]:
                 for p in group["params"]:
                     state = self.state.get(p)
                     if state and isinstance(state.get("sphere_radius"), torch.Tensor):
@@ -892,7 +833,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         """Return current ``lr_matrix`` and ``lr_adamw`` when present."""
         rates: Dict[str, float] = {}
         for group in self.param_groups:
-            if group.get("is_matrix", False):
+            if group["is_matrix"]:
                 rates.setdefault("lr_matrix", float(group["lr"]))
             else:
                 rates.setdefault("lr_adamw", float(group["lr"]))
@@ -964,70 +905,77 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
 
         return [self.state[p]["sphere_radius"] for p in params]
 
-    def _step_matrix_group_replicated(
-        self,
-        group: Dict[str, Any],
-        params: Sequence[torch.Tensor],
+    def _momentum_update(
+        self, group: Dict[str, Any], param: torch.Tensor
+    ) -> torch.Tensor:
+        """Advance ``param``'s FP32 momentum; return this rank's FP32 update rows."""
+        p_local = _local_tensor(param)
+        if p_local.dtype != torch.float32:
+            raise ValueError(
+                f"HybridMatrixOptimizer requires FP32 master parameter for "
+                f"{self._param_name(param)!r}, got {p_local.dtype}"
+            )
+        grad = _local_tensor(param.grad)
+        grad_fp32 = grad if grad.dtype == torch.float32 else grad.to(torch.float32)
+        state = self.state[param]
+        if "momentum_buffer" not in state:
+            state["momentum_buffer"] = torch.zeros_like(
+                param, dtype=torch.float32, memory_format=torch.preserve_format
+            )
+        buf = _local_tensor(state["momentum_buffer"])
+        momentum = float(group["momentum"])
+        buf.lerp_(grad_fp32, 1.0 - momentum)
+        return grad_fp32.lerp(buf, momentum) if group["nesterov"] else buf
+
+    @staticmethod
+    def _orthogonalize(group: Dict[str, Any], update: torch.Tensor) -> torch.Tensor:
+        """Newton-Schulz of one whole update matrix, with the group's settings."""
+        return newton_schulz_orthogonalize(
+            update,
+            ns_coefficients=tuple(group["ns_coefficients"]),
+            ns_steps=int(group["ns_steps"]),
+            eps=float(group["ns_eps"]),
+            ns_dtype=_NS_DTYPE_BY_NAME[group["ns_dtype"]],
+        )
+
+    @staticmethod
+    def _apply_orthogonal_update(
+        group: Dict[str, Any], param: torch.Tensor, ortho: torch.Tensor
     ) -> None:
+        """Decoupled weight decay, then the orthogonalized step, on FP32 rows."""
         lr = float(group["lr"])
         weight_decay = float(group["weight_decay"])
-        momentum = float(group["momentum"])
-        nesterov = bool(group["nesterov"])
-        ns_steps = int(group["ns_steps"])
-        ns_dtype = _NS_DTYPE_BY_NAME[group["ns_dtype"]]
-        ns_coefficients = tuple(group["ns_coefficients"])
-        ns_eps = float(group["ns_eps"])
-        adjust_lr_fn = str(group["adjust_lr_fn"])
-        is_hyperball = adjust_lr_fn == "hyperball"
+        p_local = _local_tensor(param)
+        if weight_decay != 0.0:
+            p_local.mul_(1.0 - lr * weight_decay)
+        adjusted_lr = adjust_matrix_lr(lr, str(group["adjust_lr_fn"]), param.shape)
+        p_local.add_(ortho.to(torch.float32), alpha=-adjusted_lr)
 
-        radii: Optional[List[torch.Tensor]] = None
-        if is_hyperball:
+    @staticmethod
+    def _unit_direction(group: Dict[str, Any], update: torch.Tensor) -> torch.Tensor:
+        """The orthogonalized update scaled to unit Frobenius norm, in FP32."""
+        ortho = HybridMatrixOptimizer._orthogonalize(group, update).to(torch.float32)
+        return ortho / (ortho.norm() + float(group["ns_eps"]))
+
+    def _step_whole_matrices(
+        self, group: Dict[str, Any], params: Sequence[torch.Tensor]
+    ) -> None:
+        """Update matrices this rank holds whole: orthogonalize and apply locally."""
+        if group["adjust_lr_fn"] == "hyperball":
+            lr = float(group["lr"])
+            ns_eps = float(group["ns_eps"])
             radii = self._ensure_sphere_radii(
-                params,
-                sphere_radius_mode=str(group["sphere_radius_mode"]),
+                params, sphere_radius_mode=str(group["sphere_radius_mode"])
             )
-
-        for idx, p in enumerate(params):
-            p_local = _local_tensor(p)
-            g_local = _local_tensor(p.grad)
-            if p_local.dtype != torch.float32:
-                raise ValueError(
-                    f"HybridMatrixOptimizer requires FP32 master parameter for "
-                    f"{self._param_name(p)!r}, got {p_local.dtype}"
-                )
-            grad_fp32 = (
-                g_local if g_local.dtype == torch.float32 else g_local.to(torch.float32)
-            )
-            state = self.state[p]
-            if "momentum_buffer" not in state:
-                state["momentum_buffer"] = torch.zeros_like(
-                    p, dtype=torch.float32, memory_format=torch.preserve_format
-                )
-            buf_local = _local_tensor(state["momentum_buffer"])
-            buf_local.lerp_(grad_fp32, 1.0 - momentum)
-            update_fp32 = grad_fp32.lerp(buf_local, momentum) if nesterov else buf_local
-
-            ortho = newton_schulz_orthogonalize(
-                update_fp32,
-                ns_coefficients=ns_coefficients,
-                ns_steps=ns_steps,
-                eps=ns_eps,
-                ns_dtype=ns_dtype,
-            )
-
-            if is_hyperball:
-                assert radii is not None
-                radius = radii[idx]
-                ortho_fp32 = ortho.to(torch.float32)
-                unit_dir = ortho_fp32 / (ortho_fp32.norm() + ns_eps)
-                p_local.add_(unit_dir * (-lr * radius))
-                cand_norm = p_local.norm()
-                p_local.mul_(radius / (cand_norm + ns_eps))
-            else:
-                adjusted_lr = adjust_matrix_lr(lr, adjust_lr_fn, p.shape)
-                if weight_decay != 0.0:
-                    p_local.mul_(1.0 - lr * weight_decay)
-                p_local.add_(ortho.to(torch.float32), alpha=-adjusted_lr)
+            for p, radius in zip(params, radii):
+                direction = self._unit_direction(group, self._momentum_update(group, p))
+                p_local = _local_tensor(p)
+                p_local.add_(direction * (-lr * radius))
+                p_local.mul_(radius / (p_local.norm() + ns_eps))
+            return
+        for p in params:
+            update = self._momentum_update(group, p)
+            self._apply_orthogonal_update(group, p, self._orthogonalize(group, update))
 
     def _step_matrix_group(self, group: Dict[str, Any]) -> None:
         params_with_grad: List[torch.Tensor] = []
@@ -1039,16 +987,15 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                     "HybridMatrixOptimizer does not support sparse gradients"
                 )
             params_with_grad.append(p)
-        if not params_with_grad:
-            return
-        self._step_matrix_group_replicated(group, params_with_grad)
+        if params_with_grad:
+            self._step_whole_matrices(group, params_with_grad)
 
     def _step_aux_adamw_group(self, group: Dict[str, Any]) -> None:
         lr = float(group["lr"])
         weight_decay = float(group["weight_decay"])
         beta1, beta2 = float(group["betas"][0]), float(group["betas"][1])
         eps = float(group["eps"])
-        use_fused = bool(group.get("fused", self._fused_adamw))
+        use_fused = bool(group["fused"])
 
         active_params = [p for p in group["params"] if p.grad is not None]
         if not active_params:
@@ -1147,7 +1094,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                 loss = closure()
 
         for group in self.param_groups:
-            if group.get("is_matrix", False):
+            if group["is_matrix"]:
                 self._step_matrix_group(group)
             else:
                 self._step_aux_adamw_group(group)
@@ -1159,19 +1106,4 @@ def build_matrix_optimizer(
     param_groups: List[Dict[str, Any]], spec: OptimizerSpec
 ) -> HybridMatrixOptimizer:
     """Registry builder for ``muon``, ``moonlight``, and ``muonH``."""
-    cfg = resolve_matrix_optimizer_config(spec)
-    return HybridMatrixOptimizer(
-        param_groups,
-        lr=cfg.adamw_lr,
-        weight_decay=cfg.adamw_weight_decay,
-        betas=cfg.betas,
-        eps=cfg.adamw_eps,
-        momentum=cfg.momentum,
-        nesterov=cfg.nesterov,
-        ns_steps=cfg.ns_steps,
-        ns_dtype=cfg.ns_dtype_name,
-        ns_coefficients=cfg.ns_coefficients,
-        ns_eps=cfg.ns_eps,
-        adjust_lr_fn=cfg.adjust_lr_fn,
-        sphere_radius_mode=cfg.sphere_radius_mode,
-    )
+    return HybridMatrixOptimizer(param_groups, resolve_matrix_optimizer_config(spec))
