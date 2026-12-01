@@ -139,6 +139,8 @@ def _build_program(
                 dtype=dtype,
             )
         )
+    if hasattr(draft, "initialize_transfer_space"):
+        draft.initialize_transfer_space()
     configure_kernels(draft, use_liger=use_liger, use_fused_conv=use_fused_conv)
     if gradient_checkpointing and hasattr(draft, "backbone"):
         draft.backbone.gradient_checkpointing = True
@@ -229,6 +231,27 @@ def _production_kernels_worker(rank, world, out_dir):
                 gradient_checkpointing=True,
                 extra_options={"ttt_length": 4},
             ),
+        ),
+        (
+            "domino_flex_liger_sgo_fp32",
+            _head_dim_16(by_arch["DominoDraftModel"]),
+            "SHARD_GRAD_OP",
+            torch.float32,
+            dict(backend="flex_attention", use_liger=_has_liger(), fused_loss=True),
+        ),
+        (
+            "dspine_flex_liger_full_bf16",
+            _head_dim_16(by_arch["DSpineDraftModel"]),
+            "FULL_SHARD",
+            torch.bfloat16,
+            dict(backend="flex_attention", use_liger=_has_liger(), fused_loss=True),
+        ),
+        (
+            "dspark_flex_liger_sgo_bf16",
+            _head_dim_16(by_arch["DSparkDraftModel"]),
+            "SHARD_GRAD_OP",
+            torch.bfloat16,
+            dict(backend="flex_attention", use_liger=_has_liger(), fused_loss=True),
         ),
     ]
     report = {}
@@ -344,6 +367,54 @@ def _cudnn_gru_worker(rank, world, out_dir):
     finally:
         if backend is not None:
             backend.close()
+
+
+def _window_syncs_worker(rank, world, out_dir):
+    del rank, world, out_dir
+    from tests.test_runtime.test_dflash_host_syncs import (
+        _CountSyncs,
+        _WeightedProgram,
+        _x_batch,
+    )
+
+    counts = {}
+    for sharding in ("NO_SHARD", "SHARD_GRAD_OP", "FULL_SHARD"):
+        for gradient_dtype in (torch.float32, torch.bfloat16):
+            torch.manual_seed(0)
+            program = _WeightedProgram(4.0).to("cuda", torch.bfloat16)
+            backend = FSDP2TrainingBackend(
+                ParallelConfig(
+                    sharding_strategy=sharding, fsdp_process_group=dist.group.WORLD
+                ),
+                optimizer_spec=OptimizerSpec(kind="adamw", lr=1e-3),
+                scheduler_spec=SchedulerSpec(kind="cosine", total_steps=10),
+                max_grad_norm=0.05,
+                precision=PrecisionSpec.resolve(
+                    runtime="fsdp2",
+                    model_dtype=torch.bfloat16,
+                    gradient_dtype=gradient_dtype,
+                ),
+            )
+            try:
+                runner = DataParallelRunner(
+                    backend.prepare_model(program),
+                    backend,
+                    fx.fake_spec("x", name="weighted"),
+                )
+                ctx = StepContext(accumulation_steps=2)
+                for _ in range(2):  # warm up fused AdamW state and the allocator
+                    fx.train_window(runner, [_x_batch(), _x_batch()])
+                batches = [_x_batch(), _x_batch()]
+                with _CountSyncs() as inside:
+                    runner.forward_backward(batches[0], ctx, is_boundary=False)
+                with _CountSyncs() as boundary:
+                    runner.apply_step(
+                        runner.forward_backward(batches[1], ctx, is_boundary=True)
+                    )
+                counts[f"{sharding} {gradient_dtype}"] = (inside.count, boundary.count)
+            finally:
+                backend.close()
+    return counts
 
 
 def _nccl_fsdp1_to_fsdp2_worker(rank, world, out_dir):
@@ -512,6 +583,13 @@ class FSDP2CudaTest(unittest.TestCase):
         for res in _spawn_nccl(_cudnn_gru_worker, world=2):
             self.assertTrue(res["updated"])
             self.assertTrue(res["read_the_update"])
+
+    def test_an_optimizer_window_synchronizes_the_host_once(self):
+        """The gradient collective and the fp32 accumulators add no host read."""
+        for counts in _spawn_nccl(_window_syncs_worker, world=2):
+            for case, syncs in counts.items():
+                with self.subTest(case=case):
+                    self.assertEqual(syncs, (0, 1))
 
     def test_live_nccl_fsdp1_to_fsdp2_migration(self):
         reports = _spawn_nccl(_nccl_fsdp1_to_fsdp2_worker, world=2)
