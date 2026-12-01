@@ -1,4 +1,4 @@
-"""Tests for Phase 2 FSDP2 matrix optimizers (Muon, Moonlight)."""
+"""Tests for the FSDP2 matrix optimizers (Muon, Moonlight)."""
 
 from __future__ import annotations
 
@@ -410,7 +410,7 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             # validate_optimizer_spec rejects offload_master and no_decay_1d.
             with self.assertRaisesRegex(ValueError, "optimizer_cpu_offload"):
                 validate_optimizer_spec(
-                    _preset_spec(kind, extra={}).__class__(
+                    OptimizerSpec(
                         kind=kind,
                         lr=1e-4,
                         offload_master=True,
@@ -751,10 +751,11 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
         opt_ml_spec = _preset_spec("moonlight", lr=1e-3)
         backend_ml = FSDPTrainingBackend(ParallelConfig(), max_grad_norm=1.0)
         backend_ml.module = model_ml
+        opt_ml = build_optimizer(model_ml, opt_ml_spec)
         backend_ml.set_optimizer(
-            build_optimizer(model_ml, opt_ml_spec),
+            opt_ml,
             scheduler=build_lr_scheduler(
-                build_optimizer(model_ml, opt_ml_spec),
+                opt_ml,
                 SchedulerSpec(kind="constant", total_steps=4, warmup_ratio=0.0),
             ),
         )
