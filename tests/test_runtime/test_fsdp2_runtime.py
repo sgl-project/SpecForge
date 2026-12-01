@@ -7,6 +7,7 @@ import copy
 import os
 import tempfile
 import unittest
+import warnings
 from dataclasses import replace
 from unittest import mock
 
@@ -768,6 +769,13 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
                     "training": {"runtime": "fsdp2", "optimizer_cpu_offload": True},
                 }
             )
+        # The default is fsdp2 too, and the refusal names the way out.
+        with self.assertRaisesRegex(ValueError, "training.runtime=fsdp to keep"):
+            Config.model_validate({**base, "training": {"optimizer_cpu_offload": True}})
+        offloaded = Config.model_validate(
+            {**base, "training": {"runtime": "fsdp", "optimizer_cpu_offload": True}}
+        )
+        self.assertTrue(offloaded.training.optimizer_cpu_offload)
         cfg = Config.model_validate(
             {
                 **base,
@@ -932,12 +940,83 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
             **base_state,
             "precision": fsdp_fp32.precision.to_record(),
         }
-        with self.assertRaisesRegex(ValueError, "precision="):
+        with (
+            self.assertNoLogs("specforge.training.trainer", "WARNING"),
+            self.assertRaisesRegex(ValueError, "precision="),
+        ):
             build_trainer(fsdp2_bf16, wrong_dtype_state)
 
         # 4. fsdp2 -> fsdp is refused before wrapping.
         with self.assertRaisesRegex(ValueError, "runtime=fsdp2"):
             build_trainer(fsdp_bf16, fsdp2_state, sharding="SHARD_GRAD_OP")
+
+        # 5. A default is not a decision to migrate: an fsdp checkpoint (or a
+        # legacy one) under an unnamed fsdp2 is refused, a named one is logged.
+        by_default = replace(fsdp2_bf16, named=False)
+        for state in (base_state, legacy_state):
+            with self.assertRaisesRegex(ValueError, "leaves training.runtime"):
+                build_trainer(by_default, state)
+        build_trainer(by_default, fsdp2_state)
+        with self.assertLogs("specforge.training.trainer", "WARNING") as logged:
+            build_trainer(fsdp2_bf16, base_state)
+        self.assertEqual(len(logged.output), 1)
+        self.assertIn("migrating /tmp/ckpt", logged.output[0])
+
+    def test_an_unnamed_runtime_is_fsdp2_and_stays_unnamed_in_a_role_config(self):
+        """A worker revalidates a full dump; the default must not read as a choice there."""
+        from specforge.cli import _config_for_role
+        from specforge.training.assembly import _training_runtime
+
+        base = {
+            "model": {"target_model_path": "target"},
+            "data": {"hidden_states_path": "features"},
+            "draft": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
+        }
+        for named, expected in ((None, "fsdp2"), ("fsdp2", "fsdp2"), ("fsdp", "fsdp")):
+            with (
+                self.subTest(runtime=named),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always")
+                training = {} if named is None else {"runtime": named}
+                cfg = _config_for_role(
+                    Config.model_validate({**base, "training": training}), "all"
+                )
+                runtime = _training_runtime(cfg)
+                self.assertEqual(runtime.name, expected)
+                self.assertEqual(runtime.named, named is not None)
+                # validation runs in every process of a run: it announces nothing
+                self.assertFalse(
+                    [w for w in caught if "training.runtime" in str(w.message)]
+                )
+
+    def test_the_previous_runtime_is_announced_once_by_rank_zero(self):
+        from specforge.distributed import Topology
+        from specforge.training.assembly import _warn_previous_runtime
+
+        base = {
+            "model": {"target_model_path": "target"},
+            "data": {"hidden_states_path": "features"},
+            "draft": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
+        }
+
+        def notices(topology, **training):
+            cfg = Config.model_validate({**base, "training": training})
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                _warn_previous_runtime(cfg, topology)
+            self.assertTrue(all(w.category is FutureWarning for w in caught))
+            return [str(w.message) for w in caught]
+
+        (notice,) = notices(Topology(), runtime="fsdp")
+        self.assertIn("can leave training.runtime unset", notice)
+        # An offloading run has nowhere else to go: it is not told to leave.
+        (notice,) = notices(Topology(), runtime="fsdp", optimizer_cpu_offload=True)
+        self.assertIn("optimizer_cpu_offload", notice)
+        self.assertNotIn("unset", notice)
+        self.assertEqual(notices(Topology(rank=1, world_size=2), runtime="fsdp"), [])
+        self.assertEqual(notices(Topology(), runtime="fsdp2"), [])
+        self.assertEqual(notices(Topology()), [])
 
     def test_config_and_backend_gradient_dtype_opt_in(self):
         from specforge.training.assembly import _training_runtime
@@ -958,6 +1037,14 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
             Config.model_validate(
                 {**base, "training": {"runtime": "fsdp2", "gradient_dtype": "float16"}}
             )
+        # The same rules hold when the runtime is left to its default.
+        by_default = _training_runtime(
+            Config.model_validate({**base, "training": {"gradient_dtype": "bfloat16"}})
+        )
+        self.assertEqual(by_default.name, "fsdp2")
+        self.assertEqual(by_default.precision.gradient_dtype, torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "training.gradient_dtype"):
+            Config.model_validate({**base, "training": {"gradient_dtype": "float16"}})
         with self.assertRaisesRegex(ValueError, "model.torch_dtype"):
             Config.model_validate(
                 {**base, "training": {"runtime": "fsdp", "gradient_dtype": "float32"}}

@@ -23,6 +23,8 @@ data:
   dataloader_num_workers: 8
 
 training:
+  # fsdp2 is not validated on ROCm yet
+  runtime: fsdp
   loss:
     execution:
       # 128 blocks for each of the two batch rows
