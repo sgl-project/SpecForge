@@ -610,6 +610,7 @@ class DataParallelRunner:
                 if isinstance(grad_norm, torch.Tensor)
                 else float(grad_norm)
             )
+        metrics.update(self.backend.learning_rate_metrics())
         overlap = sorted(metrics.keys() & post_metrics.keys())
         if overlap:
             self._broken = f"ValueError: duplicate post-step metrics {overlap}"
