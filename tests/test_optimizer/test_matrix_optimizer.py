@@ -30,6 +30,7 @@ from specforge.optimizers.matrix import (
     classify_muon_parameters,
     format_partition_manifest,
     newton_schulz_orthogonalize,
+    resolve_matrix_optimizer_config,
 )
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
 from specforge.training.backends.fsdp2 import FSDP2TrainingBackend
@@ -441,6 +442,15 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             validate_optimizer_spec(
                 OptimizerSpec(kind="adamw", param_group_policy="muon_matrix")
             )
+
+    def test_only_moonlight_inherits_the_adamw_weight_decay(self):
+        def matrix_weight_decay(kind, **extra):
+            spec = _preset_spec(kind, weight_decay=0.1, extra=extra)
+            return resolve_matrix_optimizer_config(spec).matrix_weight_decay
+
+        self.assertEqual(matrix_weight_decay("moonlight"), 0.1)
+        self.assertEqual(matrix_weight_decay("muon"), 0.0)
+        self.assertEqual(matrix_weight_decay("muon", matrix_weight_decay=0.05), 0.05)
 
     def test_a_model_without_matrix_parameters_is_refused(self):
         class _Blocks(nn.Module):

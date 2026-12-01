@@ -15,7 +15,8 @@ device and under ``NO_SHARD`` replicated FSDP2; a matrix whose rows FSDP2
 splits across ranks is refused:
 
 * ``muon``: Keller Jordan's Muon (``adjust_lr_fn="original"``), bitwise-aligned
-  with :class:`torch.optim.Muon`.
+  with :class:`torch.optim.Muon`. ``matrix_lr`` is required and
+  ``matrix_weight_decay`` is 0 unless set.
 * ``moonlight``: Moonshot's RMS-matched scaling (``adjust_lr_fn="match_rms_adamw"``),
   defaulting ``matrix_lr`` and ``matrix_weight_decay`` to the AdamW values.
 """
@@ -207,7 +208,9 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
             )
         matrix_weight_decay = float(raw_mwd)
     else:
-        matrix_weight_decay = float(spec.weight_decay)
+        # moonlight matches AdamW's update size, so it shares AdamW's decay;
+        # muon's rate is on another scale and decays only when asked to.
+        matrix_weight_decay = float(spec.weight_decay) if kind == "moonlight" else 0.0
 
     raw_momentum = extra.get("momentum", DEFAULT_MOMENTUM)
     if not _is_real_number(raw_momentum) or not (0.0 <= float(raw_momentum) < 1.0):
