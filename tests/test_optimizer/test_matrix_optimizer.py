@@ -30,6 +30,7 @@ from specforge.optimizer import (
 from specforge.optimizers.matrix import (
     classify_muon_parameters,
     format_partition_manifest,
+    lpt_assign_owners,
     newton_schulz_orthogonalize,
 )
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
@@ -47,6 +48,10 @@ from tests.test_runtime.test_canonical_training import target_directory
 from tests.test_runtime.test_fsdp2_runtime import _GLOO, spawn_gloo
 
 _FSDP2_BF16 = PrecisionSpec.resolve(runtime="fsdp2", model_dtype=torch.bfloat16)
+_FSDP2_BF16_GRAD = PrecisionSpec.resolve(
+    runtime="fsdp2", model_dtype=torch.bfloat16, gradient_dtype=torch.bfloat16
+)
+_FSDP2_FP32 = PrecisionSpec.resolve(runtime="fsdp2", model_dtype=torch.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +283,26 @@ class _SyntheticDraftModel(nn.Module):
             self.backbone.layers[0](x)
             + self.fusion.fc(x).sum()
             + self.confidence_head.proj(x).sum()
+        )
+
+
+class _TwoMatrixModel(nn.Module):
+    """Only 2 matrix params so on 4 ranks two ranks own 0 matrices."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.backbone = nn.Module()
+        self.backbone.layers = nn.ModuleList([nn.Module()])
+        self.backbone.layers[0].q_proj = nn.Linear(4, 5, bias=False)
+        self.backbone.layers[0].o_proj = nn.Linear(6, 3, bias=False)
+        self.fusion = nn.Module()
+        self.fusion.fc = nn.Linear(4, 3, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (
+            self.backbone.layers[0].q_proj(x).sum()
+            + self.backbone.layers[0].o_proj(torch.cat([x, x[:, :2]], dim=-1)).sum()
+            + self.fusion.fc(x).sum()
         )
 
 
@@ -937,9 +962,19 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
                                 torch.equal(st_a[k], st_b[k]), f"{name}.{k}"
                             )
 
+    def test_lpt_owner_assignment_is_deterministic_and_balanced(self):
+        shapes = [(64, 64), (64, 64), (32, 64), (32, 64), (16, 32), (16, 32)]
+        owners_a = lpt_assign_owners(shapes, 2)
+        owners_b = lpt_assign_owners(shapes, 2)
+        self.assertEqual(owners_a, owners_b)
+        loads = [0, 0]
+        for (m, n), owner in zip(shapes, owners_a):
+            loads[owner] += m * n * min(m, n)
+        self.assertEqual(loads[0], loads[1])
+
 
 # ---------------------------------------------------------------------------
-# 4. Multi-Rank FSDP2 Distributed Parity Tests (Gloo)
+# 4. Multi-Rank FSDP2 Distributed Parity & Resume Tests (Gloo)
 # ---------------------------------------------------------------------------
 
 
@@ -948,10 +983,12 @@ def _reference_single_rank_steps(
     *,
     num_steps: int,
     ns_dtype: str = "bfloat16",
+    max_grad_norm: float = 1e6,
+    model_factory=_SyntheticDraftModel,
     extra: Mapping[str, object] | None = None,
 ) -> Dict[str, torch.Tensor]:
     torch.manual_seed(77)
-    model = _SyntheticDraftModel()
+    model = model_factory()
     # Match FSDP2's bf16-init -> fp32-master conversion so starting masters match bit-for-bit.
     with torch.no_grad():
         for p in model.parameters():
@@ -965,7 +1002,7 @@ def _reference_single_rank_steps(
         ParallelConfig(),
         optimizer_spec=opt_spec,
         scheduler_spec=sched_spec,
-        max_grad_norm=1e6,
+        max_grad_norm=max_grad_norm,
     )
     backend.module = model
     opt = build_optimizer(model, opt_spec)
@@ -985,11 +1022,16 @@ def _distributed_parity_worker(
     sharding: str,
     ns_dtype: str,
     num_steps: int,
+    two_matrix_only: bool,
+    grad_bf16: bool,
+    max_grad_norm: float,
 ):
     backend = None
     try:
         torch.manual_seed(77)
-        model = _SyntheticDraftModel().to(torch.bfloat16)
+        model = (_TwoMatrixModel() if two_matrix_only else _SyntheticDraftModel()).to(
+            torch.bfloat16
+        )
         opt_spec = _preset_spec(
             kind,
             lr=2e-3,
@@ -997,6 +1039,7 @@ def _distributed_parity_worker(
             ns_dtype=ns_dtype,
         )
         sched_spec = SchedulerSpec(kind="cosine", total_steps=10, warmup_ratio=0.2)
+        precision = _FSDP2_BF16_GRAD if grad_bf16 else _FSDP2_BF16
         backend = FSDP2TrainingBackend(
             ParallelConfig(
                 world_size=world_size,
@@ -1005,8 +1048,8 @@ def _distributed_parity_worker(
             ),
             optimizer_spec=opt_spec,
             scheduler_spec=sched_spec,
-            max_grad_norm=1e6,
-            precision=_FSDP2_BF16,
+            max_grad_norm=max_grad_norm,
+            precision=precision,
         )
         backend.prepare_model(model)
         for step in range(num_steps):
@@ -1028,6 +1071,71 @@ def _distributed_parity_worker(
             backend.close()
 
 
+def _sharded_resume_worker(
+    rank: int, world_size: int, _out_dir: str, kind: str, sharding: str
+):
+    b_full = None
+    b_res = None
+    try:
+        opt_spec = _preset_spec(kind, lr=2e-3, weight_decay=0.02)
+        sched_spec = SchedulerSpec(
+            kind="wsd",
+            total_steps=8,
+            warmup_ratio=0.25,
+            min_lr_ratio=0.1,
+            extra={"decay_ratio": 0.5, "decay_style": "cosine"},
+        )
+
+        def _build():
+            torch.manual_seed(31)
+            m = _SyntheticDraftModel().to(torch.bfloat16)
+            b = FSDP2TrainingBackend(
+                ParallelConfig(
+                    world_size=world_size,
+                    sharding_strategy=sharding,
+                    fsdp_process_group=dist.group.WORLD,
+                ),
+                optimizer_spec=opt_spec,
+                scheduler_spec=sched_spec,
+                max_grad_norm=0.5,
+                precision=_FSDP2_BF16,
+            )
+            b.prepare_model(m)
+            return m, b
+
+        m_full, b_full = _build()
+        for step in range(2):
+            _assign_deterministic_grads(m_full, step)
+            b_full.step()
+        saved = copy.deepcopy(b_full.state_dict())
+
+        lrs_full = []
+        for step in range(2, 5):
+            _assign_deterministic_grads(m_full, step)
+            b_full.step()
+            lrs_full.append(b_full.optimizer.group_learning_rates())
+
+        m_res, b_res = _build()
+        b_res.load_state_dict({"optimizer": saved["optimizer"], "rng": saved["rng"]})
+        lrs_res = []
+        for step in range(2, 5):
+            _assign_deterministic_grads(m_res, step)
+            b_res.step()
+            lrs_res.append(b_res.optimizer.group_learning_rates())
+
+        full_a = _gather_full_params(m_full)
+        full_b = _gather_full_params(m_res)
+        return {
+            "rank": rank,
+            "lrs_match": lrs_full == lrs_res,
+            "weights_match": all(torch.equal(full_a[k], full_b[k]) for k in full_a),
+        }
+    finally:
+        for b in (b_res, b_full):
+            if b is not None:
+                b.close()
+
+
 @unittest.skipUnless(_GLOO, "needs gloo")
 class FSDP2MatrixOptimizerDistributedTest(unittest.TestCase):
     def _assert_parity(
@@ -1038,11 +1146,18 @@ class FSDP2MatrixOptimizerDistributedTest(unittest.TestCase):
         world_size: int,
         ns_dtype: str = "bfloat16",
         num_steps: int = 3,
+        two_matrix_only: bool = False,
+        grad_bf16: bool = False,
+        max_grad_norm: float = 1e6,
+        allow_clip_rounding: bool = False,
     ) -> None:
+        model_factory = _TwoMatrixModel if two_matrix_only else _SyntheticDraftModel
         ref = _reference_single_rank_steps(
             kind,
             num_steps=num_steps,
             ns_dtype=ns_dtype,
+            max_grad_norm=max_grad_norm,
+            model_factory=model_factory,
         )
         reports = spawn_gloo(
             _distributed_parity_worker,
@@ -1050,6 +1165,9 @@ class FSDP2MatrixOptimizerDistributedTest(unittest.TestCase):
             sharding,
             ns_dtype,
             num_steps,
+            two_matrix_only,
+            grad_bf16,
+            max_grad_norm,
             world=world_size,
         )
         self.assertEqual(len(reports), world_size)
@@ -1058,11 +1176,21 @@ class FSDP2MatrixOptimizerDistributedTest(unittest.TestCase):
             self.assertEqual(set(got), set(ref))
             for name, ref_tensor in ref.items():
                 got_tensor = got[name]
-                self.assertTrue(
-                    torch.equal(got_tensor, ref_tensor),
-                    f"{kind}/{sharding}/w{world_size}/{ns_dtype} param {name} not "
-                    f"bitwise equal: max_diff={(got_tensor - ref_tensor).abs().max().item()}",
-                )
+                if (kind == "muonH" and sharding != "NO_SHARD") or allow_clip_rounding:
+                    # Sharded muonH Frobenius norm reduction (and active global
+                    # grad-norm clipping) sum squares across ranks in a different
+                    # order than 1-rank; bound to FP32 summation noise.
+                    self.assertTrue(
+                        torch.allclose(got_tensor, ref_tensor, atol=1e-6, rtol=1e-6),
+                        f"{kind}/{sharding}/w{world_size} param {name} exceeded tol: "
+                        f"max_diff={(got_tensor - ref_tensor).abs().max().item()}",
+                    )
+                else:
+                    self.assertTrue(
+                        torch.equal(got_tensor, ref_tensor),
+                        f"{kind}/{sharding}/w{world_size}/{ns_dtype} param {name} not "
+                        f"bitwise equal: max_diff={(got_tensor - ref_tensor).abs().max().item()}",
+                    )
             if kind == "muonH":
                 for name, target_r in report["radii"].items():
                     actual_r = float(got[name].float().norm().item())
@@ -1076,18 +1204,63 @@ class FSDP2MatrixOptimizerDistributedTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 self._assert_parity(kind=kind, sharding="NO_SHARD", world_size=2)
 
-    def test_a_matrix_sharded_across_ranks_is_refused(self):
+    def test_sharded_2rank_parity_shard_grad_op_and_full_shard_all_presets(self):
+        for sharding in ("SHARD_GRAD_OP", "FULL_SHARD"):
+            for kind in ("muon", "moonlight", "muonH"):
+                with self.subTest(sharding=sharding, kind=kind):
+                    self._assert_parity(kind=kind, sharding=sharding, world_size=2)
+
+    def test_sharded_4rank_uneven_empty_shards_and_idle_owner_ranks(self):
+        # 4 ranks on _SyntheticDraftModel exercises uneven (5,4)/(7,4)/(3,8) AND
+        # empty shards (2,4) on ranks 2,3 + aux (1,4)/(1,) empty on ranks 1,2,3!
         for kind in ("muon", "moonlight", "muonH"):
-            with self.subTest(kind=kind):
-                with self.assertRaisesRegex(Exception, "sharded across 2 ranks"):
-                    spawn_gloo(
-                        _distributed_parity_worker,
+            with self.subTest(case="uneven_and_empty_shards", kind=kind):
+                self._assert_parity(
+                    kind=kind,
+                    sharding="SHARD_GRAD_OP",
+                    world_size=4,
+                    ns_dtype="bfloat16",
+                )
+        # 4 ranks with only 2 matrices -> ranks 2 & 3 own 0 matrices (0-size all_to_all).
+        for kind in ("muon", "muonH"):
+            with self.subTest(case="p_greater_than_k", kind=kind):
+                self._assert_parity(
+                    kind=kind,
+                    sharding="FULL_SHARD",
+                    world_size=4,
+                    two_matrix_only=True,
+                )
+        # ns_dtype="float32" + bf16 gradient_dtype sharded bitwise parity.
+        self._assert_parity(
+            kind="muon",
+            sharding="SHARD_GRAD_OP",
+            world_size=2,
+            ns_dtype="float32",
+            grad_bf16=True,
+        )
+        # Active global gradient clipping on sharded FSDP2 matches 1-rank within FP32
+        # summation tolerance.
+        self._assert_parity(
+            kind="muon",
+            sharding="SHARD_GRAD_OP",
+            world_size=2,
+            max_grad_norm=0.5,
+            allow_clip_rounding=True,
+        )
+
+    def test_sharded_resume_exact_equivalence_all_presets(self):
+        for sharding in ("SHARD_GRAD_OP", "FULL_SHARD"):
+            for kind in ("muon", "moonlight", "muonH"):
+                with self.subTest(sharding=sharding, kind=kind):
+                    reports = spawn_gloo(
+                        _sharded_resume_worker,
                         kind,
-                        "SHARD_GRAD_OP",
-                        "bfloat16",
-                        1,
+                        sharding,
                         world=2,
                     )
+                    for report in reports:
+                        self.assertTrue(report["lrs_match"])
+                        self.assertTrue(report["weights_match"])
 
 
 # ---------------------------------------------------------------------------

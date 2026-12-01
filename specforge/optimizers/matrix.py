@@ -10,17 +10,18 @@
 
 All three presets share a single :class:`torch.optim.Optimizer` subclass
 (:class:`HybridMatrixOptimizer`) with matrix and auxiliary AdamW parameter
-groups and strict FP32/BF16 numerical stratification. It runs on a single
-device and under ``NO_SHARD`` replicated FSDP2; a matrix whose rows FSDP2
-splits across ranks is refused:
+groups, strict FP32/BF16 numerical stratification, and full support for
+single-device, ``NO_SHARD`` replicated, and ``Shard(0)`` sharded FSDP2
+(``SHARD_GRAD_OP`` / ``FULL_SHARD``) layouts:
 
 * ``muon``: Keller Jordan's Muon (``adjust_lr_fn="original"``), bitwise-aligned
-  with :class:`torch.optim.Muon`.
+  with :class:`torch.optim.Muon` on single rank and across sharded FSDP2 ranks.
 * ``moonlight``: Moonshot's RMS-matched scaling (``adjust_lr_fn="match_rms_adamw"``),
   defaulting ``matrix_lr`` and ``matrix_weight_decay`` to the AdamW values.
 * ``muonH``: MuonH, Muon with the Hyperball Frobenius-sphere pullback
   (``adjust_lr_fn="hyperball"``), persisting each matrix's target radius ``R``
-  in ``state[param]["sphere_radius"]``.
+  in ``state[param]["sphere_radius"]`` and performing sharded sphere pullback
+  with a single packed FP32 vector ``all_reduce`` (zero weight gathers).
 """
 
 from __future__ import annotations
@@ -590,7 +591,7 @@ def muon_matrix_param_groups(
 
 
 # ---------------------------------------------------------------------------
-# Mathematical primitives
+# Mathematical primitives and sharded scheduling helpers
 # ---------------------------------------------------------------------------
 
 
@@ -651,6 +652,38 @@ def adjust_matrix_lr(
     return float(lr) * ratio
 
 
+def shard0_row_counts(global_rows: int, shard_world_size: int) -> List[int]:
+    """Return each shard rank's row count under FSDP2 ``Shard(0)`` splitting."""
+    if shard_world_size <= 0:
+        raise ValueError(f"shard_world_size must be positive, got {shard_world_size}")
+    chunk = (global_rows + shard_world_size - 1) // shard_world_size
+    return [
+        max(0, min(chunk, global_rows - rank * chunk))
+        for rank in range(shard_world_size)
+    ]
+
+
+def lpt_assign_owners(
+    shapes: Sequence[Tuple[int, int]], shard_world_size: int
+) -> List[int]:
+    """Assign each 2-D matrix to one owner rank via deterministic LPT scheduling.
+
+    Newton-Schulz compute scales with ``m * n * min(m, n)``. Every rank computes
+    the same assignment table from global parameter shapes with no communication.
+    """
+    if shard_world_size <= 0:
+        raise ValueError(f"shard_world_size must be positive, got {shard_world_size}")
+    costs = [int(m) * int(n) * min(int(m), int(n)) for m, n in shapes]
+    order = sorted(range(len(shapes)), key=lambda idx: (-costs[idx], idx))
+    loads = [0] * shard_world_size
+    owners = [0] * len(shapes)
+    for idx in order:
+        owner = min(range(shard_world_size), key=lambda r: (loads[r], r))
+        owners[idx] = owner
+        loads[owner] += costs[idx]
+    return owners
+
+
 def _target_radius_from_shape(mode: str, shape: Tuple[int, int]) -> float:
     rows, cols = int(shape[0]), int(shape[1])
     if mode == "sqrt_fan_out":
@@ -664,29 +697,59 @@ def _target_radius_from_shape(mode: str, shape: Tuple[int, int]) -> float:
     raise ValueError(f"unsupported shape-based sphere_radius_mode={mode!r}")
 
 
-def _reject_sharded_placement(param: torch.Tensor, name: str) -> None:
-    """Refuse a matrix whose rows FSDP2 splits across ranks.
+@dataclass(frozen=True)
+class _MatrixPlacement:
+    """Resolved distributed placement for one matrix parameter."""
 
-    Newton-Schulz needs the whole matrix, and under ``SHARD_GRAD_OP`` or
-    ``FULL_SHARD`` on more than one rank no rank holds it.
-    """
+    shard_group: Any
+    shard_world_size: int
+    shard_rank: int
+
+
+def _inspect_matrix_placement(param: torch.Tensor) -> _MatrixPlacement:
+    """Inspect a matrix parameter's FSDP2 DTensor mesh and placements."""
     from torch.distributed.tensor import DTensor, Replicate, Shard
 
     if not isinstance(param, DTensor):
-        return
+        return _MatrixPlacement(shard_group=None, shard_world_size=1, shard_rank=0)
+
     mesh = param.device_mesh
+    active_shards: List[Tuple[int, Shard]] = []
     for dim_idx, placement in enumerate(param.placements):
+        size = mesh.size(dim_idx)
         if isinstance(placement, Shard):
-            if mesh.size(dim_idx) > 1:
-                raise ValueError(
-                    f"matrix parameter {name!r} is sharded across "
-                    f"{mesh.size(dim_idx)} ranks; matrix optimizers need a single "
-                    "device or training.fsdp_sharding=NO_SHARD"
-                )
+            if size > 1:
+                active_shards.append((dim_idx, placement))
         elif not isinstance(placement, Replicate):
             raise ValueError(
                 f"HybridMatrixOptimizer does not support DTensor placement {placement!r}"
             )
+
+    if len(active_shards) > 1:
+        raise ValueError(
+            "HybridMatrixOptimizer supports at most one active Shard(0) mesh "
+            f"dimension; got placements={param.placements} on mesh {mesh.shape}"
+        )
+
+    shard_group = None
+    shard_world_size = 1
+    shard_rank = 0
+    if active_shards:
+        shard_dim_idx, shard_placement = active_shards[0]
+        if shard_placement.dim != 0:
+            raise ValueError(
+                "HybridMatrixOptimizer requires Shard(0) for sharded matrix "
+                f"parameters; got {shard_placement!r}"
+            )
+        shard_group = mesh.get_group(shard_dim_idx)
+        shard_world_size = mesh.size(shard_dim_idx)
+        shard_rank = mesh.get_local_rank(shard_dim_idx)
+
+    return _MatrixPlacement(
+        shard_group=shard_group,
+        shard_world_size=shard_world_size,
+        shard_rank=shard_rank,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -832,7 +895,7 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                         raise ValueError(
                             f"matrix parameter {self._param_name(p)!r} cannot be complex"
                         )
-                    _reject_sharded_placement(p, self._param_name(p))
+                    _inspect_matrix_placement(p)
             else:
                 for p_idx, p in enumerate(group["params"]):
                     self._param_names.setdefault(
@@ -903,6 +966,8 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         params: Sequence[torch.Tensor],
         *,
         sphere_radius_mode: str,
+        shard_group: Any,
+        shard_world_size: int,
     ) -> List[torch.Tensor]:
         """Return FP32 0-D ``sphere_radius`` tensors, initializing any missing ones."""
         missing_indices: List[int] = []
@@ -921,11 +986,19 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         if missing_indices:
             if sphere_radius_mode == "init_norm":
                 device = _local_tensor(params[missing_indices[0]]).device
-                local_sqs = [
-                    _local_tensor(params[idx]).float().square().sum().to(device)
-                    for idx in missing_indices
-                ]
-                radii_vec = torch.stack(local_sqs).sqrt()
+                local_sqs: List[torch.Tensor] = []
+                for idx in missing_indices:
+                    local_w = _local_tensor(params[idx])
+                    if local_w.numel() > 0:
+                        local_sqs.append(local_w.float().square().sum().to(device))
+                    else:
+                        local_sqs.append(
+                            torch.zeros((), dtype=torch.float32, device=device)
+                        )
+                sq_vec = torch.stack(local_sqs)
+                if shard_world_size > 1:
+                    dist.all_reduce(sq_vec, op=dist.ReduceOp.SUM, group=shard_group)
+                radii_vec = sq_vec.sqrt()
             else:
                 device = _local_tensor(params[missing_indices[0]]).device
                 radii_vec = torch.tensor(
@@ -985,6 +1058,8 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             radii = self._ensure_sphere_radii(
                 params,
                 sphere_radius_mode=str(group["sphere_radius_mode"]),
+                shard_group=None,
+                shard_world_size=1,
             )
 
         for idx, p in enumerate(params):
@@ -1029,6 +1104,262 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                     p_local.mul_(1.0 - lr * weight_decay)
                 p_local.add_(ortho.to(torch.float32), alpha=-adjusted_lr)
 
+    def _step_matrix_group_sharded(
+        self,
+        group: Dict[str, Any],
+        params: Sequence[torch.Tensor],
+        *,
+        shard_group: Any,
+        shard_world_size: int,
+        shard_rank: int,
+    ) -> None:
+        lr = float(group["lr"])
+        weight_decay = float(group["weight_decay"])
+        momentum = float(group["momentum"])
+        nesterov = bool(group["nesterov"])
+        ns_steps = int(group["ns_steps"])
+        ns_dtype = _NS_DTYPE_BY_NAME[group["ns_dtype"]]
+        ns_coefficients = tuple(group["ns_coefficients"])
+        ns_eps = float(group["ns_eps"])
+        adjust_lr_fn = str(group["adjust_lr_fn"])
+        is_hyperball = adjust_lr_fn == "hyperball"
+
+        num_params = len(params)
+        shapes: List[Tuple[int, int]] = [
+            (int(p.shape[0]), int(p.shape[1])) for p in params
+        ]
+        device = _local_tensor(params[0]).device
+
+        radii: Optional[List[torch.Tensor]] = None
+        if is_hyperball:
+            radii = self._ensure_sphere_radii(
+                params,
+                sphere_radius_mode=str(group["sphere_radius_mode"]),
+                shard_group=shard_group,
+                shard_world_size=shard_world_size,
+            )
+
+        # 1. Local FP32 momentum + Nesterov blending, then elementwise cast to
+        #    ns_dtype (zero communication).
+        row_counts_per_param: List[List[int]] = []
+        row_offsets_per_param: List[List[int]] = []
+        local_updates_ns: List[torch.Tensor] = []
+
+        for idx, p in enumerate(params):
+            m, n = shapes[idx]
+            counts = shard0_row_counts(m, shard_world_size)
+            offsets: List[int] = []
+            cursor = 0
+            for c in counts:
+                offsets.append(cursor)
+                cursor += c
+            row_counts_per_param.append(counts)
+            row_offsets_per_param.append(offsets)
+
+            p_local = _local_tensor(p)
+            g_local = _local_tensor(p.grad)
+            expected_local = (counts[shard_rank], n)
+            if tuple(p_local.shape) != expected_local:
+                raise ValueError(
+                    f"parameter {self._param_name(p)!r} local shard shape "
+                    f"{tuple(p_local.shape)} does not match expected Shard(0) "
+                    f"shape {expected_local}"
+                )
+            if p_local.dtype != torch.float32:
+                raise ValueError(
+                    f"HybridMatrixOptimizer requires FP32 master parameter for "
+                    f"{self._param_name(p)!r}, got {p_local.dtype}"
+                )
+
+            state = self.state[p]
+            if "momentum_buffer" not in state:
+                state["momentum_buffer"] = torch.zeros_like(
+                    p, dtype=torch.float32, memory_format=torch.preserve_format
+                )
+            buf_local = _local_tensor(state["momentum_buffer"])
+            if p_local.numel() > 0:
+                grad_fp32 = (
+                    g_local
+                    if g_local.dtype == torch.float32
+                    else g_local.to(torch.float32)
+                )
+                buf_local.lerp_(grad_fp32, 1.0 - momentum)
+                update_fp32 = (
+                    grad_fp32.lerp(buf_local, momentum) if nesterov else buf_local
+                )
+                local_updates_ns.append(update_fp32.to(ns_dtype).contiguous())
+            else:
+                local_updates_ns.append(
+                    torch.empty((0, n), dtype=ns_dtype, device=device)
+                )
+
+        # 2. Deterministic LPT owner assignment across shard ranks.
+        owners = lpt_assign_owners(shapes, shard_world_size)
+        owned_by: List[List[int]] = [[] for _ in range(shard_world_size)]
+        for idx, owner in enumerate(owners):
+            owned_by[owner].append(idx)
+
+        # 3. First all_to_all_single: send local ns_dtype shards to each matrix's owner.
+        send1_chunks: List[torch.Tensor] = []
+        send1_splits: List[int] = []
+        for dest in range(shard_world_size):
+            elems = 0
+            for idx in owned_by[dest]:
+                chunk = local_updates_ns[idx].reshape(-1)
+                if chunk.numel() > 0:
+                    send1_chunks.append(chunk)
+                    elems += chunk.numel()
+            send1_splits.append(elems)
+
+        recv1_splits: List[int] = []
+        for src in range(shard_world_size):
+            elems = sum(
+                row_counts_per_param[idx][src] * shapes[idx][1]
+                for idx in owned_by[shard_rank]
+            )
+            recv1_splits.append(elems)
+
+        send1_buf = (
+            torch.cat(send1_chunks)
+            if send1_chunks
+            else torch.empty(0, dtype=ns_dtype, device=device)
+        )
+        recv1_buf = torch.empty(sum(recv1_splits), dtype=ns_dtype, device=device)
+        dist.all_to_all_single(
+            recv1_buf,
+            send1_buf,
+            output_split_sizes=recv1_splits,
+            input_split_sizes=send1_splits,
+            group=shard_group,
+        )
+
+        # 4. Reconstruct full matrices on owner rank and run Newton-Schulz.
+        #    For muonH, normalize the orthogonalized direction in FP32 here
+        #    and scatter FP32 slices so W_cand is bit-identical to single-rank.
+        return_dtype = torch.float32 if is_hyperball else ns_dtype
+        owned_results: Dict[int, torch.Tensor] = {}
+        my_owned = owned_by[shard_rank]
+        if my_owned:
+            per_matrix_shards: Dict[int, List[torch.Tensor]] = {
+                idx: [] for idx in my_owned
+            }
+            src_cursor = 0
+            for src in range(shard_world_size):
+                src_end = src_cursor + recv1_splits[src]
+                block = recv1_buf[src_cursor:src_end]
+                src_cursor = src_end
+                inner_cursor = 0
+                for idx in my_owned:
+                    rows = row_counts_per_param[idx][src]
+                    cols = shapes[idx][1]
+                    count = rows * cols
+                    if count > 0:
+                        per_matrix_shards[idx].append(
+                            block[inner_cursor : inner_cursor + count].view(rows, cols)
+                        )
+                    inner_cursor += count
+
+            for idx in my_owned:
+                full_b_ns = torch.cat(per_matrix_shards[idx], dim=0)
+                ortho = newton_schulz_orthogonalize(
+                    full_b_ns,
+                    ns_coefficients=ns_coefficients,
+                    ns_steps=ns_steps,
+                    eps=ns_eps,
+                    ns_dtype=ns_dtype,
+                )
+                if is_hyperball:
+                    ortho_fp32 = ortho.to(torch.float32)
+                    owned_results[idx] = ortho_fp32 / (ortho_fp32.norm() + ns_eps)
+                else:
+                    owned_results[idx] = ortho
+
+        # 5. Second all_to_all_single: scatter orthogonalized slices back to all ranks.
+        send2_chunks: List[torch.Tensor] = []
+        send2_splits: List[int] = []
+        for dest in range(shard_world_size):
+            elems = 0
+            for idx in my_owned:
+                rows = row_counts_per_param[idx][dest]
+                if rows > 0:
+                    start = row_offsets_per_param[idx][dest]
+                    slice_t = owned_results[idx][start : start + rows].contiguous()
+                    send2_chunks.append(slice_t.reshape(-1))
+                    elems += slice_t.numel()
+            send2_splits.append(elems)
+
+        recv2_splits = list(send1_splits)
+        send2_buf = (
+            torch.cat(send2_chunks)
+            if send2_chunks
+            else torch.empty(0, dtype=return_dtype, device=device)
+        )
+        recv2_buf = torch.empty(sum(recv2_splits), dtype=return_dtype, device=device)
+        dist.all_to_all_single(
+            recv2_buf,
+            send2_buf,
+            output_split_sizes=recv2_splits,
+            input_split_sizes=send2_splits,
+            group=shard_group,
+        )
+
+        # Unpack received orthogonalized slices in param order.
+        local_orthos: List[Optional[torch.Tensor]] = [None] * num_params
+        src_cursor = 0
+        for src in range(shard_world_size):
+            src_end = src_cursor + recv2_splits[src]
+            block = recv2_buf[src_cursor:src_end]
+            src_cursor = src_end
+            inner_cursor = 0
+            for idx in owned_by[src]:
+                rows = row_counts_per_param[idx][shard_rank]
+                cols = shapes[idx][1]
+                count = rows * cols
+                if count > 0:
+                    local_orthos[idx] = block[inner_cursor : inner_cursor + count].view(
+                        rows, cols
+                    )
+                else:
+                    local_orthos[idx] = torch.empty(
+                        (0, cols), dtype=return_dtype, device=device
+                    )
+                inner_cursor += count
+
+        # 6. Local FP32 weight update (+ single packed FP32 vector all_reduce
+        #    for muonH Hyperball pullback, with zero weight gather).
+        if is_hyperball:
+            assert radii is not None
+            local_cand_sqs: List[torch.Tensor] = []
+            for idx, p in enumerate(params):
+                p_local = _local_tensor(p)
+                if p_local.numel() > 0:
+                    unit_dir_local = local_orthos[idx]
+                    assert unit_dir_local is not None
+                    p_local.add_(unit_dir_local * (-lr * radii[idx]))
+                    local_cand_sqs.append(p_local.square().sum())
+                else:
+                    local_cand_sqs.append(
+                        torch.zeros((), dtype=torch.float32, device=device)
+                    )
+            sq_vec = torch.stack(local_cand_sqs)
+            dist.all_reduce(sq_vec, op=dist.ReduceOp.SUM, group=shard_group)
+            global_norms = sq_vec.sqrt()
+            for idx, p in enumerate(params):
+                p_local = _local_tensor(p)
+                if p_local.numel() > 0:
+                    p_local.mul_(radii[idx] / (global_norms[idx] + ns_eps))
+        else:
+            for idx, p in enumerate(params):
+                p_local = _local_tensor(p)
+                if p_local.numel() == 0:
+                    continue
+                ortho_local = local_orthos[idx]
+                assert ortho_local is not None
+                adjusted_lr = adjust_matrix_lr(lr, adjust_lr_fn, shapes[idx])
+                if weight_decay != 0.0:
+                    p_local.mul_(1.0 - lr * weight_decay)
+                p_local.add_(ortho_local.to(torch.float32), alpha=-adjusted_lr)
+
     def _step_matrix_group(self, group: Dict[str, Any]) -> None:
         params_with_grad: List[torch.Tensor] = []
         for p in group["params"]:
@@ -1041,7 +1372,43 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             params_with_grad.append(p)
         if not params_with_grad:
             return
-        self._step_matrix_group_replicated(group, params_with_grad)
+
+        # Partition matrix parameters by active shard group (supports single-device,
+        # NO_SHARD replicated, and Shard(0) sharded FSDP2 cleanly).
+        replicated_params: List[torch.Tensor] = []
+        sharded_buckets: Dict[int, Tuple[Any, int, int, List[torch.Tensor]]] = {}
+        for p in params_with_grad:
+            placement = _inspect_matrix_placement(p)
+            if placement.shard_world_size > 1:
+                key = id(placement.shard_group)
+                bucket = sharded_buckets.get(key)
+                if bucket is None:
+                    sharded_buckets[key] = (
+                        placement.shard_group,
+                        placement.shard_world_size,
+                        placement.shard_rank,
+                        [p],
+                    )
+                else:
+                    bucket[3].append(p)
+            else:
+                replicated_params.append(p)
+
+        if replicated_params:
+            self._step_matrix_group_replicated(group, replicated_params)
+        for (
+            shard_group,
+            shard_world,
+            shard_rank,
+            bucket_params,
+        ) in sharded_buckets.values():
+            self._step_matrix_group_sharded(
+                group,
+                bucket_params,
+                shard_group=shard_group,
+                shard_world_size=shard_world,
+                shard_rank=shard_rank,
+            )
 
     def _step_aux_adamw_group(self, group: Dict[str, Any]) -> None:
         lr = float(group["lr"])
