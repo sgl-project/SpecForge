@@ -113,7 +113,9 @@ class CodeTaskScoringTest(unittest.TestCase):
             "entry_point": "add",
         }
         self.assertTrue(task.score("    return sum(a)", label))
-        multi_line_body = "    total = 0\n    for x in a:\n        total += x\n    return total\n"
+        multi_line_body = (
+            "    total = 0\n    for x in a:\n        total += x\n    return total\n"
+        )
         self.assertTrue(task.score(f"```python\n{multi_line_body}```", label))
         self.assertTrue(task.score(multi_line_body, label))
         # Full function output without repeating prompt imports still passes.
