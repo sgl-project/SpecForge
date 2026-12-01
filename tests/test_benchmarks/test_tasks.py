@@ -75,6 +75,10 @@ class AnswerHelpersTest(unittest.TestCase):
         bare = "Here:\ndef g(x):\n    return x\nDone."
         self.assertEqual(answers.extract_python_code(bare), "def g(x):\n    return x")
         self.assertIsNone(answers.extract_python_code("   "))
+        body = "    total = 0\n    for x in xs:\n        total += x\n    return total\n"
+        dedented = "total = 0\nfor x in xs:\n    total += x\nreturn total"
+        self.assertEqual(answers.extract_python_code(f"```python\n{body}```"), dedented)
+        self.assertEqual(answers.extract_python_code(body), dedented)
 
     def test_run_python_tests_reports_pass_fail_timeout_and_early_exit(self):
         self.assertTrue(answers.run_python_tests("assert 1 + 1 == 2\n"))
@@ -109,6 +113,9 @@ class CodeTaskScoringTest(unittest.TestCase):
             "entry_point": "add",
         }
         self.assertTrue(task.score("    return sum(a)", label))
+        multi_line_body = "    total = 0\n    for x in a:\n        total += x\n    return total\n"
+        self.assertTrue(task.score(f"```python\n{multi_line_body}```", label))
+        self.assertTrue(task.score(multi_line_body, label))
         # Full function output without repeating prompt imports still passes.
         self.assertTrue(
             task.score(

@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import uuid
 from typing import Optional
 
@@ -122,16 +123,21 @@ def extract_choice(text: str, choices: str = "ABCD") -> Optional[str]:
     return matches[-1] if matches else None
 
 
+def _dedent_block(code: str) -> Optional[str]:
+    # str.strip() would unindent only the first line of an indented body
+    cleaned = textwrap.dedent(code).strip("\r\n")
+    return cleaned if cleaned.strip() else None
+
+
 def extract_python_code(text: str) -> Optional[str]:
     """Return the first fenced Python block, else the first function, else all."""
     blocks = _CODE_BLOCK.findall(text)
     if blocks:
-        return blocks[0].strip() or None
+        return _dedent_block(blocks[0])
     match = _FUNCTION.search(text)
     if match:
         return match.group(1).strip()
-    stripped = text.strip()
-    return stripped or None
+    return _dedent_block(text)
 
 
 def run_python_tests(program: str, timeout_seconds: float = 10.0) -> bool:
