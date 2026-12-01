@@ -933,7 +933,10 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
             **base_state,
             "precision": fsdp_fp32.precision.to_record(),
         }
-        with self.assertRaisesRegex(ValueError, "precision="):
+        with (
+            self.assertNoLogs("specforge.training.trainer", "WARNING"),
+            self.assertRaisesRegex(ValueError, "precision="),
+        ):
             build_trainer(fsdp2_bf16, wrong_dtype_state)
 
         # 4. fsdp2 -> fsdp is refused before wrapping.
@@ -949,6 +952,7 @@ class FSDP2PrecisionAndConfigTest(unittest.TestCase):
         build_trainer(by_default, fsdp2_state)
         with self.assertLogs("specforge.training.trainer", "WARNING") as logged:
             build_trainer(fsdp2_bf16, base_state)
+        self.assertEqual(len(logged.output), 1)
         self.assertIn("migrating /tmp/ckpt", logged.output[0])
 
     def test_an_unnamed_runtime_is_fsdp2_and_stays_unnamed_in_a_role_config(self):

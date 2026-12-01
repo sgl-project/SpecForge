@@ -341,14 +341,8 @@ class Trainer:
                 None,
                 "fsdp",
             )
-            if resuming_from_fsdp:
-                if not runtime.named:
-                    raise unnamed_migration(resume_from)
-                logging.getLogger(__name__).warning(
-                    "migrating %s from training.runtime=fsdp to fsdp2: fsdp cannot "
-                    "resume the checkpoints this run writes",
-                    resume_from,
-                )
+            if resuming_from_fsdp and not runtime.named:
+                raise unnamed_migration(resume_from)
             saved_options = state.get("canonical_objective_options")
             if "canonical_objective" in resume_contract and isinstance(
                 saved_options, dict
@@ -463,6 +457,12 @@ class Trainer:
                         f"{key}={comparison_current}; "
                         f"resume with the original configuration"
                     )
+            if resuming_from_fsdp and topology.rank == 0:
+                logging.getLogger(__name__).warning(
+                    "migrating %s from training.runtime=fsdp to fsdp2: fsdp cannot "
+                    "resume the checkpoints this run writes",
+                    resume_from,
+                )
             saved_weights = state["draft_state_dict"]
             if "canonical_draft_config" in algorithm_checkpoint_extra:
                 # Canonical artifacts store shared parameters once. Expand only
