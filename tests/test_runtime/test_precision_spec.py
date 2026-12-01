@@ -261,6 +261,7 @@ class AssemblyPrecisionTest(unittest.TestCase):
                         "model": {"target_model_path": "target", "torch_dtype": name},
                         "data": {"hidden_states_path": "features"},
                         "draft": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
+                        "training": {"runtime": "fsdp"},
                     }
                 )
                 runtime = _training_runtime(cfg)
@@ -286,7 +287,7 @@ class AssemblyPrecisionTest(unittest.TestCase):
                 "model": {"target_model_path": "target", "torch_dtype": "bfloat16"},
                 "data": {"hidden_states_path": "features"},
                 "draft": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
-                "training": {"fsdp_sharding": "NO_SHARD"},
+                "training": {"runtime": "fsdp", "fsdp_sharding": "NO_SHARD"},
             }
         )
         runtime = _training_runtime(cfg)
