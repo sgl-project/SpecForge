@@ -132,6 +132,13 @@ _EXCLUDED_SUBSTRING_TOKENS = (
 
 _WRAPPER_SEGMENTS = frozenset({"_fsdp_wrapped_module", "module"})
 
+#: A hidden matrix whose longer side is more than this many times its shorter
+#: one stays on AdamW. Such a matrix is vocabulary-shaped: per step its gradient
+#: has signal in few of the long side's rows or columns, and orthogonalization
+#: lifts the others to the same size. Low-rank projections (up to about 64:1
+#: for MLA) are well below it.
+MAX_MATRIX_ASPECT_RATIO: int = 128
+
 
 def _local_tensor(tensor: Any) -> Any:
     """Return this rank's local shard of a DTensor, or ``tensor`` itself."""
@@ -359,7 +366,9 @@ class MatrixParameterManifest:
     matrix: Tuple[Tuple[str, Tuple[int, ...]], ...]
     adamw_decay: Tuple[Tuple[str, Tuple[int, ...]], ...]
     adamw_no_decay: Tuple[Tuple[str, Tuple[int, ...]], ...]
+    #: Listed for the startup summary; each is also in ``adamw_decay``.
     high_dim: Tuple[Tuple[str, Tuple[int, ...]], ...]
+    skewed: Tuple[Tuple[str, Tuple[int, ...]], ...]
 
     def as_group_map(self) -> Dict[str, str]:
         """Map each trainable parameter name to its bucket name."""
@@ -403,6 +412,10 @@ def _is_excluded_matrix_path(parts: Sequence[str]) -> bool:
     return False
 
 
+def _is_skewed(shape: Sequence[int]) -> bool:
+    return max(shape) > MAX_MATRIX_ASPECT_RATIO * min(shape)
+
+
 def is_muon_matrix_param(
     name: str,
     param: torch.Tensor,
@@ -411,7 +424,21 @@ def is_muon_matrix_param(
 ) -> bool:
     """Return True iff ``(name, param)`` belongs in the matrix optimizer group.
 
-    A parameter enters the matrix group only when ALL of the following hold:
+    That is a hidden matrix (:func:`_is_hidden_matrix`) whose longer side is at
+    most ``MAX_MATRIX_ASPECT_RATIO`` times its shorter one.
+    """
+    return _is_hidden_matrix(name, param, ndim=ndim) and not _is_skewed(param.shape)
+
+
+def _is_hidden_matrix(
+    name: str,
+    param: torch.Tensor,
+    *,
+    ndim: Optional[int] = None,
+) -> bool:
+    """Whether ``(name, param)`` is a hidden weight matrix, whatever its shape.
+
+    It is one only when ALL of the following hold:
     1. It is trainable (``requires_grad=True``), logically 2-D, and non-degenerate
        (``min(param.shape) > 1``).
     2. Its leaf attribute name is ``weight`` (excludes biases, GRU packed weights,
@@ -449,6 +476,7 @@ def classify_muon_parameters(
     adamw_decay: List[Tuple[str, Tuple[int, ...]]] = []
     adamw_no_decay: List[Tuple[str, Tuple[int, ...]]] = []
     high_dim: List[Tuple[str, Tuple[int, ...]]] = []
+    skewed: List[Tuple[str, Tuple[int, ...]]] = []
 
     for name, param in named_params:
         if not param.requires_grad:
@@ -459,9 +487,11 @@ def classify_muon_parameters(
             else param.ndim
         )
         shape = tuple(int(dim) for dim in param.shape)
-        if is_muon_matrix_param(name, param, ndim=ndim):
-            matrix.append((name, shape))
-            continue
+        if _is_hidden_matrix(name, param, ndim=ndim):
+            if not _is_skewed(shape):
+                matrix.append((name, shape))
+                continue
+            skewed.append((name, shape))
         if ndim > 2:
             high_dim.append((name, shape))
         if ndim >= 2 and not name.endswith(".bias") and name != "bias":
@@ -474,6 +504,7 @@ def classify_muon_parameters(
         adamw_decay=tuple(adamw_decay),
         adamw_no_decay=tuple(adamw_no_decay),
         high_dim=tuple(high_dim),
+        skewed=tuple(skewed),
     )
 
 
@@ -492,7 +523,8 @@ def format_partition_manifest(
         f"matrix={len(manifest.matrix)}, "
         f"adamw_decay={len(manifest.adamw_decay)}, "
         f"adamw_no_decay={len(manifest.adamw_no_decay)}, "
-        f"ndim>2_on_adamw={len(manifest.high_dim)}",
+        f"ndim>2_on_adamw={len(manifest.high_dim)}, "
+        f"skewed_on_adamw={len(manifest.skewed)}",
         "Matrix group:",
         _fmt(manifest.matrix),
         "Auxiliary AdamW (decay):",
@@ -505,6 +537,14 @@ def format_partition_manifest(
             [
                 "Stacked/high-dimensional parameters (ndim > 2, routed to aux AdamW):",
                 _fmt(manifest.high_dim),
+            ]
+        )
+    if manifest.skewed:
+        lines.extend(
+            [
+                f"Hidden matrices over {MAX_MATRIX_ASPECT_RATIO}:1 "
+                "(routed to aux AdamW):",
+                _fmt(manifest.skewed),
             ]
         )
     return "\n".join(lines)
