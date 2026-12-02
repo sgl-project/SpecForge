@@ -427,7 +427,7 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
                             self.assertIsNotNone(
                                 liger_model.mtp_fusion.pre_fc_norm_hidden.liger_norm
                             )
-                        self.assertIsNotNone(liger_model.backbone.norm.liger_norm)
+                        self.assertIsNotNone(liger_model.backbone.final_norm.liger_norm)
 
                         seq_len = 16
                         batch = {

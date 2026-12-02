@@ -16,9 +16,8 @@ from .draft_dir import read_artifact_metadata
 from .tensors import TensorStore
 
 _ADAPTERS = {}
-# The package reads the canonical format only; these scripts live outside it.
+# The package reads the canonical format only; the converter lives outside it.
 _LEGACY_CONVERTER = "scripts/convert_legacy_checkpoint.py"
-_CANONICAL_CONVERTER = "scripts/convert_canonical_checkpoint.py"
 
 
 def register_adapter(name, matches, read):
@@ -170,12 +169,7 @@ class DraftCheckpoint:
 
 
 def _canonical(payload, store, target):
-    if fill_absent_mtp(payload) != payload:
-        raise ValueError(
-            "canonical checkpoint predates spec_config.mtp; convert it with "
-            f"{_CANONICAL_CONVERTER} before loading"
-        )
-    shell = SpecForgeDraftConfig.from_dict(payload)
+    shell = SpecForgeDraftConfig.from_dict(fill_absent_mtp(payload))
     if target is not None:
         validate_target(shell.draft, target)
     metadata = {k: v for k, v in payload.items() if k in _METADATA}
