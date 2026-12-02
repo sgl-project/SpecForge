@@ -396,11 +396,9 @@ class Trainer:
             if isinstance(saved_draft, dict):
                 from specforge.config.draft.codec import fill_absent_mtp
 
-                if fill_absent_mtp(saved_draft) != saved_draft:
-                    raise ValueError(
-                        "checkpoint predates spec_config.mtp; convert it with "
-                        "scripts/convert_canonical_checkpoint.py before resuming"
-                    )
+                upgraded_draft = fill_absent_mtp(saved_draft)
+                if upgraded_draft != saved_draft:
+                    state = {**state, "canonical_draft_config": upgraded_draft}
             for key, current in resume_contract.items():
                 if key == "canonical_loss_implementations":
                     saved = state.get(key)

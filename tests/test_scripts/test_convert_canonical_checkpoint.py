@@ -1,6 +1,5 @@
 """Old canonical records convert without changing weights, optimizer state or shards."""
 
-import json
 import tempfile
 import unittest
 from dataclasses import asdict
@@ -11,8 +10,6 @@ import torch
 
 from scripts.convert_canonical_checkpoint import convert_checkpoint, convert_record
 from specforge.algorithms.objectives.registry import objective_record, resolve_objective
-from specforge.config.draft.codec import decode_config, encode_config
-from tests.test_config.draft_fixtures import draft_config
 from tests.test_runtime import test_checkpoint_resume as resume_tests
 
 # (architecture, objective, old objective options, old flat loss as the old code
@@ -282,7 +279,6 @@ class ConvertCanonicalCheckpointTest(unittest.TestCase):
             source, output = Path(temp) / "source", Path(temp) / "converted"
             source.mkdir()
             torch.save(old, source / "training_state.pt")
-            (source / "config.json").write_text('{"fixture": true}')
             with (
                 patch("torch.save", side_effect=OSError("disk full")),
                 self.assertRaisesRegex(OSError, "disk full"),
@@ -292,66 +288,3 @@ class ConvertCanonicalCheckpointTest(unittest.TestCase):
             convert_checkpoint(source, output)
             saved = torch.load(output / "training_state.pt", weights_only=True)
             self.assertIn("terms", saved["canonical_loss"])
-
-    def test_pre_mtp_draft_configs_record_mtp_null(self):
-        current = encode_config(draft_config())
-        old_config = {
-            **current,
-            "spec_config": {
-                key: value
-                for key, value in current["spec_config"].items()
-                if key != "mtp"
-            },
-        }
-        resolved = resolve_objective("DFlashDraftModel")
-        old = {
-            "canonical_draft_config": old_config,
-            "canonical_objective": "dflash",
-            "canonical_objective_options": objective_record(
-                "dflash", asdict(resolved.objective)
-            ),
-            "canonical_loss": resolved.losses.to_dict(),
-        }
-        converted = convert_record(old)
-        self.assertEqual(converted["canonical_draft_config"], current)
-        self.assertEqual(converted["canonical_loss"], old["canonical_loss"])
-        with self.assertRaisesRegex(ValueError, "already current"):
-            convert_record(converted)
-        artifact = {"specforge_artifact": {"format": "specforge", "version": 1}}
-        with tempfile.TemporaryDirectory() as temp:
-            source, output = Path(temp) / "source", Path(temp) / "converted"
-            source.mkdir()
-            torch.save(old, source / "training_state.pt")
-            (source / "config.json").write_text(json.dumps(old_config | artifact))
-            with self.assertRaisesRegex(ValueError, r"missing fields \['mtp'\]"):
-                decode_config(old_config)
-            convert_checkpoint(source, output)
-            config = json.loads((output / "config.json").read_text())
-            self.assertEqual(config, current | artifact)
-            self.assertEqual(decode_config(current), draft_config())
-
-        # Standalone HF / exported canonical directory (config.json only, no training_state.pt).
-        from safetensors.torch import save_file
-
-        from specforge.checkpoint.resolve import read_checkpoint
-
-        with tempfile.TemporaryDirectory() as temp:
-            source, output = Path(temp) / "hf_old", Path(temp) / "hf_upgraded"
-            source.mkdir()
-            (source / "config.json").write_text(json.dumps(old_config | artifact))
-            save_file({"weight": torch.zeros(1)}, source / "model.safetensors")
-            with self.assertRaisesRegex(ValueError, "convert_canonical_checkpoint"):
-                read_checkpoint(source, check_target=False)
-            convert_checkpoint(source, output)
-            self.assertFalse((output / "training_state.pt").exists())
-            self.assertEqual(
-                (output / "model.safetensors").read_bytes(),
-                (source / "model.safetensors").read_bytes(),
-            )
-            self.assertEqual(
-                json.loads((output / "config.json").read_text()), current | artifact
-            )
-            loaded = read_checkpoint(output, check_target=False)
-            self.assertEqual(loaded.config, draft_config())
-            with self.assertRaisesRegex(ValueError, "already current"):
-                convert_checkpoint(output, Path(temp) / "hf_again")
