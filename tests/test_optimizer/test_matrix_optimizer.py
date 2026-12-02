@@ -13,6 +13,7 @@ import torch.nn as nn
 from specforge.checkpoint.target import TargetWeights
 from specforge.loading import initialize_draft
 from specforge.optimizers.matrix import (
+    MAX_MATRIX_ASPECT_RATIO,
     classify_muon_parameters,
     format_partition_manifest,
 )
@@ -225,6 +226,36 @@ class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
                         tuple(name for name, _ in manifest.high_dim),
                         GOLDEN_CANONICAL_HIGH_DIM[draft.architecture],
                     )
+                    # No canonical hidden matrix is past the aspect-ratio bound.
+                    self.assertEqual(manifest.skewed, ())
+
+    def test_a_hidden_matrix_past_the_aspect_ratio_bound_stays_on_adamw(self):
+        bound = MAX_MATRIX_ASPECT_RATIO
+
+        class _Skewed(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Module()])
+                self.layers[0].at_bound = nn.Linear(2 * bound, 2, bias=False)
+                self.layers[0].wide = nn.Linear(2 * bound + 2, 2, bias=False)
+                self.layers[0].tall = nn.Linear(2, 2 * bound + 2, bias=False)
+
+        manifest = classify_muon_parameters(_Skewed().named_parameters())
+        self.assertEqual(
+            manifest.as_group_map(),
+            {
+                "layers.0.at_bound.weight": "matrix",
+                "layers.0.wide.weight": "adamw_decay",
+                "layers.0.tall.weight": "adamw_decay",
+            },
+        )
+        self.assertEqual(
+            [name for name, _ in manifest.skewed],
+            ["layers.0.wide.weight", "layers.0.tall.weight"],
+        )
+        summary = format_partition_manifest(manifest, optimizer_kind="muon")
+        self.assertIn(f"Hidden matrices over {bound}:1", summary)
+        self.assertIn("layers.0.tall.weight", summary)
 
     def test_mla_midlayer_degenerate_and_3d_moe_expert_partitioning(self):
         class _MixedCustomModel(nn.Module):
