@@ -16,6 +16,7 @@ single-device, ``NO_SHARD`` replicated, and ``Shard(0)`` sharded FSDP2
 
 * ``muon``: Keller Jordan's Muon (``adjust_lr_fn="original"``), bitwise-aligned
   with :class:`torch.optim.Muon` on single rank and across sharded FSDP2 ranks.
+  ``matrix_lr`` is required and ``matrix_weight_decay`` is 0 unless set.
 * ``moonlight``: Moonshot's RMS-matched scaling (``adjust_lr_fn="match_rms_adamw"``),
   defaulting ``matrix_lr`` and ``matrix_weight_decay`` to the AdamW values.
 * ``muonH``: MuonH, Muon with the Hyperball Frobenius-sphere pullback
@@ -52,8 +53,15 @@ from specforge.utils import print_on_rank0
 
 logger = logging.getLogger(__name__)
 
+#: The LR rule each built-in matrix optimizer preset fixes.
+_ADJUST_LR_FN_BY_PRESET: Dict[str, str] = {
+    "moonlight": "match_rms_adamw",
+    "muon": "original",
+    "muonH": "hyperball",
+}
+
 #: Built-in matrix optimizer preset names registered in ``specforge.optimizer``.
-MATRIX_OPTIMIZERS: Tuple[str, ...] = ("moonlight", "muon", "muonH")
+MATRIX_OPTIMIZERS: Tuple[str, ...] = tuple(_ADJUST_LR_FN_BY_PRESET)
 
 #: Quintic Newton-Schulz coefficients matching ``torch.optim.Muon``.
 DEFAULT_NS_COEFFICIENTS: Tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
@@ -65,13 +73,6 @@ _NS_DTYPE_BY_NAME: Dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
     "float32": torch.float32,
 }
-
-_STANDARD_ADJUST_LR_FNS: Tuple[str, ...] = (
-    "original",
-    "match_rms_adamw",
-    "spectral_unclamped",
-    "none",
-)
 
 _SPHERE_RADIUS_MODES: Tuple[str, ...] = (
     "init_norm",
@@ -251,7 +252,11 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
                 )
             matrix_weight_decay = float(raw_mwd)
         else:
-            matrix_weight_decay = float(spec.weight_decay)
+            # moonlight matches AdamW's update size, so it shares AdamW's decay;
+            # muon's rate is on another scale and decays only when asked to.
+            matrix_weight_decay = (
+                float(spec.weight_decay) if kind == "moonlight" else 0.0
+            )
 
     raw_momentum = extra.get("momentum", DEFAULT_MOMENTUM)
     if not _is_real_number(raw_momentum) or not (0.0 <= float(raw_momentum) < 1.0):
@@ -304,25 +309,14 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
         )
     ns_eps = float(raw_ns_eps)
 
-    default_adjust_lr = {
-        "muon": "original",
-        "moonlight": "match_rms_adamw",
-        "muonH": "hyperball",
-    }[kind]
-    raw_adjust_lr = extra.get("adjust_lr_fn", default_adjust_lr)
-    if kind == "muonH":
-        if raw_adjust_lr != "hyperball":
-            raise ValueError(
-                "optimizer='muonH' requires adjust_lr_fn='hyperball', "
-                f"got {raw_adjust_lr!r}"
-            )
-    else:
-        if raw_adjust_lr not in _STANDARD_ADJUST_LR_FNS:
-            raise ValueError(
-                f"{kind} optimizer_options.adjust_lr_fn must be one of "
-                f"{list(_STANDARD_ADJUST_LR_FNS)}, got {raw_adjust_lr!r}"
-            )
-    adjust_lr_fn = str(raw_adjust_lr)
+    # The preset is the choice of LR rule; the option may only restate it.
+    adjust_lr_fn = _ADJUST_LR_FN_BY_PRESET[kind]
+    if extra.get("adjust_lr_fn", adjust_lr_fn) != adjust_lr_fn:
+        raise ValueError(
+            f"optimizer={kind!r} fixes adjust_lr_fn={adjust_lr_fn!r}, got "
+            f"{extra['adjust_lr_fn']!r}; pick the rule by preset: "
+            f"{_ADJUST_LR_FN_BY_PRESET}"
+        )
 
     sphere_radius_mode: Optional[str] = None
     if kind == "muonH":
@@ -634,19 +628,13 @@ def newton_schulz_orthogonalize(
     return ortho
 
 
-def adjust_matrix_lr(
-    lr: float, adjust_lr_fn: Optional[str], param_shape: Sequence[int]
-) -> float:
+def adjust_matrix_lr(lr: float, adjust_lr_fn: str, param_shape: Sequence[int]) -> float:
     """Compute effective matrix learning rate matching :class:`torch.optim.Muon`."""
     rows, cols = int(param_shape[0]), int(param_shape[1])
-    if adjust_lr_fn is None or adjust_lr_fn == "original":
+    if adjust_lr_fn == "original":
         ratio = math.sqrt(max(1.0, rows / cols))
     elif adjust_lr_fn == "match_rms_adamw":
         ratio = 0.2 * math.sqrt(max(rows, cols))
-    elif adjust_lr_fn == "spectral_unclamped":
-        ratio = math.sqrt(rows / cols)
-    elif adjust_lr_fn in ("none", "hyperball"):
-        ratio = 1.0
     else:
         raise ValueError(f"unsupported adjust_lr_fn={adjust_lr_fn!r}")
     return float(lr) * ratio
