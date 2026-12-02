@@ -5,8 +5,13 @@ from dataclasses import dataclass
 
 from .._validation import boolean, positive_int
 from .base import ArchitectureSpec
-from .block import DraftOnlyBlockSpec
+from .block import BlockProtocol, DraftOnlyBlockSpec
 from .features import TargetFeatureSpec
+from .mtp_conditioning import (
+    MTPConditioningSpec,
+    resolve_mtp_protocol,
+    validate_mtp_field,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -40,6 +45,7 @@ class ConfidenceHeadSpec:
 class DSparkSpec(ArchitectureSpec):
     block: DraftOnlyBlockSpec
     target_features: TargetFeatureSpec
+    mtp: MTPConditioningSpec | None
     markov: MarkovHeadSpec | None
     confidence: ConfidenceHeadSpec | None
 
@@ -48,6 +54,7 @@ class DSparkSpec(ArchitectureSpec):
             raise ValueError("block must be a DraftOnlyBlockSpec")
         if type(self.target_features) is not TargetFeatureSpec:
             raise ValueError("target_features must be a TargetFeatureSpec")
+        validate_mtp_field(self.mtp)
         if self.markov is not None and type(self.markov) is not MarkovHeadSpec:
             raise ValueError("markov must be a MarkovHeadSpec or None")
         if self.confidence is not None:
@@ -55,10 +62,17 @@ class DSparkSpec(ArchitectureSpec):
                 raise ValueError("confidence must be a ConfidenceHeadSpec or None")
             if self.confidence.with_markov and self.markov is None:
                 raise ValueError("confidence.with_markov requires a Markov head")
+        _ = self.protocol
 
     def validate_target(self, target: Mapping) -> None:
         self.target_features.validate_target(target)
+        if self.mtp is not None:
+            self.mtp.validate_target(target)
 
     @property
-    def protocol(self) -> DraftOnlyBlockSpec:
-        return self.block
+    def mtp_conditioning(self) -> MTPConditioningSpec | None:
+        return self.mtp
+
+    @property
+    def protocol(self) -> BlockProtocol:
+        return resolve_mtp_protocol(self.block, self.mtp)

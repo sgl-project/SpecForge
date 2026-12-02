@@ -165,6 +165,23 @@ class SGLangExportTest(unittest.TestCase):
             }:
                 with self.assertRaisesRegex(ValueError, "no serving implementation"):
                     convert_config(config)
+        from specforge.config.draft.architecture import MTPConditioningSpec
+
+        mtp_conditioned = replace(
+            base,
+            spec_config=replace(
+                base.spec_config,
+                mtp=MTPConditioningSpec(
+                    hidden_size=base.spec_config.target_features.hidden_size,
+                    conditioning="replace",
+                    residual_rank=None,
+                    residual_eps=None,
+                    drop_anchor=True,
+                ),
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "MTP conditioning"):
+            convert_config(mtp_conditioned)
 
     def test_qk_norm_serving_boundary(self):
         for config in serving_configs():
