@@ -32,6 +32,7 @@ from specforge.optimizers.matrix import (
     format_partition_manifest,
     lpt_assign_owners,
     newton_schulz_orthogonalize,
+    resolve_matrix_optimizer_config,
 )
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
 from specforge.training.backends.fsdp2 import FSDP2TrainingBackend
@@ -400,7 +401,7 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             OptimizerSpec(kind="moonlight", lr=1e-4, weight_decay=0.05)
         )
 
-        # muonH forbids non-zero matrix_weight_decay and non-hyperball adjust_lr_fn.
+        # muonH forbids non-zero matrix_weight_decay.
         with self.assertRaisesRegex(ValueError, "matrix_weight_decay=0.0"):
             validate_optimizer_spec(
                 OptimizerSpec(
@@ -416,14 +417,6 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
                 extra={"matrix_lr": 0.02, "matrix_weight_decay": 0.0},
             )
         )
-        with self.assertRaisesRegex(ValueError, "adjust_lr_fn='hyperball'"):
-            validate_optimizer_spec(
-                OptimizerSpec(
-                    kind="muonH",
-                    lr=1e-4,
-                    extra={"matrix_lr": 0.02, "adjust_lr_fn": "original"},
-                )
-            )
 
         # sphere_radius_mode is muonH-only.
         for kind in ("muon", "moonlight"):
@@ -433,6 +426,24 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
                         kind=kind,
                         lr=1e-4,
                         extra={"matrix_lr": 0.02, "sphere_radius_mode": "init_norm"},
+                    )
+                )
+
+        # The preset fixes adjust_lr_fn; the option may only restate it.
+        validate_optimizer_spec(
+            OptimizerSpec(kind="moonlight", extra={"adjust_lr_fn": "match_rms_adamw"})
+        )
+        for kind, other_rule in (
+            ("muon", "match_rms_adamw"),
+            ("moonlight", "original"),
+            ("muonH", "original"),
+        ):
+            with self.assertRaisesRegex(ValueError, "fixes adjust_lr_fn"):
+                validate_optimizer_spec(
+                    OptimizerSpec(
+                        kind=kind,
+                        lr=1e-4,
+                        extra={"matrix_lr": 0.02, "adjust_lr_fn": other_rule},
                     )
                 )
 
@@ -504,6 +515,15 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             validate_optimizer_spec(
                 OptimizerSpec(kind="adamw", param_group_policy="muon_matrix")
             )
+
+    def test_only_moonlight_inherits_the_adamw_weight_decay(self):
+        def matrix_weight_decay(kind, **extra):
+            spec = _preset_spec(kind, weight_decay=0.1, extra=extra)
+            return resolve_matrix_optimizer_config(spec).matrix_weight_decay
+
+        self.assertEqual(matrix_weight_decay("moonlight"), 0.1)
+        self.assertEqual(matrix_weight_decay("muon"), 0.0)
+        self.assertEqual(matrix_weight_decay("muon", matrix_weight_decay=0.05), 0.05)
 
     def test_a_model_without_matrix_parameters_is_refused(self):
         class _Blocks(nn.Module):
