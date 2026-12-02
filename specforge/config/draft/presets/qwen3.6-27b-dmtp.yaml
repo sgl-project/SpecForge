@@ -1,7 +1,7 @@
 schema_version: 1
 model_type: specforge_draft
 architectures:
-- DMTPDraftModel
+- DFlash2DraftModel
 extensions: []
 hidden_size: 5120
 vocab_size: 248320
@@ -62,7 +62,6 @@ rope_parameters:
 spec_config:
   block:
     block_size: 8
-    mtp_drop_anchor: false
   target_features:
     hidden_size: 5120
     mask_token_id: 248070
@@ -72,11 +71,12 @@ spec_config:
     - 31
     - 46
     - 61
-  mtp_features:
+  mtp:
     hidden_size: 5120
     conditioning: residual_lowrank
     residual_rank: 256
     residual_eps: 1.0e-06
+    drop_anchor: false
   selector_rank: 256
   selector_top_k: 16
   output_multiplier: 1.0

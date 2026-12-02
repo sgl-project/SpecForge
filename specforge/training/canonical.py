@@ -223,7 +223,8 @@ def resolve_run(cfg, *, target_config=None):
         update={"objective": objective, "objective_options": options}
     )
     cfg = cfg.model_copy(update={"draft": encode_config(draft), "training": training})
-    keys = tuple(entry.inputs)
+    keys = resolved.required_inputs(draft)
+    min_loss_tokens, loss_mask_filter = resolved.sample_requirements(draft)
     normalizer = "canonical_unshifted_v1"
     storage = OfflineStorageContract(
         format="specforge_hidden_states_v1",
@@ -262,7 +263,7 @@ def resolve_run(cfg, *, target_config=None):
         build_normalizer=partial(
             canonical_data.build_normalizer,
             keys=keys,
-            loss_mask_filter=requirements.loss_mask_filter,
+            loss_mask_filter=loss_mask_filter,
             overlap=getattr(resolved.objective, "ttt_length", 1),
         ),
         build_collator=partial(canonical_data.build_collator, keys=keys),
@@ -315,12 +316,10 @@ def resolve_run(cfg, *, target_config=None):
     provider = ModelProvider(
         build_bundle=build_bundle,
         default_dataloader_num_workers=requirements.dataloader_workers,
-        loss_mask_filter=requirements.loss_mask_filter,
+        loss_mask_filter=loss_mask_filter,
         draft_config=DraftConfigProvider(architecture=draft.architecture),
         resolve_capture_layers=capture_layers,
-        minimum_loss_tokens=partial(
-            minimum_loss_tokens, count=requirements.minimum_loss_tokens
-        ),
+        minimum_loss_tokens=partial(minimum_loss_tokens, count=min_loss_tokens),
     )
     providers = AlgorithmProviders(
         algorithm_name=family,

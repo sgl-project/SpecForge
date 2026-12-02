@@ -18,14 +18,65 @@ class BlockProtocol(ABC):
         return self.block_size
 
     @property
+    def input_offset(self) -> int:
+        """Sequence offset of block slot 0 relative to anchor A."""
+        return 0
+
+    @property
+    def label_offset(self) -> int:
+        """Sequence offset of slot 0 target label relative to anchor A."""
+        return 0
+
+    @property
+    def context_end_offset(self) -> int:
+        """Target-context end offset relative to slot 0 (always stops before A)."""
+        return -self.input_offset
+
+    @property
+    def known_prefix_tokens(self) -> int:
+        """Leading block slots populated with known tokens rather than MASK."""
+        return 1
+
+    @property
+    def t1_input_slot(self) -> int | None:
+        """Block slot conditioned with external MTP hidden state, or None."""
+        return None
+
+    @property
+    def min_anchor(self) -> int:
+        """Earliest sequence index eligible as a block anchor."""
+        return 0
+
+    @property
+    def tail_unused_slots(self) -> int:
+        """Trailing supervised slots not proposed as serving candidates."""
+        return 0
+
+    @property
     @abstractmethod
     def prediction_positions(self) -> tuple[int, ...]:
         """Model slots supervised as draft predictions."""
 
     @property
+    def prediction_start(self) -> int:
+        """First supervised slot index in the block."""
+        return self.prediction_positions[0]
+
+    @property
+    def prediction_slice(self) -> slice:
+        """Contiguous slice covering all supervised prediction slots."""
+        return slice(self.prediction_start, self.block_size)
+
+    @property
     def candidate_positions(self) -> tuple[int, ...]:
         """Model slots proposed as draft tokens at serving time."""
         return self.prediction_positions
+
+    @property
+    def candidate_slice(self) -> slice:
+        """Contiguous slice covering all serving candidate slots."""
+        positions = self.candidate_positions
+        return slice(positions[0], positions[-1] + 1)
 
     @property
     @abstractmethod
@@ -36,6 +87,16 @@ class BlockProtocol(ABC):
     @abstractmethod
     def num_external_candidates(self) -> int:
         """Candidates supplied by another predictor, excluding the anchor."""
+
+    @property
+    def anchor_span(self) -> int:
+        """Consecutive supervised tokens required starting at anchor A."""
+        return self.label_offset + self.prediction_start + 1
+
+    @property
+    def step_offset(self) -> int:
+        """Accepted-length base offset (anchor A plus external candidates)."""
+        return 1 + self.num_external_candidates
 
     @property
     def verify_window(self) -> int:
@@ -74,6 +135,10 @@ class DraftOnlyBlockSpec(BlockProtocol):
             raise ValueError("DSpark block_size must be at least 2")
 
     @property
+    def label_offset(self) -> int:
+        return 1
+
+    @property
     def num_draft_tokens(self) -> int:
         return self.block_size
 
@@ -84,54 +149,3 @@ class DraftOnlyBlockSpec(BlockProtocol):
     @property
     def num_external_candidates(self) -> int:
         return 0
-
-
-@dataclass(frozen=True, kw_only=True)
-class ExternalFirstBlockSpec(BlockProtocol):
-    """DMTP block protocol supporting dropped-anchor and dual-anchor layouts.
-
-    - ``mtp_drop_anchor=True``: ``[T1, MASK...]`` (anchor A is dropped from the
-      draft block; ``mtp_t1_input_slot = 0``, ``known_prefix_tokens = 1``).
-    - ``mtp_drop_anchor=False``: ``[A, T1, MASK...]`` (dual-anchor layout used
-      by released DMTP checkpoints; ``mtp_t1_input_slot = 1``,
-      ``known_prefix_tokens = 2``).
-    """
-
-    mtp_drop_anchor: bool
-
-    def __post_init__(self):
-        super().__post_init__()
-        if type(self.mtp_drop_anchor) is not bool:
-            raise ValueError("mtp_drop_anchor must be boolean")
-        min_size = 2 if self.mtp_drop_anchor else 3
-        if self.block_size < min_size:
-            raise ValueError(
-                f"external-first block_size must be at least {min_size} "
-                f"when mtp_drop_anchor={self.mtp_drop_anchor}"
-            )
-
-    @property
-    def mtp_t1_input_slot(self) -> int:
-        """Draft block slot holding external candidate T1."""
-        return 0 if self.mtp_drop_anchor else 1
-
-    @property
-    def known_prefix_tokens(self) -> int:
-        return 1 if self.mtp_drop_anchor else 2
-
-    @property
-    def input_offset(self) -> int:
-        """Sequence offset of slot 0 relative to anchor A."""
-        return 1 if self.mtp_drop_anchor else 0
-
-    @property
-    def num_draft_tokens(self) -> int:
-        return self.block_size - self.known_prefix_tokens
-
-    @property
-    def prediction_positions(self) -> tuple[int, ...]:
-        return tuple(range(self.known_prefix_tokens, self.block_size))
-
-    @property
-    def num_external_candidates(self) -> int:
-        return 1

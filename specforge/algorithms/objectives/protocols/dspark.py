@@ -1,11 +1,11 @@
 """DSpark CE/L1 distillation and acceptance-confidence supervision."""
 
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
 from specforge.algorithms.metrics.dspark import measure
-from specforge.data.loss_mask import has_consecutive_supervised_tokens
 
 from ..base import check_options
 from ..configuration import LossDefinition
@@ -24,8 +24,6 @@ from .dflash import COMMON_MODULES
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
         capture_method="dspark",
-        minimum_loss_tokens=2,
-        loss_mask_filter=has_consecutive_supervised_tokens,
         dataloader_workers=8,
         reduction="microbatch",
     ),
@@ -39,7 +37,7 @@ from .dflash import COMMON_MODULES
         "chain_positions",
         "acceptance_chain",
     ),
-    trains=COMMON_MODULES + ("markov_head", "confidence_head"),
+    trains=COMMON_MODULES + ("mtp_fusion", "markov_head", "confidence_head"),
 )
 @dataclass
 class DSparkObjective:
@@ -71,11 +69,11 @@ class DSparkObjective:
 
     def __call__(self, runtime, batch, **context):
         model = runtime.draft_model
+        protocol = model.config.draft.spec_config.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
-            label_offset=1,
             prefix=True,
         )
         output = model(
@@ -83,6 +81,7 @@ class DSparkObjective:
             batch["hidden_states"],
             blocks.layer_inputs,
             predecessor_ids=blocks.predecessors.flatten(1),
+            mtp_features=blocks.mtp_features,
             output_logits=False,
         )
 
@@ -133,9 +132,21 @@ class DSparkObjective:
                 runtime,
                 predictions,
                 blocks,
-                measure,
+                partial(
+                    measure,
+                    pred_slice=protocol.prediction_slice,
+                    base_step=protocol.step_offset,
+                    length_tag=(
+                        "t1_conditioned_" if protocol.num_external_candidates else ""
+                    ),
+                ),
                 enabled=context.get("collect_detailed_metrics", True),
                 chunk_size=chunk_size,
+                slots=protocol.candidate_slice,
+                step_offset=protocol.step_offset,
+                length_tag=(
+                    "t1_conditioned_" if protocol.num_external_candidates else ""
+                ),
             ),
             chunk_size=chunk_size,
         )

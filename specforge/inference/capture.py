@@ -233,7 +233,7 @@ def validate_mtp_hidden_size(
     target_width = int(target_hidden_size)
     if mtp_width != target_width:
         raise ValueError(
-            f"{context} requires mtp_features.hidden_size ({mtp_width}) "
+            f"{context} requires mtp.hidden_size ({mtp_width}) "
             f"to match target hidden_size ({target_width})"
         )
     return mtp_width

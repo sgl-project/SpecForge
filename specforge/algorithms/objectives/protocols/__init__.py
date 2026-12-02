@@ -3,7 +3,6 @@
 from . import (  # noqa: F401
     dflash,
     dflash2,
-    dmtp,
     domino,
     dspark,
     dspine,

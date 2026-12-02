@@ -31,7 +31,6 @@ def configurations():
         dspark_config(),
         domino_config(),
         dspine_config(),
-        dmtp_config(),
         mtp_config(target_bindings=(), target_logit_transform=None),
         eagle_config(),
         peagle_config(),
@@ -58,7 +57,13 @@ def training_batch(config, device="cpu"):
         target_last_hidden_states=torch.randn(
             1, 9, final_width, device=device, requires_grad=True
         ),
-        mtp_hidden_states=torch.randn(1, 9, 48, device=device, requires_grad=True),
+        mtp_hidden_states=torch.randn(
+            1,
+            9,
+            spec.mtp.hidden_size if getattr(spec, "mtp", None) is not None else 48,
+            device=device,
+            requires_grad=True,
+        ),
     )
 
 
@@ -128,7 +133,7 @@ class ObjectiveTest(unittest.TestCase):
                     self.assertTrue(
                         all(t.grad is None for t in batch.values() if t.requires_grad)
                     )
-        self.assertEqual(len(objective_registrations()), 9)
+        self.assertEqual(len(objective_registrations()), 8)
 
     def test_block_alignment_and_empty_supervision(self):
         config = dmtp_config()

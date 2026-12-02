@@ -63,6 +63,7 @@ def mixed_config(*, convolution=False, latent_rope=None):
                 selector_top_k=4,
                 output_multiplier=1,
                 final_logit_softcapping=None,
+                mtp=None,
             )
             if convolution
             else base.spec_config

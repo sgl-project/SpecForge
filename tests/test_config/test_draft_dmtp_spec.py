@@ -1,180 +1,313 @@
-"""DMTP separates model slots, external candidates and feature alignment."""
+"""Orthogonal MTPConditioningSpec and MTPBlockProtocol across all 4 draft families."""
 
-import json
+import dataclasses
 import unittest
-from dataclasses import FrozenInstanceError, replace
 
-from specforge.config.draft.architecture import DMTPSpec
+from specforge.config.draft.architecture import (
+    DFlash2Spec,
+    DFlashSpec,
+    DominoSpec,
+    DSparkSpec,
+    MTPBlockProtocol,
+    MTPConditioningSpec,
+)
 from specforge.config.draft.architecture.block import (
     AnchoredBlockSpec,
-    ExternalFirstBlockSpec,
+    DraftOnlyBlockSpec,
 )
-from specforge.config.draft.architecture.dmtp import MTPFeatureSpec
-from specforge.config.draft.codec import decode_config, encode_config
+from specforge.config.draft.architecture.domino import DominoBlockSpec, GRUHeadSpec
+from specforge.config.draft.architecture.dspark import (
+    ConfidenceHeadSpec,
+    MarkovHeadSpec,
+)
+from specforge.config.draft.codec import decode_config, encode_config, parse_draft
 from tests.test_config.draft_fixtures import draft_config
 
 
-def dmtp_config(**overrides):
-    return draft_config(
-        architecture="DMTPDraftModel",
-        spec_config=DMTPSpec(
-            block=ExternalFirstBlockSpec(block_size=7, mtp_drop_anchor=True),
-            target_features=draft_config().spec_config.target_features,
-            mtp_features=MTPFeatureSpec(
-                hidden_size=48,
-                conditioning="replace",
-                residual_rank=None,
-                residual_eps=None,
+def mtp_spec(**overrides) -> MTPConditioningSpec:
+    values = dict(
+        hidden_size=32,
+        conditioning="residual_lowrank",
+        residual_rank=8,
+        residual_eps=1e-6,
+        drop_anchor=False,
+    )
+    return MTPConditioningSpec(**(values | overrides))
+
+
+def dmtp_config(
+    *,
+    drop_anchor: bool = False,
+    conditioning: str = "residual_lowrank",
+    residual_rank: int | None = 8,
+    residual_eps: float | None = 1e-6,
+    block_size: int = 8,
+    **overrides,
+):
+    base = draft_config(**overrides)
+    if conditioning != "residual_lowrank":
+        residual_rank = None
+        residual_eps = None
+    return dataclasses.replace(
+        base,
+        architecture="DFlash2DraftModel",
+        spec_config=DFlash2Spec(
+            block=AnchoredBlockSpec(block_size=block_size),
+            target_features=base.spec_config.target_features,
+            mtp=MTPConditioningSpec(
+                hidden_size=base.hidden_size,
+                conditioning=conditioning,
+                residual_rank=residual_rank,
+                residual_eps=residual_eps,
+                drop_anchor=drop_anchor,
             ),
-            selector_rank=None,
-            selector_top_k=None,
+            selector_rank=8,
+            selector_top_k=4,
             output_multiplier=1.0,
             final_logit_softcapping=None,
         ),
-        **overrides,
     )
 
 
-class DMTPSpecTest(unittest.TestCase):
-    def test_round_trip_counts_and_alignment(self):
-        config = dmtp_config()
-        spec = config.spec_config
-        self.assertEqual(spec.protocol.num_model_slots, 7)
-        self.assertEqual(spec.protocol.num_draft_tokens, 6)
-        self.assertEqual(spec.protocol.num_external_candidates, 1)
-        self.assertEqual(spec.protocol.verify_window, 8)
-        self.assertEqual(spec.protocol.prediction_positions, (1, 2, 3, 4, 5, 6))
-        self.assertEqual(spec.context_end_offset, -1)
-        self.assertEqual(spec.mtp_features.token_offset, -1)
-        self.assertEqual(spec.mtp_features.fusion_input_width(32), 80)
-        payload = encode_config(config)
-        restored = decode_config(json.loads(json.dumps(payload)))
-        self.assertEqual(restored, config)
-        self.assertEqual(hash(restored), hash(config))
-        self.assertNotIn("context_end_offset", payload["spec_config"])
-        self.assertNotIn("mtp_t1_input_slot", payload["spec_config"]["block"])
-        self.assertNotIn("token_offset", payload["spec_config"]["mtp_features"])
-        with self.assertRaises(FrozenInstanceError):
-            spec.mtp_features.hidden_size = 32
-
-    def test_structural_fields_are_required_and_policy_fields_rejected(self):
-        for name in ("block", "target_features", "mtp_features"):
-            payload = encode_config(dmtp_config())
-            del payload["spec_config"][name]
-            with self.assertRaisesRegex(ValueError, name):
-                decode_config(payload)
-        for name in ("context_end_offset", "loss_weight", "mtp_checkpoint"):
-            payload = encode_config(dmtp_config())
-            payload["spec_config"][name] = 1
-            with self.assertRaisesRegex(ValueError, name):
-                decode_config(payload)
-        payload = encode_config(dmtp_config())
-        del payload["spec_config"]["mtp_features"]["hidden_size"]
-        with self.assertRaisesRegex(ValueError, "hidden_size"):
-            decode_config(payload)
-
-    def test_invalid_nodes_and_widths(self):
-        for width in (0, -1, True, 1.5):
-            with self.assertRaisesRegex(ValueError, "hidden_size"):
-                MTPFeatureSpec(
-                    hidden_size=width,
-                    conditioning="replace",
-                    residual_rank=None,
-                    residual_eps=None,
-                )
-        spec = dmtp_config().spec_config
-        for field, value in (
-            ("block", AnchoredBlockSpec(block_size=7)),
-            ("target_features", {}),
-            ("mtp_features", None),
-        ):
-            with self.assertRaisesRegex(ValueError, field):
-                replace(spec, **{field: value})
-        with self.assertRaises(ValueError):
-            replace(
-                spec,
-                block=ExternalFirstBlockSpec(block_size=1, mtp_drop_anchor=True),
-            )
-        # Dual-anchor layout + residual_lowrank + selector round-trip & validation.
-        dual = replace(
-            spec,
-            block=ExternalFirstBlockSpec(block_size=8, mtp_drop_anchor=False),
-            mtp_features=MTPFeatureSpec(
-                hidden_size=48,
-                conditioning="residual_lowrank",
-                residual_rank=16,
-                residual_eps=1e-6,
-            ),
-            selector_rank=16,
-            selector_top_k=8,
-        )
-        self.assertEqual(dual.protocol.mtp_t1_input_slot, 1)
-        self.assertEqual(dual.protocol.known_prefix_tokens, 2)
-        self.assertEqual(dual.protocol.input_offset, 0)
-        self.assertEqual(dual.context_end_offset, 0)
-        self.assertEqual(dual.protocol.prediction_positions, (2, 3, 4, 5, 6, 7))
-        self.assertEqual(dual.protocol.verify_window, 8)
-        self.assertEqual(dual.mtp_features.fusion_input_width(32), 48)
-        with self.assertRaisesRegex(ValueError, "residual_rank"):
-            MTPFeatureSpec(
-                hidden_size=32,
-                conditioning="residual_lowrank",
-                residual_rank=None,
-                residual_eps=1e-6,
-            )
-        with self.assertRaisesRegex(ValueError, "residual_eps"):
-            MTPFeatureSpec(
-                hidden_size=32,
-                conditioning="residual_lowrank",
-                residual_rank=16,
-                residual_eps=None,
-            )
-        with self.assertRaisesRegex(ValueError, "residual_rank"):
-            MTPFeatureSpec(
-                hidden_size=32,
-                conditioning="residual_fusion",
-                residual_rank=16,
-                residual_eps=None,
-            )
+class MTPConditioningSpecTest(unittest.TestCase):
+    def test_conditioning_modes_and_strict_fields(self):
         for mode in ("replace", "residual_fusion"):
+            spec = MTPConditioningSpec(
+                hidden_size=32,
+                conditioning=mode,
+                residual_rank=None,
+                residual_eps=None,
+                drop_anchor=True,
+            )
+            self.assertEqual(spec.conditioning, mode)
+            with self.assertRaisesRegex(ValueError, "residual_rank"):
+                MTPConditioningSpec(
+                    hidden_size=32,
+                    conditioning=mode,
+                    residual_rank=8,
+                    residual_eps=None,
+                    drop_anchor=True,
+                )
             with self.assertRaisesRegex(ValueError, "residual_eps"):
-                MTPFeatureSpec(
+                MTPConditioningSpec(
                     hidden_size=32,
                     conditioning=mode,
                     residual_rank=None,
                     residual_eps=1e-6,
+                    drop_anchor=True,
                 )
-        with self.assertRaisesRegex(ValueError, "selector_rank and selector_top_k"):
-            replace(spec, selector_rank=16, selector_top_k=None)
 
-    def test_context_constraints_and_explicit_predictor_width(self):
-        config = dmtp_config()
-        for change in (
-            {
-                "draft_vocab_size": 32,
-                "target_bindings": (),
-                "target_logit_transform": None,
-            },
-            {
-                "spec_config": replace(
-                    config.spec_config,
-                    target_features=replace(
-                        config.spec_config.target_features, mask_token_id=64
-                    ),
-                )
-            },
-        ):
-            with self.assertRaises(ValueError):
-                replace(config, **change)
-        target = {"hidden_size": 32, "vocab_size": 64, "num_hidden_layers": 8}
-        restored = decode_config(encode_config(config), target_config=target)
-        # Predictor width is independently declared; it is not guessed from target width.
-        self.assertEqual(restored.spec_config.mtp_features.hidden_size, 48)
-        with self.assertRaisesRegex(ValueError, "target_layer_ids"):
-            decode_config(
-                encode_config(config), target_config=target | {"num_hidden_layers": 2}
+        with self.assertRaisesRegex(ValueError, "residual_rank"):
+            MTPConditioningSpec(
+                hidden_size=32,
+                conditioning="residual_lowrank",
+                residual_rank=None,
+                residual_eps=1e-6,
+                drop_anchor=False,
+            )
+        with self.assertRaisesRegex(ValueError, "residual_eps"):
+            MTPConditioningSpec(
+                hidden_size=32,
+                conditioning="residual_lowrank",
+                residual_rank=8,
+                residual_eps=None,
+                drop_anchor=False,
             )
 
+    def test_four_families_dropped_and_dual_protocol_geometry(self):
+        tf = draft_config().spec_config.target_features
+        cases = [
+            (
+                "dflash_dropped",
+                DFlashSpec(
+                    block=AnchoredBlockSpec(block_size=7),
+                    target_features=tf,
+                    mtp=mtp_spec(drop_anchor=True),
+                ),
+                dict(
+                    input_offset=1,
+                    label_offset=1,
+                    context_end_offset=-1,
+                    known_prefix_tokens=1,
+                    t1_input_slot=0,
+                    prediction_start=1,
+                    prediction_positions=(1, 2, 3, 4, 5, 6),
+                    candidate_positions=(1, 2, 3, 4, 5, 6),
+                    min_anchor=1,
+                    anchor_span=3,
+                    verify_window=8,
+                    step_offset=2,
+                ),
+            ),
+            (
+                "dflash2_dual",
+                DFlash2Spec(
+                    block=AnchoredBlockSpec(block_size=8),
+                    target_features=tf,
+                    mtp=mtp_spec(drop_anchor=False),
+                    selector_rank=8,
+                    selector_top_k=4,
+                    output_multiplier=1.0,
+                    final_logit_softcapping=None,
+                ),
+                dict(
+                    input_offset=0,
+                    label_offset=0,
+                    context_end_offset=0,
+                    known_prefix_tokens=2,
+                    t1_input_slot=1,
+                    prediction_start=2,
+                    prediction_positions=(2, 3, 4, 5, 6, 7),
+                    candidate_positions=(2, 3, 4, 5, 6, 7),
+                    min_anchor=1,
+                    anchor_span=3,
+                    verify_window=8,
+                    step_offset=2,
+                ),
+            ),
+            (
+                "dspark_dropped",
+                DSparkSpec(
+                    block=DraftOnlyBlockSpec(block_size=5),
+                    target_features=tf,
+                    mtp=mtp_spec(drop_anchor=True),
+                    markov=MarkovHeadSpec(type="rnn", rank=8),
+                    confidence=ConfidenceHeadSpec(with_markov=True),
+                ),
+                dict(
+                    input_offset=1,
+                    label_offset=2,
+                    context_end_offset=-1,
+                    known_prefix_tokens=1,
+                    t1_input_slot=0,
+                    prediction_start=0,
+                    prediction_positions=(0, 1, 2, 3, 4),
+                    candidate_positions=(0, 1, 2, 3, 4),
+                    min_anchor=1,
+                    anchor_span=3,
+                    verify_window=7,
+                    step_offset=2,
+                ),
+            ),
+            (
+                "dspark_dual",
+                DSparkSpec(
+                    block=DraftOnlyBlockSpec(block_size=5),
+                    target_features=tf,
+                    mtp=mtp_spec(drop_anchor=False),
+                    markov=MarkovHeadSpec(type="rnn", rank=8),
+                    confidence=ConfidenceHeadSpec(with_markov=True),
+                ),
+                dict(
+                    input_offset=0,
+                    label_offset=1,
+                    context_end_offset=0,
+                    known_prefix_tokens=2,
+                    t1_input_slot=1,
+                    prediction_start=1,
+                    prediction_positions=(1, 2, 3, 4),
+                    candidate_positions=(1, 2, 3, 4),
+                    min_anchor=1,
+                    anchor_span=3,
+                    verify_window=6,
+                    step_offset=2,
+                ),
+            ),
+            (
+                "domino_unshift_dual",
+                DominoSpec(
+                    block=DominoBlockSpec(block_size=6, shift_label=False),
+                    target_features=tf,
+                    mtp=mtp_spec(drop_anchor=False),
+                    gru=GRUHeadSpec(hidden_size=16, projection_size=8),
+                    pure_draft_prefix_len=1,
+                ),
+                dict(
+                    input_offset=0,
+                    label_offset=0,
+                    context_end_offset=0,
+                    known_prefix_tokens=2,
+                    t1_input_slot=1,
+                    prediction_start=2,
+                    prediction_positions=(2, 3, 4, 5),
+                    candidate_positions=(2, 3, 4, 5),
+                    min_anchor=1,
+                    anchor_span=3,
+                    verify_window=6,
+                    step_offset=2,
+                ),
+            ),
+            (
+                "domino_shift_dual",
+                DominoSpec(
+                    block=DominoBlockSpec(block_size=6, shift_label=True),
+                    target_features=tf,
+                    mtp=mtp_spec(drop_anchor=False),
+                    gru=GRUHeadSpec(hidden_size=16, projection_size=8),
+                    pure_draft_prefix_len=1,
+                ),
+                dict(
+                    input_offset=0,
+                    label_offset=1,
+                    context_end_offset=0,
+                    known_prefix_tokens=2,
+                    t1_input_slot=1,
+                    prediction_start=1,
+                    prediction_positions=(1, 2, 3, 4, 5),
+                    candidate_positions=(1, 2, 3, 4),
+                    min_anchor=1,
+                    anchor_span=3,
+                    verify_window=6,
+                    step_offset=2,
+                ),
+            ),
+        ]
+        for label, spec, expected in cases:
+            with self.subTest(case=label):
+                protocol = spec.protocol
+                self.assertIsInstance(protocol, MTPBlockProtocol)
+                for attr, val in expected.items():
+                    self.assertEqual(getattr(protocol, attr), val, attr)
 
-if __name__ == "__main__":
-    unittest.main()
+        self.assertEqual(cases[4][1].suffix_start, 3)
+        self.assertEqual(cases[5][1].suffix_start, 2)
+
+    def test_immediate_post_init_rejects_too_small_block_size(self):
+        tf = draft_config().spec_config.target_features
+        with self.assertRaisesRegex(ValueError, "candidate slots"):
+            DFlashSpec(
+                block=AnchoredBlockSpec(block_size=2),
+                target_features=tf,
+                mtp=mtp_spec(drop_anchor=False),
+            )
+        with self.assertRaisesRegex(ValueError, "candidate slots"):
+            DominoSpec(
+                block=DominoBlockSpec(block_size=2, shift_label=True),
+                target_features=tf,
+                mtp=mtp_spec(drop_anchor=False),
+                gru=GRUHeadSpec(hidden_size=16, projection_size=8),
+                pure_draft_prefix_len=0,
+            )
+
+    def test_codec_round_trip_and_yaml_default_vs_strict_decode(self):
+        cfg = dmtp_config()
+        payload = encode_config(cfg)
+        self.assertEqual(decode_config(payload), cfg)
+
+        base_payload = encode_config(draft_config())
+        del base_payload["spec_config"]["mtp"]
+        parsed = parse_draft(base_payload, target_config=None)
+        self.assertIsNone(parsed.spec_config.mtp)
+        with self.assertRaisesRegex(ValueError, "missing fields"):
+            decode_config(base_payload)
+
+    def test_validate_target_checks_mtp_hidden_size(self):
+        cfg = dmtp_config()
+        target = {"hidden_size": 32, "vocab_size": 64, "num_hidden_layers": 8}
+        cfg.spec_config.validate_target(target)
+        mismatch = dataclasses.replace(
+            cfg.spec_config,
+            mtp=mtp_spec(hidden_size=64),
+        )
+        with self.assertRaisesRegex(ValueError, "mtp.hidden_size"):
+            mismatch.validate_target(target)

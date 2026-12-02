@@ -92,7 +92,6 @@ class CanonicalDesignTest(unittest.TestCase):
                         "DSparkDraftModel",
                         "DominoDraftModel",
                         "DSpineDraftModel",
-                        "DMTPDraftModel",
                     )
                     else 4
                 )
@@ -104,14 +103,9 @@ class CanonicalDesignTest(unittest.TestCase):
                     self.assertEqual(
                         _dataloader_num_workers(run.config, run.algorithm), workers
                     )
-                if draft.architecture in ("DFlash2DraftModel", "DMTPDraftModel"):
+                if draft.architecture == "DFlash2DraftModel":
                     self.assertEqual(run.algorithm.name, "dflash")
-                    self.assertEqual(
-                        run.config.training.objective,
-                        {"DFlash2DraftModel": "dflash2", "DMTPDraftModel": "dmtp"}[
-                            draft.architecture
-                        ],
-                    )
+                    self.assertEqual(run.config.training.objective, "dflash2")
 
     def test_target_metadata_is_raw_and_shared_with_capture(self):
         with TemporaryDirectory() as temp:

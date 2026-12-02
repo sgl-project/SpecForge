@@ -47,18 +47,26 @@ def has_consecutive_supervised_tokens(loss_mask: Any) -> bool:
     )
 
 
-def has_dmtp_supervised_tokens(loss_mask: Any) -> bool:
-    """Return whether one sample has a valid DMTP anchor (a >= 1 with a, a+1, a+2 supervised)."""
+def has_valid_anchor(
+    loss_mask: Any, *, min_anchor: int = 0, anchor_span: int = 2
+) -> bool:
+    """Return whether one sample has an anchor a >= min_anchor with anchor_span
+    consecutive supervised tokens a .. a + anchor_span - 1."""
 
+    if min_anchor < 0:
+        raise ValueError(f"min_anchor must be non-negative, got {min_anchor!r}")
+    if anchor_span < 1:
+        raise ValueError(f"anchor_span must be positive, got {anchor_span!r}")
     values = _unwrap_1d(loss_mask)
+    end = len(values) - anchor_span + 1
     return any(
-        bool(values[i]) and bool(values[i + 1]) and bool(values[i + 2])
-        for i in range(1, len(values) - 2)
+        all(bool(values[i + k]) for k in range(anchor_span))
+        for i in range(min_anchor, end)
     )
 
 
 __all__ = [
     "has_consecutive_supervised_tokens",
-    "has_dmtp_supervised_tokens",
+    "has_valid_anchor",
     "normalize_loss_mask_1d",
 ]

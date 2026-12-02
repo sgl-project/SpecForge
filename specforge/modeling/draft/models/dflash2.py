@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import torch
 from torch import Tensor
 from transformers.utils import ModelOutput
 
@@ -13,7 +14,7 @@ from ..pretrained import DraftPreTrainedModel
 from .assembly import build_target_context_modules
 from .context import prepare_context_inputs
 from .registry import register_draft_model
-from .unary_logits import transform_unary_logits, unary_logits_transform_is_identity
+from .token_feature_fusion import apply_mtp_conditioning, build_mtp_conditioner
 
 
 @dataclass
@@ -43,6 +44,9 @@ class DFlash2DraftModel(DraftPreTrainedModel):
                 draft, spec.target_features, backend=backend, device=device, dtype=dtype
             )
         )
+        self.mtp_fusion = build_mtp_conditioner(
+            draft, spec.mtp, device=device, dtype=dtype
+        )
         self.candidate_selector = CandidateSelector(
             hidden_size=draft.hidden_size,
             vocab_size=draft.vocab_size,
@@ -56,10 +60,18 @@ class DFlash2DraftModel(DraftPreTrainedModel):
 
     def unary_logits_transform_is_identity(self) -> bool:
         """Losses skip the FP32 logit copy when the transform only upcasts."""
-        return unary_logits_transform_is_identity(self.config.draft.spec_config)
+        spec = self.config.draft.spec_config
+        return spec.output_multiplier == 1 and spec.final_logit_softcapping is None
 
     def transform_unary_logits(self, logits: Tensor) -> Tensor:
-        return transform_unary_logits(logits, self.config.draft.spec_config)
+        spec = self.config.draft.spec_config
+        if self.unary_logits_transform_is_identity():
+            return logits.float()
+        logits = logits.float() * spec.output_multiplier
+        if spec.final_logit_softcapping is not None:
+            cap = spec.final_logit_softcapping
+            logits = torch.tanh(logits / cap) * cap
+        return logits
 
     def compute_logits(self, hidden: Tensor) -> Tensor:
         return self.transform_unary_logits(self.lm_head(hidden))
@@ -70,18 +82,27 @@ class DFlash2DraftModel(DraftPreTrainedModel):
         target_features: Tensor,
         layer_inputs: Sequence[LayerInputs],
         *,
+        mtp_features: Tensor | None = None,
         output_logits: bool = True,
     ) -> DFlash2Output:
         if input_ids.ndim != 2:
             raise ValueError("input_ids must be [batch, draft_sequence]")
         if type(output_logits) is not bool:
             raise TypeError("output_logits must be boolean")
+        protocol = self.config.draft.spec_config.protocol
+        embeddings = apply_mtp_conditioning(
+            self.embed_tokens(input_ids),
+            self.mtp_fusion,
+            mtp_features,
+            slots=protocol.num_model_slots,
+            t1_slot=protocol.t1_input_slot,
+        )
         prepared = prepare_context_inputs(
             self.fusion,
             target_features,
             layer_inputs,
             num_layers=self.backbone.num_layers,
         )
-        hidden = self.backbone(self.embed_tokens(input_ids), prepared)
+        hidden = self.backbone(embeddings, prepared)
         logits = self.compute_logits(hidden) if output_logits else None
         return DFlash2Output(hidden_states=hidden, logits=logits)

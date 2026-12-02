@@ -25,8 +25,8 @@ from specforge.algorithms.objectives.inputs import (
     prepare_blocks,
 )
 from specforge.application.composition import resolve_run
-from specforge.config.draft.architecture.block import ExternalFirstBlockSpec
-from specforge.config.draft.architecture.dmtp import MTPFeatureSpec
+from specforge.config.draft.architecture.block import AnchoredBlockSpec
+from specforge.config.draft.architecture.mtp_conditioning import MTPConditioningSpec
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.norm import RMSNormSpec
@@ -65,8 +65,8 @@ def _dmtp_server_capture_draft():
         draft,
         spec_config=replace(
             draft.spec_config,
-            mtp_features=replace(
-                draft.spec_config.mtp_features,
+            mtp=replace(
+                draft.spec_config.mtp,
                 hidden_size=draft.spec_config.target_features.hidden_size,
             ),
         ),
@@ -84,15 +84,16 @@ def _dual_anchor_dflash2_dmtp_draft(*, block_size: int = 5):
         },
         spec_config=replace(
             base.spec_config,
-            block=ExternalFirstBlockSpec(block_size=block_size, mtp_drop_anchor=False),
-            mtp_features=MTPFeatureSpec(
+            block=AnchoredBlockSpec(block_size=block_size),
+            mtp=MTPConditioningSpec(
                 hidden_size=base.spec_config.target_features.hidden_size,
                 conditioning="residual_lowrank",
                 residual_rank=8,
                 residual_eps=1e-6,
+                drop_anchor=False,
             ),
             selector_rank=8,
-            selector_top_k=4,
+            selector_top_k=16,
         ),
     )
 
@@ -451,7 +452,7 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
             draft_config=dmtp_model_config(),
             capture_layers=(1, 3),
         )
-        with self.assertRaisesRegex(ValueError, r"mtp_features\.hidden_size"):
+        with self.assertRaisesRegex(ValueError, r"mtp\.hidden_size"):
             build_capture_client(args, {"hidden_size": 32}, bad_plan)
 
         good_plan = SimpleNamespace(
@@ -491,7 +492,7 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
                 },
             )
             bad_resolved = resolve_run(bad_cfg)
-            with self.assertRaisesRegex(ValueError, r"mtp_features\.hidden_size"):
+            with self.assertRaisesRegex(ValueError, r"mtp\.hidden_size"):
                 resolve_server_capture_contract(
                     bad_resolved.config, algorithm=bad_resolved.algorithm
                 )
@@ -526,7 +527,7 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
                 resolved.config, algorithm=resolved.algorithm
             )
             self.assertEqual(
-                contract.mtp_hidden_size, draft.spec_config.mtp_features.hidden_size
+                contract.mtp_hidden_size, draft.spec_config.mtp.hidden_size
             )
 
             probed_modules = []
@@ -654,7 +655,7 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
             )
 
             hidden_width = draft.spec_config.target_features.hidden_size
-            mtp_width = draft.spec_config.mtp_features.hidden_size
+            mtp_width = draft.spec_config.mtp.hidden_size
 
             def post_fn(url, json_body, timeout):
                 body = json_body
@@ -771,14 +772,16 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
         result = runtime(batch, step=0, total_steps=1, collect_detailed_metrics=True)
         ratio_keys = set(result.ratios.keys())
         sum_keys = set(result.sums.keys())
-        self.assertFalse(any(k.startswith("dflash/") for k in ratio_keys | sum_keys))
-        self.assertIn("dmtp/hard_label/t1_conditioned_walk_accepted_length", ratio_keys)
+        self.assertTrue(any(k.startswith("dflash/") for k in ratio_keys | sum_keys))
         self.assertIn(
-            "dmtp/hard_label/t1_conditioned_unary_greedy_accepted_length", ratio_keys
+            "dflash/hard_label/t1_conditioned_walk_accepted_length", ratio_keys
         )
-        self.assertIn("dmtp/hard_label/block_count", sum_keys)
+        self.assertIn(
+            "dflash/hard_label/t1_conditioned_unary_greedy_accepted_length", ratio_keys
+        )
+        self.assertIn("dflash/hard_label/block_count", sum_keys)
         walk_num, walk_den = result.ratios[
-            "dmtp/hard_label/t1_conditioned_walk_accepted_length"
+            "dflash/hard_label/t1_conditioned_walk_accepted_length"
         ]
         # Every visited DMTP round advances at least 2 tokens conditioned on T1.
         self.assertGreaterEqual(walk_num.item() / walk_den.item(), 2.0)
@@ -799,18 +802,7 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
             "hidden_states": torch.randn(1, seq_len, 64),
             "mtp_hidden_states": torch.randn(1, seq_len, 32),
         }
-        block = draft.spec_config.block
-        blocks = prepare_blocks(
-            draft,
-            batch,
-            num_anchors=3,
-            input_offset=block.input_offset,
-            label_offset=block.input_offset,
-            context_offset=draft.spec_config.context_end_offset,
-            known_prefix_tokens=block.known_prefix_tokens,
-            min_anchor=1,
-            anchor_span=3,
-        )
+        blocks = prepare_blocks(draft, batch, num_anchors=3)
         # Dual-anchor layout: slot 0 = A, slot 1 = T1, slots 2..4 = MASK.
         block_ids = blocks.input_ids.reshape_as(blocks.labels)
         self.assertTrue(torch.equal(block_ids[..., 0], blocks.anchors))
@@ -836,7 +828,14 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
 
         # Full objective forward/backward trains backbone, fusion, mtp_fusion, and selector.
         model = build_draft_model(draft, backend="sdpa", dtype=torch.float32)
-        runtime = build_objective_model(model, options={"num_anchors": 3})
+        runtime = build_objective_model(
+            model,
+            options={
+                "num_anchors": 3,
+                "selector_warmup_ratio": 0.0,
+                "selector_ramp_ratio": 0.0,
+            },
+        )
         result = runtime(batch, step=0, total_steps=2, collect_detailed_metrics=True)
         self.assertTrue(torch.isfinite(result.loss))
         result.loss.backward()
@@ -867,36 +866,36 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
 
         # Diagnostics use dmtp/* with prediction_start=2 (position_1..position_3 only).
         all_keys = set(result.ratios.keys()) | set(result.sums.keys())
-        self.assertFalse(any(k.startswith(("dflash/", "dflash2/")) for k in all_keys))
+        self.assertTrue(any(k.startswith("dflash2/selector/") for k in all_keys))
         self.assertIn(
-            "dmtp/hard_label/t1_conditioned_walk_accepted_length", result.ratios
+            "dflash/hard_label/t1_conditioned_walk_accepted_length", result.ratios
         )
         self.assertIn(
-            "dmtp/selector/t1_conditioned_walk_accepted_length", result.ratios
+            "dflash2/selector/t1_conditioned_walk_accepted_length", result.ratios
         )
         self.assertIn(
-            "dmtp/selector/t1_conditioned_greedy_accepted_length", result.ratios
+            "dflash2/selector/t1_conditioned_greedy_accepted_length", result.ratios
         )
-        self.assertIn("dmtp/selector/loss", result.ratios)
+        self.assertIn("dflash2/selector/loss", result.ratios)
         self.assertIn("position_1/hard_label/unary_top1_accuracy", result.ratios)
         self.assertIn("position_3/hard_label/unary_top1_accuracy", result.ratios)
         self.assertNotIn("position_4/hard_label/unary_top1_accuracy", result.ratios)
         for key in (
-            "dmtp/hard_label/t1_conditioned_walk_accepted_length",
-            "dmtp/selector/t1_conditioned_walk_accepted_length",
+            "dflash/hard_label/t1_conditioned_walk_accepted_length",
+            "dflash2/selector/t1_conditioned_walk_accepted_length",
         ):
             num, den = result.ratios[key]
             self.assertGreater(den.item(), 0.0, key)
             self.assertGreaterEqual(num.item() / den.item(), 2.0, key)
 
     def test_dmtp_never_selects_anchor_zero_or_unsupervised_t2(self):
-        from specforge.data.loss_mask import has_dmtp_supervised_tokens
+        from specforge.data.loss_mask import has_valid_anchor
 
         # Dataset filter requires a >= 1 with (a, a+1, a+2) supervised.
         for bad in ([1, 1], [1, 1, 0, 0], [0, 1, 1], [1, 1, 1], [0, 1, 1, 0, 1, 1]):
-            self.assertFalse(has_dmtp_supervised_tokens(bad), bad)
+            self.assertFalse(has_valid_anchor(bad, min_anchor=1, anchor_span=3), bad)
         for good in ([0, 1, 1, 1], [1, 1, 1, 1], [0, 0, 1, 1, 1, 0]):
-            self.assertTrue(has_dmtp_supervised_tokens(good), good)
+            self.assertTrue(has_valid_anchor(good, min_anchor=1, anchor_span=3), good)
 
         draft = _dmtp_server_capture_draft()
         batch = {
@@ -998,7 +997,7 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
                     "loss_mask": torch.ones((2, seq_len), dtype=torch.long),
                     "hidden_states": torch.randn((2, seq_len, draft.hidden_size * 2)),
                     "mtp_hidden_states": torch.randn(
-                        (2, seq_len, draft.spec_config.mtp_features.hidden_size)
+                        (2, seq_len, draft.spec_config.mtp.hidden_size)
                     ),
                 }
                 batch["loss_mask"][:, 0] = 0
@@ -1130,7 +1129,7 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
                                 (
                                     2,
                                     seq_len,
-                                    draft.spec_config.mtp_features.hidden_size,
+                                    draft.spec_config.mtp.hidden_size,
                                 ),
                                 device=device,
                                 dtype=dtype,

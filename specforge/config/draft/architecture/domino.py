@@ -7,6 +7,11 @@ from .._validation import boolean, positive_int
 from .base import ArchitectureSpec
 from .block import BlockProtocol
 from .features import TargetFeatureSpec
+from .mtp_conditioning import (
+    MTPConditioningSpec,
+    resolve_mtp_protocol,
+    validate_mtp_field,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -21,6 +26,10 @@ class DominoBlockSpec(BlockProtocol):
 
     @property
     def label_offset(self) -> int:
+        return int(self.shift_label)
+
+    @property
+    def tail_unused_slots(self) -> int:
         return int(self.shift_label)
 
     @property
@@ -63,6 +72,7 @@ class GRUHeadSpec:
 class DominoSpec(ArchitectureSpec):
     block: DominoBlockSpec
     target_features: TargetFeatureSpec
+    mtp: MTPConditioningSpec | None
     gru: GRUHeadSpec
     pure_draft_prefix_len: int
 
@@ -71,6 +81,7 @@ class DominoSpec(ArchitectureSpec):
             raise ValueError("block must be a DominoBlockSpec")
         if type(self.target_features) is not TargetFeatureSpec:
             raise ValueError("target_features must be a TargetFeatureSpec")
+        validate_mtp_field(self.mtp)
         if type(self.gru) is not GRUHeadSpec:
             raise ValueError("gru must be a GRUHeadSpec")
         if (
@@ -78,16 +89,19 @@ class DominoSpec(ArchitectureSpec):
             or self.pure_draft_prefix_len < 0
         ):
             raise ValueError("pure_draft_prefix_len must be a nonnegative integer")
-        if self.suffix_start >= self.block.block_size:
+        protocol = self.protocol
+        if self.suffix_start >= protocol.num_model_slots:
             raise ValueError("pure_draft_prefix_len must leave a nonempty GRU suffix")
 
     @property
     def suffix_start(self) -> int:
-        return self.pure_draft_prefix_len + 1 - self.block.label_offset
+        return self.pure_draft_prefix_len + self.protocol.prediction_start
 
     def validate_target(self, target: Mapping) -> None:
         self.target_features.validate_target(target)
+        if self.mtp is not None:
+            self.mtp.validate_target(target)
 
     @property
-    def protocol(self) -> DominoBlockSpec:
-        return self.block
+    def protocol(self) -> BlockProtocol:
+        return resolve_mtp_protocol(self.block, self.mtp)

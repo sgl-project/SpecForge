@@ -56,7 +56,7 @@ def resolve_server_capture_contract(
     mtp_hidden_size = None
     if streaming.layout.mtp_hidden_feature is not None:
         mtp_hidden_size = validate_mtp_hidden_size(
-            draft_cfg["spec_config"]["mtp_features"]["hidden_size"],
+            draft_cfg["spec_config"]["mtp"]["hidden_size"],
             hidden_size,
             context="server capture",
         )

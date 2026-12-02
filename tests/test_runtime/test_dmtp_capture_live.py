@@ -37,11 +37,11 @@ class DMTPLiveTest(unittest.TestCase):
 
         from specforge.algorithms.objectives import build_objective_model
         from specforge.config.draft import DraftConfig
-        from specforge.config.draft.architecture import DMTPSpec
-        from specforge.config.draft.architecture.dmtp import (
-            ExternalFirstBlockSpec,
-            MTPFeatureSpec,
+        from specforge.config.draft.architecture import (
+            DFlash2Spec,
+            MTPConditioningSpec,
         )
+        from specforge.config.draft.architecture.block import AnchoredBlockSpec
         from specforge.config.draft.architecture.features import TargetFeatureSpec
         from specforge.config.draft.attention import GQASpec
         from specforge.config.draft.layer import LayerSpec
@@ -211,7 +211,7 @@ class DMTPLiveTest(unittest.TestCase):
         self.assertGreater(actual[1:].abs().max().item(), 0.0)
 
         draft_cfg = DraftConfig(
-            architecture="DMTPDraftModel",
+            architecture="DFlash2DraftModel",
             hidden_size=5120,
             vocab_size=248320,
             draft_vocab_size=248320,
@@ -238,16 +238,17 @@ class DMTPLiveTest(unittest.TestCase):
             norm_config=RMSNormSpec(eps=1e-6),
             residual_config=StandardResidualSpec(),
             rope_parameters=DefaultRoPESpec(rope_theta=10000000.0),
-            spec_config=DMTPSpec(
-                block=ExternalFirstBlockSpec(block_size=4, mtp_drop_anchor=False),
+            spec_config=DFlash2Spec(
+                block=AnchoredBlockSpec(block_size=4),
                 target_features=TargetFeatureSpec(
                     hidden_size=5120, mask_token_id=248070, target_layer_ids=(1,)
                 ),
-                mtp_features=MTPFeatureSpec(
+                mtp=MTPConditioningSpec(
                     hidden_size=5120,
                     conditioning="residual_lowrank",
                     residual_rank=256,
                     residual_eps=1e-6,
+                    drop_anchor=False,
                 ),
                 selector_rank=256,
                 selector_top_k=16,

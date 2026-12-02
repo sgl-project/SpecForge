@@ -316,7 +316,7 @@ def build_capture_client(args, model_config, plan):
         from specforge.inference.capture import validate_mtp_hidden_size
 
         mtp_hidden_size = validate_mtp_hidden_size(
-            plan.draft_config.spec_config.mtp_features.hidden_size,
+            plan.draft_config.spec_config.mtp.hidden_size,
             hidden_size,
             context="offline capture",
         )

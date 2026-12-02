@@ -2,17 +2,17 @@
 
 from dataclasses import dataclass
 
-from specforge.data.loss_mask import has_consecutive_supervised_tokens
+import torch
 
 from ..base import check_options
 from ..configuration import LossDefinition
-from ..diagnostics import block_diagnostics, diagnostic_requirements
+from ..diagnostics import block_diagnostics, diagnostic_requirements, report_token_loss
+from ..execution import accepted_draft_tokens
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
 from ..plan import LossPlan, LossTerm
 from ..predictions import PredictionBatch, block_chunk_size
 from ..registry import TrainingRequirements, register_protocol
-from ._selector import selector_compute, selector_scale, validate_selector_options
 from .dflash import COMMON_MODULES
 
 
@@ -24,8 +24,6 @@ from .dflash import COMMON_MODULES
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
         capture_method="dflash",
-        minimum_loss_tokens=2,
-        loss_mask_filter=has_consecutive_supervised_tokens,
         dataloader_workers=8,
         liger_by_default=True,
     ),
@@ -38,7 +36,7 @@ from .dflash import COMMON_MODULES
         "chain_positions",
         "acceptance_chain",
     ),
-    trains=COMMON_MODULES + ("candidate_selector",),
+    trains=COMMON_MODULES + ("mtp_fusion", "candidate_selector"),
 )
 @dataclass
 class DFlash2Objective:
@@ -72,14 +70,39 @@ class DFlash2Objective:
         check_options(
             counts={"num_anchors": self.num_anchors},
             positive={"loss_decay_gamma": self.loss_decay_gamma},
+            probabilities={
+                "selector_warmup_ratio": self.selector_warmup_ratio,
+                "selector_ramp_ratio": self.selector_ramp_ratio,
+            },
+            zero_counts={
+                "selector_warmup_steps": self.selector_warmup_steps,
+                "selector_ramp_steps": self.selector_ramp_steps,
+            },
         )
-        validate_selector_options(self)
+        for name in ("warmup", "ramp"):
+            if getattr(self, f"selector_{name}_steps") is not None and getattr(
+                self, f"selector_{name}_ratio"
+            ):
+                raise ValueError(f"selector {name} must use steps or ratio, not both")
+        if type(self.selector_stop_gradient) is not bool:
+            raise ValueError("selector_stop_gradient must be boolean")
 
     def selector_scale(self, step, total_steps):
-        return selector_scale(self, step, total_steps)
+        if (self.selector_warmup_ratio or self.selector_ramp_ratio) and not total_steps:
+            raise ValueError("selector ratio schedule requires total_steps")
+        warmup = self.selector_warmup_steps
+        ramp = self.selector_ramp_steps
+        if warmup is None:
+            warmup = int((total_steps or 0) * self.selector_warmup_ratio)
+        if ramp is None:
+            ramp = int((total_steps or 0) * self.selector_ramp_ratio)
+        if step < warmup:
+            return 0.0
+        return min((step - warmup + 1) / ramp, 1.0) if ramp else 1.0
 
     def __call__(self, runtime, batch, *, step, total_steps, **context):
         model = runtime.draft_model
+        protocol = model.config.draft.spec_config.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
@@ -89,14 +112,63 @@ class DFlash2Objective:
             blocks.input_ids,
             batch["hidden_states"],
             blocks.layer_inputs,
+            mtp_features=blocks.mtp_features,
             output_logits=False,
         )
         scale = self.selector_scale(step, total_steps)
-        compute = selector_compute(
-            model.candidate_selector,
-            top_k=model.config.draft.spec_config.selector_top_k,
-            stop_gradient=self.selector_stop_gradient,
-        )
+
+        def compute(calc):
+            top_k = model.config.draft.spec_config.selector_top_k
+            predictions, labels = calc.predictions, calc.labels
+            if calc.request.terms[0].loss.kind in ("ce", "ce_l1"):
+                calc.run((0,), top_k=top_k)
+                stats = calc.statistics[0]
+                ids, unary = stats["topk_ids"], stats["topk_values"]
+            else:
+                calc.run((0,))
+                terms = calc.evaluate(
+                    "candidates",
+                    TokenLoss(kind="ce"),
+                    calc.outputs()["logits"],
+                    labels,
+                    top_k=top_k,
+                    term_index=0,
+                )
+                ids = terms.statistics["topk_ids"]
+                unary = terms.statistics["topk_values"]
+            report_token_loss(calc)
+            hidden = predictions.hidden
+            if self.selector_stop_gradient:
+                unary, hidden = unary.detach(), hidden.detach()
+            scores = model.candidate_selector.score_candidates(
+                candidate_ids=ids,
+                unary_logits=unary,
+                hidden_states=hidden,
+                predecessor_ids=predictions.context_inputs["predecessors"],
+            )
+            covered = ids == labels[..., None]
+            selector = calc.evaluate_term(
+                1,
+                scores,
+                covered.long().argmax(-1),
+                teacher=(
+                    calc.teacher.gather(-1, ids) if calc.teacher is not None else None
+                ),
+            ).values * covered.any(-1)
+            calc.add(1, selector)
+            if predictions.acceptance_slots is not None:
+                # Up to the first miss, autoregressive greedy predecessors equal
+                # the ground-truth predecessors ``scores`` already used.
+                with torch.no_grad():
+                    selected = ids.gather(-1, scores.argmax(-1, keepdim=True)).squeeze(
+                        -1
+                    )
+                    calc.ratios["accepted_draft_tokens"] = accepted_draft_tokens(
+                        selected == labels,
+                        calc.request.terms[0].mask > 0,
+                        predictions.acceptance_slots,
+                    )
+
         predictions = runtime.block_predictions(
             output,
             blocks,
@@ -119,6 +191,11 @@ class DFlash2Objective:
                 selector=model.candidate_selector,
                 # a zero coefficient freezes the selector: no objective to report
                 selector_alpha=coefficient * scale if coefficient > 0 else None,
+                walk_step=protocol.step_offset,
+                prediction_start=protocol.prediction_start,
+                length_tag=(
+                    "t1_conditioned_" if protocol.num_external_candidates else ""
+                ),
             ),
             chunk_size=chunk_size,
         )

@@ -241,6 +241,24 @@ def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConf
     values.setdefault("schema_version", SCHEMA_VERSION)
     values.setdefault("model_type", MODEL_TYPE)
     values.setdefault("conv_configs", {})
+    # YAML omission means no external MTP conditioning; canonical decode stays strict.
+    arch = values.get("architectures")
+    spec_cfg = values.get("spec_config")
+    if (
+        isinstance(arch, (list, tuple))
+        and len(arch) == 1
+        and isinstance(arch[0], str)
+        and isinstance(spec_cfg, Mapping)
+        and "mtp" not in spec_cfg
+    ):
+        try:
+            spec_schema = architecture_spec(arch[0]).schema
+        except ValueError:
+            spec_schema = None
+        if spec_schema is not None and any(
+            f.name == "mtp" for f in fields(spec_schema)
+        ):
+            values["spec_config"] = {"mtp": None, **spec_cfg}
     # YAML omission means inherit the explicitly supplied model-level RoPE.
     # Canonical decoding remains strict and requires the resolved choice.
     if isinstance(values.get("attention_configs"), Mapping):

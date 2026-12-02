@@ -1,4 +1,4 @@
-"""Token/feature conditioning modules shared by MTP and DMTP draft inputs."""
+"""Token/feature conditioning modules shared by MTP and block-parallel drafts."""
 
 import torch
 import torch.nn.functional as F
@@ -6,13 +6,20 @@ from torch import Tensor, nn
 from transformers import initialization as init
 
 from specforge.config.draft._validation import positive_int, positive_number
+from specforge.config.draft.architecture.mtp_conditioning import MTPConditioningSpec
+from specforge.config.draft.model import DraftConfig
 from specforge.config.draft.norm import NormSpec
 
 from ..layers import build_component
 
 
-class _ZeroInitLinear(nn.Linear):
-    """Linear projection initialized to zero so residual adapters start at identity."""
+class _ZeroLinear(nn.Linear):
+    """Leaf Linear initialized to zero so residual adapters start at identity.
+
+    Keeping reset_draft_parameters on the leaf module ensures post-order
+    ``apply(_initialize_weights)`` (including FSDP2 meta materialization) and
+    HF ``from_pretrained`` partial loads both behave identically.
+    """
 
     def reset_draft_parameters(self) -> None:
         init.zeros_(self.weight)
@@ -21,11 +28,7 @@ class _ZeroInitLinear(nn.Linear):
 
 
 class NormalizedTokenFeatureFusion(nn.Module):
-    """Fuse aligned [batch, positions, width] tensors without shifting or detaching.
-
-    When ``residual=False`` (default), returns ``fc(cat(norm(e), norm(f)))``.
-    When ``residual=True``, zero-initializes ``fc`` and returns ``e + fc(...)``.
-    """
+    """Fuse aligned [batch, positions, width] tensors without shifting or detaching."""
 
     def __init__(
         self,
@@ -50,7 +53,7 @@ class NormalizedTokenFeatureFusion(nn.Module):
         self.pre_fc_norm_hidden = build_component(
             "norm", norm, hidden_size=feature_size, device=device, dtype=dtype
         )
-        linear_cls = _ZeroInitLinear if residual else nn.Linear
+        linear_cls = _ZeroLinear if residual else nn.Linear
         self.fc = linear_cls(
             hidden_size + feature_size,
             hidden_size,
@@ -85,12 +88,7 @@ class NormalizedTokenFeatureFusion(nn.Module):
 
 
 class LowRankMTPResidualConditioner(nn.Module):
-    """Low-rank residual adapter adding ``up(silu(down(rms_norm(h_MTP))))`` to ``e_T1``.
-
-    Matches the released DMTP 27B conditioner (``MTPT1Residual``): parameter-free
-    fp32 RMS normalization on ``features``, SiLU bottleneck of width ``rank``, and
-    zero-initialized ``up`` projection so training starts at identity on ``e_T1``.
-    """
+    """Low-rank residual adapter adding ``up(silu(down(rms_norm(h_MTP))))`` to ``e_T1``."""
 
     def __init__(
         self,
@@ -114,9 +112,7 @@ class LowRankMTPResidualConditioner(nn.Module):
         self.down = nn.Linear(
             feature_size, rank, bias=False, device=device, dtype=dtype
         )
-        self.up = _ZeroInitLinear(
-            rank, hidden_size, bias=False, device=device, dtype=dtype
-        )
+        self.up = _ZeroLinear(rank, hidden_size, bias=False, device=device, dtype=dtype)
         self.up.reset_draft_parameters()
 
     def forward(self, embeddings: Tensor, features: Tensor) -> Tensor:
@@ -136,3 +132,68 @@ class LowRankMTPResidualConditioner(nn.Module):
         ).to(features.dtype)
         residual = self.up(F.silu(self.down(normalized)))
         return embeddings + residual
+
+
+def build_mtp_conditioner(
+    draft: DraftConfig,
+    mtp: MTPConditioningSpec | None,
+    *,
+    device=None,
+    dtype=None,
+) -> nn.Module | None:
+    """Construct the optional T1 MTP conditioning module (None when mtp is disabled)."""
+    if mtp is None:
+        return None
+    if mtp.conditioning == "residual_lowrank":
+        return LowRankMTPResidualConditioner(
+            hidden_size=draft.hidden_size,
+            feature_size=mtp.hidden_size,
+            rank=mtp.residual_rank,
+            eps=mtp.residual_eps,
+            device=device,
+            dtype=dtype,
+        )
+    return NormalizedTokenFeatureFusion(
+        hidden_size=draft.hidden_size,
+        feature_size=mtp.hidden_size,
+        norm=draft.norm_config,
+        residual=mtp.conditioning == "residual_fusion",
+        device=device,
+        dtype=dtype,
+    )
+
+
+def apply_mtp_conditioning(
+    embeddings: Tensor,
+    mtp_fusion: nn.Module | None,
+    mtp_features: Tensor | None,
+    *,
+    slots: int,
+    t1_slot: int | None,
+) -> Tensor:
+    """Inject aligned external MTP features into each block's T1 slot.
+
+    Non-MTP fast path returns ``embeddings`` untouched without requiring
+    whole-block lengths. When enabled, strictly validates both presence and
+    exact [batch, num_blocks, feature_size] alignment.
+    """
+    if mtp_fusion is None and mtp_features is None:
+        return embeddings
+    if mtp_fusion is None:
+        raise ValueError("mtp_features provided for a model without mtp conditioning")
+    if mtp_features is None:
+        raise ValueError("mtp_features is required when mtp conditioning is configured")
+    if embeddings.ndim != 3 or embeddings.shape[1] % slots:
+        raise ValueError("embeddings must be [batch, whole draft blocks, hidden_size]")
+    batch_size, seq_len, hidden_size = embeddings.shape
+    num_blocks = seq_len // slots
+    blocks = embeddings.reshape(batch_size, num_blocks, slots, hidden_size)
+    conditioned = mtp_fusion(blocks[..., t1_slot, :], mtp_features)
+    return torch.cat(
+        (
+            blocks[..., :t1_slot, :],
+            conditioned.unsqueeze(-2),
+            blocks[..., t1_slot + 1 :, :],
+        ),
+        dim=-2,
+    ).flatten(1, 2)

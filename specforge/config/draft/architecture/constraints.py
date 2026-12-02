@@ -48,22 +48,3 @@ def validate_dflash2(config: DraftConfig) -> None:
             raise ValueError(
                 f"layer_configs.{name}: convolution must support block_sublayer_pair"
             )
-
-
-def validate_dmtp(config: DraftConfig) -> None:
-    validate_target_context(config)
-    if (
-        config.spec_config.selector_top_k is not None
-        and config.spec_config.selector_top_k > config.draft_vocab_size
-    ):
-        raise ValueError("spec_config.selector_top_k must not exceed draft_vocab_size")
-    for name, layer in config.layer_configs.items():
-        if layer.sublayer_conv is None:
-            continue
-        if (
-            "block_sublayer_pair"
-            not in config.conv_configs[layer.sublayer_conv].capabilities()
-        ):
-            raise ValueError(
-                f"layer_configs.{name}: convolution must support block_sublayer_pair"
-            )

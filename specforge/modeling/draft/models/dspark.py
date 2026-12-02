@@ -15,6 +15,7 @@ from ..pretrained import DraftPreTrainedModel
 from .assembly import build_target_context_modules
 from .context import prepare_context_inputs
 from .registry import register_draft_model
+from .token_feature_fusion import apply_mtp_conditioning, build_mtp_conditioner
 
 
 @dataclass
@@ -45,6 +46,9 @@ class DSparkDraftModel(DraftPreTrainedModel):
                 draft, spec.target_features, backend=backend, device=device, dtype=dtype
             )
         )
+        self.mtp_fusion = build_mtp_conditioner(
+            draft, spec.mtp, device=device, dtype=dtype
+        )
         self.markov_head = build_markov_head(
             spec.markov,
             vocab_size=draft.vocab_size,
@@ -70,6 +74,7 @@ class DSparkDraftModel(DraftPreTrainedModel):
         layer_inputs: Sequence[LayerInputs],
         *,
         predecessor_ids: Tensor | None = None,
+        mtp_features: Tensor | None = None,
         output_logits: bool = True,
     ) -> DSparkOutput:
         slots = self.config.draft.spec_config.protocol.num_model_slots
@@ -92,7 +97,15 @@ class DSparkDraftModel(DraftPreTrainedModel):
             layer_inputs,
             num_layers=self.backbone.num_layers,
         )
-        hidden = self.backbone(self.embed_tokens(input_ids), prepared)
+        protocol = self.config.draft.spec_config.protocol
+        embeddings = apply_mtp_conditioning(
+            self.embed_tokens(input_ids),
+            self.mtp_fusion,
+            mtp_features,
+            slots=protocol.num_model_slots,
+            t1_slot=protocol.t1_input_slot,
+        )
+        hidden = self.backbone(embeddings, prepared)
         if not output_logits:
             return DSparkOutput(hidden_states=hidden)
         return DSparkOutput(
@@ -114,21 +127,50 @@ class DSparkDraftModel(DraftPreTrainedModel):
                 "configured Markov head requires integer predecessor_ids "
                 "aligned with hidden states"
             )
+        protocol = self.config.draft.spec_config.protocol
+        start = protocol.prediction_start
         logits = self.lm_head(hidden)
+        shape = (hidden.shape[0], hidden.shape[1] // slots, slots)
         if self.markov_head is not None:
-            shape = (hidden.shape[0], hidden.shape[1] // slots, slots)
-            logits = self.markov_head.apply_block_logits(
-                logits.reshape(*shape, logits.shape[-1]),
-                token_ids=predecessor_ids.reshape(shape),
-                hidden_states=hidden.reshape(*shape, hidden.shape[-1]),
-            ).reshape_as(logits)
+            logits_blocks = logits.reshape(*shape, logits.shape[-1])
+            hidden_blocks = hidden.reshape(*shape, hidden.shape[-1])
+            prev_blocks = predecessor_ids.reshape(shape)
+            if start == 0:
+                logits = self.markov_head.apply_block_logits(
+                    logits_blocks,
+                    token_ids=prev_blocks,
+                    hidden_states=hidden_blocks,
+                ).reshape_as(logits)
+            else:
+                updated = self.markov_head.apply_block_logits(
+                    logits_blocks[..., start:, :],
+                    token_ids=prev_blocks[..., start:],
+                    hidden_states=hidden_blocks[..., start:, :],
+                )
+                logits = torch.cat(
+                    (logits_blocks[..., :start, :], updated), dim=-2
+                ).reshape_as(logits)
         confidence = None
         if self.confidence_head is not None:
-            features = hidden
-            if self.config.draft.spec_config.confidence.with_markov:
-                previous = self.markov_head.get_prev_embeddings(predecessor_ids).to(
-                    hidden.dtype
-                )
-                features = torch.cat((hidden, previous), dim=-1)
-            confidence = self.confidence_head(features).float()
+            if start == 0:
+                features = hidden
+                if self.config.draft.spec_config.confidence.with_markov:
+                    previous = self.markov_head.get_prev_embeddings(predecessor_ids).to(
+                        hidden.dtype
+                    )
+                    features = torch.cat((hidden, previous), dim=-1)
+                confidence = self.confidence_head(features).float()
+            else:
+                pred_hidden = hidden.reshape(*shape, hidden.shape[-1])[..., start:, :]
+                features = pred_hidden
+                if self.config.draft.spec_config.confidence.with_markov:
+                    pred_prev = predecessor_ids.reshape(shape)[..., start:]
+                    previous = self.markov_head.get_prev_embeddings(pred_prev).to(
+                        hidden.dtype
+                    )
+                    features = torch.cat((pred_hidden, previous), dim=-1)
+                pred_conf = self.confidence_head(features).float()
+                confidence = torch.cat(
+                    (pred_conf.new_zeros(*shape[:-1], start), pred_conf), dim=-1
+                ).reshape(hidden.shape[0], hidden.shape[1])
         return {"logits": logits, "confidence_scores": confidence}

@@ -233,7 +233,16 @@ def diagnostic_requirements(objective):
 
 
 def prediction_diagnostics(
-    runtime, predictions, blocks, measure, *, enabled, chunk_size, slots=slice(None)
+    runtime,
+    predictions,
+    blocks,
+    measure,
+    *,
+    enabled,
+    chunk_size,
+    slots=slice(None),
+    step_offset=1,
+    length_tag="",
 ):
     """Defer algorithm metrics over whole prediction blocks until a logging step."""
     if not enabled:
@@ -246,12 +255,22 @@ def prediction_diagnostics(
         measure,
         chunk_size=chunk_size,
         slots=slots,
+        step_offset=step_offset,
+        length_tag=length_tag,
     )
 
 
 @torch.no_grad()
 def collect_prediction_metrics(
-    runtime, predictions, blocks, measure, *, chunk_size, slots
+    runtime,
+    predictions,
+    blocks,
+    measure,
+    *,
+    chunk_size,
+    slots,
+    step_offset=1,
+    length_tag="",
 ):
     """Merge additive chunk reports before computing walks across sampled anchors.
 
@@ -286,8 +305,13 @@ def collect_prediction_metrics(
             )
     valid = (predictions.mask[..., slots] > 0).any(-1).view_as(blocks.anchors)
     for name, chunks in prefixes.items():
-        ratios[f"{name}/walk_accepted_length"] = compute_walk_accepted_length_terms(
-            torch.cat(chunks).view_as(blocks.anchors), blocks.anchors, valid
+        ratios[f"{name}/{length_tag}walk_accepted_length"] = (
+            compute_walk_accepted_length_terms(
+                torch.cat(chunks).view_as(blocks.anchors),
+                blocks.anchors,
+                valid,
+                step_offset=step_offset,
+            )
         )
     return ratios, {}
 
