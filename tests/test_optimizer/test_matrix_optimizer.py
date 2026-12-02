@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Dict, Mapping, Tuple
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -29,6 +30,7 @@ from specforge.optimizer import (
 )
 from specforge.optimizers.matrix import (
     MAX_MATRIX_ASPECT_RATIO,
+    _MatrixPlacement,
     classify_muon_parameters,
     format_partition_manifest,
     lpt_assign_owners,
@@ -536,6 +538,35 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 with self.assertRaisesRegex(ValueError, "no matrix parameter"):
                     build_optimizer(_Blocks(), _preset_spec(kind))
+
+    def test_non_fp32_master_parameters_are_refused_at_construction(self):
+        matrix_bf16 = _TwoMatrixModel()
+        matrix_bf16.backbone.layers[0].q_proj.to(torch.bfloat16)
+        with self.assertRaisesRegex(
+            ValueError,
+            r"FP32 master parameter.*backbone\.layers\.0\.q_proj\.weight",
+        ):
+            build_optimizer(matrix_bf16, _preset_spec("muon"))
+
+        aux_bf16 = _TwoMatrixModel()
+        aux_bf16.fusion.fc.to(torch.bfloat16)
+        with self.assertRaisesRegex(
+            ValueError, r"FP32 master parameter.*fusion\.fc\.weight"
+        ):
+            build_optimizer(aux_bf16, _preset_spec("muon"))
+
+    def test_mismatched_local_shard_shape_is_refused_at_construction(self):
+        model = _TwoMatrixModel()
+        sharded = _MatrixPlacement(shard_group=None, shard_world_size=2, shard_rank=0)
+        with mock.patch(
+            "specforge.optimizers.matrix._inspect_matrix_placement",
+            return_value=sharded,
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"backbone\.layers\.0\.q_proj\.weight.*local shard shape \(5, 4\).*\(3, 4\)",
+            ):
+                build_optimizer(model, _preset_spec("muon"))
 
     def test_validate_optimizer_resume_metadata_blocks_option_drift(self):
         base_spec = _preset_spec("muonH", extra={"sphere_radius_mode": "init_norm"})
