@@ -17,10 +17,7 @@ from .architecture import (
     MTPSpec,
     PEagleSpec,
 )
-from .architecture.constraints import (
-    validate_dflash2,
-    validate_target_context,
-)
+from .architecture.constraints import validate_dflash2, validate_target_context
 from .architecture.dspine import validate_dspine
 from .architecture.eagle3 import validate_eagle3
 from .architecture.mtp import validate_mtp

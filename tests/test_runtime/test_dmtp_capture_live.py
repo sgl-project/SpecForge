@@ -37,10 +37,7 @@ class DMTPLiveTest(unittest.TestCase):
 
         from specforge.algorithms.objectives import build_objective_model
         from specforge.config.draft import DraftConfig
-        from specforge.config.draft.architecture import (
-            DFlash2Spec,
-            MTPConditioningSpec,
-        )
+        from specforge.config.draft.architecture import DFlash2Spec, MTPConditioningSpec
         from specforge.config.draft.architecture.block import AnchoredBlockSpec
         from specforge.config.draft.architecture.features import TargetFeatureSpec
         from specforge.config.draft.attention import GQASpec
