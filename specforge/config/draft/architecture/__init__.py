@@ -9,6 +9,11 @@ from .dspark import DSparkSpec
 from .dspine import DSpineSpec
 from .eagle3 import Eagle3Spec
 from .mtp import MTPSpec
+from .mtp_conditioning import (
+    VALID_MTP_CONDITIONING_MODES,
+    MTPBlockProtocol,
+    MTPConditioningSpec,
+)
 from .peagle import PEagleSpec
 
 __all__ = [
@@ -20,6 +25,9 @@ __all__ = [
     "DSparkSpec",
     "DSpineSpec",
     "Eagle3Spec",
+    "MTPBlockProtocol",
+    "MTPConditioningSpec",
     "MTPSpec",
     "PEagleSpec",
+    "VALID_MTP_CONDITIONING_MODES",
 ]

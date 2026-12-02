@@ -207,6 +207,31 @@ def encode_config(config: DraftConfig) -> dict:
     return payload
 
 
+def fill_absent_mtp(payload: Mapping) -> dict:
+    """Mark a payload written before ``spec_config.mtp`` existed as unconditioned.
+
+    An architecture with an ``mtp`` field whose ``spec_config`` omits it gets
+    ``mtp: null``; any other payload is returned unchanged. YAML parsing,
+    checkpoint loading/resume guards, and the checkpoint converter call this
+    explicitly; ``decode_config`` stays strict.
+    """
+    values = dict(payload)
+    architectures = values.get("architectures")
+    spec = values.get("spec_config")
+    if (
+        not isinstance(architectures, (list, tuple))
+        or len(architectures) != 1
+        or type(architectures[0]) is not str
+        or not isinstance(spec, Mapping)
+        or "mtp" in spec
+    ):
+        return values
+    schema = architecture_spec(architectures[0]).schema
+    if "mtp" in {field.name for field in fields(schema)}:
+        values["spec_config"] = {**spec, "mtp": None}
+    return values
+
+
 def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConfig:
     """Parse a resolved YAML draft mapping, expanding only documented shorthand.
 
@@ -241,6 +266,8 @@ def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConf
     values.setdefault("schema_version", SCHEMA_VERSION)
     values.setdefault("model_type", MODEL_TYPE)
     values.setdefault("conv_configs", {})
+    # YAML omission means no external MTP conditioning; canonical decode stays strict.
+    values = fill_absent_mtp(values)
     # YAML omission means inherit the explicitly supplied model-level RoPE.
     # Canonical decoding remains strict and requires the resolved choice.
     if isinstance(values.get("attention_configs"), Mapping):
