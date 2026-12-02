@@ -524,7 +524,11 @@ def record(selected, *, around_training=None):
     """
     if not selected:
         raise ValueError("no case to record: this host can place none of them")
-    by_name = {draft.architecture: draft for draft in drafts()}
+    by_name = {
+        draft.architecture: draft
+        for draft in drafts()
+        if draft.spec_config.mtp_conditioning is None
+    }
     recording = {}
     with TemporaryDirectory() as temp:
         for world_size in sorted({case.world_size for case in selected}):
