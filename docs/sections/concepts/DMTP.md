@@ -187,11 +187,6 @@ spec_config:
 > ([SGLang PR #50270](https://github.com/sgl-project/sglang/pull/50270)) is
 > merged and pinned.
 
-Canonical checkpoints written before `spec_config.mtp` existed record no `mtp`
-field. Convert them once with
-`python scripts/convert_canonical_checkpoint.py --checkpoint <dir> --output-dir <new dir>`
-before loading or resuming them.
-
 ### Online disaggregated training
 
 Run canonical `specforge train` against the capture server using the bundled
