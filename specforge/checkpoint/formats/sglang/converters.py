@@ -404,7 +404,7 @@ def unsupported(config):
     )
 
 
-for name in ("DSpineDraftModel", "DMTPDraftModel", "PEagleDraftModel"):
+for name in ("DSpineDraftModel", "PEagleDraftModel"):
     register_converter(name)(unsupported)
 
 

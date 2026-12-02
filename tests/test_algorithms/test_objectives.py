@@ -31,7 +31,6 @@ def configurations():
         dspark_config(),
         domino_config(),
         dspine_config(),
-        dmtp_config(),
         mtp_config(target_bindings=(), target_logit_transform=None),
         eagle_config(),
         peagle_config(),
@@ -58,7 +57,17 @@ def training_batch(config, device="cpu"):
         target_last_hidden_states=torch.randn(
             1, 9, final_width, device=device, requires_grad=True
         ),
-        mtp_hidden_states=torch.randn(1, 9, 48, device=device, requires_grad=True),
+        mtp_hidden_states=torch.randn(
+            1,
+            9,
+            (
+                spec.mtp_conditioning.hidden_size
+                if spec.mtp_conditioning is not None
+                else 48
+            ),
+            device=device,
+            requires_grad=True,
+        ),
     )
 
 
@@ -128,19 +137,12 @@ class ObjectiveTest(unittest.TestCase):
                     self.assertTrue(
                         all(t.grad is None for t in batch.values() if t.requires_grad)
                     )
-        self.assertEqual(len(objective_registrations()), 9)
+        self.assertEqual(len(objective_registrations()), 8)
 
     def test_block_alignment_and_empty_supervision(self):
         config = dmtp_config()
         batch = training_batch(config)
-        blocks = prepare_blocks(
-            config,
-            batch,
-            num_anchors=2,
-            input_offset=1,
-            label_offset=1,
-            context_offset=-1,
-        )
+        blocks = prepare_blocks(config, batch, num_anchors=2)
         self.assertTrue(
             torch.equal(
                 blocks.input_ids.reshape_as(blocks.labels)[..., 0], blocks.anchors + 1
@@ -186,9 +188,7 @@ class ObjectiveTest(unittest.TestCase):
             config = domino_config(shifted=shifted)
             model = build_draft_model(config)
             batch = training_batch(config)
-            blocks = prepare_blocks(
-                config, batch, num_anchors=2, label_offset=int(shifted)
-            )
+            blocks = prepare_blocks(config, batch, num_anchors=2)
             captured = capture_projections(model)
             runtime = build_objective_model(model, options={"num_anchors": 2})
             with (

@@ -160,28 +160,14 @@ class SGLangExportTest(unittest.TestCase):
         for config in configurations():
             if config.architecture in {
                 "DSpineDraftModel",
-                "DMTPDraftModel",
                 "PEagleDraftModel",
             }:
                 with self.assertRaisesRegex(ValueError, "no serving implementation"):
                     convert_config(config)
-        from specforge.config.draft.architecture import MTPConditioningSpec
+        from tests.test_modeling.test_canonical_dmtp import model_config as dmtp_config
 
-        mtp_conditioned = replace(
-            base,
-            spec_config=replace(
-                base.spec_config,
-                mtp=MTPConditioningSpec(
-                    hidden_size=base.spec_config.target_features.hidden_size,
-                    conditioning="replace",
-                    residual_rank=None,
-                    residual_eps=None,
-                    drop_anchor=True,
-                ),
-            ),
-        )
         with self.assertRaisesRegex(ValueError, "MTP conditioning"):
-            convert_config(mtp_conditioned)
+            convert_config(dmtp_config(bound=True))
 
     def test_qk_norm_serving_boundary(self):
         for config in serving_configs():
