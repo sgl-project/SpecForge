@@ -345,7 +345,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                         "text"
                     ).capture_layout
                     self.assertEqual(
-                        layout is None, draft.architecture == "DMTPDraftModel"
+                        layout is None, draft.spec_config.mtp_conditioning is not None
                     )
                     self.assertEqual(
                         bundle.strategy_kwargs.resume_contract["canonical_objective"],

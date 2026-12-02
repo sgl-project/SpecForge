@@ -4,11 +4,14 @@ from dataclasses import dataclass
 
 import torch
 
-from specforge.data.loss_mask import has_consecutive_supervised_tokens
-
 from ..base import check_options
 from ..configuration import LossDefinition
-from ..diagnostics import block_diagnostics, diagnostic_requirements, report_token_loss
+from ..diagnostics import (
+    accepted_length_tag,
+    block_diagnostics,
+    diagnostic_requirements,
+    report_token_loss,
+)
 from ..execution import accepted_draft_tokens
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
@@ -26,8 +29,6 @@ from .dflash import COMMON_MODULES
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
         capture_method="dflash",
-        minimum_loss_tokens=2,
-        loss_mask_filter=has_consecutive_supervised_tokens,
         dataloader_workers=8,
         liger_by_default=True,
     ),
@@ -40,7 +41,7 @@ from .dflash import COMMON_MODULES
         "chain_positions",
         "acceptance_chain",
     ),
-    trains=COMMON_MODULES + ("candidate_selector",),
+    trains=COMMON_MODULES + ("mtp_fusion", "candidate_selector"),
 )
 @dataclass
 class DFlash2Objective:
@@ -106,6 +107,7 @@ class DFlash2Objective:
 
     def __call__(self, runtime, batch, *, step, total_steps, **context):
         model = runtime.draft_model
+        protocol = model.config.draft.spec_config.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
@@ -115,6 +117,7 @@ class DFlash2Objective:
             blocks.input_ids,
             batch["hidden_states"],
             blocks.layer_inputs,
+            mtp_features=blocks.mtp_features,
             output_logits=False,
         )
         scale = self.selector_scale(step, total_steps)
@@ -193,6 +196,9 @@ class DFlash2Objective:
                 selector=model.candidate_selector,
                 # a zero coefficient freezes the selector: no objective to report
                 selector_alpha=coefficient * scale if coefficient > 0 else None,
+                walk_step=protocol.step_offset,
+                prediction_start=protocol.prediction_start,
+                length_tag=accepted_length_tag(protocol),
             ),
             chunk_size=chunk_size,
         )

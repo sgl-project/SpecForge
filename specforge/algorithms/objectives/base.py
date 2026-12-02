@@ -336,6 +336,7 @@ class ObjectiveModel(nn.Module):
 
             if epoch is None:
                 raise ValueError("host-drawn anchors need the batch's epoch")
+            protocol = self.draft_model.config.draft.spec_config.protocol
             return host_anchor_inputs(
                 tensors,
                 num_anchors=self.objective.num_anchors,
@@ -343,6 +344,8 @@ class ObjectiveModel(nn.Module):
                 sample_ids=sample_ids,
                 epoch=epoch,
                 draws_per_anchor=training.draws_per_anchor,
+                min_anchor=protocol.min_anchor,
+                anchor_span=protocol.anchor_span,
             )
         prepare = training.host_inputs if training else None
         return (

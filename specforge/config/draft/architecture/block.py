@@ -149,25 +149,3 @@ class DraftOnlyBlockSpec(BlockProtocol):
     @property
     def num_external_candidates(self) -> int:
         return 0
-
-
-@dataclass(frozen=True, kw_only=True)
-class ExternalFirstBlockSpec(BlockProtocol):
-    """DMTP: [external T1, draft T2...]; verification also includes the anchor."""
-
-    def __post_init__(self):
-        super().__post_init__()
-        if self.block_size < 2:
-            raise ValueError("external-first block_size must be at least 2")
-
-    @property
-    def num_draft_tokens(self) -> int:
-        return self.block_size - 1
-
-    @property
-    def prediction_positions(self) -> tuple[int, ...]:
-        return tuple(range(1, self.block_size))
-
-    @property
-    def num_external_candidates(self) -> int:
-        return 1
