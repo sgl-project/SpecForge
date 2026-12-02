@@ -244,16 +244,16 @@ def resolve_run(cfg, *, target_config=None):
             storage=storage,
         )
     ]
-    # Generic capture supplies aux/final target states; MTP-conditioned drafts
-    # use precomputed offline records until mtp_hidden server capture lands.
+    mtp_hidden = "mtp_hidden_states" if "mtp_hidden_states" in keys else None
     layout = (
         None
-        if requirements.capture_method is None or "mtp_hidden_states" in keys
+        if requirements.capture_method is None
         else OfflineCaptureLayout(
             capture_method=requirements.capture_method,
             aux_feature="hidden_states" if "hidden_states" in keys else None,
             last_hidden_feature="target_last_hidden_states" if target_repr else None,
             passthrough=(("input_ids", "input_ids"), ("loss_mask", "loss_mask")),
+            mtp_hidden_feature=mtp_hidden,
         )
     )
     offline = OfflineDataProvider(
@@ -278,6 +278,7 @@ def resolve_run(cfg, *, target_config=None):
                 ("input_ids", "input_ids", ()),
                 ("loss_mask", "loss_mask", ()),
             ),
+            mtp_hidden_feature=layout.mtp_hidden_feature,
         )
         streaming = (
             ServerStreamingProvider(
