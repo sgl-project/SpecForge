@@ -107,7 +107,7 @@ def resolve_run(cfg, *, target_config=None):
     )
     from specforge.algorithms.objectives import resolve_objective
     from specforge.algorithms.objectives.registry import (
-        refuse_dpace_over_sequence_shards,
+        refuse_chain_weighting_over_sequence_shards,
     )
     from specforge.config.draft.codec import encode_config
 
@@ -210,7 +210,7 @@ def resolve_run(cfg, *, target_config=None):
         or cfg.training.attention_backend != "usp"
     ):
         raise ValueError("sequence parallelism requires an objective supporting USP")
-    refuse_dpace_over_sequence_shards(resolved.weighting, sp_size=sp_size)
+    refuse_chain_weighting_over_sequence_shards(resolved.weighting, sp_size=sp_size)
     # Retain the established strategy name for data/rendezvous identifiers.
     options = asdict(resolved.objective)
     if cfg.training.weighting is not None:

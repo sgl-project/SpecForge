@@ -13,7 +13,6 @@ from specforge.algorithms.metrics.dflash import (
 )
 from specforge.algorithms.metrics.dflash_terms import DFlashMetricTerms
 from specforge.algorithms.metrics.report import format_block_metrics
-from specforge.losses.position_weights import DPACE_LOSS_TYPES
 
 
 def block_diagnostics(
@@ -70,20 +69,21 @@ def diagnostic_slices(runtime, predictions, chunk_size):
 
 
 def diagnostic_weights(runtime, predictions, slices):
-    """Reuse objective weighting, including complete-chain D-PACE statistics."""
+    """Reuse objective weighting, including complete-chain acceptance statistics."""
     from .execution import ChainStatistics, chain_weights
 
     if not slices:
         return predictions.mask.float()
     weighting = predictions.plan.terms[0].weighting or runtime.weighting
-    if weighting.kind in DPACE_LOSS_TYPES:
+    if weighting.is_chain:
         probabilities = []
         for part in slices:
             p = predictions.select(part)
             logits = p.project()["logits"].float()
-            probabilities.append(
-                logits.softmax(-1).gather(-1, p.labels[..., None]).squeeze(-1)
+            teacher = (
+                p.teacher.logits() if "teacher_logits" in weighting.requires else None
             )
+            probabilities.append(weighting.chain_probability(logits, p.labels, teacher))
         statistics = ChainStatistics(predictions.mask, torch.cat(probabilities))
         return chain_weights([predictions], [statistics], weighting)[0][0].view_as(
             predictions.mask
