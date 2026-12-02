@@ -404,6 +404,21 @@ class AcceptanceLossTest(unittest.TestCase):
         )
         self.assertTrue(torch.isfinite(weights).all())
 
+    def test_dpace_continuation_survives_small_prefix_probabilities(self):
+        token_probability = 1e-4
+        probability = torch.full((1, 16), token_probability)
+        weights = dpace_weights(
+            probability,
+            torch.ones_like(probability),
+            alpha=0.0,
+            mode="dpace-continuation-value-only",
+        )
+        expected = torch.tensor(
+            [[sum(token_probability**i for i in range(n)) for n in range(16, 0, -1)]]
+        )
+
+        torch.testing.assert_close(weights, expected)
+
     def test_dpace_ends_chains_at_targets_outside_the_draft_vocabulary(self):
         """A teacher top-1 the draft cannot propose stops the acceptance chain."""
         teacher = torch.full((1, 3, 4), -5.0)
