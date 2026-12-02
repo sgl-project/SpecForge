@@ -148,6 +148,8 @@ for _kind, _compute in {
     "js": fused_loss.fused_js_div_loss,
     "tv": fused_loss.fused_tv_loss,
     "nla": fused_loss.fused_nla_loss,
+    "renyi_half": fused_loss.fused_renyi_half_loss,
+    "neg_log_overlap": fused_loss.fused_neg_log_overlap_loss,
     "lk": fused_loss.fused_lk_hybrid_loss,
 }.items():
     register_token_kernel(

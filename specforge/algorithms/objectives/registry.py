@@ -269,6 +269,14 @@ def resolve_objective(
     if weighting is None:
         weighting = getattr(objective, "default_weighting", None) or {}
     position_weighting = PositionWeighting(**weighting)
+    if "teacher_logits" in position_weighting.requires:
+        if entry.training.supports_vocab_mapping:
+            raise ValueError(
+                f"{position_weighting.chain_name} weighting is not supported for "
+                "protocols with vocabulary mapping: its weights would read a "
+                "teacher renormalized over the draft vocabulary"
+            )
+        entry = replace(entry, requires=entry.requires | {"teacher_logits"})
     if execution.teacher_chunk_size and not entry.training.supports_vocab_mapping:
         raise ValueError("compact teacher requires a vocabulary-aware protocol")
     missing = (
@@ -302,22 +310,20 @@ def resolve_objective(
     )
 
 
-def refuse_dpace_over_sequence_shards(weighting, *, sp_size):
-    """Refuse D-PACE weighting for a sequence that is split over ranks.
+def refuse_chain_weighting_over_sequence_shards(weighting, *, sp_size):
+    """Refuse complete-chain weighting (D-PACE / D-PAL) for a sequence split over ranks.
 
     Args:
         weighting: The resolved position weighting.
         sp_size: Number of ranks one sequence is split over.
 
     Raises:
-        ValueError: The weighting is D-PACE and ``sp_size`` is above one.
+        ValueError: The weighting is a chain weighting and ``sp_size`` is above one.
     """
-    from specforge.losses.position_weights import DPACE_LOSS_TYPES
-
-    if sp_size > 1 and weighting.kind in DPACE_LOSS_TYPES:
+    if sp_size > 1 and weighting.is_chain:
         raise ValueError(
-            "D-PACE weighting is not supported with sequence parallelism: "
-            "chain weights are normalized within each sequence shard"
+            f"{weighting.chain_name} weighting is not supported with sequence "
+            "parallelism: chain weights are normalized within each sequence shard"
         )
 
 
@@ -402,7 +408,7 @@ def build_objective_model(
                 f"{attention_backend!r}: no other backend splits the sequence, "
                 "and its loss statistics would still be reduced over the groups"
             )
-        refuse_dpace_over_sequence_shards(
+        refuse_chain_weighting_over_sequence_shards(
             resolved.weighting, sp_size=sequence_parallel.size
         )
     if resolved.execution.teacher_chunk_size:
