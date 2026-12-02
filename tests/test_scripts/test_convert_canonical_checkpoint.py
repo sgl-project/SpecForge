@@ -329,3 +329,20 @@ class ConvertCanonicalCheckpointTest(unittest.TestCase):
             config = json.loads((output / "config.json").read_text())
             self.assertEqual(config, current | artifact)
             self.assertEqual(decode_config(current), draft_config())
+
+        # Standalone HF / exported canonical directory (config.json only, no training_state.pt).
+        with tempfile.TemporaryDirectory() as temp:
+            source, output = Path(temp) / "hf_old", Path(temp) / "hf_upgraded"
+            source.mkdir()
+            (source / "config.json").write_text(json.dumps(old_config | artifact))
+            (source / "model.safetensors").write_bytes(b"weights-bytes")
+            convert_checkpoint(source, output)
+            self.assertFalse((output / "training_state.pt").exists())
+            self.assertEqual(
+                (output / "model.safetensors").read_bytes(), b"weights-bytes"
+            )
+            self.assertEqual(
+                json.loads((output / "config.json").read_text()), current | artifact
+            )
+            with self.assertRaisesRegex(ValueError, "already current"):
+                convert_checkpoint(output, Path(temp) / "hf_again")

@@ -739,7 +739,7 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
 
 
 class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
-    def test_dmtp_diagnostics_use_dmtp_names_and_t1_conditioned_walk_step(self):
+    def test_dmtp_diagnostics_use_native_prefix_and_t1_conditioned_walk_step(self):
         # Walk with anchors [1, 3, 4, 6] and suffix counts [1, 2, 0, 2]:
         # - Visit anchor 1: count=1 -> step = 1 + 2 = 3, resume_at = 1 + 3 = 4.
         # - Skip anchor 3 (< 4).
@@ -755,7 +755,7 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
         self.assertAlmostEqual(num.item(), 9.0)
         self.assertAlmostEqual(den.item(), 3.0)
 
-        # End-to-end DMTPObjective diagnostics emit dmtp/* (never dflash/*).
+        # End-to-end MTP-conditioned diagnostics keep native dflash/* prefixes.
         torch.manual_seed(0)
         draft = _dmtp_server_capture_draft()
         model = build_draft_model(draft, backend="sdpa", dtype=torch.float32)
@@ -864,7 +864,7 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
             self.assertIsNotNone(param.grad, name)
             self.assertGreater(param.grad.abs().sum().item(), 0.0, name)
 
-        # Diagnostics use dmtp/* with prediction_start=2 (position_1..position_3 only).
+        # Diagnostics keep native dflash/* and dflash2/* prefixes with prediction_start=2 (position_1..position_3 only).
         all_keys = set(result.ratios.keys()) | set(result.sums.keys())
         self.assertTrue(any(k.startswith("dflash2/selector/") for k in all_keys))
         self.assertIn(

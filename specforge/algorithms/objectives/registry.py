@@ -191,7 +191,7 @@ class ResolvedObjective:
 
     def required_inputs(self, draft_config) -> tuple[str, ...]:
         """Union protocol inputs with any active MTP conditioning inputs."""
-        mtp = getattr(draft_config.spec_config, "mtp", None)
+        mtp = draft_config.spec_config.mtp_conditioning
         if mtp is None:
             return self.registration.inputs
         return tuple(dict.fromkeys(self.registration.inputs + mtp.REQUIRED_INPUTS))

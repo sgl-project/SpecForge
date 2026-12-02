@@ -30,5 +30,9 @@ class DFlashSpec(ArchitectureSpec):
             self.mtp.validate_target(target)
 
     @property
+    def mtp_conditioning(self) -> MTPConditioningSpec | None:
+        return self.mtp
+
+    @property
     def protocol(self) -> BlockProtocol:
         return resolve_mtp_protocol(self.block, self.mtp)

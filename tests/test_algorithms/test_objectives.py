@@ -60,7 +60,11 @@ def training_batch(config, device="cpu"):
         mtp_hidden_states=torch.randn(
             1,
             9,
-            spec.mtp.hidden_size if getattr(spec, "mtp", None) is not None else 48,
+            (
+                spec.mtp_conditioning.hidden_size
+                if spec.mtp_conditioning is not None
+                else 48
+            ),
             device=device,
             requires_grad=True,
         ),

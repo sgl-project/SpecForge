@@ -347,14 +347,14 @@ class CanonicalTrainingTest(unittest.TestCase):
                     self.assertIsNotNone(layout)
                     self.assertEqual(
                         layout.mtp_hidden_feature == "mtp_hidden_states",
-                        getattr(draft.spec_config, "mtp", None) is not None,
+                        draft.spec_config.mtp_conditioning is not None,
                     )
                     server_layout = resolved.algorithm.providers.server_streaming_for(
                         "text"
                     ).layout
                     self.assertEqual(
                         server_layout.mtp_hidden_feature == "mtp_hidden_states",
-                        getattr(draft.spec_config, "mtp", None) is not None,
+                        draft.spec_config.mtp_conditioning is not None,
                     )
                     self.assertEqual(
                         bundle.strategy_kwargs.resume_contract["canonical_objective"],

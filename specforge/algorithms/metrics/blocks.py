@@ -68,8 +68,6 @@ def add_prefix_metrics(
     top_k: int,
     *,
     has_selector: bool,
-    prefix: str = "dflash",
-    selector_prefix: str = "dflash2",
     length_tag: str = "",
     step_offset: int = 1,
     prediction_start: int = 1,
@@ -77,33 +75,33 @@ def add_prefix_metrics(
     """Expose survival and first-failure diagnostics with exact counts."""
     block_den = terms.block_den.detach()
     base_len = block_den if step_offset == 1 else step_offset * block_den
-    counts[f"{prefix}/hard_label/block_count"] = block_den
+    counts["dflash/hard_label/block_count"] = block_den
     add_position_counts(
         counts,
-        f"{prefix}/hard_label/supervised_count",
+        "dflash/hard_label/supervised_count",
         terms.position_den,
         start=prediction_start,
     )
     add_position_counts(
         counts,
-        f"{prefix}/hard_label/valid_prefix_count",
+        "dflash/hard_label/valid_prefix_count",
         terms.prefix_eligible_num,
         start=prediction_start,
     )
-    ratios[f"{prefix}/hard_label/{length_tag}supervised_prefix_length"] = (
+    ratios[f"dflash/hard_label/{length_tag}supervised_prefix_length"] = (
         base_len + terms.prefix_eligible_num.sum().detach(),
         block_den,
     )
-    ratios[f"{prefix}/hard_label/{length_tag}unary_greedy_accepted_length"] = (
+    ratios[f"dflash/hard_label/{length_tag}unary_greedy_accepted_length"] = (
         base_len + terms.prefix_accepted_num[0].sum().detach(),
         block_den,
     )
     paths = [
-        f"{prefix}/hard_label/unary_greedy",
-        f"{prefix}/hard_label/unary_top{top_k}_oracle",
+        "dflash/hard_label/unary_greedy",
+        f"dflash/hard_label/unary_top{top_k}_oracle",
     ]
     if has_selector:
-        paths.append(f"{selector_prefix}/selector/greedy")
+        paths.append("dflash2/selector/greedy")
     for index, path in enumerate(paths):
         reached = terms.prefix_reached_num[index]
         accepted = terms.prefix_accepted_num[index]
@@ -147,7 +145,7 @@ def add_prefix_metrics(
         ):
             add_ratio_family(
                 ratios,
-                f"{selector_prefix}/selector/greedy_prefix_{name}",
+                f"dflash2/selector/greedy_prefix_{name}",
                 numerator,
                 denominator,
                 start=prediction_start,
@@ -159,7 +157,7 @@ def add_prefix_metrics(
         ):
             add_position_counts(
                 counts,
-                f"{selector_prefix}/selector/greedy_{name}",
+                f"dflash2/selector/greedy_{name}",
                 values,
                 start=prediction_start,
             )

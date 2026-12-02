@@ -368,7 +368,7 @@ class CanonicalLifecycleTest(unittest.TestCase):
                 convert = ("serving", "--converter", "sglang")
                 if (
                     draft.architecture in SGLANG_SERVED
-                    and getattr(draft.spec_config, "mtp", None) is None
+                    and draft.spec_config.mtp_conditioning is None
                 ):
                     self.assertEqual(export(root, *convert), 0)
                     weights = load_file(root / "serving" / "model.safetensors")

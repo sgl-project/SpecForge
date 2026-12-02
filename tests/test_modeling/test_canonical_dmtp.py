@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import torch
 
 from specforge.algorithms.objectives import build_objective_model
-from specforge.algorithms.objectives.inputs import prepare_blocks
+from specforge.algorithms.objectives.inputs import host_anchor_inputs, prepare_blocks
 from specforge.config.draft.architecture import DominoSpec, MTPConditioningSpec
 from specforge.config.draft.architecture.domino import DominoBlockSpec
 from specforge.loading import initialize_draft
@@ -734,6 +734,60 @@ class CanonicalOrthogonalMTPTest(unittest.TestCase):
                             for p in model.mtp_fusion.parameters()
                         )
                     )
+
+    def test_short_sequence_l3_boundary_yields_no_kept_anchors_without_oob(self):
+        for drop_anchor in (True, False):
+            cfg = model_config(drop_anchor=drop_anchor)
+            protocol = cfg.spec_config.protocol
+            context_width = cfg.spec_config.target_features.input_width()
+            for seq_len in (2, 3):
+                with self.subTest(drop_anchor=drop_anchor, seq_len=seq_len):
+                    batch = {
+                        "input_ids": torch.arange(seq_len, dtype=torch.long)[None],
+                        "loss_mask": torch.ones((1, seq_len), dtype=torch.long),
+                        "hidden_states": torch.randn(1, seq_len, context_width),
+                        "mtp_hidden_states": torch.randn(1, seq_len, 48),
+                    }
+                    blocks = prepare_blocks(cfg, batch, num_anchors=4)
+                    self.assertFalse(blocks.keep.any())
+                    self.assertEqual(blocks.weights.sum().item(), 0.0)
+
+                    host = host_anchor_inputs(
+                        batch,
+                        num_anchors=4,
+                        seed=7,
+                        sample_ids=["short"],
+                        epoch=0,
+                        min_anchor=protocol.min_anchor,
+                        anchor_span=protocol.anchor_span,
+                    )
+                    self.assertFalse(host["anchor_keep"].any())
+                    host_blocks = prepare_blocks(cfg, {**batch, **host}, num_anchors=4)
+                    self.assertFalse(host_blocks.keep.any())
+                    self.assertEqual(host_blocks.weights.sum().item(), 0.0)
+
+            # L=4 with [0, 1, 1, 1] is the minimal sequence with one eligible anchor (a=1).
+            with self.subTest(drop_anchor=drop_anchor, seq_len=4):
+                batch_l4 = {
+                    "input_ids": torch.arange(4, dtype=torch.long)[None],
+                    "loss_mask": torch.tensor([[0, 1, 1, 1]], dtype=torch.long),
+                    "hidden_states": torch.randn(1, 4, context_width),
+                    "mtp_hidden_states": torch.randn(1, 4, 48),
+                }
+                host_l4 = host_anchor_inputs(
+                    batch_l4,
+                    num_anchors=4,
+                    seed=7,
+                    sample_ids=["min_valid"],
+                    epoch=0,
+                    min_anchor=protocol.min_anchor,
+                    anchor_span=protocol.anchor_span,
+                )
+                self.assertEqual(host_l4["anchors"].tolist(), [[1]])
+                self.assertEqual(host_l4["anchor_keep"].tolist(), [[True]])
+                blocks_l4 = prepare_blocks(cfg, {**batch_l4, **host_l4}, num_anchors=4)
+                self.assertTrue(blocks_l4.keep.all())
+                self.assertGreater(blocks_l4.weights.sum().item(), 0.0)
 
 
 if __name__ == "__main__":

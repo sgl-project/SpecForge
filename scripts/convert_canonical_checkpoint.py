@@ -100,6 +100,18 @@ def _convert_loss(state):
     }
 
 
+def _upgrade_config(config):
+    if config.get("model_type") != "specforge_draft":
+        raise ValueError(
+            "Not a canonical draft checkpoint: config.json model_type is not "
+            "'specforge_draft'"
+        )
+    upgraded = fill_absent_mtp(config)
+    if upgraded == config:
+        raise ValueError("Checkpoint records are already current")
+    return upgraded
+
+
 def convert_checkpoint(source, output):
     """Copy a checkpoint to a new directory and upgrade only its records."""
     source, output = Path(source).resolve(), Path(output).resolve()
@@ -110,22 +122,32 @@ def convert_checkpoint(source, output):
     staging = output.with_name(output.name + ".converting")
     if source.is_relative_to(staging.resolve()):
         raise ValueError("Staging directory must not contain the source checkpoint")
-    state = torch.load(
-        source / "training_state.pt", map_location="cpu", weights_only=True
-    )
-    converted = convert_record(state)
+    state_path = source / "training_state.pt"
+    config_path = source / "config.json"
+    converted = None
+    upgraded_config = None
+    if state_path.is_file():
+        state = torch.load(state_path, map_location="cpu", weights_only=True)
+        converted = convert_record(state)
+        if config_path.is_file():
+            config = json.loads(config_path.read_text())
+            candidate = fill_absent_mtp(config)
+            if candidate != config:
+                upgraded_config = candidate
+    elif config_path.is_file():
+        upgraded_config = _upgrade_config(json.loads(config_path.read_text()))
+    else:
+        raise FileNotFoundError(f"{source}: expected training_state.pt or config.json")
     # Build the copy beside the destination and rename it last, so a failed
     # conversion never leaves an unconverted checkpoint at the output path.
     if staging.exists():
         shutil.rmtree(staging)
     try:
         shutil.copytree(source, staging)
-        torch.save(converted, staging / "training_state.pt")
-        config_path = staging / "config.json"
-        config = json.loads(config_path.read_text())
-        upgraded = fill_absent_mtp(config)
-        if upgraded != config:
-            config_path.write_text(json.dumps(upgraded, indent=2))
+        if converted is not None:
+            torch.save(converted, staging / "training_state.pt")
+        if upgraded_config is not None:
+            (staging / "config.json").write_text(json.dumps(upgraded_config, indent=2))
         staging.rename(output)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
