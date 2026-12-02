@@ -211,9 +211,11 @@ def fill_absent_mtp(payload: Mapping) -> dict:
     """Mark a payload written before ``spec_config.mtp`` existed as unconditioned.
 
     An architecture with an ``mtp`` field whose ``spec_config`` omits it gets
-    ``mtp: null``; any other payload is returned unchanged. YAML parsing,
-    checkpoint loading/resume guards, and the checkpoint converter call this
-    explicitly; ``decode_config`` stays strict.
+    ``mtp: null``; any other payload (including unregistered architectures) is
+    returned unchanged so downstream ``decode_config`` produces the
+    authoritative schema/extension error. YAML parsing and canonical
+    checkpoint/resume loading call this explicitly; ``decode_config`` stays
+    strict.
     """
     values = dict(payload)
     architectures = values.get("architectures")
@@ -226,7 +228,10 @@ def fill_absent_mtp(payload: Mapping) -> dict:
         or "mtp" in spec
     ):
         return values
-    schema = architecture_spec(architectures[0]).schema
+    try:
+        schema = architecture_spec(architectures[0]).schema
+    except ValueError:
+        return values
     if "mtp" in {field.name for field in fields(schema)}:
         values["spec_config"] = {**spec, "mtp": None}
     return values
