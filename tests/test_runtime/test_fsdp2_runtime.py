@@ -680,6 +680,24 @@ class ReplicaCheckTest(unittest.TestCase):
         for word, other in zip(_bitwise_checksum(weights), _bitwise_checksum(nudged)):
             self.assertNotEqual(word.item(), other.item())
 
+    def test_chunked_checksum_matches_full_tensor_and_handles_empty(self):
+        torch.manual_seed(1)
+        weights = torch.randn(23, 29)  # 667 elements, spans multiple mod-251 cycles
+        full = torch.stack(_bitwise_checksum(weights, chunk_size=weights.numel()))
+        for chunk_size in (1, 7, 131, 251, 257, 1000):
+            with self.subTest(chunk_size=chunk_size):
+                chunked = torch.stack(_bitwise_checksum(weights, chunk_size=chunk_size))
+                self.assertTrue(torch.equal(chunked, full))
+        nudged = weights.clone()
+        nudged[20, 17] = torch.nextafter(nudged[20, 17], torch.tensor(float("inf")))
+        for word, other in zip(
+            _bitwise_checksum(weights, chunk_size=37),
+            _bitwise_checksum(nudged, chunk_size=37),
+        ):
+            self.assertNotEqual(word.item(), other.item())
+        empty_sum, empty_weighted = _bitwise_checksum(torch.empty(0, 4))
+        self.assertEqual((empty_sum.item(), empty_weighted.item()), (0, 0))
+
     @unittest.skipUnless(_GLOO, "needs gloo")
     def test_differing_no_shard_replicas_stop_every_rank(self):
         for report in spawn_gloo(_replica_drift_worker):
@@ -694,6 +712,14 @@ class ReplicaCheckTest(unittest.TestCase):
                 precision=_FSDP2_BF16,
                 replica_check_interval=1,
             )
+        for bad_interval in (-1, -5, True, False, 1.5):
+            with self.subTest(replica_check_interval=bad_interval):
+                with self.assertRaisesRegex(ValueError, "replica_check_interval"):
+                    FSDP2TrainingBackend(
+                        ParallelConfig(sharding_strategy="NO_SHARD"),
+                        precision=_FSDP2_BF16,
+                        replica_check_interval=bad_interval,
+                    )
         base = {
             "model": {"target_model_path": "target"},
             "data": {"hidden_states_path": "features"},

@@ -89,13 +89,23 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
         Raises:
             ValueError: An unknown sharding strategy, a precision this runtime
                 does not hold (fp32 parameters as masters, fp32 or compute-dtype
-                gradients and fp32 floating buffers), or a replica check under
-                a strategy that keeps one copy of each parameter.
+                gradients and fp32 floating buffers), a negative or non-integer
+                ``replica_check_interval``, or a replica check under a strategy
+                that keeps one copy of each parameter.
         """
         if parallel.sharding_strategy not in _RESHARD_AFTER_FORWARD:
             raise ValueError(
                 f"unknown sharding strategy {parallel.sharding_strategy!r}; "
                 f"expected one of {sorted(_RESHARD_AFTER_FORWARD)}"
+            )
+        if (
+            isinstance(replica_check_interval, bool)
+            or not isinstance(replica_check_interval, int)
+            or replica_check_interval < 0
+        ):
+            raise ValueError(
+                "replica_check_interval must be an int >= 0, "
+                f"got {replica_check_interval!r}"
             )
         if replica_check_interval and parallel.sharding_strategy != "NO_SHARD":
             raise ValueError(
@@ -347,6 +357,8 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
         the replicate group. Every rank runs both collectives before any raises,
         and all of them see the same result, so they stop together.
         """
+        if not self._trainable:
+            return
         checksums = torch.stack(
             [
                 word
@@ -602,22 +614,44 @@ def _local_part(full: torch.Tensor, param) -> torch.Tensor:
     return part.contiguous()
 
 
-def _bitwise_checksum(tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+#: Elements processed per chunk in :func:`_bitwise_checksum`. Four million
+#: elements keep the two live ``int64`` temporaries at ~64 MiB regardless of
+#: parameter size (e.g. a large fp32 embedding or LM head).
+_CHECKSUM_CHUNK_ELEMENTS = 4 * 1024 * 1024
+
+
+def _bitwise_checksum(
+    tensor: torch.Tensor, *, chunk_size: int = _CHECKSUM_CHUNK_ELEMENTS
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """Two int64 sums over an fp32 tensor's bit patterns, one position-weighted.
 
-    Each pattern is split into 16-bit halves so that a weighted term stays
-    below ``2**31`` and the sums cannot overflow for billions of elements. A
-    one-ULP change to one element changes both sums.
+    Each pattern is split into 16-bit halves so that every weighted term stays
+    below ``2**32`` and the sums cannot overflow for up to ``4 * 10**9``
+    elements. Processing elements in chunks bounds temporary ``int64`` memory
+    while producing the exact same sums. A one-ULP change to one element
+    changes both sums.
     """
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
     bits = tensor.detach().contiguous().view(torch.int32).reshape(-1)
-    halves = (bits & 0xFFFF).to(torch.int64) + ((bits >> 16) & 0xFFFF).to(
-        torch.int64
-    ) * 131
-    positions = (
-        torch.arange(1, bits.numel() + 1, dtype=torch.int64, device=tensor.device) % 251
-        + 1
-    )
-    return halves.sum(), (halves * positions).sum()
+    total = torch.zeros((), dtype=torch.int64, device=tensor.device)
+    weighted = torch.zeros((), dtype=torch.int64, device=tensor.device)
+    for start in range(0, bits.numel(), chunk_size):
+        chunk = bits[start : start + chunk_size]
+        halves = (chunk & 0xFFFF).to(torch.int64)
+        hi = ((chunk >> 16) & 0xFFFF).to(torch.int64)
+        halves.add_(hi, alpha=131)
+        del hi
+        total.add_(halves.sum())
+        positions = torch.arange(
+            start + 1,
+            start + chunk.numel() + 1,
+            dtype=torch.int64,
+            device=tensor.device,
+        )
+        positions.remainder_(251).add_(1)
+        weighted.add_(halves.mul_(positions).sum())
+    return total, weighted
 
 
 def _broadcast_replicas(program: nn.Module, group) -> None:
