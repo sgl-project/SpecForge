@@ -27,6 +27,7 @@ from specforge.config.draft.codec import encode_config
 from specforge.distributed import Topology, destroy_distributed
 from specforge.loading import load_draft
 from specforge.training.checkpoint import CheckpointManager
+from specforge.training.contracts import RUNTIMES
 from specforge.utils import get_device_type
 from tests.test_algorithms.test_objectives import training_batch
 from tests.test_config.draft_fixtures import draft_config
@@ -87,6 +88,11 @@ def drafts():
     ]
 
 
+def lifecycle_runs():
+    """Every architecture under each runtime."""
+    return [(draft, runtime) for draft in drafts() for runtime in RUNTIMES]
+
+
 def write_features(features, draft, records):
     """Write fresh offline records from the current CPU RNG stream."""
     features.mkdir()
@@ -97,7 +103,7 @@ def write_features(features, draft, records):
         torch.save(record, features / f"{index}.ckpt")
 
 
-def write_run(root, draft, *, records=3):
+def write_run(root, draft, *, records=3, runtime=None):
     """Write a synthetic target, offline features and the run YAML; return its path."""
     torch.manual_seed(0)
     target = target_directory(root)
@@ -133,6 +139,8 @@ def write_run(root, draft, *, records=3):
         ),
         output_dir=str(root / "reference"),
     )
+    if runtime is not None:
+        raw["training"]["runtime"] = runtime
     if draft.architecture == "MTPDraftModel":
         # MTP has no implicit initialization; an empty section selects scratch.
         raw["initialization"] = {}
@@ -275,13 +283,13 @@ class CanonicalLifecycleTest(unittest.TestCase):
         cls.enterClassContext(process_group(root))
 
     def test_training_updates_the_draft_and_saves_a_loadable_checkpoint(self):
-        for draft in drafts():
+        for draft, runtime in lifecycle_runs():
             with (
-                self.subTest(architecture=draft.architecture),
+                self.subTest(architecture=draft.architecture, runtime=runtime),
                 TemporaryDirectory() as temp,
             ):
                 root = Path(temp)
-                run = build(write_run(root, draft))
+                run = build(write_run(root, draft, runtime=runtime))
                 # Saved before the first update: the initial weights.
                 initial = saved_weights(run.trainer.save_checkpoint().checkpoint_uri)
                 self.assertEqual(run.run(), STEPS)
@@ -297,13 +305,13 @@ class CanonicalLifecycleTest(unittest.TestCase):
                 assert_same_state(self, model.state_dict(), trained)
 
     def test_resumed_run_matches_the_uninterrupted_run(self):
-        for draft in drafts():
+        for draft, runtime in lifecycle_runs():
             with (
-                self.subTest(architecture=draft.architecture),
+                self.subTest(architecture=draft.architecture, runtime=runtime),
                 TemporaryDirectory() as temp,
             ):
                 root = Path(temp)
-                config = write_run(root, draft)
+                config = write_run(root, draft, runtime=runtime)
                 self.assertEqual(train(config), STEPS)
                 output = f"output_dir={root / 'interrupted'}"
                 self.assertEqual(
@@ -321,13 +329,13 @@ class CanonicalLifecycleTest(unittest.TestCase):
                 )
 
     def test_initialization_checkpoint_starts_from_the_saved_weights(self):
-        for draft in drafts():
+        for draft, runtime in lifecycle_runs():
             with (
-                self.subTest(architecture=draft.architecture),
+                self.subTest(architecture=draft.architecture, runtime=runtime),
                 TemporaryDirectory() as temp,
             ):
                 root = Path(temp)
-                config = write_run(root, draft)
+                config = write_run(root, draft, runtime=runtime)
                 train(config)
                 source = checkpoint_dir(root / "reference", STEPS)
                 run = build(
@@ -346,13 +354,13 @@ class CanonicalLifecycleTest(unittest.TestCase):
                 self.assertEqual(run.run(), 1)
 
     def test_export_round_trips_the_checkpoint_weights(self):
-        for draft in drafts():
+        for draft, runtime in lifecycle_runs():
             with (
-                self.subTest(architecture=draft.architecture),
+                self.subTest(architecture=draft.architecture, runtime=runtime),
                 TemporaryDirectory() as temp,
             ):
                 root = Path(temp)
-                train(write_run(root, draft))
+                train(write_run(root, draft, runtime=runtime))
                 saved = saved_weights(checkpoint_dir(root / "reference", STEPS))
                 self.assertEqual(export(root, "hf"), 0)
                 model = load_draft(root / "hf", target=root / "target")

@@ -548,8 +548,8 @@ class FSDPTrainingBackend(TrainingBackend):
             )
             if dist.is_available() and dist.is_initialized():
                 for dim_idx in shard_dims:
-                    pg = mesh.get_group(dim_idx)
-                    if dist.get_world_size(group=pg) > 1:
+                    if mesh.size(dim_idx) > 1:
+                        pg = mesh.get_group(dim_idx)
                         dist.all_reduce(bucket_sq, op=dist.ReduceOp.SUM, group=pg)
             parts.append(bucket_sq.to(device=result_device, dtype=torch.float32))
 

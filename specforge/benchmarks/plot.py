@@ -1,4 +1,4 @@
-"""Plot a metric from saved bench_eagle3.py results."""
+"""Plot a metric from saved SpecForge benchmark reports."""
 
 import argparse
 import json
@@ -7,13 +7,40 @@ from statistics import fmean
 
 METRICS = {
     "output_throughput": "Output throughput (tokens/s)",
-    "accept_length": "Mean acceptance length (tokens)",
+    "accept_length": "Legacy acceptance length (tokens)",
+    "accept_length_macro": "Request-level mean acceptance length (tokens)",
+    "accept_length_micro": "Step-level mean acceptance length (tokens)",
     "latency": "Total latency (s)",
     "accuracy": "Accuracy (fraction)",
 }
 
 
 def metric_rows(result, dataset: str, metric: str):
+    if "runs" in result and "concurrency" in result:
+        records = [run for run in result["runs"] if run["task"]["name"] == dataset]
+        if not records:
+            raise ValueError(f"no benchmark named {dataset!r}")
+
+        field = {
+            "output_throughput": "throughput_tokens_per_second",
+            "latency": "latency_seconds",
+        }.get(metric, metric)
+        rows = []
+        for run in records:
+            value = run["metrics"].get(field)
+            if value is None:
+                continue
+            config = run["config"] or {}
+            label = config.get("label", "Existing server")
+            concurrency = config.get("batch_size") or result["concurrency"]
+            label += f", concurrency {concurrency}"
+            if run["task"].get("num_samples") is not None:
+                label += f", {run['task']['num_samples']} prompts requested"
+            if run["task"].get("subset"):
+                label += f", subset: {', '.join(run['task']['subset'])}"
+            rows.append((label, value))
+        return rows
+
     if dataset == "model" or dataset not in result:
         raise ValueError(f"no benchmark named {dataset!r}")
 
@@ -43,7 +70,7 @@ def metric_rows(result, dataset: str, metric: str):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("results", nargs="+", type=Path, help="EAGLE3 result files")
+    parser.add_argument("results", nargs="+", type=Path, help="Benchmark report files")
     parser.add_argument("--dataset", required=True, help="Dataset key, e.g. gsm8k")
     parser.add_argument("--metric", choices=METRICS, default="output_throughput")
     parser.add_argument(

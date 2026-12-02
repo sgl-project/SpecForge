@@ -5,7 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from benchmarks.plot_eagle3 import main, metric_rows
+from specforge.benchmarks.plot import main, metric_rows
+from specforge.benchmarks.report import BenchmarkReport, RunRecord, TaskMetrics
 
 
 class Eagle3PlotTest(unittest.TestCase):
@@ -92,3 +93,83 @@ class Eagle3PlotTest(unittest.TestCase):
             with patch("sys.argv", list(map(str, argv))):
                 main()
             self.assertTrue(plot.read_bytes().startswith(b"\x89PNG"))
+
+    @staticmethod
+    def current_report():
+        task = {"name": "mmlu", "subset": ["abstract_algebra"], "num_samples": 3}
+        return BenchmarkReport(
+            model="target",
+            draft_model="draft",
+            sampling={},
+            concurrency=2,
+            runs=[
+                RunRecord(None, task, TaskMetrics(3, 3, 16, 2.0, 8.0, accuracy=0.0)),
+                RunRecord(
+                    {"label": "spec", "batch_size": 4},
+                    task,
+                    TaskMetrics(
+                        3,
+                        3,
+                        32,
+                        2.0,
+                        16.0,
+                        accept_length_macro=3.0,
+                        accept_length_micro=2.5,
+                    ),
+                ),
+            ],
+        )
+
+    def test_current_report_metrics(self):
+        data = self.current_report().to_dict()
+        self.assertEqual(
+            metric_rows(data, "mmlu", "output_throughput"),
+            [
+                (
+                    "Existing server, concurrency 2, 3 prompts requested, subset: abstract_algebra",
+                    8,
+                ),
+                (
+                    "spec, concurrency 4, 3 prompts requested, subset: abstract_algebra",
+                    16,
+                ),
+            ],
+        )
+        for metric, values in [
+            ("accuracy", [0.0]),
+            ("latency", [2, 2]),
+            ("accept_length_macro", [3.0]),
+            ("accept_length_micro", [2.5]),
+            ("accept_length", []),
+        ]:
+            with self.subTest(metric=metric):
+                self.assertEqual(
+                    [v for _, v in metric_rows(data, "mmlu", metric)], values
+                )
+        with self.assertRaisesRegex(ValueError, "no benchmark named"):
+            metric_rows(data, "other", "accuracy")
+
+    @unittest.skipUnless(find_spec("matplotlib"), "plotting requires matplotlib")
+    def test_render_mixed_reports(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            current = self.current_report().write(directory, "new")
+            legacy = root / "old.jsonl"
+            legacy.write_text(json.dumps({"mmlu": self.result["gsm8k"]}))
+            output = root / "comparison.svg"
+            with patch(
+                "sys.argv",
+                [
+                    "plot",
+                    current,
+                    str(legacy),
+                    "--dataset",
+                    "mmlu",
+                    "--output",
+                    str(output),
+                ],
+            ):
+                main()
+            svg = output.read_text()
+            self.assertIn("Existing server, concurrency 2", svg)
+            self.assertIn("Target only, batch 2", svg)

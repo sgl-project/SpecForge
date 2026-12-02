@@ -227,6 +227,8 @@ class TrainingRuntime:
     #: One of ``RUNTIMES``.
     name: str
     precision: PrecisionSpec
+    #: False when the run's config left ``training.runtime`` to its default.
+    named: bool = True
 
     @classmethod
     def resolve(
@@ -236,6 +238,7 @@ class TrainingRuntime:
         model_dtype: torch.dtype,
         sharding_strategy: Optional[str] = None,
         gradient_dtype: Optional[torch.dtype] = None,
+        named: bool = True,
     ) -> "TrainingRuntime":
         return cls(
             name,
@@ -245,6 +248,7 @@ class TrainingRuntime:
                 sharding_strategy=sharding_strategy,
                 gradient_dtype=gradient_dtype,
             ),
+            named,
         )
 
 

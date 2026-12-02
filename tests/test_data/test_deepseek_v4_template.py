@@ -208,6 +208,26 @@ class TestDeepseekV4Template(unittest.TestCase):
         )
         self.assertTrue(torch.all(processed["attention_mask"][0] == 1))
 
+    def test_null_dataset_column_keeps_the_encoder_default(self):
+        # a column one row sets is null in the rows that do not
+        conversation = [
+            {"role": "user", "content": "Question"},
+            {"role": "assistant", "content": "Answer"},
+        ]
+        processed = preprocess_conversations(
+            CharacterTokenizer(),
+            [conversation, conversation],
+            TEMPLATE_REGISTRY.get("deepseek-v4"),
+            max_length=512,
+            tools=[[], []],
+            add_default_bos_token=[False, None],
+        )
+        rendered = [
+            "".join(map(chr, ids.flatten().tolist())) for ids in processed["input_ids"]
+        ]
+        self.assertTrue(rendered[0].startswith("<｜User｜>"))
+        self.assertTrue(rendered[1].startswith("<｜begin▁of▁sentence｜><｜User｜>"))
+
     def test_encoder_errors_do_not_fall_back_to_generic_rendering(self):
         template = TEMPLATE_REGISTRY.get("deepseek-v4")
         parser = DeepSeekV4Parser(CharacterTokenizer(), template)
