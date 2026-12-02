@@ -92,7 +92,6 @@ _COMMON_EXTRA_KEYS = frozenset(
         "ns_coefficients",
         "ns_eps",
         "adjust_lr_fn",
-        "replica_check_interval",
     }
 )
 _MUONH_EXTRA_KEYS = _COMMON_EXTRA_KEYS | frozenset({"sphere_radius_mode"})
@@ -171,7 +170,6 @@ class MatrixOptimizerConfig:
     ns_eps: float
     adjust_lr_fn: str
     sphere_radius_mode: Optional[str] = None
-    replica_check_interval: Optional[int] = None
 
 
 def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfig:
@@ -336,19 +334,6 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
             )
         sphere_radius_mode = raw_mode
 
-    replica_check_interval: Optional[int] = None
-    if (
-        "replica_check_interval" in extra
-        and extra["replica_check_interval"] is not None
-    ):
-        raw_interval = extra["replica_check_interval"]
-        if not _is_strict_int(raw_interval) or raw_interval < 0:
-            raise ValueError(
-                f"{kind} optimizer_options.replica_check_interval must be an int >= 0, "
-                f"got {raw_interval!r}"
-            )
-        replica_check_interval = int(raw_interval)
-
     return MatrixOptimizerConfig(
         kind=kind,
         matrix_lr=matrix_lr,
@@ -365,7 +350,6 @@ def resolve_matrix_optimizer_config(spec: OptimizerSpec) -> MatrixOptimizerConfi
         ns_eps=ns_eps,
         adjust_lr_fn=adjust_lr_fn,
         sphere_radius_mode=sphere_radius_mode,
-        replica_check_interval=replica_check_interval,
     )
 
 
@@ -720,8 +704,6 @@ class _MatrixPlacement:
     shard_group: Any
     shard_world_size: int
     shard_rank: int
-    replicate_group: Any
-    replicate_world_size: int
 
 
 def _inspect_matrix_placement(param: torch.Tensor) -> _MatrixPlacement:
@@ -729,26 +711,16 @@ def _inspect_matrix_placement(param: torch.Tensor) -> _MatrixPlacement:
     from torch.distributed.tensor import DTensor, Replicate, Shard
 
     if not isinstance(param, DTensor):
-        return _MatrixPlacement(
-            shard_group=None,
-            shard_world_size=1,
-            shard_rank=0,
-            replicate_group=None,
-            replicate_world_size=1,
-        )
+        return _MatrixPlacement(shard_group=None, shard_world_size=1, shard_rank=0)
 
     mesh = param.device_mesh
     active_shards: List[Tuple[int, Shard]] = []
-    active_replicates: List[int] = []
     for dim_idx, placement in enumerate(param.placements):
         size = mesh.size(dim_idx)
         if isinstance(placement, Shard):
             if size > 1:
                 active_shards.append((dim_idx, placement))
-        elif isinstance(placement, Replicate):
-            if size > 1:
-                active_replicates.append(dim_idx)
-        else:
+        elif not isinstance(placement, Replicate):
             raise ValueError(
                 f"HybridMatrixOptimizer does not support DTensor placement {placement!r}"
             )
@@ -756,11 +728,6 @@ def _inspect_matrix_placement(param: torch.Tensor) -> _MatrixPlacement:
     if len(active_shards) > 1:
         raise ValueError(
             "HybridMatrixOptimizer supports at most one active Shard(0) mesh "
-            f"dimension; got placements={param.placements} on mesh {mesh.shape}"
-        )
-    if len(active_replicates) > 1:
-        raise ValueError(
-            "HybridMatrixOptimizer supports at most one active Replicate mesh "
             f"dimension; got placements={param.placements} on mesh {mesh.shape}"
         )
 
@@ -778,45 +745,11 @@ def _inspect_matrix_placement(param: torch.Tensor) -> _MatrixPlacement:
         shard_world_size = mesh.size(shard_dim_idx)
         shard_rank = mesh.get_local_rank(shard_dim_idx)
 
-    replicate_group = None
-    replicate_world_size = 1
-    if active_replicates:
-        rep_dim_idx = active_replicates[0]
-        replicate_group = mesh.get_group(rep_dim_idx)
-        replicate_world_size = mesh.size(rep_dim_idx)
-
     return _MatrixPlacement(
         shard_group=shard_group,
         shard_world_size=shard_world_size,
         shard_rank=shard_rank,
-        replicate_group=replicate_group,
-        replicate_world_size=replicate_world_size,
     )
-
-
-def _matrix_checksum_pair(tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Return an overflow-safe, bit-exact two-component int64 fingerprint.
-
-    Splitting each FP32 IEEE-754 bit pattern into unsigned 16-bit halves keeps
-    per-element values bounded below ``2^31`` even after positional weighting,
-    preventing ``int64`` overflow for matrices up to billions of elements while
-    detecting any 1-ULP single-element drift between ``NO_SHARD`` replicas.
-    """
-    flat_bits = tensor.detach().contiguous().view(torch.int32).reshape(-1)
-    if flat_bits.numel() == 0:
-        zero = torch.zeros((), dtype=torch.int64, device=tensor.device)
-        return zero, zero
-    lo = (flat_bits & 0xFFFF).to(torch.int64)
-    hi = ((flat_bits >> 16) & 0xFFFF).to(torch.int64)
-    combined = lo + hi * 131
-    positions = (
-        torch.arange(1, flat_bits.numel() + 1, dtype=torch.int64, device=tensor.device)
-        % 251
-        + 1
-    )
-    sum_bits = combined.sum()
-    weighted_bits = (combined * positions).sum()
-    return sum_bits, weighted_bits
 
 
 # ---------------------------------------------------------------------------
@@ -923,31 +856,10 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                         id(p), f"aux_group{g_idx}_param{p_idx}"
                     )
 
-        self._replica_check_interval_explicit = (
-            config.replica_check_interval is not None
-        )
-        self._replica_check_interval: int = config.replica_check_interval or 0
-        self._step_count: int = 0
         self.restore_kernel_state()
 
     def _param_name(self, param: torch.Tensor) -> str:
         return self._param_names[id(param)]
-
-    def set_replica_check_interval(
-        self, interval: int, *, only_if_unset: bool = False
-    ) -> None:
-        """Configure how often ``NO_SHARD`` matrix replicas are cross-checked.
-
-        ``0`` disables periodic checks (call :meth:`verify_replica_consistency`
-        directly if needed).
-        """
-        if not _is_strict_int(interval) or interval < 0:
-            raise ValueError(
-                f"replica_check_interval must be an int >= 0, got {interval!r}"
-            )
-        if only_if_unset and self._replica_check_interval_explicit:
-            return
-        self._replica_check_interval = int(interval)
 
     def restore_kernel_state(self, *, fused: Optional[bool] = None) -> None:
         """Re-apply device-appropriate aux AdamW ``fused`` flag and scalar devices.
@@ -1000,49 +912,6 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             else:
                 rates.setdefault("lr_adamw", float(group["lr"]))
         return rates
-
-    @torch.no_grad()
-    def verify_replica_consistency(self) -> None:
-        """Assert bit-exact agreement of replicated ``NO_SHARD`` matrix parameters.
-
-        Every rank executes the MIN/MAX ``all_reduce`` collectives before any
-        rank raises so a detected drift terminates cleanly across the job.
-        """
-        if not (dist.is_available() and dist.is_initialized()):
-            return
-        by_group: Dict[int, Tuple[Any, List[torch.Tensor]]] = {}
-        for group in self.param_groups:
-            if not group["is_matrix"]:
-                continue
-            for p in group["params"]:
-                placement = _inspect_matrix_placement(p)
-                if placement.replicate_world_size > 1:
-                    key = id(placement.replicate_group)
-                    by_group.setdefault(key, (placement.replicate_group, []))[1].append(
-                        p
-                    )
-
-        for rep_group, params in by_group.values():
-            if not params:
-                continue
-            checksums: List[torch.Tensor] = []
-            for p in params:
-                s1, s2 = _matrix_checksum_pair(_local_tensor(p))
-                checksums.append(s1)
-                checksums.append(s2)
-            packed = torch.stack(checksums)
-            min_vec = packed.clone()
-            max_vec = packed.clone()
-            dist.all_reduce(min_vec, op=dist.ReduceOp.MIN, group=rep_group)
-            dist.all_reduce(max_vec, op=dist.ReduceOp.MAX, group=rep_group)
-            mismatch_mask = (min_vec != max_vec).view(len(params), 2).any(dim=1)
-            if bool(mismatch_mask.any().item()):
-                bad_indices = mismatch_mask.nonzero(as_tuple=False).reshape(-1).tolist()
-                bad_names = [self._param_name(params[i]) for i in bad_indices]
-                raise RuntimeError(
-                    "NO_SHARD matrix parameter replica drift detected at "
-                    f"step {self._step_count}: {bad_names}"
-                )
 
     def _ensure_sphere_radii(
         self,
@@ -1508,12 +1377,6 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             else:
                 self._step_aux_adamw_group(group)
 
-        self._step_count += 1
-        if (
-            self._replica_check_interval > 0
-            and self._step_count % self._replica_check_interval == 0
-        ):
-            self.verify_replica_consistency()
         return loss
 
 

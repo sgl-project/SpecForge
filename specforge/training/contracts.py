@@ -229,6 +229,9 @@ class TrainingRuntime:
     precision: PrecisionSpec
     #: False when the run's config left ``training.runtime`` to its default.
     named: bool = True
+    #: ``fsdp2`` with ``NO_SHARD``: optimizer steps between checks that the
+    #: ranks' copies of the trainable parameters are still identical; 0 = never.
+    replica_check_interval: int = 0
 
     @classmethod
     def resolve(
@@ -239,6 +242,7 @@ class TrainingRuntime:
         sharding_strategy: Optional[str] = None,
         gradient_dtype: Optional[torch.dtype] = None,
         named: bool = True,
+        replica_check_interval: int = 0,
     ) -> "TrainingRuntime":
         return cls(
             name,
@@ -249,6 +253,7 @@ class TrainingRuntime:
                 gradient_dtype=gradient_dtype,
             ),
             named,
+            replica_check_interval,
         )
 
 

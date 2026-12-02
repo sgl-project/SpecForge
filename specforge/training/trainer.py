@@ -564,12 +564,14 @@ class Trainer:
             sharding_strategy=fsdp_sharding,
             ddp_bucket_cap_mb=ddp_bucket_cap_mb,
         )
+        runtime_options: dict[str, object] = {}
         if runtime.name == "fsdp":
             backend_class = FSDPTrainingBackend
         elif runtime.name == "fsdp2":
             from specforge.training.backends.fsdp2 import FSDP2TrainingBackend
 
             backend_class = FSDP2TrainingBackend
+            runtime_options["replica_check_interval"] = runtime.replica_check_interval
         else:
             raise ValueError(f"unknown training runtime {runtime.name!r}")
         backend = backend_class(
@@ -579,6 +581,7 @@ class Trainer:
             optimizer_spec=optimizer_spec,
             scheduler_spec=scheduler_spec,
             max_grad_norm=max_grad_norm,
+            **runtime_options,
         )
         # FSDP-wrap the composite model and build the optimizer over the inner draft
         # AFTER wrapping; the runner MUST run forward through the wrapped module so
@@ -591,11 +594,6 @@ class Trainer:
         if resuming_from_fsdp:
             prepare_kwargs["retain_reference_layout"] = True
         wrapped = backend.prepare_model(model, **prepare_kwargs)
-        set_replica_check = getattr(
-            getattr(backend, "optimizer", None), "set_replica_check_interval", None
-        )
-        if callable(set_replica_check):
-            set_replica_check(log_interval, only_if_unset=True)
         runner = DataParallelRunner(wrapped, backend, program_spec)
         if resume is not None:
             # A rank whose own state does not restore tells the others, which
