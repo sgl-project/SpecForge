@@ -36,6 +36,7 @@ class OfflineCaptureClient:
         capture_layers,
         layout,
         target_hidden_size,
+        mtp_hidden_size=None,
         timeout_s=300.0,
         store=None,
         server_info_fn=None,
@@ -72,13 +73,23 @@ class OfflineCaptureClient:
                         f"{layout.capture_method}/{self.layers}; configure the server "
                         "accordingly and install the current capture plugin"
                     )
+                if (
+                    layout.mtp_hidden_feature is not None
+                    and state.get("spec_capture_mtp_hidden") is not True
+                ):
+                    raise ValueError(
+                        f"{url}: mtp_hidden capture requires launching the server "
+                        "with --enable-return-mtp-hidden-states and --disable-radix-cache"
+                    )
         aux = "aux_hidden_states" if layout.aux_feature is not None else None
         last = "last_hidden_states" if layout.last_hidden_feature is not None else None
+        mtp = "mtp_hidden_states" if layout.mtp_hidden_feature is not None else None
         self.contract = CaptureConfig.from_strategy(
-            required_features={name for name in (aux, last) if name is not None},
+            required_features={name for name in (aux, last, mtp) if name is not None},
             aux_hidden_state_layer_ids=self.layers,
             target_repr="hidden_state" if last else None,
             target_hidden_size=target_hidden_size,
+            mtp_hidden_size=mtp_hidden_size,
         )
         self.store = store if store is not None else self._connect_store()
         self.adapters = [
@@ -87,10 +98,11 @@ class OfflineCaptureClient:
                 self.store,
                 run_id=self.run_id,
                 algorithm=layout.capture_method,
-                schema=ServerCaptureSchema(aux, last, ()),
+                schema=ServerCaptureSchema(aux, last, (), mtp_hidden_feature=mtp),
                 timeout_s=timeout_s,
                 target_model_version=target_model_path,
                 server_capture="plugin",
+                server_info_fn=server_info_fn,
                 post_fn=post_fn,
             )
             for url in self.urls

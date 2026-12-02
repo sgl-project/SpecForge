@@ -93,6 +93,7 @@ class ServerCaptureSchema:
     last_hidden_feature: Optional[str]
     passthrough: Tuple[Tuple[str, str, Tuple[int, ...]], ...]
     attention_mask_feature: Optional[str] = None
+    mtp_hidden_feature: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -242,12 +243,15 @@ class SGLangServerCaptureAdapter:
         #: ``auto`` until the first request reads the server's backend.
         self.server_capture = server_capture
         self.server_info_fn = server_info_fn or _get_server_info
+        self._mtp_verified = self.schema.mtp_hidden_feature is None
         self._server_capture_lock = threading.Lock()
         self._healthy = True
 
     def _resolve_server_capture(self) -> str:
         with self._server_capture_lock:
-            if self.server_capture == "auto":
+            needs_backend = self.server_capture == "auto"
+            needs_mtp = not self._mtp_verified
+            if needs_backend or needs_mtp:
                 try:
                     info = self.server_info_fn(
                         f"{self.base_url}/server_info", _SERVER_INFO_TIMEOUT_S
@@ -259,14 +263,31 @@ class SGLangServerCaptureAdapter:
                         f"cannot read {self.base_url}/server_info to detect its "
                         f"spec-capture backend: {exc}"
                     ) from exc
-                self.server_capture = detect_server_capture(
-                    info, server_url=self.base_url
+                resolved = (
+                    detect_server_capture(info, server_url=self.base_url)
+                    if needs_backend
+                    else self.server_capture
                 )
-                logger.info(
-                    "%s runs spec capture via the %s",
-                    self.base_url,
-                    self.server_capture,
-                )
+                if needs_mtp:
+                    states = info.get("internal_states") or []
+                    if not any(
+                        isinstance(state, Mapping)
+                        and state.get("spec_capture_mtp_hidden") is True
+                        for state in states
+                    ):
+                        raise RuntimeError(
+                            f"{self.base_url} does not advertise mtp_hidden capture "
+                            "in /server_info; launch the capture server with "
+                            "--enable-return-mtp-hidden-states and --disable-radix-cache"
+                        )
+                self.server_capture = resolved
+                self._mtp_verified = True
+                if needs_backend:
+                    logger.info(
+                        "%s runs spec capture via the %s",
+                        self.base_url,
+                        self.server_capture,
+                    )
             return self.server_capture
 
     # -- request construction -------------------------------------------------
@@ -304,6 +325,8 @@ class SGLangServerCaptureAdapter:
             features["aux"] = self.schema.aux_feature
         if self.schema.last_hidden_feature is not None:
             features["last_hidden"] = self.schema.last_hidden_feature
+        if self.schema.mtp_hidden_feature is not None:
+            features["mtp_hidden"] = self.schema.mtp_hidden_feature
         passthrough: List[Dict[str, Any]] = []
         for feature_name, payload_key, trailing in self.schema.passthrough:
             if payload_key == "input_ids":
@@ -573,6 +596,7 @@ class SGLangServerCaptureAdapter:
                     ),
                     aux_feature_name=self.schema.aux_feature or "hidden_state",
                     target_feature_name=self.schema.last_hidden_feature or "target",
+                    mtp_feature_name=self.schema.mtp_hidden_feature,
                 )
             except CaptureMismatchError as exc:
                 # Loud boundary failure; free the server-written keys so a
