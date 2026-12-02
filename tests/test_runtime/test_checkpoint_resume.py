@@ -2129,5 +2129,20 @@ class AtomicCheckpointPublicationTest(unittest.TestCase):
         self.assertEqual(os.path.realpath(resolve_run_directory(out_dir)), step1)
 
 
+class OnlineResumeStepTest(unittest.TestCase):
+    def test_reads_the_step_from_every_resume_form_the_trainer_accepts(self):
+        from specforge.launch import _checkpoint_global_step
+
+        root = tempfile.mkdtemp(prefix="online_resume_step_")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        step_dir = os.path.join(root, "run-step7")
+        os.makedirs(step_dir)
+        state_file = os.path.join(step_dir, "training_state.pt")
+        torch.save({"global_step": 7}, state_file)
+        for resume_from in (root, step_dir, state_file, f"file://{step_dir}"):
+            with self.subTest(resume_from=resume_from):
+                self.assertEqual(_checkpoint_global_step(resume_from), 7)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -8,9 +8,9 @@ evaluation diagnostics), not one per recipe: a recipe is a combination of
 these. A runner of the ``exact`` class reproduces the reference's recording of
 them on the same machine (``tests.test_runtime.trajectories``).
 
-The kit must be able to fail. ``MUTATIONS`` are three deliberately broken
-references. A recording of each has to differ from the reference's, or the
-replay proves nothing.
+The kit must be able to fail. ``MUTATIONS`` are three deliberate breaks, each
+made in both runtimes. A recording of each has to differ from the unbroken
+one, or the replay proves nothing.
 
 Protocol, by a fake stream. ``ProtocolChecks`` drives the run loop over a
 runner with a stream that can be read once and a ledger of what happened:
@@ -22,8 +22,8 @@ commits are flushed before a checkpoint.
 process, bit for bit, for each declaration. The state a runner resumes from
 is its own: it is held to the runner's own uninterrupted run.
 
-The recorded cases train the runner that ``specforge train`` assembles, which
-is the reference: no configuration key selects another. A candidate is
+The recorded cases train the runner that ``specforge train`` assembles: the
+reference, or the fsdp2 runtime where a case names it. A candidate is
 recorded by entering a substitution around every rank's run
 (``record(cases, around_training=...)``); until a runner of several ranks has
 one, the two mixins are what hold it, in one process.
@@ -42,10 +42,12 @@ import torch
 from torch import nn
 
 from specforge.algorithms.objectives.base import ObjectiveResult
+from specforge.lr_scheduler import build_lr_scheduler
 from specforge.runtime.contracts import TrainBatch
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+from specforge.training.backends.fsdp2 import FSDP2TrainingBackend
 from specforge.training.checkpoint import CheckpointManager
-from specforge.training.contracts import IncompleteWindow, StepContext
+from specforge.training.contracts import RUNTIMES, IncompleteWindow, StepContext
 from specforge.training.controller import TrainerController
 from specforge.training.frame import run_window
 from specforge.training.runner import DataParallelRunner
@@ -72,7 +74,7 @@ def declared(training):
 
 
 def declaration_cases():
-    """One recorded case per declaration.
+    """One recorded case per declaration and runtime.
 
     Two ranks and a window of two micro-batches: the smallest topology in
     which every reduction crosses both ranks and micro-batches. The case that
@@ -84,20 +86,35 @@ def declaration_cases():
             world_size=2,
             accumulation_steps=2,
             evaluated=declaration == "evaluation diagnostics",
+            runtime=runtime,
         )
         for declaration, architecture in DECLARATIONS.items()
+        for runtime in RUNTIMES
     ]
 
 
 @contextmanager
 def gradients_scaled_by_world_size():
     """The rescale forgets that the wrapper already averaged over the ranks."""
-    original = FSDPTrainingBackend.scale_gradients
 
-    def scale_gradients(self, factor):
-        original(self, factor * torch.distributed.get_world_size())
+    def scaled(original):
+        def scale_gradients(self, factor):
+            original(self, factor * torch.distributed.get_world_size())
 
-    with patch.object(FSDPTrainingBackend, "scale_gradients", scale_gradients):
+        return scale_gradients
+
+    with (
+        patch.object(
+            FSDPTrainingBackend,
+            "scale_gradients",
+            scaled(FSDPTrainingBackend.scale_gradients),
+        ),
+        patch.object(
+            FSDP2TrainingBackend,
+            "scale_gradients",
+            scaled(FSDP2TrainingBackend.scale_gradients),
+        ),
+    ):
         yield
 
 
@@ -112,7 +129,11 @@ def clipping_skipped():
         total_norm, coefficient = original(self, total_norm_sq)
         return total_norm, torch.ones_like(coefficient)
 
-    with patch.object(BF16Optimizer, "_reduce_grad_norm", unclipped):
+    with (
+        patch.object(BF16Optimizer, "_reduce_grad_norm", unclipped),
+        # the fsdp2 runtime clips its own gradients
+        patch("torch.nn.utils.clip_grads_with_norm_", lambda *arguments: None),
+    ):
         yield
 
 
@@ -127,11 +148,20 @@ def schedule_shifted_by_one_step():
         original(self, *arguments, **keywords)
         self.scheduler.step()
 
-    with patch.object(BF16Optimizer, "__init__", shifted):
+    def built_shifted(optimizer, spec):
+        scheduler = build_lr_scheduler(optimizer, spec)
+        scheduler.step()
+        return scheduler
+
+    with (
+        patch.object(BF16Optimizer, "__init__", shifted),
+        # the fsdp2 runtime builds its scheduler from the registry
+        patch("specforge.lr_scheduler.build_lr_scheduler", built_shifted),
+    ):
         yield
 
 
-#: Each must change the reference's recording.
+#: Each must change the recording of either runtime.
 MUTATIONS = {
     "gradients scaled by the world size": gradients_scaled_by_world_size,
     "clipping skipped": clipping_skipped,

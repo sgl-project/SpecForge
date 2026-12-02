@@ -38,6 +38,25 @@ def _is_ddp(case):
     return case.runtime == "fsdp" and case.sharding == "NO_SHARD"
 
 
+def _across_runtimes(updates):
+    """What two runtimes record alike: metrics, rates, weights and data position.
+
+    Each keeps its optimizer and its per-rank state in its own form.
+    """
+    alike = ("checkpoint", "logged", "evaluated", "applied_lr")
+    return [
+        {
+            **{name: update[name] for name in alike},
+            "shared": {
+                name: value
+                for name, value in update["shared"].items()
+                if name != "replicated_optimizer_state"
+            },
+        }
+        for update in updates
+    ]
+
+
 def _scheduled_states(case):
     optimizer = torch.optim.SGD([torch.zeros(())], lr=LEARNING_RATE)
     scheduler = CosineAnnealingWarmupLR(
@@ -118,6 +137,27 @@ class TrajectoryTest(unittest.TestCase):
                         step % case.log_interval == 0
                         for step in range(1, case.updates + 1)
                     ],
+                )
+
+    def test_fsdp2_follows_its_reference_twin_in_float32(self):
+        """A forward on stale weights, a lost clip or a shifted schedule moves a run by whole steps."""
+        twins = [
+            (case, replace(case, runtime="fsdp"))
+            for case in self.cases
+            if case.runtime == "fsdp2" and case.dtype == "float32"
+        ]
+        # FSDP1 refuses a CPU model: no reference there for the sharded twins
+        twins = [pair for pair in twins if pair[1].name in self.first]
+        self.assertTrue(twins)
+        for case, reference in twins:
+            with self.subTest(case=case.name):
+                self.assertEqual(
+                    differences(
+                        _across_runtimes(self.first[case.name]),
+                        _across_runtimes(self.first[reference.name]),
+                        atol=LEARNING_RATE / 10,
+                    ),
+                    [],
                 )
 
     def test_evaluated_cases_report_a_pooled_loss_after_every_update(self):

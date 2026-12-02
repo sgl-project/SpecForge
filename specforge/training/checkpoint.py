@@ -33,6 +33,17 @@ logger = logging.getLogger(__name__)
 STATE_FILE = "training_state.pt"
 
 
+def unnamed_migration(resume_from: str) -> ValueError:
+    """The refusal of an ``fsdp`` checkpoint by a run that names no runtime."""
+    return ValueError(
+        f"checkpoint {resume_from} was written by training.runtime=fsdp and this "
+        "config leaves training.runtime to its default, fsdp2. Set "
+        "training.runtime=fsdp to continue on the runtime that wrote it, or "
+        "training.runtime=fsdp2 to migrate it: fsdp cannot resume an fsdp2 "
+        "checkpoint."
+    )
+
+
 class CheckpointManager:
     def __init__(
         self,
@@ -428,6 +439,17 @@ class CheckpointManager:
         elif rank_error is not None:
             raise rank_error
         return state
+
+    @classmethod
+    def recorded_runtime(cls, path: str) -> Optional[str]:
+        """The runtime that wrote a checkpoint; its tensors stay on disk."""
+        state = torch.load(
+            os.path.join(cls.resolve_resume_dir(path), STATE_FILE),
+            map_location="cpu",
+            weights_only=False,
+            mmap=True,
+        )
+        return state.get("runtime")
 
     @classmethod
     def resolve_resume_dir(cls, path: str) -> str:

@@ -1073,14 +1073,16 @@ class TrainingConfig(StrictConfigModel):
     batch_size: int = Field(default=1, gt=0)
     accumulation_steps: int = Field(default=1, gt=0)
     fsdp_sharding: Literal["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"] = "SHARD_GRAD_OP"
-    #: The data-parallel runtime. ``fsdp`` (DDP for ``NO_SHARD``, FSDP1
-    #: otherwise) stores the trainable draft in ``model.torch_dtype``,
-    #: accumulates and reduces gradients in it, and keeps fp32 masters in the
-    #: optimizer. ``fsdp2`` stores the trainable draft in fp32 (the masters),
-    #: computes in ``model.torch_dtype``, and accumulates and reduces gradients in
-    #: fp32 by default (or ``model.torch_dtype`` via ``training.gradient_dtype``),
-    #: driving registry-built optimizers directly.
-    runtime: Literal["fsdp", "fsdp2"] = "fsdp"
+    #: The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which
+    #: stores the trainable draft in fp32 (the masters), computes in
+    #: ``model.torch_dtype``, and accumulates and reduces gradients in fp32 by
+    #: default (or ``model.torch_dtype`` via ``training.gradient_dtype``),
+    #: driving registry-built optimizers directly. ``fsdp`` (DDP for
+    #: ``NO_SHARD``, FSDP1 otherwise) is the previous runtime: it stores the
+    #: trainable draft in ``model.torch_dtype``, accumulates and reduces
+    #: gradients in it, and keeps fp32 masters in the optimizer. A run that
+    #: resumes an ``fsdp`` checkpoint has to name one of the two.
+    runtime: Optional[Literal["fsdp", "fsdp2"]] = None
     #: Optional gradient accumulation and reduction dtype override. ``None``
     #: follows the runtime default (``model.torch_dtype`` for ``fsdp``,
     #: ``float32`` for ``fsdp2``). Under ``fsdp2``, setting this to
@@ -1166,19 +1168,18 @@ class TrainingConfig(StrictConfigModel):
                 "training.sp_ulysses_size/sp_ring_size require "
                 "training.attention_backend=usp"
             )
-        if self.runtime == "fsdp2":
-            if self.optimizer_cpu_offload:
-                raise ValueError(
-                    "training.runtime=fsdp2 keeps the fp32 masters in the "
-                    "parameters; training.optimizer_cpu_offload has no copy to "
-                    "move to the host"
-                )
-            if self.attention_backend == "usp":
-                raise ValueError(
-                    "training.runtime=fsdp2 is untested with sequence "
-                    "parallelism (attention_backend=usp)"
-                )
+        if self.runtime_name == "fsdp2" and self.optimizer_cpu_offload:
+            raise ValueError(
+                "training.runtime=fsdp2 keeps the fp32 masters in the "
+                "parameters; training.optimizer_cpu_offload has no copy to "
+                "move to the host. Set training.runtime=fsdp to keep the offload."
+            )
         return self
+
+    @property
+    def runtime_name(self) -> str:
+        """The runtime in effect: the one named, else the default."""
+        return self.runtime or "fsdp2"
 
 
 class Config(StrictConfigModel):
@@ -1265,7 +1266,7 @@ class Config(StrictConfigModel):
             )
         if self.training.gradient_dtype is not None:
             if (
-                self.training.runtime == "fsdp"
+                self.training.runtime_name == "fsdp"
                 and self.training.gradient_dtype != self.model.torch_dtype
             ):
                 raise ValueError(
@@ -1274,7 +1275,7 @@ class Config(StrictConfigModel):
                     f"training.gradient_dtype={self.training.gradient_dtype}"
                 )
             if (
-                self.training.runtime == "fsdp2"
+                self.training.runtime_name == "fsdp2"
                 and self.training.gradient_dtype
                 not in ("float32", self.model.torch_dtype)
             ):
@@ -1503,7 +1504,8 @@ def apply_overrides(config: Config, overrides: List[str]) -> Config:
 
     Only the file's own fields and the overridden ones count as set afterwards.
     Keys under an untyped mapping (``training.objective_options`` and the like)
-    may be new, and their values are parsed as YAML. ``null`` clears a section.
+    may be new, and their values are parsed as YAML. ``null`` (or ``~``) clears
+    an optional field or section; a required field rejects it.
     """
     import yaml
 
@@ -1532,13 +1534,9 @@ def apply_overrides(config: Config, overrides: List[str]) -> Config:
         current = _override_field(owner, keys[-1], path)
         untyped = isinstance(owner, dict)
         structured = isinstance(current, (BaseModel, dict, list)) or current is None
-        # null clears a section, e.g. a recipe's initialization when resuming
-        if untyped or (
-            structured
-            and (
-                value.lstrip().startswith(("[", "{")) or value.strip() in ("null", "~")
-            )
-        ):
+        if value.strip() in ("null", "~"):
+            value = None
+        elif untyped or (structured and value.lstrip().startswith(("[", "{"))):
             try:
                 value = yaml.safe_load(value)
             except yaml.YAMLError as exc:
