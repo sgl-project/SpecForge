@@ -848,7 +848,9 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         }
         super().__init__(cleaned_groups, defaults)
 
-        # Validate matrix parameter shapes and muonH zero weight decay.
+        # Validate parameter dtypes, matrix shapes, sharded local layouts, and
+        # muonH zero weight decay at construction so bad layouts fail before
+        # any step or collective.
         for g_idx, group in enumerate(self.param_groups):
             if group["is_matrix"]:
                 if (
@@ -877,12 +879,39 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                         raise ValueError(
                             f"matrix parameter {self._param_name(p)!r} cannot be complex"
                         )
-                    _inspect_matrix_placement(p)
+                    p_local = _local_tensor(p)
+                    if p_local.dtype != torch.float32:
+                        raise ValueError(
+                            f"HybridMatrixOptimizer requires FP32 master parameter for "
+                            f"{self._param_name(p)!r}, got {p_local.dtype}"
+                        )
+                    placement = _inspect_matrix_placement(p)
+                    if placement.shard_world_size > 1:
+                        counts = shard0_row_counts(
+                            int(p.shape[0]), placement.shard_world_size
+                        )
+                        expected_local = (
+                            counts[placement.shard_rank],
+                            int(p.shape[1]),
+                        )
+                        local_shape = tuple(p_local.shape)
+                        if local_shape != expected_local:
+                            raise ValueError(
+                                f"parameter {self._param_name(p)!r} local shard shape "
+                                f"{local_shape} does not match expected Shard(0) "
+                                f"shape {expected_local}"
+                            )
             else:
                 for p_idx, p in enumerate(group["params"]):
                     self._param_names.setdefault(
                         id(p), f"aux_group{g_idx}_param{p_idx}"
                     )
+                    p_local = _local_tensor(p)
+                    if p_local.dtype != torch.float32:
+                        raise ValueError(
+                            f"HybridMatrixOptimizer requires FP32 master parameter for "
+                            f"{self._param_name(p)!r}, got {p_local.dtype}"
+                        )
 
         self.restore_kernel_state()
 
@@ -1226,17 +1255,9 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         row_counts = [
             shard0_row_counts(rows, placement.shard_world_size) for rows, _ in shapes
         ]
-        updates: List[torch.Tensor] = []
-        for p, (_, cols), counts in zip(params, shapes, row_counts):
-            local_shape = tuple(_local_tensor(p).shape)
-            expected_local = (counts[placement.shard_rank], cols)
-            if local_shape != expected_local:
-                raise ValueError(
-                    f"parameter {self._param_name(p)!r} local shard shape "
-                    f"{local_shape} does not match expected Shard(0) "
-                    f"shape {expected_local}"
-                )
-            updates.append(self._momentum_update(group, p).to(ns_dtype).contiguous())
+        updates = [
+            self._momentum_update(group, p).to(ns_dtype).contiguous() for p in params
+        ]
 
         directions = self._directions_from_owner_ranks(
             updates,
