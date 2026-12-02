@@ -658,8 +658,8 @@ replace checkpoint tensors.
 
 SGLang conversion supports DFlash, DFlash2, Domino, DSpark, EAGLE3 and native
 dense Qwen3.5 MTP within the pinned serving format's representable structures.
-DSpine, DMTP and P-EAGLE require SGLang implementations before they can be
-exported. Mixed causality supports causal sliding layers with bidirectional full layers.
+DSpine, P-EAGLE and drafts with `spec_config.mtp` (DMTP) require SGLang
+implementations before they can be exported. Mixed causality supports causal sliding layers with bidirectional full layers.
 See [draft export](/draft_export.md) for restrictions and validation.
 
 Export preserves tensor values and dtypes. HF uses `dtype="auto"` to load the

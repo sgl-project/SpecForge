@@ -6,7 +6,12 @@ import torch
 
 from ..base import check_options
 from ..configuration import LossDefinition
-from ..diagnostics import block_diagnostics, diagnostic_requirements, report_token_loss
+from ..diagnostics import (
+    accepted_length_tag,
+    block_diagnostics,
+    diagnostic_requirements,
+    report_token_loss,
+)
 from ..execution import accepted_draft_tokens
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
@@ -193,9 +198,7 @@ class DFlash2Objective:
                 selector_alpha=coefficient * scale if coefficient > 0 else None,
                 walk_step=protocol.step_offset,
                 prediction_start=protocol.prediction_start,
-                length_tag=(
-                    "t1_conditioned_" if protocol.num_external_candidates else ""
-                ),
+                length_tag=accepted_length_tag(protocol),
             ),
             chunk_size=chunk_size,
         )

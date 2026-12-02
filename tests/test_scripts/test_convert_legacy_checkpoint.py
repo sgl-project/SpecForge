@@ -14,7 +14,7 @@ from safetensors.torch import load_file, save_file
 
 from scripts.convert_legacy_checkpoint import convert_checkpoint, main
 from specforge.checkpoint import save_draft
-from specforge.config.draft.codec import decode_config, encode_config
+from specforge.config.draft.codec import decode_config, encode_config, fill_absent_mtp
 from specforge.export.canonical import read_export
 from specforge.loading import initialize_draft, load_draft, read_draft
 from specforge.modeling import build_draft_model
@@ -44,12 +44,15 @@ CHECKPOINTS = (
 
 def _fixture(name):
     if name not in VARIANTS:
-        return json.loads((FIXTURES / f"{name}.json").read_text())
-    variant = VARIANTS[name]
-    fixture = _fixture(variant["base"])
-    fixture["config"] |= variant["config"]
-    fixture["target_config"] |= variant["target_config"]
-    fixture["expected"]["config"] |= variant["expected"]
+        fixture = json.loads((FIXTURES / f"{name}.json").read_text())
+    else:
+        variant = VARIANTS[name]
+        fixture = _fixture(variant["base"])
+        fixture["config"] |= variant["config"]
+        fixture["target_config"] |= variant["target_config"]
+        fixture["expected"]["config"] |= variant["expected"]
+    # Recorded before spec_config.mtp existed: upgrade as the converter does.
+    fixture["expected"]["config"] = fill_absent_mtp(fixture["expected"]["config"])
     return fixture
 
 

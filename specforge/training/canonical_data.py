@@ -25,7 +25,7 @@ def normalize_sample(raw, *, keys, max_len, loss_mask_filter=None):
     if loss_mask_filter is not None and not loss_mask_filter(result["loss_mask"][0]):
         raise ValueError(
             "offline record fails the objective's loss-mask requirement "
-            f"({getattr(loss_mask_filter, "__name__", repr(loss_mask_filter))})"
+            f"({loss_mask_filter!r})"
         )
     if "lengths" in raw:
         lengths = raw["lengths"].flatten().long()

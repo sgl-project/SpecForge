@@ -81,26 +81,15 @@ class Blocks:
     mtp_features: Tensor | None = None
 
 
-def prepare_anchor_capacity(
-    batch, config, *, min_anchor: int | None = None, anchor_span: int | None = None
-):
+def prepare_anchor_capacity(batch, config):
     """Encode the host-side valid-anchor count in a tensor shape before H2D."""
     if batch["loss_mask"].device.type != "cpu":
         return {}
-    protocol = config.spec_config.protocol if config is not None else None
-    resolved_min = (
-        min_anchor
-        if min_anchor is not None
-        else (protocol.min_anchor if protocol is not None else 0)
-    )
-    resolved_span = (
-        anchor_span
-        if anchor_span is not None
-        else (protocol.anchor_span if protocol is not None else 2)
-    )
-    valid = valid_tokens(batch)
+    protocol = config.spec_config.protocol
     count = batch_shapes.anchor_capacity(
-        valid, min_anchor=resolved_min, anchor_span=resolved_span
+        valid_tokens(batch),
+        min_anchor=protocol.min_anchor,
+        anchor_span=protocol.anchor_span,
     )
     return {"anchor_capacity": torch.empty(count, dtype=torch.bool)}
 
@@ -207,48 +196,26 @@ def host_anchor_inputs(
     return inputs
 
 
-def prepare_blocks(
-    config,
-    batch,
-    *,
-    num_anchors=512,
-    label_offset=None,
-    input_offset=None,
-    context_offset=None,
-    prefix=False,
-    min_anchor=None,
-    anchor_span=None,
-    known_prefix_tokens=None,
-):
+def prepare_blocks(config, batch, *, num_anchors=512, prefix=False):
     """Sample adjacent supervised anchors and isolate each independent draft block.
 
-    All positions are in the original, unshifted sequence. Offsets are explicit
-    at algorithm call sites, including DMTP's external first candidate. Anchors
-    the host drew (``host_anchor_inputs``) are used as given; otherwise they are
-    sampled here, on the batch's device.
+    All positions are in the original, unshifted sequence. Offsets, anchor
+    eligibility and known prefix tokens come from ``config.spec_config.protocol``,
+    so an external first candidate (MTP conditioning) needs no caller changes.
+    Anchors the host drew (``host_anchor_inputs``) are used as given; otherwise
+    they are sampled here, on the batch's device.
     """
     if num_anchors < 1:
         raise ValueError("num_anchors must be positive")
     spec = config.spec_config
     protocol = spec.protocol
-    label_offset = protocol.label_offset if label_offset is None else label_offset
-    input_offset = protocol.input_offset if input_offset is None else input_offset
-    context_offset = (
-        protocol.context_end_offset if context_offset is None else context_offset
-    )
-    min_anchor = protocol.min_anchor if min_anchor is None else min_anchor
-    anchor_span = protocol.anchor_span if anchor_span is None else anchor_span
-    known_prefix_tokens = (
-        protocol.known_prefix_tokens
-        if known_prefix_tokens is None
-        else known_prefix_tokens
-    )
+    input_offset = protocol.input_offset
     ids = batch["input_ids"]
     supervised = valid_tokens(batch)
     if "lengths" in batch and batch["lengths"].numel() > ids.shape[0]:
         raise ValueError("block objectives require unpacked sequences")
     valid = batch_shapes.eligible_anchors(
-        supervised, min_anchor=min_anchor, anchor_span=anchor_span
+        supervised, min_anchor=protocol.min_anchor, anchor_span=protocol.anchor_span
     )
     if "anchors" in batch:
         anchors, keep = batch["anchors"], batch["anchor_keep"]
@@ -262,11 +229,11 @@ def prepare_blocks(
     size = protocol.num_model_slots
     slots = torch.arange(size, device=ids.device)
     positions = anchors[..., None] + input_offset + slots
-    label_positions = anchors[..., None] + label_offset + slots
+    label_positions = anchors[..., None] + protocol.label_offset + slots
     labels = gather(ids, label_positions)
     predecessors = gather(ids, label_positions - 1)
     prediction = torch.zeros(size, dtype=torch.bool, device=ids.device)
-    for position in spec.protocol.prediction_positions:
+    for position in protocol.prediction_positions:
         prediction |= slots == position
     allowed = (
         keep[..., None]
@@ -278,7 +245,7 @@ def prepare_blocks(
         allowed = (allowed | ~prediction).long().cumprod(-1).bool() & allowed
     weights = (allowed & prediction).float()
     noisy = torch.full_like(labels, spec.target_features.mask_token_id)
-    for slot in range(known_prefix_tokens):
+    for slot in range(protocol.known_prefix_tokens):
         noisy[..., slot] = gather(ids, anchors + input_offset + slot).masked_fill(
             ~keep, spec.target_features.mask_token_id
         )
@@ -291,9 +258,9 @@ def prepare_blocks(
         key_positions=keys,
         context_blocks=ContextBlocks(
             block_size=size,
-            context_lengths=(anchors + input_offset + context_offset).clamp(
-                0, ids.shape[1]
-            ),
+            context_lengths=(
+                anchors + input_offset + protocol.context_end_offset
+            ).clamp(0, ids.shape[1]),
             context_valid=padding.bool(),
             active_blocks=keep,
         ),

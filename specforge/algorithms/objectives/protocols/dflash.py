@@ -3,7 +3,12 @@
 from dataclasses import dataclass
 
 from ..base import check_options
-from ..diagnostics import block_diagnostics, diagnostic_requirements, report_token_loss
+from ..diagnostics import (
+    accepted_length_tag,
+    block_diagnostics,
+    diagnostic_requirements,
+    report_token_loss,
+)
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
 from ..predictions import PredictionBatch, block_chunk_size
@@ -96,9 +101,7 @@ class DFlashObjective:
                 top_k=self.metric_top_k,
                 walk_step=protocol.step_offset,
                 prediction_start=protocol.prediction_start,
-                length_tag=(
-                    "t1_conditioned_" if protocol.num_external_candidates else ""
-                ),
+                length_tag=accepted_length_tag(protocol),
             ),
             chunk_size=chunk_size,
         )

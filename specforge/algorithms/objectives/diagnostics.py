@@ -15,6 +15,11 @@ from specforge.algorithms.metrics.dflash_terms import DFlashMetricTerms
 from specforge.algorithms.metrics.report import format_block_metrics
 
 
+def accepted_length_tag(protocol) -> str:
+    """Accepted-length metric tag: walks that start after an external T1 say so."""
+    return "t1_conditioned_" if protocol.num_external_candidates else ""
+
+
 def block_diagnostics(
     runtime,
     predictions,

@@ -207,6 +207,23 @@ def encode_config(config: DraftConfig) -> dict:
     return payload
 
 
+def fill_absent_mtp(payload: Mapping) -> dict:
+    """Mark a payload written before ``spec_config.mtp`` existed as unconditioned.
+
+    An architecture with an ``mtp`` field whose ``spec_config`` omits it gets
+    ``mtp: null``; any other payload is returned unchanged. YAML parsing and the
+    checkpoint converter call this explicitly; ``decode_config`` stays strict.
+    """
+    values = dict(payload)
+    spec = values.get("spec_config")
+    if spec is None or "mtp" in spec:
+        return values
+    schema = architecture_spec(values["architectures"][0]).schema
+    if "mtp" in {field.name for field in fields(schema)}:
+        values["spec_config"] = {**spec, "mtp": None}
+    return values
+
+
 def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConfig:
     """Parse a resolved YAML draft mapping, expanding only documented shorthand.
 
@@ -242,23 +259,13 @@ def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConf
     values.setdefault("model_type", MODEL_TYPE)
     values.setdefault("conv_configs", {})
     # YAML omission means no external MTP conditioning; canonical decode stays strict.
-    arch = values.get("architectures")
-    spec_cfg = values.get("spec_config")
+    architectures = values.get("architectures")
     if (
-        isinstance(arch, (list, tuple))
-        and len(arch) == 1
-        and isinstance(arch[0], str)
-        and isinstance(spec_cfg, Mapping)
-        and "mtp" not in spec_cfg
+        isinstance(architectures, (list, tuple))
+        and len(architectures) == 1
+        and isinstance(values.get("spec_config"), Mapping)
     ):
-        try:
-            spec_schema = architecture_spec(arch[0]).schema
-        except ValueError:
-            spec_schema = None
-        if spec_schema is not None and any(
-            f.name == "mtp" for f in fields(spec_schema)
-        ):
-            values["spec_config"] = {"mtp": None, **spec_cfg}
+        values = fill_absent_mtp(values)
     # YAML omission means inherit the explicitly supplied model-level RoPE.
     # Canonical decoding remains strict and requires the resolved choice.
     if isinstance(values.get("attention_configs"), Mapping):

@@ -142,17 +142,21 @@ When enabled, `/server_info` advertises `spec_capture_mtp_hidden: true`.
 
 ### Draft block layout & conditioning settings
 
-Canonical `DMTPDraftModel` configures both the block layout and the T1
-conditioning adapter explicitly in `spec_config`:
+DMTP is not a separate draft architecture. Native-MTP conditioning is an
+optional `spec_config.mtp` node on the block-parallel drafts
+(`DFlashDraftModel`, `DFlash2DraftModel`, `DSparkDraftModel`,
+`DominoDraftModel`); the draft keeps its own heads, losses and metrics, and
+`spec_config.block` keeps its usual layout. Omitting `mtp` (or `mtp: null`)
+trains the plain draft.
 
-- `spec_config.block.mtp_drop_anchor` selects the draft block layout (deriving
-  `mtp_t1_input_slot` and `known_prefix_tokens` automatically):
-  - `mtp_drop_anchor: false` (`block_size: 8`): dual-anchor `[A, T1, MASK × 6]`
-    (`mtp_t1_input_slot = 1`, `known_prefix_tokens = 2`, aligned with released
-    DMTP 27B/120B checkpoints).
-  - `mtp_drop_anchor: true` (`block_size: 7`): dropped-anchor `[T1, MASK × 6]`
-    (`mtp_t1_input_slot = 0`, `known_prefix_tokens = 1`).
-- `spec_config.mtp_features.conditioning` selects the T1 adapter:
+- `spec_config.mtp.drop_anchor` selects the block layout; the block protocol
+  derives the T1 slot, known prefix tokens, label offset and anchor eligibility:
+  - `drop_anchor: false` (`block_size: 8`): dual-anchor `[A, T1, MASK × 6]`
+    (T1 in slot 1, aligned with released DMTP 27B/120B checkpoints).
+  - `drop_anchor: true` (`block_size: 7`): dropped-anchor `[T1, MASK × 6]`
+    (T1 in slot 0).
+  - Either way anchors start at row 1 and need `[A, T1, T2]` supervised.
+- `spec_config.mtp.conditioning` selects the T1 adapter:
   - `residual_lowrank` (with `residual_rank: 256`, `residual_eps: 1.0e-06`):
     weightless RMSNorm on `h_MTP` followed by `up(silu(down(·)))` with
     zero-initialized `up`, added as a residual to `e_T1` (27B style).
@@ -161,15 +165,32 @@ conditioning adapter explicitly in `spec_config`:
     to `e_T1` (120B style).
   - `replace` (`residual_rank: null`, `residual_eps: null`): normalized
     `[e_T1, h_MTP]` projection replacing `e_T1`.
-- Optional DFlash2 sublayer convolutions (`conv_configs` + `sublayer_conv`) and
-  `CandidateSelector` (`selector_rank`, `selector_top_k`) compose directly on
-  `DMTPDraftModel`.
+- `spec_config.mtp.hidden_size` must equal the target hidden size.
+- Accepted-length metrics keep the draft's own prefix and add a
+  `t1_conditioned_` tag (for example `dflash/hard_label/t1_conditioned_walk_accepted_length`).
+
+```yaml
+architectures: [DFlash2DraftModel]
+spec_config:
+  block: {block_size: 8}
+  mtp:
+    hidden_size: 5120
+    conditioning: residual_lowrank
+    residual_rank: 256
+    residual_eps: 1.0e-06
+    drop_anchor: false
+```
 
 > [!NOTE]
-> SGLang serving export (`specforge export --format sglang`) for
-> `DMTPDraftModel` remains gated until upstream DMTP serving support
+> SGLang serving export (`specforge export --format sglang`) rejects drafts with
+> `spec_config.mtp` until upstream DMTP serving support
 > ([SGLang PR #50270](https://github.com/sgl-project/sglang/pull/50270)) is
 > merged and pinned.
+
+Canonical checkpoints written before `spec_config.mtp` existed record no `mtp`
+field. Convert them once with
+`python scripts/convert_canonical_checkpoint.py --checkpoint <dir> --output-dir <new dir>`
+before loading or resuming them.
 
 ### Online disaggregated training
 

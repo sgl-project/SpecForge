@@ -7,7 +7,7 @@ from specforge.algorithms.metrics.domino import measure
 
 from ..base import check_options
 from ..configuration import LossDefinition
-from ..diagnostics import prediction_diagnostics
+from ..diagnostics import accepted_length_tag, prediction_diagnostics
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
 from ..plan import LossPlan, LossTerm
@@ -118,17 +118,13 @@ class DominoObjective:
                     measure,
                     base_weight=weight,
                     base_step=protocol.step_offset,
-                    length_tag=(
-                        "t1_conditioned_" if protocol.num_external_candidates else ""
-                    ),
+                    length_tag=accepted_length_tag(protocol),
                 ),
                 enabled=context.get("collect_detailed_metrics", True),
                 chunk_size=chunk_size,
                 slots=protocol.candidate_slice,
                 step_offset=protocol.step_offset,
-                length_tag=(
-                    "t1_conditioned_" if protocol.num_external_candidates else ""
-                ),
+                length_tag=accepted_length_tag(protocol),
             ),
             chunk_size=chunk_size,
         )

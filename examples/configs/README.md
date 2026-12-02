@@ -20,7 +20,7 @@ training:
 
 Left unset, the execution settings resolve to what the recipes were tuned with:
 fused loss kernels and, for DFlash2, the fused convolution on a CUDA/ROCm
-trainer (the reference elsewhere), Liger for DFlash/DFlash2/DMTP, and for the
+trainer (the reference elsewhere), Liger for DFlash/DFlash2, and for the
 block objectives 128 blocks per batch row per checkpointed loss chunk.
 
 The architecture selects its default objective. Set `training.objective` to
@@ -59,7 +59,7 @@ the capture server.
 | `model.shard_target_output` | `false` | Retained for config migration; leave it false on the online disaggregated path. |
 | `model.trust_remote_code` | `false` | Enable only for model repositories that require custom loading code. |
 | `model.use_fused_conv` | `null` (auto) | Triton kernel for grouped convolutions (DFlash2). Auto uses it on a CUDA/ROCm trainer when the draft's group sizes support it and keeps the eager convolution elsewhere; `true` fails where it cannot run; `false` forces eager. Independent of Liger. |
-| `model.use_liger_kernel` | `null` (auto) | Liger RMSNorm and SiLU-gated SwiGLU. Auto turns them on for the DFlash, DFlash2, and DMTP objectives on a CUDA/ROCm trainer with a `silu`/`swish` draft and keeps PyTorch kernels elsewhere; `true` enables them for any objective and fails before training where they cannot run; `false` disables them. The choice is recorded for resume and does not change checkpoint parameters. |
+| `model.use_liger_kernel` | `null` (auto) | Liger RMSNorm and SiLU-gated SwiGLU. Auto turns them on for the DFlash and DFlash2 objectives on a CUDA/ROCm trainer with a `silu`/`swish` draft and keeps PyTorch kernels elsewhere; `true` enables them for any objective and fails before training where they cannot run; `false` disables them. The choice is recorded for resume and does not change checkpoint parameters. |
 | `model.embedding_key` | `model.embed_tokens.weight` | Target checkpoint key copied into or used by the draft embedding. |
 | `model.lm_head_key` | `lm_head.weight` | Target checkpoint key used for the frozen output head. |
 | `model.vocab_mapping_path` | `""` | Target-to-draft vocabulary mapping. EAGLE3 disaggregated runs require an explicit shared file. |
@@ -157,7 +157,7 @@ the capture server.
 | `training.seed` | `42` | Run and per-rank RNG seed. |
 | `training.runtime` | `null` | Data-parallel runtime; `null` takes the default, `fsdp2`. `fsdp2`: the draft stored in fp32 (the masters), computed in `model.torch_dtype`, gradients accumulated and reduced in fp32 by default (or `model.torch_dtype` via `training.gradient_dtype`); drives registry-built optimizers directly and resumes both its own checkpoints and the `fsdp` runtime's (same world size and module structure). Not with `optimizer_cpu_offload`. `fsdp`: the previous runtime, DDP (`NO_SHARD`) or FSDP1, the draft stored and gradients accumulated and reduced in `model.torch_dtype`, fp32 masters in the optimizer; kept for platforms where `fsdp2` is not validated yet (TPU, Ascend NPU, ROCm) and for `optimizer_cpu_offload`. A run that resumes an `fsdp` checkpoint must name one of the two: `fsdp` continues on it, `fsdp2` migrates it one way. |
 | `training.gradient_dtype` | `null` | Optional gradient accumulation and reduction dtype override (`bfloat16`, `float16`, `float32`). `null` uses the runtime default (`model.torch_dtype` for `fsdp`, `float32` for `fsdp2`). Setting `bfloat16` under `fsdp2` halves unsharded accumulation-buffer memory for `accumulation_steps > 1` and matches FSDP1's bf16 gradient reduction. |
-| `training.anchor_sampling` | `device` | Where block objectives (DFlash, DFlash2, Domino, DSpark, DSpine, DMTP) draw anchors. `device` samples in the forward from the global generator. `host` samples before placement from `training.seed`, the sample id and the epoch: a sample's anchors do not depend on its rank, padding or the data-parallel size (a batch with no row of `num_anchors` valid positions still gives every row fewer slots). Same law, other draws; a resume must keep the mode and seed. Reproducible across launches only where sample ids are (single-epoch online prompts get fresh ids per launch); a padded repeat of a sample in one epoch repeats its draw. |
+| `training.anchor_sampling` | `device` | Where block objectives (DFlash, DFlash2, Domino, DSpark, DSpine) draw anchors. `device` samples in the forward from the global generator. `host` samples before placement from `training.seed`, the sample id and the epoch: a sample's anchors do not depend on its rank, padding or the data-parallel size (a batch with no row of `num_anchors` valid positions still gives every row fewer slots). Same law, other draws; a resume must keep the mode and seed. Reproducible across launches only where sample ids are (single-epoch online prompts get fresh ids per launch); a padded repeat of a sample in one epoch repeats its draw. |
 | `training.prompt_seed` | `null` | Optional online prompt-shuffle seed. `null` preserves the historical behavior of using `training.seed`. |
 | Strategy | Fields and defaults |
 | --- | --- |

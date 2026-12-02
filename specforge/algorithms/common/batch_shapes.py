@@ -11,8 +11,8 @@ def eligible_anchors(valid, *, min_anchor: int = 0, anchor_span: int = 2):
 
     An index ``a`` is eligible iff ``a >= min_anchor`` and all ``anchor_span``
     consecutive tokens ``a .. a + anchor_span - 1`` are valid (in-bounds and
-    supervised). DFlash/DFlash2 use ``anchor_span=2`` (A, T1); DMTP uses
-    ``min_anchor=1, anchor_span=3`` (A, T1, T2).
+    supervised). The block protocol supplies both: ``anchor_span=2`` (A, T1)
+    without MTP conditioning, ``min_anchor=1, anchor_span=3`` (A, T1, T2) with it.
     """
     if anchor_span < 2:
         raise ValueError(f"anchor_span must be at least 2, got {anchor_span!r}")

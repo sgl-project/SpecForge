@@ -905,18 +905,13 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
             "mtp_hidden_states": torch.randn(1, 8, 32),
         }
         # min_anchor=1, anchor_span=3 excludes row 0 and a=L-2 (T2 out of bounds): [1..5].
-        cap = prepare_anchor_capacity(batch, draft, min_anchor=1, anchor_span=3)
+        cap = prepare_anchor_capacity(batch, draft)
         self.assertEqual(cap["anchor_capacity"].numel(), 5)
 
         blocks = prepare_blocks(
             draft,
             batch,
             num_anchors=16,
-            input_offset=1,
-            label_offset=1,
-            context_offset=-1,
-            min_anchor=1,
-            anchor_span=3,
         )
         kept = blocks.anchors[blocks.keep]
         self.assertEqual(kept.tolist(), [1, 2, 3, 4, 5])
@@ -946,11 +941,6 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
             draft,
             turn_batch,
             num_anchors=16,
-            input_offset=1,
-            label_offset=1,
-            context_offset=-1,
-            min_anchor=1,
-            anchor_span=3,
         )
         self.assertEqual(turn_blocks.anchors[turn_blocks.keep].tolist(), [1, 5])
 

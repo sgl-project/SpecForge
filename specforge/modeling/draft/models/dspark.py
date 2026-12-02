@@ -127,50 +127,41 @@ class DSparkDraftModel(DraftPreTrainedModel):
                 "configured Markov head requires integer predecessor_ids "
                 "aligned with hidden states"
             )
-        protocol = self.config.draft.spec_config.protocol
-        start = protocol.prediction_start
-        logits = self.lm_head(hidden)
+        spec = self.config.draft.spec_config
+        start = spec.protocol.prediction_start
         shape = (hidden.shape[0], hidden.shape[1] // slots, slots)
+        # Leading known slots (dual-anchor MTP) are not predictions: the block
+        # recurrences start at prediction_start and those slots keep base logits.
+        states = hidden.reshape(*shape, hidden.shape[-1])[..., start:, :]
+        previous = (
+            None
+            if predecessor_ids is None
+            else predecessor_ids.reshape(shape)[..., start:]
+        )
+        logits = self.lm_head(hidden)
+        vocab = logits.shape[-1]
+        logits = logits.reshape(*shape, vocab)
         if self.markov_head is not None:
-            logits_blocks = logits.reshape(*shape, logits.shape[-1])
-            hidden_blocks = hidden.reshape(*shape, hidden.shape[-1])
-            prev_blocks = predecessor_ids.reshape(shape)
-            if start == 0:
-                logits = self.markov_head.apply_block_logits(
-                    logits_blocks,
-                    token_ids=prev_blocks,
-                    hidden_states=hidden_blocks,
-                ).reshape_as(logits)
-            else:
-                updated = self.markov_head.apply_block_logits(
-                    logits_blocks[..., start:, :],
-                    token_ids=prev_blocks[..., start:],
-                    hidden_states=hidden_blocks[..., start:, :],
-                )
-                logits = torch.cat(
-                    (logits_blocks[..., :start, :], updated), dim=-2
-                ).reshape_as(logits)
+            corrected = self.markov_head.apply_block_logits(
+                logits[..., start:, :], token_ids=previous, hidden_states=states
+            )
+            logits = _after_known_slots(logits[..., :start, :], corrected, dim=-2)
+        logits = logits.reshape(*hidden.shape[:2], vocab)
         confidence = None
         if self.confidence_head is not None:
-            if start == 0:
-                features = hidden
-                if self.config.draft.spec_config.confidence.with_markov:
-                    previous = self.markov_head.get_prev_embeddings(predecessor_ids).to(
-                        hidden.dtype
-                    )
-                    features = torch.cat((hidden, previous), dim=-1)
-                confidence = self.confidence_head(features).float()
-            else:
-                pred_hidden = hidden.reshape(*shape, hidden.shape[-1])[..., start:, :]
-                features = pred_hidden
-                if self.config.draft.spec_config.confidence.with_markov:
-                    pred_prev = predecessor_ids.reshape(shape)[..., start:]
-                    previous = self.markov_head.get_prev_embeddings(pred_prev).to(
-                        hidden.dtype
-                    )
-                    features = torch.cat((pred_hidden, previous), dim=-1)
-                pred_conf = self.confidence_head(features).float()
-                confidence = torch.cat(
-                    (pred_conf.new_zeros(*shape[:-1], start), pred_conf), dim=-1
-                ).reshape(hidden.shape[0], hidden.shape[1])
+            features = states
+            if spec.confidence.with_markov:
+                embedded = self.markov_head.get_prev_embeddings(previous)
+                features = torch.cat((states, embedded.to(hidden.dtype)), dim=-1)
+            scores = self.confidence_head(features).float()
+            confidence = _after_known_slots(
+                scores.new_zeros(*scores.shape[:-1], start), scores, dim=-1
+            ).reshape(hidden.shape[:2])
         return {"logits": logits, "confidence_scores": confidence}
+
+
+def _after_known_slots(known: Tensor, predicted: Tensor, *, dim: int) -> Tensor:
+    """Place per-block predictions after the leading known slots (no copy if none)."""
+    if known.shape[dim] == 0:
+        return predicted
+    return torch.cat((known, predicted), dim=dim)

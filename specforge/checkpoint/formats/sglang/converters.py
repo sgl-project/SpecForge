@@ -228,8 +228,8 @@ def common(config, *, eagle=False, native=False):
 
 def context(config):
     require(
-        getattr(config.spec_config, "mtp", None) is None,
-        "SGLang export: pinned SGLang does not yet support MTP conditioning "
+        config.spec_config.mtp is None,
+        "pinned SGLang does not yet support MTP conditioning "
         "(spec_config.mtp must be null)",
     )
     require(
