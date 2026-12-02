@@ -76,6 +76,7 @@
         3
       ]
     },
+    "mtp": null,
     "markov": {
       "type": "vanilla",
       "rank": 8

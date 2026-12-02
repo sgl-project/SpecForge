@@ -1,0 +1,1275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DMTP 正交化架构设计（4 模型 × Dropped/Dual 统一版）</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --card: #ffffff;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --muted: #475569;
+    --subtle: #64748b;
+    --indigo: #4f46e5;
+    --indigo-bg: #eef2ff;
+    --indigo-border: #c7d2fe;
+    --emerald: #059669;
+    --emerald-bg: #ecfdf5;
+    --emerald-border: #a7f3d0;
+    --amber: #d97706;
+    --amber-bg: #fffbeb;
+    --amber-border: #fde68a;
+    --rose: #e11d48;
+    --rose-bg: #fff1f2;
+    --rose-border: #fecdd3;
+    --sky: #0284c7;
+    --sky-bg: #f0f9ff;
+    --sky-border: #bae6fd;
+    --violet: #7c3aed;
+    --violet-bg: #f5f3ff;
+    --violet-border: #ddd6fe;
+    --slate-bg: #f1f5f9;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1260px;
+    margin: 0 auto;
+    padding: 11px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 700;
+    font-size: 15.5px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  .badge-emerald { background: var(--emerald-bg); color: var(--emerald); border: 1px solid var(--emerald-border); }
+  .badge-indigo { background: var(--indigo-bg); color: var(--indigo); border: 1px solid var(--indigo-border); }
+  .badge-amber { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-border); }
+  .badge-rose { background: var(--rose-bg); color: var(--rose); border: 1px solid var(--rose-border); }
+  .badge-violet { background: var(--violet-bg); color: var(--violet); border: 1px solid var(--violet-border); }
+  .badge-slate { background: var(--slate-bg); color: var(--muted); border: 1px solid var(--border-strong); }
+
+  .nav { display: flex; gap: 4px; flex-wrap: wrap; }
+  .nav a {
+    text-decoration: none;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 5px 9px;
+    border-radius: 7px;
+    transition: all 0.14s;
+  }
+  .nav a:hover { background: var(--slate-bg); color: var(--text); }
+
+  .container {
+    max-width: 1260px;
+    margin: 0 auto;
+    padding: 26px 24px 72px;
+  }
+
+  .hero {
+    background: linear-gradient(135deg, #ffffff 0%, #eef2ff 50%, #ecfdf5 100%);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 26px 30px;
+    margin-bottom: 28px;
+  }
+  .hero h1 { margin: 0 0 8px; font-size: 25px; letter-spacing: -0.02em; }
+  .hero p { margin: 0 0 15px; color: var(--muted); max-width: 960px; font-size: 14.5px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 8px; }
+
+  section { margin-bottom: 34px; scroll-margin-top: 74px; }
+  .sec-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .sec-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    font-size: 18.5px;
+    font-weight: 700;
+  }
+  .sec-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    background: var(--text);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .sec-sub { color: var(--subtle); font-size: 13px; }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px 22px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 980px) {
+    .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+  }
+
+  code {
+    font-family: var(--mono);
+    font-size: 12.2px;
+    background: var(--slate-bg);
+    padding: 1px 5px;
+    border-radius: 5px;
+    color: #1e293b;
+  }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    align-items: center;
+    padding: 14px 16px;
+    background: var(--slate-bg);
+    border-radius: 12px;
+    margin-bottom: 18px;
+  }
+  .ctrl-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ctrl-label {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .btn-group {
+    display: inline-flex;
+    background: #fff;
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 3px;
+    flex-wrap: wrap;
+  }
+  .btn {
+    border: none;
+    background: transparent;
+    padding: 6px 11px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--muted);
+    cursor: pointer;
+    transition: all 0.14s;
+    font-family: var(--sans);
+  }
+  .btn:hover { background: var(--slate-bg); color: var(--text); }
+  .btn.active { background: var(--text); color: #fff; }
+  .btn.active-emerald { background: var(--emerald); color: #fff; }
+
+  .timeline-box {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 15px 16px;
+    background: #fcfdff;
+    margin-bottom: 15px;
+    overflow-x: auto;
+  }
+  .timeline-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--subtle);
+    margin-bottom: 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .token-strip { display: flex; gap: 6px; align-items: stretch; min-width: 780px; }
+  .tok {
+    flex: 1;
+    min-width: 72px;
+    border-radius: 9px;
+    padding: 8px 6px;
+    text-align: center;
+    border: 1.5px solid var(--border);
+    background: #fff;
+  }
+  .tok .idx { font-family: var(--mono); font-size: 11px; color: var(--subtle); }
+  .tok .sym { font-weight: 700; font-size: 14px; margin: 2px 0; }
+  .tok .role { font-size: 10.5px; color: var(--muted); }
+  .tok-ctx { background: var(--indigo-bg); border-color: var(--indigo-border); }
+  .tok-ctx .sym { color: var(--indigo); }
+  .tok-anchor { background: var(--sky-bg); border-color: var(--sky-border); }
+  .tok-anchor .sym { color: var(--sky); }
+  .tok-t1 { background: var(--emerald-bg); border-color: var(--emerald-border); }
+  .tok-t1 .sym { color: var(--emerald); }
+  .tok-pred { background: var(--amber-bg); border-color: var(--amber-border); }
+  .tok-pred .sym { color: var(--amber); }
+
+  .slots-grid { display: flex; gap: 8px; min-width: 780px; }
+  .slot-card {
+    flex: 1;
+    min-width: 88px;
+    border-radius: 10px;
+    padding: 10px 8px;
+    border: 1.5px solid var(--border);
+    background: #fff;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+  .slot-card.is-prefix { background: var(--sky-bg); border-color: var(--sky-border); }
+  .slot-card.is-t1 { background: var(--emerald-bg); border-color: var(--emerald); box-shadow: 0 0 0 2px rgba(5,150,105,0.12); }
+  .slot-card.is-pred { background: var(--amber-bg); border-color: var(--amber-border); }
+  .slot-card.is-t1-and-pred {
+    background: linear-gradient(180deg, var(--emerald-bg) 0%, var(--amber-bg) 100%);
+    border-color: var(--emerald);
+    box-shadow: 0 0 0 2px rgba(5,150,105,0.12);
+  }
+  .slot-card.is-tail-only {
+    background: var(--violet-bg);
+    border-color: var(--violet-border);
+  }
+  .slot-head {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .slot-in { font-weight: 700; font-size: 13px; color: var(--text); }
+  .slot-tag {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    width: fit-content;
+  }
+  .tag-mtp { background: var(--emerald); color: #fff; }
+  .tag-sup { background: var(--amber); color: #fff; }
+  .tag-gru { background: var(--violet); color: #fff; }
+  .tag-ign { background: var(--border); color: var(--muted); }
+  .slot-meta { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+
+  .props-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 10px;
+  }
+  .prop-item {
+    background: var(--slate-bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 11px;
+  }
+  .prop-k { font-family: var(--mono); font-size: 11px; color: var(--subtle); }
+  .prop-v { font-family: var(--mono); font-size: 13px; font-weight: 700; color: var(--text); margin-top: 2px; }
+
+  .model-card {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .model-card h4 {
+    margin: 0;
+    font-size: 14.5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .model-card p { margin: 0; font-size: 13px; color: var(--muted); }
+
+  .code-mini {
+    background: #0f172a;
+    color: #e2e8f0;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    overflow-x: auto;
+    margin: 0;
+  }
+  pre {
+    margin: 0;
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 15px 18px;
+    border-radius: 11px;
+    font-family: var(--mono);
+    font-size: 12.2px;
+    line-height: 1.55;
+    overflow-x: auto;
+  }
+  .jk { color: #93c5fd; }
+  .js { color: #86efac; }
+  .jn { color: #fcd34d; }
+  .jb { color: #f9a8d4; }
+  .jc { color: #94a3b8; }
+  .kw { color: #c4b5fd; }
+
+  .mask-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+  .mask-cell {
+    width: 78px;
+    border-radius: 10px;
+    border: 1.5px solid var(--border);
+    padding: 8px 6px;
+    text-align: center;
+    cursor: pointer;
+    user-select: none;
+    transition: all 0.12s;
+  }
+  .mask-cell:hover { transform: translateY(-1px); }
+  .mask-cell.m1 { background: #ecfdf5; border-color: #6ee7b7; }
+  .mask-cell.m0 { background: #f1f5f9; border-color: #cbd5e1; opacity: 0.8; }
+  .mask-cell .m-idx { font-family: var(--mono); font-size: 11px; color: var(--subtle); }
+  .mask-cell .m-val { font-family: var(--mono); font-size: 16px; font-weight: 800; margin: 2px 0; }
+  .mask-cell .m-status { font-size: 10.5px; font-weight: 700; border-radius: 4px; padding: 1px 4px; margin-top: 4px; }
+  .st-ok { background: var(--emerald); color: #fff; }
+  .st-no { background: #e2e8f0; color: #64748b; }
+  .st-zero { background: var(--rose); color: #fff; }
+
+  .svg-wrap { width: 100%; overflow-x: auto; padding: 4px 0; }
+  svg.diagram { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+
+  .box-bad { background: var(--rose-bg); border: 1px solid var(--rose-border); border-radius: 12px; padding: 16px 18px; }
+  .box-good { background: var(--emerald-bg); border: 1px solid var(--emerald-border); border-radius: 12px; padding: 16px 18px; }
+  .box-indigo { background: var(--indigo-bg); border: 1px solid var(--indigo-border); border-radius: 12px; padding: 16px 18px; }
+  .box-title { font-weight: 700; font-size: 14px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }
+  ul.tight { margin: 0; padding-left: 18px; font-size: 13.2px; color: var(--muted); }
+  ul.tight li { margin-bottom: 6px; }
+
+  .redline-card {
+    border-left: 4px solid var(--rose);
+    background: #fff;
+    border-top: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .redline-card h4 { margin: 0 0 6px; font-size: 13.8px; color: #9f1239; }
+  .redline-card p { margin: 0; font-size: 12.8px; color: var(--muted); }
+
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .legend-dot { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+
+  table.matrix {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.8px;
+  }
+  table.matrix th, table.matrix td {
+    border: 1px solid var(--border);
+    padding: 8px 10px;
+    text-align: left;
+  }
+  table.matrix th { background: var(--slate-bg); font-weight: 700; color: var(--text); }
+  table.matrix td code { font-size: 11.5px; }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span>SpecForge DMTP 正交化架构</span>
+      <span class="badge badge-emerald">4 模型 × Dropped / Dual 全统一</span>
+      <span class="badge badge-slate">origin/main 62b40265</span>
+    </div>
+    <nav class="nav">
+      <a href="#s1">1. 正交全景</a>
+      <a href="#s2">2. 交互式块模拟器</a>
+      <a href="#s3">3. 零分支扩展架构</a>
+      <a href="#s4">4. 锚点过滤演示</a>
+      <a href="#s5">5. 训练平面契约</a>
+      <a href="#s6">6. FSDP2 零初始化</a>
+      <a href="#s7">7. 导出边界与红线</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- HERO -->
+  <div class="hero">
+    <h1>DMTP 正交化设计：DFlash / DFlash2 / DSpark / Domino 全家族统一架构</h1>
+    <p>
+      将 DMTP 从独立顶层 <code>DMTPDraftModel</code> 下沉为 <strong>4 个 Block-parallel 架构共享的正交输入 Conditioning 层</strong>，并完整支持 <strong>Dropped (<code>drop_anchor=True</code>)</strong> 与 <strong>Dual (<code>drop_anchor=False</code>)</strong> 两种块布局。
+      通过 <code>BlockProtocol</code> 暴露统一的 <code>prediction_start</code> 与 <code>candidate_slice</code>，让全部 4 个模型及未来新模型实现 <strong>零 <code>if spec.mtp</code> 分支、零重复代码、易维护易扩展</strong>。
+    </p>
+    <div class="pill-row">
+      <span class="badge badge-indigo">全覆盖: DFlash / DFlash2 / DSpark / Domino × Dropped &amp; Dual</span>
+      <span class="badge badge-emerald">零分支: 所有投影头与诊断只读 protocol.prediction_start / candidate_slice</span>
+      <span class="badge badge-violet">易扩展: 接入第 5 个模型仅需约 10 行声明式改动</span>
+      <span class="badge badge-amber">边界清晰: 本阶段聚焦 SpecForge 训练与 Canonical，SGLang Serving 后续按 mtp_config 适配</span>
+    </div>
+  </div>
+
+  <!-- SECTION 1 -->
+  <section id="s1">
+    <div class="sec-header">
+      <h2 class="sec-title"><span class="sec-num">1</span>正交架构全景与统一数据流</h2>
+      <span class="sec-sub">输入层（DMTP）与预测头（DFlash / DFlash2 / DSpark / Domino）彻底解耦</span>
+    </div>
+
+    <div class="card" style="margin-bottom: 18px;">
+      <div class="svg-wrap">
+        <svg class="diagram" viewBox="0 0 1160 340" width="1160" height="340" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+            </marker>
+            <marker id="arr-em" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669" />
+            </marker>
+            <marker id="arr-in" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f46e5" />
+            </marker>
+          </defs>
+
+          <!-- Zone 1 -->
+          <rect x="12" y="14" width="290" height="312" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="5 4"/>
+          <text x="26" y="37" font-size="12" font-weight="700" fill="#475569">1. 统一输入与锚点层 (inputs.py)</text>
+
+          <rect x="28" y="54" width="258" height="52" rx="8" fill="#ffffff" stroke="#94a3b8"/>
+          <text x="157" y="75" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">valid_anchors(min_anchor, span)</text>
+          <text x="157" y="94" text-anchor="middle" font-size="11" fill="#64748b">统一 Device / Host 采样 + L 校验</text>
+
+          <rect x="28" y="122" width="258" height="52" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+          <text x="157" y="143" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065f46">batch["mtp_hidden_states"]</text>
+          <text x="157" y="162" text-anchor="middle" font-size="11" fill="#047857">gather(anchors) + masked_fill(~keep, 0)</text>
+
+          <rect x="28" y="190" width="258" height="52" rx="8" fill="#eef2ff" stroke="#a5b4fc"/>
+          <text x="157" y="211" text-anchor="middle" font-size="12.5" font-weight="700" fill="#3730a3">batch["hidden_states"] (Target Aux)</text>
+          <text x="157" y="230" text-anchor="middle" font-size="11" fill="#4f46e5">context_lengths = a (严格 0..a-1)</text>
+
+          <rect x="28" y="258" width="258" height="52" rx="8" fill="#f1f5f9" stroke="#94a3b8"/>
+          <text x="157" y="279" text-anchor="middle" font-size="12" font-weight="700" fill="#1e293b">prepare_blocks(config, batch)</text>
+          <text x="157" y="297" text-anchor="middle" font-size="10.8" fill="#475569">全自动读取 spec.protocol，零手工偏移</text>
+
+          <!-- Zone 2 -->
+          <rect x="336" y="14" width="430" height="312" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+          <text x="352" y="37" font-size="12" font-weight="700" fill="#0f172a">2. 共享正交输入层 + Backbone (训练/推理同构)</text>
+
+          <rect x="356" y="64" width="142" height="58" rx="9" fill="#f0f9ff" stroke="#7dd3fc"/>
+          <text x="427" y="88" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0369a1">embed_tokens</text>
+          <text x="427" y="106" text-anchor="middle" font-size="11" fill="#0284c7">blocks.input_ids</text>
+
+          <rect x="356" y="152" width="182" height="94" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="2"/>
+          <text x="447" y="175" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065f46">apply_mtp_conditioning</text>
+          <text x="447" y="194" text-anchor="middle" font-size="11" fill="#047857">Dropped: slot 0 · Dual: slot 1</text>
+          <text x="447" y="211" text-anchor="middle" font-size="10.5" fill="#047857">replace / lowrank / res_fusion</text>
+          <text x="447" y="229" text-anchor="middle" font-size="10.5" fill="#065f46">mtp=None 时零开销直通</text>
+
+          <rect x="574" y="102" width="174" height="122" rx="10" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"/>
+          <text x="661" y="135" text-anchor="middle" font-size="13" font-weight="700" fill="#312e81">Decoder Backbone</text>
+          <text x="661" y="156" text-anchor="middle" font-size="11" fill="#4338ca">Target Context (0..a-1)</text>
+          <text x="661" y="175" text-anchor="middle" font-size="11" fill="#4338ca">Optional SublayerConv</text>
+          <text x="661" y="196" text-anchor="middle" font-size="10.5" fill="#6366f1">输出整块 hidden [B, S, H]</text>
+
+          <rect x="356" y="268" width="392" height="42" rx="8" fill="#f5f3ff" stroke="#c4b5fd"/>
+          <text x="552" y="286" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5b21b6">统一切片原语：start = protocol.prediction_start</text>
+          <text x="552" y="302" text-anchor="middle" font-size="10.8" fill="#6d28d9">所有投影头自动跳过前导非预测槽位，零 if spec.mtp 分支</text>
+
+          <!-- Zone 3 -->
+          <rect x="800" y="14" width="348" height="312" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="5 4"/>
+          <text x="816" y="37" font-size="12" font-weight="700" fill="#475569">3. 4 大模型各自独立的 Head / Loss（全支持 Dropped &amp; Dual）</text>
+
+          <rect x="816" y="52" width="316" height="56" rx="8" fill="#fffbeb" stroke="#fcd34d"/>
+          <text x="830" y="73" font-size="12.5" font-weight="700" fill="#92400e">DFlashDraftModel</text>
+          <text x="830" y="93" font-size="11" fill="#b45309">Unary CE · Dropped (B≥2) / Dual (B≥3)</text>
+
+          <rect x="816" y="118" width="316" height="58" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.5"/>
+          <text x="830" y="139" font-size="12.5" font-weight="700" fill="#92400e">DFlash2DraftModel</text>
+          <text x="830" y="159" font-size="11" fill="#b45309">Unary CE + CandidateSelector + SublayerConv · Dropped / Dual</text>
+
+          <rect x="816" y="186" width="316" height="58" rx="8" fill="#fffbeb" stroke="#fcd34d"/>
+          <text x="830" y="207" font-size="12.5" font-weight="700" fill="#92400e">DSparkDraftModel</text>
+          <text x="830" y="227" font-size="11" fill="#b45309">CE/L1 + MarkovHead(Vanilla/Gated/RNN) + Conf · Dropped / Dual</text>
+
+          <rect x="816" y="254" width="316" height="58" rx="8" fill="#f5f3ff" stroke="#a78bfa" stroke-width="1.4"/>
+          <text x="830" y="275" font-size="12.5" font-weight="700" fill="#5b21b6">DominoDraftModel</text>
+          <text x="830" y="295" font-size="11" fill="#6d28d9">Base + DominoGRUHead (shift=True/False) · Dropped / Dual</text>
+
+          <!-- Arrows -->
+          <path d="M 286 80 L 352 90" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#arr)"/>
+          <path d="M 286 148 L 352 184" stroke="#059669" stroke-width="1.8" fill="none" marker-end="url(#arr-em)"/>
+          <path d="M 286 216 C 325 256, 535 262, 622 226" stroke="#4f46e5" stroke-width="1.7" fill="none" marker-end="url(#arr-in)"/>
+          <path d="M 427 122 L 427 148" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#arr)"/>
+          <path d="M 498 93 L 570 128" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3" fill="none" marker-end="url(#arr)"/>
+          <text x="536" y="98" text-anchor="middle" font-size="10" fill="#64748b">mtp=None</text>
+          <path d="M 538 196 L 570 176" stroke="#059669" stroke-width="1.8" fill="none" marker-end="url(#arr-em)"/>
+
+          <path d="M 748 134 L 812 80" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+          <path d="M 748 152 L 812 147" stroke="#64748b" stroke-width="1.6" fill="none" marker-end="url(#arr)"/>
+          <path d="M 748 170 L 812 214" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+          <path d="M 748 188 L 812 282" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#arr)"/>
+        </svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:700; font-size:14.5px; margin-bottom:10px;">核心统一数学公式（一套公式覆盖全部 4 模型 × 3 模式 = 12 种组合，无任何特例）</div>
+      <div class="grid-3" style="margin-bottom:14px;">
+        <div class="prop-item" style="background:var(--indigo-bg); border-color:var(--indigo-border);">
+          <div class="prop-k" style="color:var(--indigo);">1. 预测起始槽位 (核心抽象)</div>
+          <div class="prop-v" style="color:#312e81;">prediction_start = known_prefix - base.label_offset</div>
+        </div>
+        <div class="prop-item" style="background:var(--emerald-bg); border-color:var(--emerald-border);">
+          <div class="prop-k" style="color:var(--emerald);">2. 有效锚点跨度 (锚点合法性)</div>
+          <div class="prop-v" style="color:#065f46;">anchor_span = label_offset + prediction_start + 1</div>
+        </div>
+        <div class="prop-item" style="background:var(--violet-bg); border-color:var(--violet-border);">
+          <div class="prop-k" style="color:var(--violet);">3. 候选槽位与校验窗口</div>
+          <div class="prop-v" style="color:#5b21b6;">cand = [pred_start .. B - 1 - tail_unused]</div>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="matrix">
+          <thead>
+            <tr>
+              <th>模型 (base.label_offset, tail_unused)</th>
+              <th>无 MTP (None)</th>
+              <th>MTP · Dropped (<code>drop_anchor=True</code>)</th>
+              <th>MTP · Dual (<code>drop_anchor=False</code>)</th>
+              <th>投影头消费的切片</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>DFlash / DFlash2</strong> <code>(0, 0)</code></td>
+              <td><code>in=0, lbl=0, start=1</code> · <code>span=2, B≥2</code></td>
+              <td><code>in=1, lbl=1, start=1</code> · <code>span=3, B≥2</code></td>
+              <td><code>in=0, lbl=0, start=2</code> · <code>span=3, B≥3</code></td>
+              <td><code>CandidateSelector</code> / 指标从 <code>prediction_start</code> 起算</td>
+            </tr>
+            <tr>
+              <td><strong>DSpark</strong> <code>(1, 0)</code></td>
+              <td><code>in=0, lbl=1, start=0</code> · <code>span=2, B≥2</code></td>
+              <td><code>in=1, lbl=2, start=0</code> · <code>span=3, B≥2</code></td>
+              <td><code>in=0, lbl=1, start=1</code> · <code>span=3, B≥2</code></td>
+              <td><code>MarkovHead</code> / <code>ConfHead</code> 只切 <code>[..., prediction_start:, :]</code>（Dual 时自动避开 slot 0！）</td>
+            </tr>
+            <tr>
+              <td><strong>Domino (shift=False)</strong> <code>(0, 0)</code></td>
+              <td><code>in=0, lbl=0, start=1</code> · <code>span=2, B≥2</code></td>
+              <td><code>in=1, lbl=1, start=1</code> · <code>span=3, B≥2</code></td>
+              <td><code>in=0, lbl=0, start=2</code> · <code>span=3, B≥3</code></td>
+              <td>GRU prefix = <code>previous[..., prediction_start:, :]</code>；<code>suffix_start = pure_prefix + prediction_start</code></td>
+            </tr>
+            <tr>
+              <td><strong>Domino (shift=True)</strong> <code>(1, 1)</code></td>
+              <td><code>in=0, lbl=1, start=0, cand=0..B-2</code> · <code>span=2</code></td>
+              <td><code>in=1, lbl=2, start=0, cand=0..B-2</code> · <code>span=3</code></td>
+              <td><code>in=0, lbl=1, start=1, cand=1..B-2</code> · <code>span=3, B≥3</code></td>
+              <td>同上；评估 walk / 采样槽位统一读 <code>protocol.candidate_slice</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: INTERACTIVE BLOCK SIMULATOR -->
+  <section id="s2">
+    <div class="sec-header">
+      <h2 class="sec-title"><span class="sec-num">2</span>交互式块几何 & 因果对齐模拟器（全部 4 模型 × Dropped / Dual）</h2>
+      <span class="sec-sub">自由切换任意组合，逐槽检验输入、h_MTP 注入、监督目标、predecessor、Markov/GRU 范围与 protocol 属性</span>
+    </div>
+
+    <div class="card">
+      <div class="controls">
+        <div class="ctrl-group">
+          <span class="ctrl-label">模型</span>
+          <div class="btn-group" id="ctrl-model">
+            <button class="btn" data-val="dflash">DFlash</button>
+            <button class="btn active" data-val="dflash2">DFlash2</button>
+            <button class="btn" data-val="dspark">DSpark</button>
+            <button class="btn" data-val="domino_unshift">Domino (shift=False)</button>
+            <button class="btn" data-val="domino_shift">Domino (shift=True)</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="ctrl-label">MTP 布局</span>
+          <div class="btn-group" id="ctrl-mtp">
+            <button class="btn" data-val="none">无 MTP (null)</button>
+            <button class="btn" data-val="dropped">Dropped (drop_anchor=True)</button>
+            <button class="btn active-emerald" data-val="dual">Dual (drop_anchor=False)</button>
+          </div>
+        </div>
+        <div class="ctrl-group">
+          <span class="ctrl-label">block_size</span>
+          <div class="btn-group" id="ctrl-bs">
+            <button class="btn" data-val="5">5</button>
+            <button class="btn" data-val="7">7</button>
+            <button class="btn active" data-val="8">8</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="sim-output"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: ZERO-BRANCH EXTENSIBLE DESIGN -->
+  <section id="s3">
+    <div class="sec-header">
+      <h2 class="sec-title"><span class="sec-num">3</span>易维护 & 易扩展设计：为什么 4 模型全量支持却“零 <code>if spec.mtp</code> 分支”</h2>
+      <span class="sec-sub">用协议几何原语替代条件特判，把扩展成本压到最低</span>
+    </div>
+
+    <div class="grid-2" style="margin-bottom: 18px;">
+      <div class="model-card">
+        <h4><span>DFlash / DFlash2</span> <span class="badge badge-indigo">AnchoredBlockSpec</span></h4>
+        <p>前向只插一行 <code>apply_mtp_conditioning</code>；<code>CandidateSelector</code> 与指标统一按 <code>start = protocol.prediction_start</code> 切片，无任何 <code>if mtp</code> 判断。</p>
+        <pre class="code-mini"><span class="jc"># forward():</span>
+emb = apply_mtp_conditioning(
+    self.embed_tokens(input_ids), self.mtp_fusion, mtp_features,
+    slots=protocol.num_model_slots, t1_slot=protocol.t1_input_slot,
+)
+<span class="jc"># diagnostics / selector:</span>
+anchor_ids = target_ids[:, :, protocol.prediction_start - 1]
+<span class="jc"># accepted_draft_tokens 自动消费 protocol.candidate_positions</span></pre>
+      </div>
+
+      <div class="model-card">
+        <h4><span>DSpark (含 Vanilla / Gated / RNN MarkovHead)</span> <span class="badge badge-emerald">DraftOnlyBlockSpec</span></h4>
+        <p><strong>关键技巧</strong>：<code>project()</code> 读 <code>start = protocol.prediction_start</code>（None/Dropped 为 0，Dual 为 1），只把 <code>[start:]</code> 送进 <code>MarkovHead</code> 和 <code>ConfidenceHead</code>——<code>slot 0</code> 在 Dual 下完全不碰 RNN 递推初态，None/Dropped 时 <code>start=0</code> 零拷贝直通！</p>
+        <pre class="code-mini"><span class="jc"># DSparkDraftModel.project():</span>
+start = spec.protocol.prediction_start  <span class="jc"># 0 (None/Dropped) | 1 (Dual)</span>
+pred_h = states[..., start:, :]
+pred_l = base_blocks[..., start:, :]
+pred_p = prev_blocks[..., start:]
+pred_l = self.markov_head.apply_block_logits(
+    pred_l, token_ids=pred_p, hidden_states=pred_h
+)
+<span class="jc"># slot 0 保持原位 (weight=0)，[start:] 写回修正后的 logits &amp; confidence</span></pre>
+      </div>
+
+      <div class="model-card">
+        <h4><span>Domino (shift_label=False / True)</span> <span class="badge badge-violet">DominoBlockSpec</span></h4>
+        <p>顺手<strong>清掉原有的 <code>if spec.block.shift_label</code> 硬编码</strong>：GRU prefix 统一取 <code>previous[..., prediction_start:, :]</code>，<code>suffix_start = pure_draft_prefix_len + prediction_start</code>，<code>DominoSuffixProjection</code> 一行不用改！</p>
+        <pre class="code-mini"><span class="jc"># DominoSpec.suffix_start:</span>
+<span class="kw">return</span> self.pure_draft_prefix_len + self.protocol.prediction_start
+
+<span class="jc"># DominoDraftModel.project_parts():</span>
+start = spec.protocol.prediction_start
+prefix = previous[..., start:, :]  <span class="jc"># 自动跳过 [A] 或 [A, T1]</span>
+correction = self.gru_head(states[..., spec.suffix_start:, :], prefix)
+
+<span class="jc"># DominoObjective diagnostics:</span>
+slots = spec.protocol.candidate_slice  <span class="jc"># 取代 if shift_label slice</span></pre>
+      </div>
+
+      <div class="model-card" style="background:linear-gradient(135deg,#f8fafc 0%,#eef2ff 100%); border-color:var(--indigo-border);">
+        <h4><span>未来接入第 5 个 Block-parallel 模型的 4 步清单</span> <span class="badge badge-indigo">~10 行接入</span></h4>
+        <p>因为所有几何、锚点、输入并集、Runner 契约全部下沉到了公共层，未来新增任何新架构（如 DFlash3 / 新头）只需：</p>
+        <ul class="tight" style="margin-top:2px;">
+          <li><strong>Step 1 (Config)</strong>：在 <code>NewSpec</code> 加 <code>mtp: MTPConditioningSpec | None</code>，<code>__post_init__</code> 触发 <code>_ = self.protocol</code>，<code>validate_target</code> 校验宽度（<code>parse_draft</code> 自动识别字段，无需改 codec）。</li>
+          <li><strong>Step 2 (Model)</strong>：<code>__init__</code> 调 <code>build_mtp_conditioner</code>，<code>forward</code> 调 <code>apply_mtp_conditioning</code>；若有块内递推头，按 <code>protocol.prediction_start</code> 切片。</li>
+          <li><strong>Step 3 (Protocol)</strong>：在 <code>@register_protocol</code> 的 <code>trains</code> 加 <code>"mtp_fusion"</code>，<code>__call__</code> 透传 <code>mtp_features=blocks.mtp_features</code>。</li>
+          <li><strong>Step 4 (Metrics)</strong>：从 <code>protocol.candidate_slice</code> / <code>prediction_start</code> / <code>step_offset</code> 读诊断切片——<strong>完结！</strong></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 4: ANCHOR VALIDITY -->
+  <section id="s4">
+    <div class="sec-header">
+      <h2 class="sec-title"><span class="sec-num">4</span>锚点合法性 & 样本过滤交互演示</h2>
+      <span class="sec-sub">点击 token 翻转 0/1，直观验证 valid_anchors 与 has_valid_anchor(loss_mask[min_anchor:], anchor_span)</span>
+    </div>
+
+    <div class="card">
+      <div class="controls">
+        <div class="ctrl-group">
+          <span class="ctrl-label">典型用例预设</span>
+          <div class="btn-group" id="ctrl-preset">
+            <button class="btn active" data-mask="1,1,1,0,0,0">零号位盲区 [1,1,1,0,0,0]</button>
+            <button class="btn" data-mask="0,1,1,1,1,0">标准对话 [0,1,1,1,1,0]</button>
+            <button class="btn" data-mask="1,1,1">过短序列 L=3 [1,1,1]</button>
+            <button class="btn" data-mask="0,0,1,1,0,1,1,1">多段回复 [0,0,1,1,0,1,1,1]</button>
+          </div>
+        </div>
+      </div>
+      <div id="anchor-sim"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: TRAINING PLANE CONTRACT -->
+  <section id="s5">
+    <div class="sec-header">
+      <h2 class="sec-title"><span class="sec-num">5</span>训练平面契约：静态注册表 vs 实例绑定 & 协议访问边界</h2>
+      <span class="sec-sub">打通 origin/main 的 ProgramSpec / DataParallelRunner，严守模块依赖边界</span>
+    </div>
+
+    <div class="card">
+      <div class="svg-wrap">
+        <svg class="diagram" viewBox="0 0 1140 355" width="1140" height="355" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="a2" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+            </marker>
+            <marker id="a2-em" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669" />
+            </marker>
+          </defs>
+
+          <rect x="14" y="14" width="338" height="325" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+          <text x="30" y="38" font-size="12.5" font-weight="700" fill="#0f172a">纯配置层 (specforge/config/draft/)</text>
+
+          <rect x="30" y="54" width="306" height="72" rx="9" fill="#ffffff" stroke="#94a3b8"/>
+          <text x="44" y="75" font-size="12.2" font-weight="700" fill="#0f172a">DFlash / DFlash2 / DSpark / Domino Spec</text>
+          <text x="44" y="94" font-size="11" fill="#475569">block: Anchored / DraftOnly / Domino (持久化不变)</text>
+          <text x="44" y="111" font-size="11" fill="#059669" font-weight="600">mtp: MTPConditioningSpec | None</text>
+
+          <rect x="30" y="144" width="306" height="84" rx="9" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.6"/>
+          <text x="44" y="165" font-size="12.5" font-weight="700" fill="#312e81">spec.protocol (运行时唯一事实来源)</text>
+          <text x="44" y="183" font-size="11" fill="#4338ca">• mtp=None -> 原 block (含 prediction_start / slice)</text>
+          <text x="44" y="199" font-size="11" fill="#4338ca">• mtp!=None -> MTPBlockProtocol(BlockProtocol)</text>
+          <text x="44" y="216" font-size="10.5" fill="#4f46e5">__post_init__ 立即校验 candidate_positions &amp; suffix_start</text>
+
+          <rect x="30" y="246" width="306" height="76" rx="9" fill="#fff1f2" stroke="#fda4af"/>
+          <text x="44" y="267" font-size="12" font-weight="700" fill="#9f1239">访问红线与兼容规则</text>
+          <text x="44" y="285" font-size="11" fill="#be123c">1. 仅 codec/v1.py 读 spec.block，其余全读 protocol</text>
+          <text x="44" y="301" font-size="11" fill="#be123c">2. parse_draft 按 schema 补 mtp=None；decode 严格</text>
+          <text x="44" y="316" font-size="11" fill="#be123c">3. validate_target 校验 mtp.hidden_size == target</text>
+
+          <rect x="388" y="14" width="340" height="325" rx="12" fill="#ffffff" stroke="#94a3b8" stroke-width="1.4"/>
+          <text x="404" y="38" font-size="12.5" font-weight="700" fill="#0f172a">协议注册与解析 (objectives/registry.py)</text>
+
+          <rect x="406" y="54" width="304" height="74" rx="9" fill="#f1f5f9" stroke="#94a3b8"/>
+          <text x="420" y="74" font-size="12.2" font-weight="700" fill="#0f172a">@register_protocol (全局 100% 静态)</text>
+          <text x="420" y="92" font-size="11" fill="#475569">trains: 4 个支持 MTP 的协议静态含 "mtp_fusion"</text>
+          <text x="420" y="109" font-size="11" fill="#475569">minimum_loss_tokens / loss_mask_filter: None (可选覆盖)</text>
+
+          <rect x="406" y="148" width="304" height="62" rx="9" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6"/>
+          <text x="420" y="169" font-size="12" font-weight="700" fill="#065f46">ResolvedObjective.required_inputs(draft)</text>
+          <text x="420" y="188" font-size="11" fill="#047857">entry.inputs ∪ mtp.REQUIRED_INPUTS</text>
+          <text x="420" y="203" font-size="10.5" fill="#065f46">声明式并入 "mtp_hidden_states"</text>
+
+          <rect x="406" y="228" width="304" height="94" rx="9" fill="#f0f9ff" stroke="#38bdf8"/>
+          <text x="420" y="248" font-size="12" font-weight="700" fill="#0369a1">ResolvedObjective.sample_requirements(draft)</text>
+          <text x="420" y="266" font-size="11" fill="#0284c7">1. 若 TrainingRequirements 有静态覆盖 -> 优先用</text>
+          <text x="420" y="283" font-size="11" fill="#0284c7">2. protocol != None -> 按 (min_anchor, anchor_span)</text>
+          <text x="420" y="299" font-size="11" fill="#0284c7">   派生 (anchor_span, has_valid_anchor)</text>
+          <text x="420" y="315" font-size="10.5" fill="#0369a1">3. protocol == None (EAGLE3/MTP) -> 仅用静态值</text>
+
+          <rect x="764" y="14" width="362" height="325" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+          <text x="780" y="38" font-size="12.5" font-weight="700" fill="#0f172a">编排与训练执行平面 (training/)</text>
+
+          <rect x="782" y="54" width="326" height="72" rx="9" fill="#ffffff" stroke="#94a3b8"/>
+          <text x="796" y="75" font-size="12.5" font-weight="700" fill="#0f172a">canonical.resolve_run(cfg)</text>
+          <text x="796" y="93" font-size="11" fill="#475569">生成 FeatureContract + CaptureLayout (含 mtp_hidden)</text>
+          <text x="796" y="110" font-size="11" fill="#64748b">scripts/prepare_hidden_states.py 经 resolve_offline_capture 复用</text>
+
+          <rect x="782" y="144" width="326" height="74" rx="9" fill="#ecfdf5" stroke="#059669" stroke-width="1.8"/>
+          <text x="796" y="165" font-size="12.5" font-weight="700" fill="#065f46">build_objective_model(draft_model)</text>
+          <text x="796" y="184" font-size="11" fill="#047857">实例级 replace(entry, inputs=required_inputs)</text>
+          <text x="796" y="201" font-size="10.5" fill="#065f46">写入 ObjectiveModel.registration.inputs</text>
+
+          <rect x="782" y="236" width="326" height="86" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.6"/>
+          <text x="796" y="257" font-size="12.5" font-weight="700" fill="#92400e">ProgramSpec + DataParallelRunner</text>
+          <text x="796" y="276" font-size="11" fill="#b45309">• program_spec(model) 读 registration.inputs</text>
+          <text x="796" y="293" font-size="11" fill="#b45309">• _forward 强制校验 TrainBatch 含 mtp_hidden_states</text>
+          <text x="796" y="310" font-size="10.5" fill="#92400e">零反向依赖 registry / ArchitectureSpec</text>
+
+          <path d="M 336 178 L 402 178" stroke="#059669" stroke-width="1.8" fill="none" marker-end="url(#a2-em)"/>
+          <path d="M 336 205 L 402 268" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#a2)"/>
+          <path d="M 558 128 L 558 144" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#a2)"/>
+          <path d="M 710 166 L 778 96" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#a2)"/>
+          <path d="M 710 181 L 778 181" stroke="#059669" stroke-width="1.8" fill="none" marker-end="url(#a2-em)"/>
+          <path d="M 710 260 L 778 112" stroke="#64748b" stroke-width="1.3" stroke-dasharray="4 3" fill="none" marker-end="url(#a2)"/>
+          <path d="M 945 218 L 945 232" stroke="#059669" stroke-width="1.8" fill="none" marker-end="url(#a2-em)"/>
+        </svg>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 6: FSDP2 ZERO INIT -->
+  <section id="s6">
+    <div class="sec-header">
+      <h2 class="sec-title"><span class="sec-num">6</span>FSDP2 + Meta-Device 零初始化陷阱与 <code>_ZeroLinear</code> 方案</h2>
+      <span class="sec-sub">nn.Module.apply 是后序遍历（先子后父），零初始化必须归属叶子模块自身</span>
+    </div>
+
+    <div class="grid-2">
+      <div class="box-bad">
+        <div class="box-title" style="color:#be123c;">错误做法：直接用 nn.Linear + 父模块清零</div>
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 520 186" width="520" height="186" xmlns="http://www.w3.org/2000/svg">
+            <rect x="10" y="14" width="150" height="56" rx="8" fill="#fff" stroke="#fda4af"/>
+            <text x="85" y="38" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">Step 1: 子模块先被访问</text>
+            <text x="85" y="55" text-anchor="middle" font-size="10.5" fill="#be123c">nn.Linear -> normal_()</text>
+            <rect x="186" y="14" width="150" height="56" rx="8" fill="#fff" stroke="#fda4af"/>
+            <text x="261" y="38" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">Step 2: HF 打标记</text>
+            <text x="261" y="55" text-anchor="middle" font-size="10.5" fill="#be123c">_is_hf_initialized=True</text>
+            <rect x="362" y="14" width="148" height="56" rx="8" fill="#ffe4e6" stroke="#e11d48" stroke-width="1.6"/>
+            <text x="436" y="38" text-anchor="middle" font-size="11.5" font-weight="700" fill="#9f1239">Step 3: 父模块后被访问</text>
+            <text x="436" y="55" text-anchor="middle" font-size="10.5" fill="#9f1239">init.zeros_() 静默跳过!</text>
+            <path d="M 160 42 L 182 42" stroke="#e11d48" stroke-width="1.6" marker-end="url(#a2)"/>
+            <path d="M 336 42 L 358 42" stroke="#e11d48" stroke-width="1.6" marker-end="url(#a2)"/>
+            <rect x="10" y="94" width="500" height="78" rx="9" fill="#ffffff" stroke="#fecdd3"/>
+            <text x="24" y="118" font-size="12" font-weight="700" fill="#9f1239">后果：</text>
+            <text x="24" y="138" font-size="11.5" fill="#475569">• 父模块调 transformers.initialization.zeros_ -> 残留高斯噪声，步 0 恒等失效</text>
+            <text x="24" y="158" font-size="11.5" fill="#475569">• 父模块绕开标记调 torch.nn.init.zeros_ -> from_pretrained 加载已训权重被清零</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="box-good">
+        <div class="box-title" style="color:#047857;">正确做法：叶子子类 <code>_ZeroLinear(nn.Linear)</code>（对齐 _KernelProjection）</div>
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 520 186" width="520" height="186" xmlns="http://www.w3.org/2000/svg">
+            <rect x="10" y="14" width="150" height="56" rx="8" fill="#fff" stroke="#6ee7b7"/>
+            <text x="85" y="38" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">Step 1: Meta 物化</text>
+            <text x="85" y="55" text-anchor="middle" font-size="10.5" fill="#047857">device="meta" -> to_empty</text>
+            <rect x="186" y="14" width="150" height="56" rx="8" fill="#d1fae5" stroke="#059669" stroke-width="1.6"/>
+            <text x="261" y="38" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065f46">Step 2: 叶子自初始化</text>
+            <text x="261" y="55" text-anchor="middle" font-size="10.5" fill="#065f46">reset_draft_parameters()</text>
+            <rect x="362" y="14" width="148" height="56" rx="8" fill="#fff" stroke="#6ee7b7"/>
+            <text x="436" y="38" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">Step 3: 步 0 严格恒等</text>
+            <text x="436" y="55" text-anchor="middle" font-size="10.5" fill="#047857">e_T1 + 0 == e_T1</text>
+            <path d="M 160 42 L 182 42" stroke="#059669" stroke-width="1.6" marker-end="url(#a2-em)"/>
+            <path d="M 336 42 L 358 42" stroke="#059669" stroke-width="1.6" marker-end="url(#a2-em)"/>
+            <rect x="10" y="94" width="500" height="78" rx="9" fill="#ffffff" stroke="#a7f3d0"/>
+            <text x="24" y="118" font-size="12" font-weight="700" fill="#065f46">全场景一致保障：</text>
+            <text x="24" y="138" font-size="11.5" fill="#475569">• 后序 apply() / 前序 modules() / FSDP2 meta 初始化：up &amp; fc 严格全 0</text>
+            <text x="24" y="158" font-size="11.5" fill="#475569">• from_pretrained 部分加载：尊重 _is_hf_initialized，绝不覆盖已训练权重</text>
+          </svg>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 7: EXPORT BOUNDARY & REDLINES -->
+  <section id="s7">
+    <div class="sec-header">
+      <h2 class="sec-title"><span class="sec-num">7</span>训练 / 导出分阶段边界 & 实施红线</h2>
+      <span class="sec-sub">本阶段只管训练与 Canonical 格式，严守零防御性编程</span>
+    </div>
+
+    <div class="grid-2" style="margin-bottom: 18px;">
+      <div class="card">
+        <div style="font-weight:700; font-size:14.5px; margin-bottom:12px;">分阶段导出边界</div>
+        <div class="svg-wrap">
+          <svg class="diagram" viewBox="0 0 530 235" width="530" height="235" xmlns="http://www.w3.org/2000/svg">
+            <rect x="8" y="8" width="514" height="126" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+            <text x="22" y="30" font-size="12" font-weight="700" fill="#0f172a">当前阶段：SpecForge 训练侧重构 PR</text>
+            <rect x="22" y="44" width="234" height="76" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+            <text x="34" y="65" font-size="11.8" font-weight="700" fill="#065f46">mtp is None (现有 4 模型)</text>
+            <text x="34" y="85" font-size="11" fill="#047857">• Canonical (--format hf): 不变</text>
+            <text x="34" y="103" font-size="11" fill="#047857">• SGLang (--format sglang): 100% 兼容</text>
+            <rect x="272" y="44" width="236" height="76" rx="8" fill="#fffbeb" stroke="#fcd34d"/>
+            <text x="284" y="65" font-size="11.8" font-weight="700" fill="#92400e">mtp is not None (DMTP 训练)</text>
+            <text x="284" y="85" font-size="11" fill="#b45309">• Canonical (--format hf): 完整读写</text>
+            <text x="284" y="103" font-size="11" fill="#be123c" font-weight="700">• SGLang 导出: 显式报错拦截门控</text>
+            <rect x="8" y="152" width="514" height="74" rx="10" fill="#eef2ff" stroke="#a5b4fc" stroke-dasharray="5 4"/>
+            <text x="22" y="174" font-size="12" font-weight="700" fill="#312e81">后续阶段：上游 SGLang 官方适配 DMTP Serving</text>
+            <text x="22" y="194" font-size="11.5" fill="#4338ca">沿用基础 architectures + 顶层 mtp_config（参考 Domino 的 DFlashDraftModel + projector_type），</text>
+            <text x="22" y="212" font-size="11.5" fill="#4338ca">待 SGLang 合入后在 converters.py 放开对应组合导出，不背老版本 SGLang 兼容包袱。</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:700; font-size:14.5px; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center;">
+          <span>未来 SGLang 导出 <code>config.json</code> 约定预览</span>
+          <span class="badge badge-indigo">参考 Domino 模式</span>
+        </div>
+        <pre>{
+  <span class="jk">"architectures"</span>: [<span class="js">"DFlash2DraftModel"</span>], <span class="jc">// 或 DFlash / DSpark / Domino</span>
+  <span class="jk">"dflash_config"</span>: {
+    <span class="jk">"block_size"</span>: <span class="jn">8</span>,
+    <span class="jk">"target_layer_ids"</span>: [<span class="jn">1</span>, <span class="jn">16</span>, <span class="jn">31</span>, <span class="jn">46</span>, <span class="jn">61</span>],
+    <span class="jk">"mask_token_id"</span>: <span class="jn">248070</span>,
+    <span class="jk">"conv_kernel_size"</span>: <span class="jn">2</span>, <span class="jk">"conv_group_size"</span>: <span class="jn">16</span>,
+    <span class="jk">"selector_rank"</span>: <span class="jn">256</span>, <span class="jk">"selector_top_k"</span>: <span class="jn">16</span>
+  },
+  <span class="jk">"mtp_config"</span>: { <span class="jc">// mtp=None 时完全省略</span>
+    <span class="jk">"hidden_size"</span>: <span class="jn">5120</span>,
+    <span class="jk">"conditioning"</span>: <span class="js">"residual_lowrank"</span>,
+    <span class="jk">"residual_rank"</span>: <span class="jn">256</span>,
+    <span class="jk">"residual_eps"</span>: <span class="jn">1e-06</span>,
+    <span class="jk">"drop_anchor"</span>: <span class="jb">false</span>
+  }
+}</pre>
+      </div>
+    </div>
+
+    <div class="grid-4">
+      <div class="redline-card">
+        <h4>红线 1 · 非 MTP 零侵入</h4>
+        <p><code>apply_mtp_conditioning</code> 在两者均为 <code>None</code> 时直接返回 <code>embeddings</code>，不得加 <code>len % slots == 0</code> 校验（保护非整块长度测试）。</p>
+      </div>
+      <div class="redline-card">
+        <h4>红线 2 · 禁止静默兜底</h4>
+        <p><code>prepare_blocks</code> 严禁 <code>batch.get("mtp_hidden_states")</code>；<code>forward</code> 不引入 <code>block_keep_mask</code> 或防 NaN <code>torch.where</code>。</p>
+      </div>
+      <div class="redline-card">
+        <h4>红线 3 · 严守 Schema</h4>
+        <p><code>decode_config</code> 不放宽缺省字段（旧 checkpoint 显式升级）；<code>__post_init__</code> 立即触发 <code>_ = self.protocol</code> 与 <code>validate_target</code>。</p>
+      </div>
+      <div class="redline-card">
+        <h4>红线 4 · 模块依赖方向</h4>
+        <p><code>training/{runner,frame,program}.py</code> 严禁反向导入 <code>registry</code> 或 <code>ArchitectureSpec</code>；<code>scripts/</code> 严禁导入 <code>specforge.training</code>。</p>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+(function () {
+  // ---- Section 2: Unified 4-Model × Dropped/Dual Block Simulator ----
+  const state = { model: 'dflash2', mtp: 'dual', bs: 8 };
+
+  const MODEL_META = {
+    dflash: { name: 'DFlash', baseCls: 'AnchoredBlockSpec', baseLabelOff: 0, tailUnused: 0 },
+    dflash2: { name: 'DFlash2', baseCls: 'AnchoredBlockSpec', baseLabelOff: 0, tailUnused: 0 },
+    dspark: { name: 'DSpark', baseCls: 'DraftOnlyBlockSpec', baseLabelOff: 1, tailUnused: 0 },
+    domino_unshift: { name: 'Domino (shift=False)', baseCls: 'DominoBlockSpec(shift=False)', baseLabelOff: 0, tailUnused: 0, dominoPrefix: 1 },
+    domino_shift: { name: 'Domino (shift=True)', baseCls: 'DominoBlockSpec(shift=True)', baseLabelOff: 1, tailUnused: 1, dominoPrefix: 1 },
+  };
+
+  function bindGroup(id, key, activeClass) {
+    const el = document.getElementById(id);
+    el.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-val]');
+      if (!btn) return;
+      state[key] = key === 'bs' ? Number(btn.dataset.val) : btn.dataset.val;
+      for (const b of el.querySelectorAll('button')) {
+        b.classList.remove('active', 'active-emerald');
+      }
+      btn.classList.add(activeClass || 'active');
+      renderBlockSim();
+    });
+  }
+
+  function renderBlockSim() {
+    const out = document.getElementById('sim-output');
+    const { model, mtp, bs } = state;
+    const meta = MODEL_META[model];
+
+    const isMtp = mtp !== 'none';
+    const isDual = mtp === 'dual';
+    const isDropped = mtp === 'dropped';
+    const isDomino = model.startsWith('domino_');
+
+    const inputOff = isDropped ? 1 : 0;
+    const labelOff = meta.baseLabelOff + inputOff;
+    const contextEndOff = -inputOff;
+    const knownPrefix = isDual ? 2 : 1;
+    const t1Slot = !isMtp ? null : (isDual ? 1 : 0);
+
+    // Unified formula across ALL 4 models!
+    const predStart = knownPrefix - meta.baseLabelOff;
+    const predPos = [];
+    for (let s = predStart; s < bs; s++) predPos.push(s);
+    const candEnd = bs - meta.tailUnused; // exclusive
+    const candPos = [];
+    for (let s = predStart; s < candEnd; s++) candPos.push(s);
+    const numDraft = candPos.length;
+    const numExt = isMtp ? 1 : 0;
+    const verifyWin = 1 + numDraft + numExt;
+    const minAnchor = isMtp ? 1 : 0;
+    const anchorSpan = labelOff + predStart + 1;
+    const suffixStart = isDomino ? meta.dominoPrefix + predStart : null;
+
+    function tokName(offsetFromA) {
+      if (offsetFromA === -1) return 'xₐ₋₁';
+      if (offsetFromA === 0) return 'A';
+      return `T${offsetFromA}`;
+    }
+
+    const seqTokens = [
+      { idx: '0', sym: 'x₀', role: 'Context', cls: 'tok-ctx' },
+      { idx: '...', sym: '···', role: 'Context', cls: 'tok-ctx' },
+      { idx: 'a-1', sym: 'xₐ₋₁', role: 'Context 末位', cls: 'tok-ctx' },
+      { idx: 'a', sym: 'A', role: isMtp ? 'Anchor + h_MTP[a]' : 'Anchor', cls: 'tok-anchor' },
+      { idx: 'a+1', sym: 'T₁', role: isMtp ? '外部 MTP 预测' : 'Draft 预测 #1', cls: isMtp ? 'tok-t1' : 'tok-pred' },
+      { idx: 'a+2', sym: 'T₂', role: isMtp ? 'Draft 预测 #1' : 'Draft 预测 #2', cls: 'tok-pred' },
+      { idx: 'a+3', sym: 'T₃', role: isMtp ? 'Draft 预测 #2' : 'Draft 预测 #3', cls: 'tok-pred' },
+      { idx: '...', sym: `T${labelOff + bs - 1}`, role: '块末目标', cls: 'tok-pred' },
+    ];
+
+    let slotsHtml = '';
+    for (let s = 0; s < bs; s++) {
+      const posOff = inputOff + s;
+      const lblOff = labelOff + s;
+      const isPrefix = s < knownPrefix;
+      const isT1 = t1Slot === s;
+      const isPred = s >= predStart;
+      const isCand = s >= predStart && s < candEnd;
+      const isTailOnly = isPred && !isCand;
+      const isGruSuffix = isDomino && s >= suffixStart;
+
+      let cardCls = 'slot-card';
+      if (isT1 && isPred) cardCls += ' is-t1-and-pred';
+      else if (isT1) cardCls += ' is-t1';
+      else if (isTailOnly) cardCls += ' is-tail-only';
+      else if (!isPred) cardCls += ' is-prefix';
+      else cardCls += ' is-pred';
+
+      const inSym = isPrefix ? tokName(posOff) : 'MASK';
+      const lblSym = tokName(lblOff);
+      const predSym = tokName(lblOff - 1);
+      const metricIdx = isPred ? `position_${s - predStart + 1}` : '不计入 loss';
+
+      let tags = '';
+      if (isT1) tags += '<span class="slot-tag tag-mtp">注入 h_MTP[a]</span>';
+      if (isCand) tags += `<span class="slot-tag tag-sup">预测 ${lblSym}</span>`;
+      else if (isTailOnly) tags += `<span class="slot-tag tag-gru">仅训练 ${lblSym}</span>`;
+      else tags += '<span class="slot-tag tag-ign">跳过 (w=0)</span>';
+      if (isGruSuffix) tags += '<span class="slot-tag tag-gru">+GRU修正</span>';
+
+      slotsHtml += `
+        <div class="${cardCls}">
+          <div class="slot-head"><span>slot ${s}</span><span>pos a+${posOff}</span></div>
+          <div class="slot-in">${inSym}${isT1 ? ' + h_MTP' : ''}</div>
+          <div style="display:flex; gap:4px; flex-wrap:wrap;">${tags}</div>
+          <div class="slot-meta">label: a+${lblOff} (${lblSym})</div>
+          <div class="slot-meta">pred_id: ${predSym}</div>
+          <div class="slot-meta">metric: ${metricIdx}</div>
+        </div>`;
+    }
+
+    const props = [
+      ['protocol 类', isMtp ? 'MTPBlockProtocol' : meta.baseCls],
+      ['input_offset', inputOff],
+      ['label_offset', labelOff],
+      ['context_end_offset', `${contextEndOff} (ctx=0..a-1)`],
+      ['known_prefix_tokens', knownPrefix],
+      ['t1_input_slot', t1Slot === null ? 'None' : t1Slot],
+      ['prediction_start', predStart],
+      ['prediction_positions', `(${predPos[0]}..${predPos[predPos.length - 1]})`],
+      ['candidate_slice', `slice(${candPos[0]}, ${candEnd})`],
+      ['min_anchor', `${minAnchor}${minAnchor ? ' (排除 row 0)' : ''}`],
+      ['anchor_span', `${anchorSpan} (${anchorSpan === 3 ? 'A,T₁,T₂' : 'A,T₁'})`],
+      ['verify_window', `${verifyWin} (1+${numDraft}+${numExt})`],
+    ];
+    if (isDomino) {
+      props.push(['Domino suffix_start', `${suffixStart} (prefix=${meta.dominoPrefix} + start=${predStart})`]);
+    }
+
+    let headNote = '';
+    if (model === 'dspark') {
+      headNote = predStart === 0
+        ? `DSpark project() 读取 prediction_start=0 -> 整块 0..${bs - 1} 零拷贝直通 MarkovHead / ConfidenceHead。`
+        : `DSpark Dual：project() 读取 prediction_start=1 -> 自动切 [1:${bs}] 进 MarkovHead / ConfidenceHead，slot 0 (A) 绝不污染 RNN 初态！`;
+    } else if (isDomino) {
+      headNote = `Domino project_parts() 读 prediction_start=${predStart} -> GRU prefix=previous[..., ${predStart}:, :]，suffix_start=${suffixStart}，评估读 candidate_slice=slice(${candPos[0]}, ${candEnd})。`;
+    } else if (model === 'dflash2') {
+      headNote = `DFlash2：CandidateSelector.greedy_path 初始 anchor 取 slot ${predStart - 1} (${tokName(labelOff + predStart - 1)})，accepted_draft_tokens 自动消费 candidate_positions (${candPos[0]}..${candEnd - 1})。`;
+    } else {
+      headNote = `DFlash：原地预测 slots ${predPos[0]}..${bs - 1}，Target Context 恒为 0..a-1（context_lengths = a）。`;
+    }
+
+    out.innerHTML = `
+      <div class="timeline-box">
+        <div class="timeline-label">
+          <span>原始序列视角（Anchor 位于位置 a ≥ ${minAnchor}）</span>
+          <div class="legend">
+            <span class="legend-dot"><span class="dot" style="background:#4f46e5"></span>Target Context (0..a-1)</span>
+            <span class="legend-dot"><span class="dot" style="background:#0284c7"></span>Anchor A</span>
+            <span class="legend-dot"><span class="dot" style="background:#059669"></span>外部 T₁ + h_MTP[a]</span>
+            <span class="legend-dot"><span class="dot" style="background:#d97706"></span>预测候选槽</span>
+            ${isDomino ? '<span class="legend-dot"><span class="dot" style="background:#7c3aed"></span>Domino GRU / 尾槽</span>' : ''}
+          </div>
+        </div>
+        <div class="token-strip">
+          ${seqTokens.map(t => `
+            <div class="tok ${t.cls}">
+              <div class="idx">${t.idx}</div>
+              <div class="sym">${t.sym}</div>
+              <div class="role">${t.role}</div>
+            </div>`).join('')}
+        </div>
+      </div>
+
+      <div class="timeline-box">
+        <div class="timeline-label">
+          <span>${meta.name} 块内部槽位布局（共 ${bs} 个 model slots）</span>
+          <span style="color:#0f172a; font-weight:600;">${headNote}</span>
+        </div>
+        <div class="slots-grid">${slotsHtml}</div>
+      </div>
+
+      <div class="props-grid">
+        ${props.map(([k, v]) => `
+          <div class="prop-item">
+            <div class="prop-k">${k}</div>
+            <div class="prop-v">${v}</div>
+          </div>`).join('')}
+      </div>
+    `;
+  }
+
+  bindGroup('ctrl-model', 'model', 'active');
+  bindGroup('ctrl-mtp', 'mtp', 'active-emerald');
+  bindGroup('ctrl-bs', 'bs', 'active');
+  renderBlockSim();
+
+  // ---- Section 4: Interactive Anchor Validity ----
+  let maskArr = [1, 1, 1, 0, 0, 0];
+
+  document.getElementById('ctrl-preset').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-mask]');
+    if (!btn) return;
+    for (const b of document.querySelectorAll('#ctrl-preset button')) b.classList.remove('active');
+    btn.classList.add('active');
+    maskArr = btn.dataset.mask.split(',').map(Number);
+    renderAnchorSim();
+  });
+
+  function evalAnchors(mask, minAnchor, span) {
+    const L = mask.length;
+    if (L < minAnchor + span) {
+      return { error: `ValueError: L=${L} < min_anchor + anchor_span (${minAnchor + span})`, slots: [], validCount: 0 };
+    }
+    const width = L - span + 1;
+    const slots = [];
+    for (let a = 0; a < width; a++) {
+      let ok = true;
+      for (let k = 0; k < span; k++) if (!mask[a + k]) ok = false;
+      const blockedByZero = ok && a < minAnchor;
+      slots.push({ a, valid: ok && a >= minAnchor, blockedByZero });
+    }
+    return { error: null, slots, validCount: slots.filter(s => s.valid).length };
+  }
+
+  function renderAnchorSim() {
+    const host = document.getElementById('anchor-sim');
+    const rBase = evalAnchors(maskArr, 0, 2);
+    const rMtp = evalAnchors(maskArr, 1, 3);
+    const oldNaive3 = (() => {
+      for (let i = 0; i <= maskArr.length - 3; i++) {
+        if (maskArr[i] && maskArr[i + 1] && maskArr[i + 2]) return true;
+      }
+      return false;
+    })();
+    const newFilterMtp = (() => {
+      for (let i = 1; i <= maskArr.length - 3; i++) {
+        if (maskArr[i] && maskArr[i + 1] && maskArr[i + 2]) return true;
+      }
+      return false;
+    })();
+
+    const cellsHtml = maskArr.map((v, i) => {
+      const mSlot = rMtp.slots[i];
+      let st = '';
+      if (rMtp.error) st = '<div class="m-status st-zero">L 不足</div>';
+      else if (!mSlot) st = '<div class="m-status st-no">尾部</div>';
+      else if (mSlot.blockedByZero) st = '<div class="m-status st-zero">min_anchor 禁</div>';
+      else if (mSlot.valid) st = '<div class="m-status st-ok">MTP 合法</div>';
+      else st = '<div class="m-status st-no">无效</div>';
+      return `
+        <div class="mask-cell ${v ? 'm1' : 'm0'}" data-idx="${i}">
+          <div class="m-idx">idx ${i}</div>
+          <div class="m-val">${v}</div>
+          ${st}
+        </div>`;
+    }).join('');
+
+    host.innerHTML = `
+      <div style="font-size:13px; color:var(--muted);">点击下方任意格子切换 <code>loss_mask[i]</code>（当前序列长度 <code>L = ${maskArr.length}</code>）：</div>
+      <div class="mask-row" id="mask-cells">${cellsHtml}</div>
+      <div class="grid-2" style="margin-top:12px;">
+        <div class="prop-item" style="background:#fff;">
+          <div class="prop-k">无 MTP (min_anchor=0, anchor_span=2)</div>
+          <div class="prop-v" style="margin-top:6px;">
+            ${rBase.error
+              ? `<span style="color:var(--rose)">${rBase.error}</span>`
+              : `valid_anchors 宽度 = ${rBase.slots.length} · 合法锚点数 = <span style="color:var(--indigo)">${rBase.validCount}</span> [${rBase.slots.filter(s => s.valid).map(s => 'a=' + s.a).join(', ') || '无'}]`}
+          </div>
+        </div>
+        <div class="prop-item" style="background:#fff;">
+          <div class="prop-k">开启 MTP (min_anchor=1, anchor_span=3)</div>
+          <div class="prop-v" style="margin-top:6px;">
+            ${rMtp.error
+              ? `<span style="color:var(--rose)">${rMtp.error}</span>`
+              : `valid_anchors 宽度 = ${rMtp.slots.length} · 合法锚点数 = <span style="color:var(--emerald)">${rMtp.validCount}</span> [${rMtp.slots.filter(s => s.valid).map(s => 'a=' + s.a).join(', ') || '无'}]`}
+          </div>
+          <div style="font-size:12px; color:var(--muted); margin-top:6px;">
+            全序列判 3 连 1：<strong>${oldNaive3}</strong> ${oldNaive3 && !newFilterMtp ? '<span class="badge badge-rose">漏网盲区!</span>' : ''}
+            &nbsp;|&nbsp;
+            <code>has_valid_anchor(loss_mask[1:], span=3)</code>：<strong>${newFilterMtp}</strong>
+            ${oldNaive3 && !newFilterMtp ? '<span class="badge badge-emerald">精准拦截</span>' : ''}
+          </div>
+        </div>
+      </div>
+    `;
+
+    host.querySelector('#mask-cells').addEventListener('click', (e) => {
+      const cell = e.target.closest('.mask-cell');
+      if (!cell) return;
+      const idx = Number(cell.dataset.idx);
+      maskArr[idx] = maskArr[idx] ? 0 : 1;
+      renderAnchorSim();
+    });
+  }
+
+  renderAnchorSim();
+})();
+</script>
+</body>
+</html>

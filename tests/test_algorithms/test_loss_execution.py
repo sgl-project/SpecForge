@@ -32,7 +32,6 @@ class LossExecutionTest(unittest.TestCase):
             "Eagle3DraftModel",
             "PEagleDraftModel",
             "MTPDraftModel",
-            "DMTPDraftModel",
         ):
             options = (
                 {"num_anchors": 3}

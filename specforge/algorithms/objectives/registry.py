@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Optional
 
 from .base import ObjectiveModel, SequenceParallelGroups, validate_anchor_sampling
@@ -45,7 +46,7 @@ class TrainingRequirements:
     explicit_initialization: bool = False
     supports_vocab_mapping: bool = False
     required_batch_size: int | None = None
-    minimum_loss_tokens: int = 1
+    minimum_loss_tokens: int | None = None
     loss_mask_filter: Callable[[object], bool] | None = None
     supports_sequence_parallel: bool = False
     attention_backends: frozenset[str] = frozenset({"eager", "sdpa", "flex_attention"})
@@ -187,6 +188,41 @@ class ResolvedObjective:
     weighting: PositionWeighting
     execution: LossExecution
     losses: LossConfiguration
+
+    def required_inputs(self, draft_config) -> tuple[str, ...]:
+        """Union protocol inputs with any active MTP conditioning inputs."""
+        mtp = draft_config.spec_config.mtp_conditioning
+        if mtp is None:
+            return self.registration.inputs
+        return tuple(dict.fromkeys(self.registration.inputs + mtp.REQUIRED_INPUTS))
+
+    def sample_requirements(self, draft_config) -> tuple[int, Callable | None]:
+        """Resolve (minimum_loss_tokens, loss_mask_filter) from static overrides or protocol."""
+        from specforge.data.loss_mask import has_valid_anchor
+
+        training = self.registration.training
+        protocol = draft_config.spec_config.protocol
+        if protocol is None:
+            return (
+                training.minimum_loss_tokens
+                if training.minimum_loss_tokens is not None
+                else 1
+            ), training.loss_mask_filter
+        min_tokens = (
+            training.minimum_loss_tokens
+            if training.minimum_loss_tokens is not None
+            else protocol.anchor_span
+        )
+        loss_filter = (
+            training.loss_mask_filter
+            if training.loss_mask_filter is not None
+            else partial(
+                has_valid_anchor,
+                min_anchor=protocol.min_anchor,
+                anchor_span=protocol.anchor_span,
+            )
+        )
+        return min_tokens, loss_filter
 
     @property
     def frozen_parameters(self):
@@ -386,6 +422,7 @@ def build_objective_model(
         weighting=weighting,
     )
     name, entry, objective = resolved.name, resolved.registration, resolved.objective
+    entry = replace(entry, inputs=resolved.required_inputs(draft_model.config.draft))
     # Before anything below changes the supplied draft (freezing).
     validate_anchor_sampling(name, entry.training, anchor_sampling, anchor_seed)
     if (

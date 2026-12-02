@@ -228,6 +228,11 @@ def common(config, *, eagle=False, native=False):
 
 def context(config):
     require(
+        config.spec_config.mtp is None,
+        "pinned SGLang does not yet support MTP conditioning "
+        "(spec_config.mtp must be null)",
+    )
+    require(
         config.spec_config.target_features.hidden_size == config.hidden_size,
         "DFlash-family target feature width must match draft hidden_size for SGLang",
     )
@@ -399,7 +404,7 @@ def unsupported(config):
     )
 
 
-for name in ("DSpineDraftModel", "DMTPDraftModel", "PEagleDraftModel"):
+for name in ("DSpineDraftModel", "PEagleDraftModel"):
     register_converter(name)(unsupported)
 
 

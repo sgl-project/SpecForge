@@ -2,10 +2,13 @@
 
 from dataclasses import dataclass
 
-from specforge.data.loss_mask import has_consecutive_supervised_tokens
-
 from ..base import check_options
-from ..diagnostics import block_diagnostics, diagnostic_requirements, report_token_loss
+from ..diagnostics import (
+    accepted_length_tag,
+    block_diagnostics,
+    diagnostic_requirements,
+    report_token_loss,
+)
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
 from ..predictions import PredictionBatch, block_chunk_size
@@ -22,8 +25,6 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
         capture_method="dflash",
-        minimum_loss_tokens=2,
-        loss_mask_filter=has_consecutive_supervised_tokens,
         dataloader_workers=8,
         liger_by_default=True,
     ),
@@ -36,7 +37,7 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         "chain_positions",
         "acceptance_chain",
     ),
-    trains=COMMON_MODULES,
+    trains=COMMON_MODULES + ("mtp_fusion",),
 )
 @dataclass
 class DFlashObjective:
@@ -62,6 +63,7 @@ class DFlashObjective:
 
     def __call__(self, runtime, batch, **context):
         model = runtime.draft_model
+        protocol = model.config.draft.spec_config.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
@@ -71,6 +73,7 @@ class DFlashObjective:
             blocks.input_ids,
             batch["hidden_states"],
             blocks.layer_inputs,
+            mtp_features=blocks.mtp_features,
             output_logits=False,
         )
 
@@ -96,6 +99,9 @@ class DFlashObjective:
                 chunk_size=chunk_size,
                 teacher_metrics=self.teacher_metrics,
                 top_k=self.metric_top_k,
+                walk_step=protocol.step_offset,
+                prediction_start=protocol.prediction_start,
+                length_tag=accepted_length_tag(protocol),
             ),
             chunk_size=chunk_size,
         )

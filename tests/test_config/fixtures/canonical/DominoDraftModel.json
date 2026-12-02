@@ -77,6 +77,7 @@
         3
       ]
     },
+    "mtp": null,
     "gru": {
       "hidden_size": 16,
       "projection_size": 8

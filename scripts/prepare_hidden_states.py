@@ -311,12 +311,22 @@ def build_capture_client(args, model_config, plan):
         if isinstance(text_config, dict)
         else text_config.hidden_size
     )
+    mtp_hidden_size = None
+    if plan.layout.mtp_hidden_feature is not None:
+        from specforge.inference.capture import validate_mtp_hidden_size
+
+        mtp_hidden_size = validate_mtp_hidden_size(
+            plan.draft_config.spec_config.mtp.hidden_size,
+            hidden_size,
+            context="offline capture",
+        )
     return OfflineCaptureClient(
         args.server_urls,
         target_model_path=args.target_model_path,
         capture_layers=plan.capture_layers,
         layout=plan.layout,
         target_hidden_size=hidden_size,
+        mtp_hidden_size=mtp_hidden_size,
         timeout_s=args.capture_timeout,
     )
 

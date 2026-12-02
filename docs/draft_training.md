@@ -9,12 +9,12 @@ prefixes it trains. A trainable parameter outside that coverage fails constructi
 explicitly frozen parameters and target bindings are excluded.
 
 The default objectives cover EAGLE3, P-EAGLE, DFlash, DFlash2, DSpark, Domino,
-DSpine, MTP and DMTP. They reuse explicit-label CE/L1 loss primitives and functional
+DSpine and MTP. They reuse explicit-label CE/L1 loss primitives and functional
 sampling/mask construction. EAGLE3 runs each TTT depth once over a differentiable
 KV prefix with explicit dense visibility; it does not add algorithm hooks or mutable
 KV caches to the backbone.
 Reference and optimized loss implementations share the same executor.
-MTP/DMTP CE is evaluated in FP32 for stable log-softmax; it need not match the
+MTP CE is evaluated in FP32 for stable log-softmax; it need not match the
 legacy BF16 reduction bitwise.
 
 Loss and position weighting can be selected independently of the architecture:
@@ -47,8 +47,9 @@ Input batches use **unshifted** `input_ids`, `loss_mask` and teacher features at
 same original sequence positions. Teacher tensors are detached at the boundary.
 Auxiliary features are `hidden_states`; final normalized target states are
 `target_last_hidden_states`, or callers can supply preprojected `target_logits`.
-DMTP additionally requires `mtp_hidden_states` from a frozen MTP provider: state at
-anchor A fuses with token A+1, and the objective supervises A+2 onward. Objectives
+A block draft with `spec_config.mtp` (DMTP conditioning on DFlash, DFlash2, DSpark
+or Domino) additionally requires `mtp_hidden_states` from a frozen MTP provider: state
+at anchor A fuses with token A+1, and the objective supervises A+2 onward. Objectives
 never run the target or frozen MTP themselves. P-EAGLE additionally needs an
 `PEagleSpec.mask_token_id` configuration and currently requires batch size one.
 
@@ -194,9 +195,11 @@ training, and is part of the resume contract.
 Canonical records use the tensor names listed above; EAGLE records using legacy
 `hidden_state` / `aux_hidden_state` names must be regenerated with the canonical
 capture layout or explicitly converted. The generic offline preparation and
-server capture adapters now supply unshifted canonical records. DMTP currently
-accepts offline records with `mtp_hidden_states`; the generic capture service
-cannot produce frozen-MTP features and DMTP streaming fails validation.
+server capture adapters now supply unshifted canonical records. MTP-conditioned (DMTP) drafts support both offline `.ckpt` records and disaggregated server capture
+(online streaming or offline preparation via `scripts/prepare_hidden_states.py`)
+when the SGLang capture server runs with `--enable-return-mtp-hidden-states`
+and `--disable-radix-cache` alongside the capture plugin to produce
+`mtp_hidden_states` and `hidden_states`.
 
 Training supports the attention backends declared by each objective, DDP/FSDP,
 and USP for objectives that declare sequence-parallel support. Frozen target
@@ -264,7 +267,7 @@ CE/L1 components. Omitted terms retain algorithm defaults.
 
 | Algorithm | Terms |
 | --- | --- |
-| DFlash, EAGLE3, P-EAGLE, MTP, DMTP | token |
+| DFlash, EAGLE3, P-EAGLE, MTP | token |
 | DSpark | token, confidence |
 | DFlash2 | token, selector |
 | DSpine | token, refinement, alignment |
