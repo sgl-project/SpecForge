@@ -256,6 +256,56 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
                 server_info_fn=lambda *_: info,
             )
 
+    def test_offline_client_server_info_url_contract_and_single_probe(self):
+        layout = OfflineCaptureLayout(
+            capture_method="dflash",
+            aux_feature="hidden_states",
+            last_hidden_feature=None,
+            passthrough=(("input_ids", "input_ids"), ("loss_mask", "loss_mask")),
+            mtp_hidden_feature="mtp_hidden_states",
+        )
+        calls = []
+
+        def info_fn(base_url, timeout_s):
+            calls.append(base_url)
+            self.assertFalse(base_url.endswith("/server_info"))
+            return {
+                "model_path": "target",
+                "internal_states": [
+                    {
+                        "spec_capture_backend": "plugin",
+                        "spec_capture_method": "dflash",
+                        "spec_capture_aux_layer_ids": [1],
+                        "spec_capture_mtp_hidden": True,
+                    }
+                ],
+            }
+
+        store = SimpleNamespace(
+            store_id="s1",
+            adopt=lambda *a, **k: None,
+            discard_external_attempts=lambda *a, **k: None,
+            track_external_attempt=lambda *a, **k: None,
+        )
+        client = OfflineCaptureClient(
+            ["http://capture"],
+            target_model_path="target",
+            capture_layers=[1],
+            layout=layout,
+            target_hidden_size=4,
+            mtp_hidden_size=4,
+            store=store,
+            server_info_fn=info_fn,
+        )
+        self.assertEqual(calls, ["http://capture"])
+        # Already verified during client construction: no duplicate HTTP probe.
+        self.assertEqual(client.adapters[0]._resolve_server_capture(), "plugin")
+        self.assertEqual(calls, ["http://capture"])
+        # Even if re-probed, the wrapped callback preserves base-URL contract.
+        client.adapters[0]._mtp_verified = False
+        self.assertEqual(client.adapters[0]._resolve_server_capture(), "plugin")
+        self.assertEqual(calls, ["http://capture", "http://capture"])
+
     def test_prepare_hidden_states_build_capture_client_validates_mtp_width(self):
         from scripts.prepare_hidden_states import build_capture_client
 

@@ -201,6 +201,7 @@ class SGLangServerCaptureAdapter:
         target_model_version: str = "unknown",
         server_capture: str = "plugin",
         server_info_fn: Optional[Callable[[str, float], Mapping[str, Any]]] = None,
+        mtp_verified: bool = False,
     ) -> None:
         if server_capture not in ("auto", *SERVER_CAPTURE_BACKENDS):
             raise ValueError(
@@ -243,7 +244,9 @@ class SGLangServerCaptureAdapter:
         #: ``auto`` until the first request reads the server's backend.
         self.server_capture = server_capture
         self.server_info_fn = server_info_fn or _get_server_info
-        self._mtp_verified = self.schema.mtp_hidden_feature is None
+        self._mtp_verified = (
+            bool(mtp_verified) or self.schema.mtp_hidden_feature is None
+        )
         self._server_capture_lock = threading.Lock()
         self._healthy = True
 

@@ -261,6 +261,22 @@ assert not any(x in sys.modules for x in ('torch', 'transformers', 'pydantic', '
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_fill_absent_mtp_keeps_decode_strict_and_preserves_extension_hint(self):
+        payload = encode_config(draft_config())
+        payload["spec_config"].pop("mtp")
+        with self.assertRaisesRegex(ValueError, r"missing fields \['mtp'\]"):
+            decode_config(payload)
+        self.assertEqual(parse_draft(payload, target_config=None), draft_config())
+        with self.assertRaisesRegex(ValueError, r"requires extensions \['my_ext'\]"):
+            parse_draft(
+                {
+                    "architectures": ["OutOfTreeDraftModel"],
+                    "extensions": ["my_ext"],
+                    "spec_config": {},
+                },
+                target_config=None,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

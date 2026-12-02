@@ -1,13 +1,6 @@
-"""Convert older canonical checkpoints without changing model or optimizer state.
-
-Each upgrade applies where the checkpoint needs it:
-- a flat ``canonical_loss`` record becomes named loss terms;
-- a draft configuration written before ``spec_config.mtp`` existed records
-  ``mtp: null`` (in ``training_state.pt`` and ``config.json``).
-"""
+"""Convert pre-named-loss canonical checkpoints without changing model or optimizer state."""
 
 import argparse
-import json
 import shutil
 from dataclasses import asdict
 from pathlib import Path
@@ -15,28 +8,18 @@ from pathlib import Path
 import torch
 
 from specforge.algorithms.objectives.registry import objective_record, resolve_objective
-from specforge.config.draft.codec import fill_absent_mtp
 
 
 def convert_record(state):
-    """Return current records; all other checkpoint fields are preserved."""
+    """Return current loss records; all other checkpoint fields are preserved."""
     if "canonical_loss" not in state:
         raise ValueError(
             "Not a canonical training checkpoint: training_state.pt records no "
             "canonical_loss"
         )
-    draft = state["canonical_draft_config"]
-    upgraded = fill_absent_mtp(draft)
-    if "terms" in state["canonical_loss"]:
-        if upgraded == draft:
-            raise ValueError("Checkpoint records are already current")
-        return {**state, "canonical_draft_config": upgraded}
-    return {**_convert_loss(state), "canonical_draft_config": upgraded}
-
-
-def _convert_loss(state):
-    """Replace a flat canonical_loss record with named loss terms."""
     old_loss = state["canonical_loss"]
+    if "terms" in old_loss:
+        raise ValueError("Checkpoint already uses named loss terms")
     architecture = state["canonical_draft_config"]["architectures"][0]
     options = dict(state["canonical_objective_options"])
     terms = {}
@@ -100,20 +83,8 @@ def _convert_loss(state):
     }
 
 
-def _upgrade_config(config):
-    if config.get("model_type") != "specforge_draft":
-        raise ValueError(
-            "Not a canonical draft checkpoint: config.json model_type is not "
-            "'specforge_draft'"
-        )
-    upgraded = fill_absent_mtp(config)
-    if upgraded == config:
-        raise ValueError("Checkpoint records are already current")
-    return upgraded
-
-
 def convert_checkpoint(source, output):
-    """Copy a checkpoint to a new directory and upgrade only its records."""
+    """Copy a checkpoint to a new directory and replace only its loss metadata."""
     source, output = Path(source).resolve(), Path(output).resolve()
     if output == source or source in output.parents:
         raise ValueError("Output must be outside the source checkpoint")
@@ -122,32 +93,17 @@ def convert_checkpoint(source, output):
     staging = output.with_name(output.name + ".converting")
     if source.is_relative_to(staging.resolve()):
         raise ValueError("Staging directory must not contain the source checkpoint")
-    state_path = source / "training_state.pt"
-    config_path = source / "config.json"
-    converted = None
-    upgraded_config = None
-    if state_path.is_file():
-        state = torch.load(state_path, map_location="cpu", weights_only=True)
-        converted = convert_record(state)
-        if config_path.is_file():
-            config = json.loads(config_path.read_text())
-            candidate = fill_absent_mtp(config)
-            if candidate != config:
-                upgraded_config = candidate
-    elif config_path.is_file():
-        upgraded_config = _upgrade_config(json.loads(config_path.read_text()))
-    else:
-        raise FileNotFoundError(f"{source}: expected training_state.pt or config.json")
+    state = torch.load(
+        source / "training_state.pt", map_location="cpu", weights_only=True
+    )
+    converted = convert_record(state)
     # Build the copy beside the destination and rename it last, so a failed
     # conversion never leaves an unconverted checkpoint at the output path.
     if staging.exists():
         shutil.rmtree(staging)
     try:
         shutil.copytree(source, staging)
-        if converted is not None:
-            torch.save(converted, staging / "training_state.pt")
-        if upgraded_config is not None:
-            (staging / "config.json").write_text(json.dumps(upgraded_config, indent=2))
+        torch.save(converted, staging / "training_state.pt")
         staging.rename(output)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
