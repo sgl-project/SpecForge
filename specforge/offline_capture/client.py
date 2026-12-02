@@ -92,6 +92,13 @@ class OfflineCaptureClient:
             mtp_hidden_size=mtp_hidden_size,
         )
         self.store = store if store is not None else self._connect_store()
+        adapter_info_fn = (
+            None
+            if server_info_fn is None
+            else lambda info_url, timeout: server_info_fn(
+                info_url.removesuffix("/server_info"), timeout
+            )
+        )
         self.adapters = [
             SGLangServerCaptureAdapter(
                 url,
@@ -102,7 +109,8 @@ class OfflineCaptureClient:
                 timeout_s=timeout_s,
                 target_model_version=target_model_path,
                 server_capture="plugin",
-                server_info_fn=server_info_fn,
+                server_info_fn=adapter_info_fn,
+                mtp_verified=layout.mtp_hidden_feature is not None,
                 post_fn=post_fn,
             )
             for url in self.urls
