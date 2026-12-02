@@ -152,8 +152,7 @@ const p = (path: string) => withBase(path + '.html')
               <span v-for="m in methods" :key="m" class="sf-tile">{{ m }}</span>
             </div>
             <p class="sf-method-note">
-              <a :href="p('/concepts/DMTP')">DMTP</a> training is available on the
-              <a href="https://github.com/sgl-project/SpecForge/tree/feat/dmtp-plugin">implementation branch</a>.
+              <a :href="p('/concepts/DMTP')">DMTP</a> adds native-MTP conditioning to DFlash, DFlash2, DSpark and Domino.
             </p>
             <a class="sf-link" :href="p('/basic_usage/training')">See the training guide →</a>
           </div>
