@@ -41,8 +41,9 @@ package dependency. They can run in the same environment;
 the server remains a separate process. Separate environments are also supported
 through `capture_servers[].python_executable`. The plugin itself does not import
 the main SpecForge package. CI uses a separate `sf-capture` environment for
-the live server. Both CI environments install the revision specified by
-`SGLANG_COMMIT` in `.github/workflows/test.yaml`.
+the live server. Both CI environments install the official revision specified
+by `SGLANG_COMMIT` in `.github/workflows/test.yaml`. The separate TP contract
+step uses the companion patches after the stock checks finish.
 
 Install into the SGLang server's environment. The plugin declares no
 dependencies, so the server's pins stay intact:
@@ -130,7 +131,7 @@ deployment:
           python_executable: /path/to/sglang-venv/bin/python
 ```
 
-## Requests
+## Ordinary capture requests
 
 The producer sends `max_new_tokens=0` requests. Each one carries its spec as a
 JSON string in `sampling_params.custom_params["spec_capture"]`:
@@ -139,7 +140,8 @@ JSON string in `sampling_params.custom_params["spec_capture"]`:
 The response's `meta_info["spec_capture"]` holds `[result]`, where `result` is
 `{sample_id, store_id, gen, aux_layer_ids, features: {name: {shape, dtype}}}`
 or `{sample_id, error}`. Objects are stored at
-`{store_id}/{sample_id}/g{gen}/{name}`.
+`{store_id}/{sample_id}/g{gen}/{name}`. For the HS request fields, physical
+keys and response checks, see [HS capture protocol v1](#opt-in-hs-capture-protocol-v1).
 
 ## Multi-node NVLink
 
@@ -181,3 +183,107 @@ with RDMA NICs. Without it, Mooncake installs its RDMA transport instead.
 | `SGLANG_SPEC_CAPTURE_ARENA_BYTES` | Arena size in bytes. Required with `MOONCAKE_PROTOCOL=nvlink`. |
 | `SGLANG_SPEC_CAPTURE_CONTROL_PORT` | Port of the NVLink free endpoint (default: ephemeral). |
 | `MOONCAKE_*` | Mooncake client settings. |
+
+## Opt-in HS capture protocol v1
+
+Ordinary capture uses the official SGLang pin in [Install](#install). A Teacher
+with `SPECFORGE_HS_CAPTURE=1` also requires the [three SGLang companion
+patches](patches/sglang/c19e9c7d/), including when `SPECFORGE_HS_CACHE=0`.
+The series adds scheduler-owned prefix admission, exact GDN checkpoints,
+cancellation-safe control replies, and rollback and shutdown handling.
+At startup the plugin checks `managers.prefix_admission.CAPTURE_ADMISSION_PROTOCOL == 1`.
+
+Use a clean, separate SGLang checkout at the exact base commit below. From
+the root of this SpecForge checkout, with the Teacher environment activated
+and the source-build prerequisites from [Install](#install) in place, apply
+the series in order and install the patched source.
+
+```bash
+(
+    set -eu
+    plugin_dir="$(pwd -P)/plugins/sglang-spec-capture"
+    cd /absolute/path/to/sglang
+    test "$(git rev-parse HEAD)" = "c19e9c7d19a873498c4fee1d789596c1a2b6e6f0"
+    test -z "$(git status --porcelain)"
+    git am "$plugin_dir"/patches/sglang/c19e9c7d/000[1-3]-*.patch
+    test "$(git rev-parse 'HEAD^{tree}')" = "9716fb843ab0fff1a1f3895b9300b00f4a142521"
+    uv pip install --no-build-isolation --prerelease=allow -e ./python
+    uv pip install --no-deps -e "$plugin_dir"
+)
+```
+
+The expected source tree is from the validated SGLang commit
+`d1e5107d3443030ac2a2228d9f0df1ba742aed46`. Replaying the series with `git am`
+can produce different commit IDs with the same source tree.
+
+With `SPECFORGE_HS_CAPTURE=1`, the producer queries `capability` at
+`POST /spec_capture/control` once per endpoint. It attaches a fresh attempt ID
+to each `/generate` request. Set `SPECFORGE_HS_CACHE=1` to reuse hidden-state
+prefixes. With capture alone the Teacher publishes all rows with zero reuse.
+
+| Variable | Default |
+|---|---:|
+| `SPECFORGE_HS_CHUNK_TOKENS` | 256 |
+| `SPECFORGE_HS_CACHE_BYTES` | 1073741824 |
+| `SPECFORGE_HS_PINNED_BYTES` | 268435456 |
+| `SPECFORGE_HS_OUTPUT_BYTES` | 536870912 |
+| `SPECFORGE_HS_DEVICE_BYTES` | 268435456 |
+| `SPECFORGE_HS_MAX_WORKERS` | 4 |
+
+All limits must be positive. The Teacher checks pinned staging, device suffix
+and full output bytes separately. Cache entries charge their complete backing
+storage, including any partial tail. An oversized request fails. When a
+temporary shortage clears, the scheduler can admit the request again.
+
+HS capture supports complete causal text, nonchunked prefill, PP1/DP1, no
+offload/session/LoRA/weight updates, and host publication with Mooncake hard pin.
+Set `SGLANG_SPEC_CAPTURE_GPU_PUT=0` when using RDMA host staging. Reuse additionally
+requires deterministic batch-invariant inference, enabled radix, and an exact
+selected recurrent checkpoint backend. Unsupported modes fail startup rather
+than changing capture semantics. Capability metadata advertises these limits.
+
+The content namespace binds the model, load epoch, capture schema and
+deterministic execution settings. The cache hashes the complete token prefix
+of each block. Per-request tensors such as loss masks are published from the
+current request. The producer bounds concurrent requests per endpoint with
+`runtime.producer_concurrency` and reserves output bytes across endpoints.
+
+Each sample's features use immutable keys
+`store/sample/g1/attempt/server_epoch/attempt_id/feature`. From a host-cache
+match of length H, SGLang selects a recoverable L at most H. The Teacher
+combines the leased rows `[0,L)` with the new rows `[L,N)`. The copy stream
+waits for the producing CUDA event before copying to host. Publication waits
+for that copy and writes all N rows with Mooncake hard pinning. The producer
+validates the response's identity, shapes, dtypes, layer order and exact keys.
+The trainer owns those keys after handoff and frees consumed samples after a
+durable optimizer acknowledgement. An HTTP failure or epoch mismatch stops
+the HS job.
+
+Install the plugin in the interpreter running the tests, including for
+ordinary test discovery against the official SGLang revision.
+
+`tests.test_runtime.test_hs_runtime` covers CPU cache ownership and assembly;
+`tests.test_runtime.test_hs_plugin` covers native-output wiring with a CPU buffer
+store; `test_hs_controller_parallel_cuda` requires actual CUDA/pinned copies.
+CPU fixtures do not certify numerical model, real Mooncake, scheduler TP or
+training equivalence.
+
+The scheduler rolls back an individual request when TP admission declines. Once a batch is admitted, a construction or commit failure stops all TP ranks.
+Writer-local capture failures are recorded until the next coordinated poll,
+so every rank can fail together. Cancellation of one sample waits for its
+in-flight shared write before deleting that sample's keys. The read-only
+`stats` action reports plans and byte budgets for the current server epoch.
+
+Run the CPU TP contract from the SpecForge checkout using the environment
+with the patched SGLang and plugin installed as above.
+
+```bash
+python -m unittest tests.test_runtime.test_hs_tp_protocol -v
+```
+
+The contract imports the installed SGLang `PrefixAdmissionCoordinator` and
+drives its phase protocol and the plugin runtime from two scheduler threads.
+A blocking rendezvous checks collective order under injected faults. Stock
+SGLang skips the companion-specific suite. The patched CI job checks the
+resolved module and protocol before running it. Distributed TP, CUDA and
+transport failure validation remain separate.

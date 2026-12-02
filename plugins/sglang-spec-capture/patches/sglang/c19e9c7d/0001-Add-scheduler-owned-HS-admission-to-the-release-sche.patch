@@ -1,0 +1,2211 @@
+From 43a525ac3343d2afabe8063db9b346a267656e4f Mon Sep 17 00:00:00 2001
+From: SpecForge HS migration <specforge-hs-migration@localhost>
+Date: Tue, 1 Dec 2026 19:02:21 +0800
+Subject: [PATCH 1/3] Add scheduler-owned HS admission to the release scheduler
+
+Rollback rejected single requests, fuse TP admission votes, and fail all ranks together on batch allocation or commit errors. Keep restoration work off the successful admission path.
+---
+ python/sglang/srt/managers/io_struct.py       |  15 +
+ .../sglang/srt/managers/prefix_admission.py   | 490 ++++++++++++++
+ python/sglang/srt/managers/schedule_batch.py  |   3 +
+ python/sglang/srt/managers/schedule_policy.py |  45 +-
+ python/sglang/srt/managers/scheduler.py       | 621 +++++++++++-------
+ .../srt/managers/tokenizer_control_mixin.py   |  32 +
+ python/sglang/srt/mem_cache/prefill_budget.py |  17 +
+ .../unified_cache/components/mamba.py         |  25 +-
+ .../unit/managers/test_prefix_admission.py    | 476 ++++++++++++++
+ .../test_prefix_admission_actual_req.py       | 104 +++
+ 10 files changed, 1583 insertions(+), 245 deletions(-)
+ create mode 100644 python/sglang/srt/managers/prefix_admission.py
+ create mode 100644 test/registered/unit/managers/test_prefix_admission.py
+ create mode 100644 test/registered/unit/managers/test_prefix_admission_actual_req.py
+
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index 43a026b39f..73c0d459f9 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -2848,6 +2848,21 @@ class BlockReqInput(BaseReq, kw_only=True):
+     req_type: BlockReqType
+ 
+ 
++class PluginControlReqInput(BaseReq, kw_only=True):
++    """Ordered control dispatch to a scheduler-owned plugin."""
++
++    namespace: str
++    body: Dict[str, Any]
++    control_id: str
++
++
++class PluginControlReqOutput(BaseReq, kw_only=True):
++    control_id: str
++    success: bool
++    response: Dict[str, Any]
++    error: str = ""
++
++
+ class DumperControlReqInput(BaseReq, kw_only=True):
+     method: str
+     # JSON request body (guarded to be a dict at the /dumper endpoint).
+diff --git a/python/sglang/srt/managers/prefix_admission.py b/python/sglang/srt/managers/prefix_admission.py
+new file mode 100644
+index 0000000000..82c2d6e92d
+--- /dev/null
++++ b/python/sglang/srt/managers/prefix_admission.py
+@@ -0,0 +1,490 @@
++"""TP-coordinated admission for nonchunked, device-resident prefill.
++
++Rejected requests return their locks and slots. Batch preparation failures stop all ranks.
++"""
++
++from __future__ import annotations
++
++import logging
++from dataclasses import dataclass
++from typing import Any, Protocol
++
++CAPTURE_ADMISSION_PROTOCOL = 1
++ExecutionIdentity = tuple[str, str, str, int]
++logger = logging.getLogger(__name__)
++
++
++def capture_checkpoint_capability(model_runner) -> dict:
++    """Describe whether the configured backend and recurrent pool support exact resume."""
++    backend = model_runner.attn_backend
++    linear = getattr(backend, "linear_attn_backend", None)
++    recurrent = getattr(model_runner.req_to_token_pool, "holds_state_slots", False)
++    if linear is None and not recurrent:
++        return {
++            "supported": True,
++            "kind": "full_attention",
++            "backend": type(backend).__name__,
++        }
++    result = {"supported": False, "kind": "hybrid", "backend": type(linear).__name__}
++    if result["backend"] != "GDNAttnBackend":
++        return dict(
++            result, reason="only the selected CUDA Triton GDN path is supported"
++        )
++    pool = linear.state_pool.mamba_cache
++    kernel = linear.kernel_dispatcher.extend_kernel
++    result.update(
++        ssm_dtype=str(pool.temporal.dtype), selected_kernel=type(kernel).__name__
++    )
++    graph = getattr(model_runner, "prefill_cuda_graph_runner", None)
++    if str(model_runner.device).split(":")[0] != "cuda":
++        reason = "exact GDN snapshot requires CUDA"
++    elif result["ssm_dtype"] != "torch.float32":
++        reason = "recurrent state pool must be FP32"
++    elif graph is not None and type(graph).__name__ != "EagerRunner":
++        reason = "GDN prefill graph snapshots are not supported by this protocol"
++    elif (
++        result["selected_kernel"] != "TritonGDNKernel"
++        or not kernel.supports_track_state_snapshot
++    ):
++        reason = "selected prefill kernel does not supply FP32 track snapshots"
++    elif getattr(model_runner.req_to_token_pool, "mamba_ckpt_pool", None) is not None:
++        reason = "compressed Mamba checkpoints are unsupported"
++    elif any(
++        getattr(pool, name, None) is not None
++        for name in ("replayssm_d", "replayssm_rawv")
++    ):
++        reason = "ReplaySSM checkpoints are unsupported"
++    else:
++        return dict(result, supported=True, kind="gdn_fp32_track_snapshot")
++    return dict(result, reason=reason)
++
++
++def validate_capture_checkpoint_support(scheduler) -> dict:
++    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
++    from sglang.srt.runtime_context import get_exec
++
++    execution = get_exec()
++    if (
++        not execution.deterministic.enable_deterministic_inference
++        or not is_batch_invariant_mode_enabled()
++    ):
++        raise ValueError("HS reuse requires deterministic batch-invariant execution")
++    mamba = execution.mamba
++    if any(
++        getattr(mamba, name, False)
++        for name in (
++            "enable_int8_mamba_checkpoint",
++            "enable_mamba_cache_stochastic_rounding",
++            "enable_linear_replayssm",
++            "enable_linear_replayssm_spec",
++        )
++    ):
++        raise ValueError(
++            "HS reuse does not support lossy or replay recurrent checkpoints"
++        )
++    capability = capture_checkpoint_capability(scheduler.tp_worker.model_runner)
++    if not capability["supported"]:
++        raise ValueError("HS checkpoint capability refused: " + repr(capability))
++    return capability
++
++
++@dataclass(frozen=True)
++class PrefixAdmissionProposal:
++    max_prefix_len: int
++    identity: ExecutionIdentity
++    opaque: Any = None
++
++    def __post_init__(self):
++        if type(self.max_prefix_len) is not int or self.max_prefix_len < 0:
++            raise ValueError("max_prefix_len must be a nonnegative raw-token count")
++        if (
++            not isinstance(self.identity, tuple)
++            or len(self.identity) != 4
++            or any(not isinstance(x, str) or not x for x in self.identity[:3])
++            or type(self.identity[3]) is not int
++            or self.identity[3] < 0
++        ):
++            raise ValueError("invalid immutable prefix execution identity")
++
++
++class PrefixAdmissionObserver(Protocol):
++    def prepare(self, scheduler, req) -> PrefixAdmissionProposal | None: ...
++    def after_match(self, scheduler, req, proposal, lawful_prefix_len: int) -> None: ...
++    def reserve(self, scheduler, req, proposal, lawful_prefix_len: int) -> bool: ...
++    def commit(self, scheduler, req, proposal, lawful_prefix_len: int) -> None: ...
++    def rollback(self, scheduler, req, proposal, reason: str) -> None: ...
++    def poll(self, scheduler) -> None: ...
++    def lifecycle(self, scheduler, req, event: str, identity) -> None: ...
++    def has_pending_work(self) -> bool: ...
++    def control(self, scheduler, body: dict) -> dict: ...
++
++
++class AdmissionRollbackError(RuntimeError):
++    """At least one release is uncertain; this execution cannot be retried."""
++
++
++class PrefixAdmissionRejected(RuntimeError):
++    """A request failed admission after every rank completely rolled it back."""
++
++
++_REQUEST_FIELDS = (
++    "prefix_len",
++    "last_node",
++    "last_host_node",
++    "best_match_node",
++    "host_hit_length",
++    "mamba_host_hit_length",
++    "mamba_branching_seqlen",
++    "swa_branching_seqlen",
++    "num_matched_prefix_tokens",
++    "host_loaded_length",
++    "extend_end",
++    "lock",
++    "logprob_start_len",
++    "_prefix_admission_identity",
++    "_prefix_admission_lifecycle",
++    "extra_key",
++    "cache_salt",
++    "matched_window_host_hit_lengths",
++)
++
++
++class NativeAdmissionReceipt:
++    """Journal single-request acquisitions and restore scheduler state on rejection."""
++
++    def __init__(self, adder, req):
++        if getattr(req, "_prefix_native_admission_receipt", None) is not None:
++            raise RuntimeError("nested prefix admission transaction")
++        self.req, self.adder = req, adder
++        self.closed = False
++        self.rollback_errors = []
++        self.acquired = []
++        # Snapshot only native request fields. Plugin state must survive until
++        # observer.rollback sees the attempt that owns its lease.
++        state = vars(req)
++        self.request_before = {k: state[k] for k in _REQUEST_FIELDS if k in state}
++        self.kv_before = {}
++        for name in req.kv.__slots__:
++            value = getattr(req.kv, name)
++            self.kv_before[name] = (
++                value.copy() if isinstance(value, (dict, list)) else value
++            )
++        self.ids = req.full_untruncated_fill_ids
++        self.fill_len = len(self.ids)
++        self.adder_before = vars(adder).copy()
++        self.membership = [
++            (items, items.copy()) for items in (adder.can_run_list, adder.preempt_list)
++        ]
++        self.budget = adder.memory_budget.admission_checkpoint()
++        req._prefix_native_admission_receipt = self
++
++    def release(self, description, action, *args):
++        try:
++            action(*args)
++        except Exception as exc:
++            self.rollback_errors.append(f"{description}: {exc!r}")
++            raise
++
++    def record(self, description, action, *args):
++        if self.closed:
++            raise RuntimeError("resource acquired after admission receipt closed")
++        self.acquired.append((description, action, args))
++
++    def commit(self):
++        if self.rollback_errors:
++            raise AdmissionRollbackError("; ".join(self.rollback_errors))
++        self.acquired.clear()
++        self.closed = True
++        self.req._prefix_native_admission_receipt = None
++
++    def rollback(self):
++        if not self.closed:
++            self.closed = True
++            self.req._prefix_native_admission_receipt = None
++            # A failed native free is recorded by release() and is never retried.
++            for description, action, args in reversed(self.acquired):
++                try:
++                    self.release(description, action, *args)
++                except Exception:
++                    continue
++            self.acquired.clear()
++            try:
++                req, adder = self.req, self.adder
++                for k in _REQUEST_FIELDS:
++                    vars(req).pop(k, None)
++                vars(req).update(self.request_before)
++                for k, value in self.kv_before.items():
++                    setattr(req.kv, k, value)
++                del self.ids[self.fill_len :]
++                req.full_untruncated_fill_ids = self.ids
++                vars(adder).clear()
++                vars(adder).update(self.adder_before)
++                for items, before in self.membership:
++                    items[:] = before
++                adder.memory_budget.restore_admission_checkpoint(self.budget)
++            except Exception as exc:
++                self.rollback_errors.append(f"restore metadata: {exc!r}")
++        if self.rollback_errors:
++            raise AdmissionRollbackError("; ".join(self.rollback_errors))
++
++
++def notify_prefix_lifecycle(req, event: str):
++    callback = getattr(req, "_prefix_admission_lifecycle", None)
++    if callback is not None:
++        callback(req, event, getattr(req, "_prefix_admission_identity", None))
++
++
++class PrefixAdmissionCoordinator:
++    """All TP ranks enter each decision and rollback barrier in the same order."""
++
++    def __init__(self, scheduler, *, parallel=None):
++        self.scheduler = scheduler
++        if parallel is None:
++            from sglang.srt.runtime_context import get_parallel
++
++            parallel = get_parallel()
++        self.parallel = parallel
++        self.lifecycle_errors: list[str] = []
++
++    def gather(self, value):
++        if self.parallel.tp_size == 1:
++            return [value]
++        return self.scheduler.tp_group.all_gather_object(value)
++
++    def broadcast(self, value):
++        if self.parallel.tp_size == 1:
++            return value
++        return self.scheduler.tp_group.broadcast_object(value, src=0)
++
++    @staticmethod
++    def _local(call):
++        try:
++            return call(), None
++        except Exception as exc:
++            logger.exception("Prefix admission local phase failed")
++            return None, f"{type(exc).__name__}: {exc}"
++
++    def phase(self, call):
++        # Control responses and plugin-local values need not cross the process boundary.
++        value, error = self._local(call)
++        return value, self.gather(error)
++
++    def call_all(self, label, call):
++        value, error = self._local(call)
++        peers = self.gather((label, value, error))
++        if any(stage != label for stage, _, _ in peers):
++            raise AdmissionRollbackError(
++                f"TP prefix phases differ at {label}: {peers!r}"
++            )
++        self.check([err for _, _, err in peers], label)
++        return [vote for _, vote, _ in peers]
++
++    @staticmethod
++    def check(errors, phase):
++        if any(x is not None for x in errors):
++            raise RuntimeError(f"TP prefix {phase} failed: {errors!r}")
++
++    def _poll_local(self):
++        if self.lifecycle_errors:
++            raise RuntimeError(repr(self.lifecycle_errors))
++        self.scheduler.prefix_admission_observer.poll(self.scheduler)
++
++    def poll(self):
++        if self.scheduler.prefix_admission_observer is not None:
++            self.call_all("poll", self._poll_local)
++
++    def lifecycle(self, req, event, identity=None):
++        observer = self.scheduler.prefix_admission_observer
++        if observer is not None:
++            try:
++                observer.lifecycle(self.scheduler, req, event, identity)
++            except Exception as exc:
++                # Deferred responses exist on the output rank only. Lifecycle
++                # itself cannot enter a collective; the next all-rank safe
++                # point gathers and raises local failures before new work.
++                self.lifecycle_errors.append(f"{event} {identity!r}: {exc!r}")
++        if event == "shutdown" and self.lifecycle_errors:
++            # Terminal teardown has no later all-rank poll. Preserve its local
++            # failure as a process error, without entering a collective while
++            # peer schedulers may already be exiting.
++            raise RuntimeError(f"prefix shutdown failed: {self.lifecycle_errors!r}")
++
++    def _validate_native_scope(self, req, adder):
++        s = self.scheduler
++        forbidden = (
++            adder.rem_chunk_tokens is not None,
++            req.session is not None,
++            req.kv.holds_kv,
++            req.lock is not None,
++            s.enable_hierarchical_cache,
++            s.enable_hicache_storage,
++            s.enable_lmcache,
++            getattr(s, "enable_unified_cache_external_linker", False),
++            s.enable_priority_preemption,
++            s.dllm_config is not None,
++            getattr(s, "enable_lora", False),
++            getattr(s, "enable_hisparse", False),
++            getattr(s, "uocr_runtime", None) is not None,
++            getattr(s, "is_mixed_chunk", False),
++            self.parallel.pp_size != 1,
++            self.parallel.attn_cp_size != 1,
++            self.parallel.dcp_size != 1,
++            self.parallel.attn_dp_size != 1,
++            getattr(req, "beam_group", None) is not None,
++        )
++        if any(forbidden):
++            raise ValueError(
++                "prefix admission v1 requires nonchunked device-only prefill"
++            )
++
++    def admit(self, req, adder, has_chunked_req, truncation_align_size):
++        """Admit one request; anything short of unanimous membership is reversible."""
++        from sglang.srt.managers.schedule_policy import AddReqResult
++        from sglang.srt.mem_cache.capacity import shares_memory
++
++        s, observer = self.scheduler, self.scheduler.prefix_admission_observer
++        pending = getattr(adder, "_prefix_pending_admissions", None)
++        for attempt in range(2):
++            receipt = proposal = None
++            staged = False
++            reason = "admission failed"
++
++            def prepare():
++                nonlocal receipt, proposal
++                receipt = NativeAdmissionReceipt(adder, req)
++                proposal = observer.prepare(s, req)
++                if proposal is None:
++                    receipt.rollback()
++                    return None, 0, "hs" if pending else None
++                if not isinstance(proposal, PrefixAdmissionProposal):
++                    raise TypeError(
++                        "prepare must return PrefixAdmissionProposal or None"
++                    )
++                return (
++                    proposal.identity,
++                    proposal.max_prefix_len,
++                    "ordinary" if adder.can_run_list and not pending else None,
++                )
++
++            def match():
++                self._validate_native_scope(req, adder)
++                req._prefix_admission_identity = proposal.identity
++                req._prefix_admission_lifecycle = self.lifecycle
++                req.init_next_round_input(
++                    s.tree_cache,
++                    max_prefix_len=cap,
++                    defer_cow_slot=shares_memory(s.token_to_kv_pool_allocator),
++                )
++                defer = adder.should_defer(req)
++                return req.prefix_len, defer, not defer and req.needs_host_load_back()
++
++            def reserve():
++                observer.after_match(s, req, proposal, lawful_l)
++                return observer.reserve(s, req, proposal, lawful_l) is True
++
++            def add():
++                result = adder.add_one_req(req, has_chunked_req, truncation_align_size)
++                return (
++                    any(candidate is req for candidate in adder.can_run_list),
++                    req.prefix_len,
++                    len(req.full_untruncated_fill_ids),
++                    proposal.identity,
++                    result.name,
++                )
++
++            try:
++                proposals = self.call_all("prepare", prepare)
++                identities, caps, batch_kinds = zip(*proposals)
++                if not any(identities):
++                    staged = (
++                        True  # The ordinary request was already restored in prepare.
++                    )
++                    return AddReqResult.OTHER if "hs" in batch_kinds else None
++                if None in identities:
++                    raise ValueError("TP prefix protocol request membership differs")
++                if "ordinary" in batch_kinds:
++                    reason = "different_prefill_protocol"
++                    return AddReqResult.OTHER
++                # The writer is TP group rank zero.
++                identity, cap = identities[0], caps[0]
++                if len(set(identities)) != 1:
++                    raise ValueError("TP prefix execution identities differ")
++                proposal = PrefixAdmissionProposal(cap, identity, proposal.opaque)
++
++                matches = self.call_all("match", match)
++                lawful_l = matches[0][0]
++                if not 0 <= lawful_l <= cap or any(m[0] != lawful_l for m in matches):
++                    raise ValueError(f"TP prefix legal lengths differ: {matches!r}")
++                if any(m[1] for m in matches):
++                    reason = "native_admission_deferred"
++                    return AddReqResult.OTHER
++                if any(m[2] for m in matches):
++                    raise ValueError(
++                        "prefix admission v1 does not support host load-back"
++                    )
++                if all(self.call_all("reserve", reserve)):
++                    votes = self.call_all("admit", add)
++                    if any(v[1:4] != votes[0][1:4] for v in votes):
++                        raise ValueError(f"TP prefix admitted plans differ: {votes!r}")
++                    if all(v[0] for v in votes):
++                        if pending is None:
++                            adder._prefix_pending_admissions = pending = []
++                        pending.append((receipt, proposal, lawful_l))
++                        staged = True
++                        return (
++                            AddReqResult[votes[0][4]]
++                            if all(v[4] == votes[0][4] for v in votes)
++                            else AddReqResult.OTHER
++                        )
++                    reason = "native_admission_declined"
++                    return AddReqResult.OTHER
++                reason = "capture_budget_declined"
++            except AdmissionRollbackError:
++                # A mismatched collective cannot safely enter another vote.
++                staged = True
++                raise
++            except Exception as exc:
++                reason = str(exc)
++                raise PrefixAdmissionRejected(reason) from exc
++            finally:
++                if not staged:
++                    self._rollback(observer, req, receipt, proposal, reason)
++            if attempt == 0:
++                self.poll()
++        return AddReqResult.OTHER
++
++    def _rollback(self, observer, req, receipt, proposal, reason):
++        def undo():
++            try:
++                if receipt is not None:
++                    receipt.rollback()
++            finally:
++                observer.rollback(self.scheduler, req, proposal, reason)
++
++        try:
++            self.call_all("rollback", undo)
++        except RuntimeError as exc:
++            raise AdmissionRollbackError(str(exc)) from exc
++
++    def commit_batch(self, adder, prepare):
++        """After unanimous admission, batch construction and commit errors are fatal."""
++        pending = adder._prefix_pending_admissions
++        batch = None
++
++        def allocate():
++            nonlocal batch
++            batch = prepare()
++
++        def commit():
++            for receipt, proposal, lawful_l in pending:
++                self.scheduler.prefix_admission_observer.commit(
++                    self.scheduler, receipt.req, proposal, lawful_l
++                )
++                receipt.commit()
++
++        try:
++            self.call_all("batch allocation", allocate)
++            self.call_all("commit", commit)
++            return batch
++        finally:
++            pending.clear()
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 1ce1cbd27a..39255107fb 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1141,6 +1141,7 @@ class Req(ReqDllmMixin):
+         cow_mamba: Optional[bool] = None,
+         *,
+         defer_cow_slot: bool = False,
++        max_prefix_len: Optional[int] = None,
+     ):
+         if self.is_dllm():
+             self._init_fill_ids_for_dllm()
+@@ -1169,6 +1170,8 @@ class Req(ReqDllmMixin):
+         # avoiding an O(context) copy per prefill-batch build.
+         token_ids_to_match = self.full_untruncated_fill_ids
+         key_limit: Optional[int] = self._compute_max_prefix_len(input_len)
++        if max_prefix_len is not None:
++            key_limit = min(max(key_limit, 0), max_prefix_len)
+ 
+         # Disable prefix caching when embed overrides are present: same token IDs
+         # with different override vectors must not share cached KV values.
+diff --git a/python/sglang/srt/managers/schedule_policy.py b/python/sglang/srt/managers/schedule_policy.py
+index e1fd1892a4..ddb3060093 100644
+--- a/python/sglang/srt/managers/schedule_policy.py
++++ b/python/sglang/srt/managers/schedule_policy.py
+@@ -240,13 +240,17 @@ class SchedulePolicy:
+         running_batch: Optional[ScheduleBatch] = None,
+         processed_tokens: int = 0,
+         bootstrap_queue: Iterable[Req] = (),
++        prefix_match_max_len: Optional[int] = None,
+     ) -> List[Req]:
+         """The waiting requests in the order the policy admits them."""
+         waiting_queue = list(waiting)
+-        if self._bounded_active or (
+-            len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+-            and self._bounded_lpm_enabled
+-            and self.policy == CacheAwarePolicy.LPM
++        if prefix_match_max_len is None and (
++            self._bounded_active
++            or (
++                len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
++                and self._bounded_lpm_enabled
++                and self.policy == CacheAwarePolicy.LPM
++            )
+         ):
+             was_active = self._bounded_active
+             if was_active:
+@@ -288,14 +292,19 @@ class SchedulePolicy:
+                 and get_disagg().disaggregation_mode != "decode"
+             ):
+                 for r in tail:
+-                    r.init_next_round_input(self.tree_cache)
+-            self._touch_waiting_prefixes(
+-                CacheAgnosticPolicy.FCFS, tail, bootstrap_queue
+-            )
++                    r.init_next_round_input(
++                        self.tree_cache,
++                        cow_mamba=False if prefix_match_max_len is not None else None,
++                        max_prefix_len=prefix_match_max_len,
++                    )
++            if prefix_match_max_len is None:
++                self._touch_waiting_prefixes(
++                    CacheAgnosticPolicy.FCFS, tail, bootstrap_queue
++                )
+             if not self._bounded_members:
+                 return waiting_queue
+             deprioritized = self._compute_prefix_matches(
+-                self._bounded_members, CacheAwarePolicy.LPM
++                self._bounded_members, CacheAwarePolicy.LPM, prefix_match_max_len
+             )
+             self._sort_by_longest_prefix(self._bounded_members, deprioritized)
+             next_ids = {id(r) for r in self._bounded_next_members}
+@@ -315,7 +324,7 @@ class SchedulePolicy:
+             and get_disagg().disaggregation_mode != "decode"
+         ):
+             for r in waiting_queue:
+-                match_kv_cache(r, self.tree_cache)
++                match_kv_cache(r, self.tree_cache, max_prefix_len=prefix_match_max_len)
+ 
+         if self.policy == CacheAgnosticPolicy.FCFS:
+             if self.enable_priority_scheduling:
+@@ -324,7 +333,7 @@ class SchedulePolicy:
+                 )
+         elif isinstance(policy, CacheAwarePolicy):
+             temporary_deprioritized = self._compute_prefix_matches(
+-                waiting_queue, policy
++                waiting_queue, policy, prefix_match_max_len
+             )
+             if policy == CacheAwarePolicy.LPM:
+                 SchedulePolicy._sort_by_longest_prefix(
+@@ -368,7 +377,8 @@ class SchedulePolicy:
+             else:
+                 raise ValueError(f"Unknown CacheAgnostic Policy: {policy=}")
+ 
+-        self._touch_waiting_prefixes(policy, waiting_queue, bootstrap_queue)
++        if prefix_match_max_len is None:
++            self._touch_waiting_prefixes(policy, waiting_queue, bootstrap_queue)
+         return waiting_queue
+ 
+     def _should_start_bounded_batch(self, waiting_queue: List[Req]) -> bool:
+@@ -538,7 +548,8 @@ class SchedulePolicy:
+                 raise ValueError(f"Unknown schedule_policy: {policy=}")
+ 
+     def _compute_prefix_matches(
+-        self, waiting_queue: List[Req], policy: CacheAwarePolicy
++        self, waiting_queue: List[Req], policy: CacheAwarePolicy,
++        prefix_match_max_len: Optional[int] = None,
+     ) -> Set[int]:
+         temporary_deprioritized: Set[int] = set()
+         self.waiting_queue_radix_tree.reset()
+@@ -548,7 +559,7 @@ class SchedulePolicy:
+         candidates = []
+         for r in waiting_queue:
+             prefix_ids = r.origin_input_ids + r.output_ids
+-            match_kv_cache(r, self.tree_cache, prefix_ids)
++            match_kv_cache(r, self.tree_cache, prefix_ids, max_prefix_len=prefix_match_max_len)
+             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                 # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
+                 key_ids = prefix_ids[:IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD]
+@@ -2222,7 +2233,11 @@ class PrefillAdder:
+     ) -> None:
+         assert req.prefix_len == admission.prefix_len
+         req.extend_end = admission.prefix_len + admission.extend_len
+-        req.lock = self.tree_cache.lock(req.last_node)
++        lock = self.tree_cache.lock(req.last_node)
++        receipt = getattr(req, "_prefix_native_admission_receipt", None)
++        if receipt is not None and lock is not None:
++            receipt.record("tree lock", self.tree_cache.unlock, lock)
++        req.lock = lock
+         self.can_run_list.append(req)
+         if admission.is_chunked:
+             self.new_chunked_req = req
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index f3de591871..cde76aad44 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -153,7 +153,10 @@ from sglang.srt.managers.io_struct import (
+     AttachHiCacheStorageReqOutput,
+     BatchTokenizedEmbeddingReqInput,
+     BatchTokenizedGenerateReqInput,
++    PluginControlReqInput,
++    PluginControlReqOutput,
+     BeginWeightUpdateReqInput,
++    BeginWeightUpdateReqOutput,
+     CheckWeightsReqInput,
+     ClearHiCacheReqInput,
+     ClearHiCacheReqOutput,
+@@ -167,6 +170,7 @@ from sglang.srt.managers.io_struct import (
+     DumperControlReqInput,
+     DumperControlReqOutput,
+     EndWeightUpdateReqInput,
++    EndWeightUpdateReqOutput,
+     ExpertDistributionReq,
+     ExpertDistributionReqOutput,
+     ExpertDistributionReqType,
+@@ -192,6 +196,7 @@ from sglang.srt.managers.io_struct import (
+     PauseGenerationReqInput,
+     PdRoleSwitchReqInput,
+     PluginWeightUpdateReqInput,
++    PluginWeightUpdateReqOutput,
+     ProfileReq,
+     ReleaseMemoryOccupationReqInput,
+     ReleaseMemoryOccupationReqOutput,
+@@ -214,9 +219,13 @@ from sglang.srt.managers.io_struct import (
+     UnloadLoRAAdapterReqInput,
+     UnloadLoRAAdapterReqOutput,
+     UpdateWeightFromDiskReqInput,
++    UpdateWeightFromDiskReqOutput,
+     UpdateWeightsFromDistributedReqInput,
++    UpdateWeightsFromDistributedReqOutput,
+     UpdateWeightsFromIPCReqInput,
++    UpdateWeightsFromIPCReqOutput,
+     UpdateWeightsFromTensorReqInput,
++    UpdateWeightsFromTensorReqOutput,
+     UpdateWeightVersionReqInput,
+     UpdateWeightVersionReqOutput,
+     sock_send,
+@@ -239,6 +248,12 @@ from sglang.srt.managers.prefill_delayer import (
+     PrefillDelayerSinglePassExecutor,
+     RecentPrefillBatchSizeTracker,
+ )
++from sglang.srt.managers.prefix_admission import (
++    PrefixAdmissionCoordinator,
++    PrefixAdmissionRejected,
++    notify_prefix_lifecycle,
++)
++
+ from sglang.srt.managers.req_types import (
+     FINISH_ABORT,
+     MultimodalInputs,
+@@ -541,6 +556,8 @@ class Scheduler(
+         # with minimal glue. Move substantial component-specific logic into
+         # dedicated methods instead of adding inline blocks here.
+         self.init_startup_timing_begin()
++        self.prefix_admission_observer = None
++        self.prefix_admission_coordinator = PrefixAdmissionCoordinator(self, parallel=get_parallel())
+         self.is_initializing = True
+         # init_soft_watchdog starts a daemon thread that reads these on its first tick.
+         self.forward_ct: int = 0
+@@ -815,6 +832,13 @@ class Scheduler(
+         self.is_initializing = False
+         self.init_startup_timing_summary()
+ 
++    def prefix_admission_broadcast(self, value):
++        """Broadcast writer-owned data to the TP group."""
++        return self.prefix_admission_coordinator.broadcast(value)
++
++    def prefix_admission_gather(self, value):
++        return self.prefix_admission_coordinator.gather(value)
++
+     def init_startup_timing_begin(self) -> None:
+         self.scheduler_startup_begin = time.perf_counter()
+ 
+@@ -2070,6 +2094,7 @@ class Scheduler(
+                 (ConfigureLoggingReq, self.configure_logging),
+                 (ScaleElasticEPReqInput, self.handle_scale_elastic_ep),
+                 (DumperControlReqInput, self.handle_dumper_control),
++                (PluginControlReqInput, self.handle_plugin_control),
+                 (AddExternalCorpusReqInput, self.add_external_corpus),
+                 (
+                     RemoveExternalCorpusReqInput,
+@@ -2360,6 +2385,7 @@ class Scheduler(
+             # Count successful receive/broadcast time as active; empty polls stay idle.
+             self.metrics_reporter.record_scheduler_active(recv_start_ns)
+         self.process_input_requests(recv_reqs)
++        self.prefix_admission_coordinator.poll()
+         return received_reqs
+ 
+     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
+@@ -2392,7 +2418,9 @@ class Scheduler(
+                 self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
+                 continue
+ 
+-            output = self._request_dispatcher(recv_req)
++            output = self._guard_prefix_weight_update(recv_req)
++            if output is None:
++                output = self._request_dispatcher(recv_req)
+             if output is None:
+                 output = self._rust_control_ack(recv_req)
+             if output is not None:
+@@ -3955,6 +3983,11 @@ class Scheduler(
+             return False
+         return True
+ 
++    def _reject_prefix_admission(self, req: Req, exc: PrefixAdmissionRejected) -> None:
++        logger.warning("Prefix admission rejected rid=%s: %s", req.rid, exc, exc_info=True)
++        reason = FINISH_ABORT(str(exc), HTTPStatus.BAD_REQUEST)
++        self.request_retirer.abort(req, reason=reason, finished_reason=reason.to_json())
++
+     def _abort_unavailable(self, req: Req, *, message: str) -> None:
+         self.request_retirer.abort(
+             req,
+@@ -4574,6 +4607,17 @@ class Scheduler(
+             # request clears the flag elsewhere, so admission would stay shut.
+             running_batch.batch_is_full = False
+ 
++        coordinator = (
++            self.prefix_admission_coordinator if self.prefix_admission_observer is not None else None
++        )
++        if coordinator is not None:
++            gates = coordinator.gather((
++                running_batch.batch_is_full, len(self.waiting_queue), self.chunked_req is None
++            ))
++            if any(g[1:] != gates[0][1:] for g in gates):
++                raise RuntimeError("TP prefix prefill queues differ before admission")
++            running_batch.batch_is_full = any(g[0] for g in gates)
++
+         if (
+             running_batch.batch_is_full or len(self.waiting_queue) == 0
+         ) and self.chunked_req is None:
+@@ -4581,7 +4625,7 @@ class Scheduler(
+ 
+         running_bs = len(running_batch.reqs)
+         # Skipped during a chunked prefill: that pass must proceed regardless.
+-        if (
++        delay_prefill = (
+             self.min_free_slots_delayer is not None
+             and self.chunked_req is None
+             and self.min_free_slots_delayer.should_delay(
+@@ -4590,7 +4634,10 @@ class Scheduler(
+                     running_bs, running_batch=running_batch
+                 ),
+             )
+-        ):
++        )
++        if coordinator is not None and self.min_free_slots_delayer is not None:
++            delay_prefill = any(coordinator.gather(delay_prefill))
++        if delay_prefill:
+             return None, running_batch
+ 
+         num_allocatable_reqs = self.get_num_allocatable_reqs(
+@@ -4604,11 +4651,14 @@ class Scheduler(
+                     running_bs, running_batch=running_batch
+                 )
+ 
++        no_rows = num_allocatable_reqs <= 0
++        if coordinator is not None:
++            no_rows = any(coordinator.gather(no_rows))
+         # A chunked request skips this check: it keeps its req_to_token row across
+         # chunks, and under PP it (or a dllm request) may finish in another
+         # microbatch, so holding it back here would leak its memory.
+         if (
+-            num_allocatable_reqs <= 0
++            no_rows
+             and self.chunked_req is None
+             and not self.enable_priority_preemption
+         ):
+@@ -4619,18 +4669,37 @@ class Scheduler(
+         self._ack_waiting_health_checks()
+         # Get priority queue
+         self.policy.poll_storage_prefetches(self.waiting_queue)
+-        self.waiting_queue.reorder(
+-            self.policy.calc_priority(
+-                self.waiting_queue,
+-                running_batch,
+-                processed_tokens=self.processed_tokens_counter,
+-                bootstrap_queue=(
+-                    self.disagg_prefill_bootstrap_queue.queue
+-                    if self.disagg_prefill_bootstrap_queue is not None
+-                    else []
+-                ),
++        def candidates_for_pass():
++            if self.policy._bounded_active:
++                return self.policy.admission_candidates(self.waiting_queue)
++            return self.waiting_queue
++
++        hs_candidates = None
++        def prioritize():
++            nonlocal hs_candidates
++            self.waiting_queue.reorder(
++                self.policy.calc_priority(
++                    self.waiting_queue,
++                    running_batch,
++                    processed_tokens=self.processed_tokens_counter,
++                    bootstrap_queue=(
++                        self.disagg_prefill_bootstrap_queue.queue
++                        if self.disagg_prefill_bootstrap_queue is not None
++                        else []
++                    ),
++                    prefix_match_max_len=0 if coordinator is not None else None,
++                )
+             )
+-        )
++            if coordinator is not None:
++                hs_candidates = tuple(candidates_for_pass())
++                return tuple(req.rid for req in hs_candidates)
++
++        if coordinator is not None:
++            orders = coordinator.call_all("policy and candidate order", prioritize)
++            if any(order != orders[0] for order in orders):
++                raise RuntimeError("TP prefix waiting request order differs")
++        else:
++            prioritize()
+ 
+         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
+             # If we are testing retraction and the running batch size exceeds
+@@ -4717,160 +4786,182 @@ class Scheduler(
+ 
+         mamba_allocator = self.token_to_kv_pool_allocator.state_slots
+         if mamba_allocator is not None:
+-            mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+-        buffer_pipeline = self.tree_cache.buffer_pipeline
+-        # A parked chunk found no budget in this pass: admit no one ahead of it,
+-        # so no batch carries a chunked request it does not run.
+-        chunk_parked = (
+-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
+-        )
+-        # Requests no memory will ever come back for; aborted after the loop.
+-        unschedulable: List[Req] = []
+-        # Get requests from the waiting queue to a new prefill batch
+-        bounded_active = self.policy._bounded_active
+-        candidates = (
+-            self.policy.admission_candidates(self.waiting_queue)
+-            if bounded_active
+-            else self.waiting_queue
+-        )
+-        for req in candidates:
+-            if bounded_active and not self.policy.allows_admission(req):
+-                break
+-            # A spent pass budget admits no one, even before the first
+-            # candidate: the resumed chunk or mixed decode rows can spend it.
+-            if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+-                break
+-            if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+-                if bounded_active:
+-                    self.policy.mark_admission_skipped(req)
+-                continue
+-
+-            # A forward batch runs one pooling mode, so setwise readout requests
+-            # (token_indices_to_pool) cannot share a batch with last-token ones.
+-            # Admit only the first request's mode; the other stays queued.
+-            if adder.can_run_list and (
+-                (req.token_indices_to_pool is not None)
+-                != (adder.can_run_list[0].token_indices_to_pool is not None)
+-            ):
+-                if bounded_active:
+-                    self.policy.mark_admission_skipped(req)
+-                continue
+-
+-            running_bs = len(running_batch.reqs)
+-            candidate_beam_width = (
+-                req.beam_group.beam_width if req.beam_group is not None else None
+-            )
+-            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
+-                running_bs,
+-                candidate_beam_width,
+-                running_batch=running_batch,
+-                num_held_rows=num_held_rows,
+-                admitted_reqs=adder.can_run_list,
+-            ):
+-                running_batch.batch_is_full = True
+-
+-            if running_batch.batch_is_full:
+-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
+-                    req
+-                ):
+-                    break
+-
+-            if (
+-                self.enable_hicache_storage
+-                or self.enable_lmcache
+-                or self.enable_unified_cache_external_linker
+-            ):
+-                prefetch_done = self.tree_cache.check_prefetch_progress(
+-                    req.cache_request_handle
++            if coordinator is None:
++                mamba_allocator.alloc_group_begin(len(self.waiting_queue))
++            else:
++                _, errors = coordinator.phase(
++                    lambda: mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+                 )
+-                req.time_stats.observe_storage_prefetch_ready(prefetch_done)
+-                if not prefetch_done:
+-                    # skip staging requests that are ongoing prefetch
+-                    if bounded_active:
+-                        self.policy.mark_admission_skipped(req)
+-                    continue
+-                # Pop the L3-loaded span. Unified cache exposes its absolute
+-                # start so cache-mode L2/L3 attribution survives L3-tail eviction.
+-                loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
+-                    req.cache_request_handle
++                coordinator.check(errors, "state allocation group begin")
++        try:
++            buffer_pipeline = self.tree_cache.buffer_pipeline
++            # A parked chunk found no budget in this pass: admit no one ahead of it,
++            # so no batch carries a chunked request it does not run.
++            chunk_parked = (
++                self.chunked_req is not None and self.chunked_req not in adder.can_run_list
++            )
++            # Requests no memory will ever come back for; aborted after the loop.
++            unschedulable: List[Req] = []
++            # Get requests from the waiting queue to a new prefill batch
++            bounded_active = self.policy._bounded_active
++            candidates = hs_candidates if hs_candidates is not None else candidates_for_pass()
++
++            def candidate_state(req):
++                if bounded_active and not self.policy.allows_admission(req):
++                    return True, False, False
++                if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
++                    return True, False, False
++                if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
++                    return False, True, False
++                if adder.can_run_list and (
++                    (req.token_indices_to_pool is not None)
++                    != (adder.can_run_list[0].token_indices_to_pool is not None)
++                ):
++                    return False, True, False
++                available = self.get_num_allocatable_reqs(
++                    len(running_batch.reqs),
++                    req.beam_group.beam_width if req.beam_group is not None else None,
++                    running_batch=running_batch,
++                    num_held_rows=sum(r.kv.holds_kv for r in adder.can_run_list),
++                    admitted_reqs=adder.can_run_list,
+                 )
+-                if loaded_tokens > 0:
+-                    req.storage_hit_length = loaded_tokens
+-                    req.storage_hit_start = loaded_start
+-                    # Cache-mode host memory is a resident L2 tier. Buffer mode
+-                    # marks the staged span below once it is surfaced.
+-                    req.host_hit_is_storage = False
+-
+-            # On a shared memory the match takes no state slot: admission prices
+-            # it, and the slot is bound with the row. A request this pass leaves
+-            # queued drops the copy its match staged.
+-            defer_cow_slot = shares_memory(self.token_to_kv_pool_allocator)
+-            req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+-            if adder.should_defer(req):
+-                if defer_cow_slot:
+-                    self._drop_unadmitted_match(req)
+-                break
+-            if self.enable_hicache_storage and (
+-                self._prefetch_after_device_hit_loss(req)
+-            ):
+-                if defer_cow_slot:
+-                    self._drop_unadmitted_match(req)
+-                if bounded_active:
+-                    self.policy.mark_admission_skipped(req)
+-                continue
+-            if self.enable_hicache_storage and buffer_pipeline is not None:
+-                staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
+-                req.time_stats.observe_storage_staging_ready(staging_ready)
+-                if not staging_ready:
+-                    if defer_cow_slot:
+-                        self._drop_unadmitted_match(req)
++                return False, False, running_batch.batch_is_full or len(adder.can_run_list) >= available
++
++            for req in candidates:
++                if coordinator is None:
++                    exhausted, skip, full = candidate_state(req)
++                else:
++                    states = coordinator.call_all("candidate", lambda: candidate_state(req))
++                    exhausted, skip, full = map(any, zip(*states))
++                if exhausted:
++                    break
++                if skip:
+                     if bounded_active:
+                         self.policy.mark_admission_skipped(req)
+                     continue
+-            res = adder.add_one_req(
+-                req,
+-                has_chunked_req=(self.chunked_req is not None),
+-                truncation_align_size=self.truncation_align_size,
+-            )
+-
+-            if self.enable_lora:
+-                running_loras.add(req.lora_id)
+-
+-            if res != AddReqResult.CONTINUE:
+-                if res == AddReqResult.NO_TOKEN:
+-                    running_batch.batch_is_full = adder.batch_is_full_after_rejection(
++                running_batch.batch_is_full = full
++                if running_batch.batch_is_full:
++                    if not self.enable_priority_preemption or not adder.preempt_to_schedule(
+                         req
++                    ):
++                        break
++
++                if (
++                    self.enable_hicache_storage
++                    or self.enable_lmcache
++                    or self.enable_unified_cache_external_linker
++                ):
++                    prefetch_done = self.tree_cache.check_prefetch_progress(
++                        req.cache_request_handle
++                    )
++                    req.time_stats.observe_storage_prefetch_ready(prefetch_done)
++                    if not prefetch_done:
++                        # skip staging requests that are ongoing prefetch
++                        if bounded_active:
++                            self.policy.mark_admission_skipped(req)
++                        continue
++                    # Pop the L3-loaded span. Unified cache exposes its absolute
++                    # start so cache-mode L2/L3 attribution survives L3-tail eviction.
++                    loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
++                        req.cache_request_handle
++                    )
++                    if loaded_tokens > 0:
++                        req.storage_hit_length = loaded_tokens
++                        req.storage_hit_start = loaded_start
++                        # Cache-mode host memory is a resident L2 tier. Buffer mode
++                        # marks the staged span below once it is surfaced.
++                        req.host_hit_is_storage = False
++
++                res = None
++                if coordinator is not None:
++                    try:
++                        res = coordinator.admit(
++                            req,
++                            adder,
++                            self.chunked_req is not None,
++                            self.truncation_align_size,
++                        )
++                    except PrefixAdmissionRejected as exc:
++                        self._reject_prefix_admission(req, exc)
++                        continue
++                ordinary = res is None
++                if ordinary:
++                    # On a shared memory the match takes no state slot: admission prices
++                    # it, and the slot is bound with the row. A request this pass leaves
++                    # queued drops the copy its match staged.
++                    defer_cow_slot = shares_memory(self.token_to_kv_pool_allocator)
++                    req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
++                    if adder.should_defer(req):
++                        if defer_cow_slot:
++                            self._drop_unadmitted_match(req)
++                        break
++                    if self.enable_hicache_storage and (
++                        self._prefetch_after_device_hit_loss(req)
++                    ):
++                        if defer_cow_slot:
++                            self._drop_unadmitted_match(req)
++                        if bounded_active:
++                            self.policy.mark_admission_skipped(req)
++                        continue
++                    if self.enable_hicache_storage and buffer_pipeline is not None:
++                        staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
++                        req.time_stats.observe_storage_staging_ready(staging_ready)
++                        if not staging_ready:
++                            if defer_cow_slot:
++                                self._drop_unadmitted_match(req)
++                            if bounded_active:
++                                self.policy.mark_admission_skipped(req)
++                            continue
++                    res = adder.add_one_req(
++                        req,
++                        has_chunked_req=(self.chunked_req is not None),
++                        truncation_align_size=self.truncation_align_size,
+                     )
+-                # revert matched mamba idx to avoid memory leak, if req is not added.
+-                # Only free if the slot was freshly allocated in this batch (not
+-                # pre-existing from a session). Session-held slots have their own
+-                # lifecycle and freeing them here causes double-free.
+-                added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
+-                if not added:
+-                    self._drop_unadmitted_match(req)
+-                if res == AddReqResult.UNSCHEDULABLE and not added:
+-                    # Nothing holding memory will give it back: waiting would
+-                    # keep the request queued forever.
+-                    unschedulable.append(req)
+-                    continue
+-                break
+ 
+-        for req in unschedulable:
+-            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+-                # As a queued abort: the sender goes before the KV it reads.
+-                self.release_prefill_sender(req, abort_sender=True)
+-            self._abort_unavailable(
+-                req,
+-                message=(
+-                    "The request cannot be scheduled: it fits the KV memory "
+-                    "pool only once memory held elsewhere is freed, and "
+-                    "nothing that holds memory will free it."
+-                ),
+-            )
++                if self.enable_lora:
++                    running_loras.add(req.lora_id)
+ 
+-        if mamba_allocator is not None:
+-            mamba_allocator.alloc_group_end()
++                if res != AddReqResult.CONTINUE:
++                    if res == AddReqResult.NO_TOKEN:
++                        running_batch.batch_is_full = adder.batch_is_full_after_rejection(
++                            req
++                        )
++                    # revert matched mamba idx to avoid memory leak, if req is not added.
++                    # Only free if the slot was freshly allocated in this batch (not
++                    # pre-existing from a session). Session-held slots have their own
++                    # lifecycle and freeing them here causes double-free.
++                    added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
++                    if not added and ordinary:
++                        self._drop_unadmitted_match(req)
++                    if res == AddReqResult.UNSCHEDULABLE and not added:
++                        # Nothing holding memory will give it back: waiting would
++                        # keep the request queued forever.
++                        unschedulable.append(req)
++                        continue
++                    break
++
++            for req in unschedulable:
++                if self.disaggregation_mode == DisaggregationMode.PREFILL:
++                    # As a queued abort: the sender goes before the KV it reads.
++                    self.release_prefill_sender(req, abort_sender=True)
++                self._abort_unavailable(
++                    req,
++                    message=(
++                        "The request cannot be scheduled: it fits the KV memory "
++                        "pool only once memory held elsewhere is freed, and "
++                        "nothing that holds memory will free it."
++                    ),
++                )
++        except BaseException:
++            if mamba_allocator is not None:
++                mamba_allocator.alloc_group_end()
++            raise
++        else:
++            if mamba_allocator is not None:
++                if coordinator is None:
++                    mamba_allocator.alloc_group_end()
++                else:
++                    coordinator.call_all("state allocation group end", mamba_allocator.alloc_group_end)
+ 
+         # Update waiting queue
+         can_run_list: List[Req] = adder.can_run_list
+@@ -4886,58 +4977,65 @@ class Scheduler(
+             return None, running_batch
+ 
+         can_run_set = set(can_run_list)
+-        retries = self.tree_cache.storage_prefetch_retries
+-        if self.enable_hicache_storage and retries is not None:
+-            for req in can_run_list:
+-                retries.cancel(req.rid)
+-        # Every other request of the batch comes from the waiting queue.
+-        admitted = [req for req in can_run_list if req is not resumed_req]
+-        self.invariant_checker.check_admitted(admitted)
+-        new_chunked_req = adder.new_chunked_req
+-        if new_chunked_req is not None:
+-            # Update chunked prefill
+-            assert self.chunked_req is None
+-            move([new_chunked_req], self.chunked_reqs)
+-        move(
+-            [req for req in admitted if req is not new_chunked_req],
+-            self.prefill_launched_reqs,
+-        )
+-        if adder.preempt_list:
+-            for req in adder.preempt_list:
+-                self._add_request_to_queue(req)
+-
+-        # After the re-queue, so #left-in-queue is what the next pass sees.
+-        self._maybe_log_schedule_decision(
+-            can_run_list=can_run_list, running_batch=running_batch, adder=adder
+-        )
+-
+-        set_time_batch(can_run_list, "set_forward_entry_time")
+-
+-        # Create a new batch
+-        new_batch = ScheduleBatch.init_new(
+-            can_run_list,
+-            self.req_to_token_pool,
+-            self.token_to_kv_pool_allocator,
+-            self.tree_cache,
+-            self.model_config,
+-            self.enable_overlap,
+-            self.spec_algorithm,
+-            chunked_req=self.chunked_req,
+-        )
++        batch_chunked_req = adder.new_chunked_req or self.chunked_req
++
++        def prepare_batch():
++            retries = self.tree_cache.storage_prefetch_retries
++            if self.enable_hicache_storage and retries is not None:
++                for req in can_run_list:
++                    retries.cancel(req.rid)
++            # Every other request of the batch comes from the waiting queue.
++            admitted = [req for req in can_run_list if req is not resumed_req]
++            self.invariant_checker.check_admitted(admitted)
++            new_chunked_req = adder.new_chunked_req
++            if new_chunked_req is not None:
++                # Update chunked prefill
++                assert self.chunked_req is None
++                move([new_chunked_req], self.chunked_reqs)
++            move(
++                [req for req in admitted if req is not new_chunked_req],
++                self.prefill_launched_reqs,
++            )
++            if adder.preempt_list:
++                for req in adder.preempt_list:
++                    self._add_request_to_queue(req)
++
++            # After the re-queue, so #left-in-queue is what the next pass sees.
++            self._maybe_log_schedule_decision(
++                can_run_list=can_run_list, running_batch=running_batch, adder=adder
++            )
+ 
+-        # A parked chunked request runs no chunk in this batch.
+-        new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
+-            self.chunked_req in can_run_set
+-        )
+-        new_batch.hisparse_coordinator = self.hisparse_coordinator
++            set_time_batch(can_run_list, "set_forward_entry_time")
++            # Create a new batch
++            new_batch = ScheduleBatch.init_new(
++                can_run_list,
++                self.req_to_token_pool,
++                self.token_to_kv_pool_allocator,
++                self.tree_cache,
++                self.model_config,
++                self.enable_overlap,
++                self.spec_algorithm,
++                chunked_req=batch_chunked_req,
++            )
+ 
+-        if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
+-            # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
+-            new_batch.hicache_consumer_index = (
+-                self.tree_cache.ready_to_load_host_cache()
++            # A parked chunked request runs no chunk in this batch.
++            new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
++                batch_chunked_req in can_run_set
+             )
++            new_batch.hisparse_coordinator = self.hisparse_coordinator
++
++            if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
++                # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
++                new_batch.hicache_consumer_index = (
++                    self.tree_cache.ready_to_load_host_cache()
++                )
++            new_batch.prepare_for_extend()
++            return new_batch
+ 
+-        new_batch.prepare_for_extend()
++        if coordinator is not None and getattr(adder, "_prefix_pending_admissions", None):
++            new_batch = coordinator.commit_batch(adder, prepare_batch)
++        else:
++            new_batch = prepare_batch()
+ 
+         if self.tp_worker.model_runner.prefill_aware_swa:
+             for req in can_run_list:
+@@ -5876,6 +5974,14 @@ class Scheduler(
+             self.batch_result_processor.process_batch_result_prebuilt(batch)
+         elif batch.forward_mode.is_idle():
+             self.batch_result_processor.process_batch_result_idle(batch, result)
++        if self.prefix_admission_observer is not None:
++            for req in batch.reqs:
++                identity = getattr(req, "_prefix_admission_identity", None)
++                if req.finished() and identity is not None and (
++                    getattr(req, "_prefix_finished_identity", None) != identity
++                ):
++                    notify_prefix_lifecycle(req, "finish")
++                    req._prefix_finished_identity = identity
+         self._on_step_processed(batch, result)
+ 
+         # Submit this batch's queued host backups before the next scheduler step.
+@@ -6087,7 +6193,9 @@ class Scheduler(
+             self.load_inquirer.get_loads, force=True, snapshot=snapshot
+         )
+ 
+-        if self.deferred_responses.has_pending():
++        observer = self.prefix_admission_observer
++        observer_pending = observer is not None and observer.has_pending_work()
++        if self.deferred_responses.has_pending() or observer_pending:
+             # Held responses are released by polling, not by a socket event:
+             # keep polling, and yield the GIL to the completion's worker.
+             time.sleep(0)
+@@ -6549,6 +6657,16 @@ class Scheduler(
+                 self._pending_chunked_abort_req = chunked_req
+ 
+     def abort_request(self, recv_req: AbortReq):
++        if self.prefix_admission_observer is not None:
++            active = self.collect_inflight_reqs()
++            for request_list in self.request_lists().values():
++                active.update(request_list)
++            for req in sorted(active, key=lambda item: item.rid):
++                if recv_req.matches(req.rid):
++                    # Queued requests may own a registration before admission.
++                    self.prefix_admission_coordinator.lifecycle(
++                        req, "cancel", getattr(req, "_prefix_admission_identity", None)
++                    )
+         # Abort requests still waiting for encoder embeddings (EPD language-only)
+         if self.mm_receiver is not None:
+             self.mm_receiver.abort_waiting_requests(recv_req)
+@@ -6977,6 +7095,56 @@ class Scheduler(
+         if self.rust_server is None:
+             self.ipc_channels.send_to_detokenizer.send_output(recv_req, recv_req)
+ 
++    def _guard_prefix_weight_update(self, recv_req):
++        observer = self.prefix_admission_observer
++        if observer is None:
++            return None
++        response_types = {
++            UpdateWeightFromDiskReqInput: UpdateWeightFromDiskReqOutput,
++            UpdateWeightsFromDistributedReqInput: UpdateWeightsFromDistributedReqOutput,
++            UpdateWeightsFromTensorReqInput: UpdateWeightsFromTensorReqOutput,
++            UpdateWeightsFromIPCReqInput: UpdateWeightsFromIPCReqOutput,
++            BeginWeightUpdateReqInput: BeginWeightUpdateReqOutput,
++            EndWeightUpdateReqInput: EndWeightUpdateReqOutput,
++            PluginWeightUpdateReqInput: PluginWeightUpdateReqOutput,
++            RpcReqInput: RpcReqOutput,
++        }
++        response_type = response_types.get(type(recv_req))
++        if response_type is None:
++            return None
++        _, errors = self.prefix_admission_coordinator.phase(
++            lambda: observer.lifecycle(self, None, "weight_update", None)
++        )
++        if any(error is not None for error in errors):
++            return response_type(success=False, message=repr(errors))
++        return None
++
++    def handle_plugin_control(self, recv_req: PluginControlReqInput):
++        observer = self.prefix_admission_observer
++
++        def dispatch():
++            if observer is None or recv_req.namespace != getattr(
++                observer, "control_namespace", None
++            ):
++                raise ValueError("unknown scheduler plugin control namespace")
++            response = observer.control(self, recv_req.body)
++            if not isinstance(response, dict):
++                raise TypeError("plugin control must return a JSON object")
++            return response
++
++        response, errors = self.prefix_admission_coordinator.phase(dispatch)
++        if any(error is not None for error in errors):
++            result = PluginControlReqOutput(
++                control_id=recv_req.control_id, success=False, response={}, error=repr(errors)
++            )
++        else:
++            result = PluginControlReqOutput(
++                control_id=recv_req.control_id,
++                success=True,
++                response=self.prefix_admission_coordinator.broadcast(response),
++            )
++        return result
++
+     def handle_dumper_control(self, recv_req: DumperControlReqInput):
+         from sglang.srt.debug_utils.dumper import dumper
+ 
+@@ -7107,6 +7275,26 @@ def configure_scheduler_process(
+             numa_bind_to_node(numa_node)
+ 
+ 
++def _shutdown_scheduler(scheduler):
++    try:
++        scheduler.prefix_admission_coordinator.lifecycle(None, "shutdown", None)
++    finally:
++        # FPM has a background ZMQ publisher thread that needs explicit
++        # teardown to flush queued metrics and close the socket cleanly.
++        scheduler.metrics_reporter._shutdown_fpm()
++        # Stop the async D2H copy worker thread if any.
++        if scheduler.async_d2h_worker is not None:
++            scheduler.async_d2h_worker.shutdown()
++            scheduler.async_d2h_worker = None
++        # Graceful path only: on the exception path the GPU may be wedged
++        # and the synchronize() in destroy() could itself hang.
++        if scheduler.gracefully_exit:
++            scheduler.release_host_resources()
++            close_custom_all_reduce()
++            # Last: anything above may still need a working communicator.
++            abort_distributed_environment()
++
++
+ def run_scheduler_process(
+     server_args: ServerArgs,
+     port_args: PortArgs,
+@@ -7183,20 +7371,7 @@ def run_scheduler_process(
+                 pass
+     finally:
+         if scheduler is not None:
+-            # FPM has a background ZMQ publisher thread that needs explicit
+-            # teardown to flush queued metrics and close the socket cleanly.
+-            scheduler.metrics_reporter._shutdown_fpm()
+-            # Stop the async D2H copy worker thread if any.
+-            if scheduler.async_d2h_worker is not None:
+-                scheduler.async_d2h_worker.shutdown()
+-                scheduler.async_d2h_worker = None
+-            # Graceful path only: on the exception path the GPU may be wedged
+-            # and the synchronize() in destroy() could itself hang.
+-            if scheduler.gracefully_exit:
+-                scheduler.release_host_resources()
+-                close_custom_all_reduce()
+-                # Last: anything above may still need a working communicator.
+-                abort_distributed_environment()
++            _shutdown_scheduler(scheduler)
+ 
+     # SubprocessWatchdog treats exit code 0 as a clean shutdown, so a crash must not exit 0.
+     if hit_exception:
+diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
+index c9f1e07550..fead3a32dc 100644
+--- a/python/sglang/srt/managers/tokenizer_control_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
+@@ -57,6 +57,8 @@ from sglang.srt.managers.io_struct import (
+     LoadLoRAAdapterReqOutput,
+     LoRAUpdateOutput,
+     OpenSessionReqInput,
++    PluginControlReqInput,
++    PluginControlReqOutput,
+     PdRoleSwitchReqInput,
+     PdRoleSwitchReqOutput,
+     PluginWeightUpdateReqInput,
+@@ -148,6 +150,7 @@ _COMMUNICATOR_SPECS = [
+     ("plugin_weight_update", PluginWeightUpdateReqOutput),
+     ("update_lora_adapter", LoRAUpdateOutput),
+     ("dumper_control", DumperControlReqOutput),
++    ("plugin_control", PluginControlReqOutput),
+     ("scale_elastic_ep", ScaleElasticEPReqOutput),
+ ]
+ 
+@@ -188,6 +191,35 @@ class TokenizerControlMixin:
+     FanOutCommunicator, as opposed to data-plane inference requests multiplexed by rid.
+     """
+ 
++    async def plugin_control(self: TokenizerManager, namespace: str, body: dict) -> dict:
++        """Forward control only; plugin state belongs to scheduler threads."""
++        if not namespace or not isinstance(body, dict):
++            raise ValueError("plugin control requires a namespace and JSON object")
++        self.auto_create_handle_loop()
++        control_id = uuid.uuid4().hex
++        pending = asyncio.create_task(self.plugin_control_communicator(
++            PluginControlReqInput(namespace=namespace, body=body, control_id=control_id)
++        ))
++        # Keep the communicator's FIFO lock until its reply is drained even if
++        # the HTTP waiter disappears. A new caller cannot consume its late reply.
++        try:
++            results = await asyncio.shield(pending)
++        except asyncio.CancelledError:
++            def consume_cancelled_call(task):
++                if not task.cancelled():
++                    task.exception()
++            pending.add_done_callback(consume_cancelled_call)
++            raise
++        if any(result.control_id != control_id for result in results):
++            raise ValueError("stale plugin control response")
++        errors = [result.error for result in results if not result.success]
++        if errors:
++            raise ValueError("; ".join(errors))
++        payloads = [result.response for result in results]
++        if not payloads or any(value != payloads[0] for value in payloads[1:]):
++            raise ValueError("plugin control responses differ between worker groups")
++        return payloads[0]
++
+     def init_communicators(self: TokenizerManager):
+         dispatch_pairs = []
+         for spec in _COMMUNICATOR_SPECS:
+diff --git a/python/sglang/srt/mem_cache/prefill_budget.py b/python/sglang/srt/mem_cache/prefill_budget.py
+index 47cccf23e2..43aa056d80 100644
+--- a/python/sglang/srt/mem_cache/prefill_budget.py
++++ b/python/sglang/srt/mem_cache/prefill_budget.py
+@@ -121,6 +121,23 @@ class PrefillBudget:
+         self.current_offset = num_mixed_decode_tokens
+         self.swa_offset = 0
+ 
++    def admission_checkpoint(self) -> dict:
++        names = (
++            "total_offset", "current_offset", "swa_offset",
++            "pending_state_slots", "pending_request_rows",
++            "window_offsets", "window_current_offsets", "unschedulable",
++        )
++        mark = {}
++        for name in names:
++            if hasattr(self, name):
++                value = getattr(self, name)
++                mark[name] = value.copy() if isinstance(value, dict) else value
++        return mark
++
++    def restore_admission_checkpoint(self, mark: dict) -> None:
++        for name, value in mark.items():
++            setattr(self, name, value)
++
+     def ceil_paged_tokens(self, tokens: int) -> int:
+         return -(-tokens // self.page_size) * self.page_size
+ 
+diff --git a/python/sglang/srt/mem_cache/unified_cache/components/mamba.py b/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+index ba4aaa4c06..c690946209 100644
+--- a/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
++++ b/python/sglang/srt/mem_cache/unified_cache/components/mamba.py
+@@ -247,17 +247,28 @@ class MambaComponent(TreeComponent):
+         # staged copy still runs, as it does into a slot taken here.
+         if not req.kv.holds_mamba and not params.defer_cow_slot:
+             storage, sub_pool = self._state()
+-            dst_index = storage.take_state_slots(sub_pool, 1)
++            receipt = getattr(req, "_prefix_native_admission_receipt", None)
++
++            def take_slot():
++                slots = storage.take_state_slots(sub_pool, 1)
++                if slots is not None and receipt is not None:
++                    receipt.record("mamba state slots", storage.free_state_slots, sub_pool, slots)
++                return slots
++
++            dst_index = take_slot()
+             if dst_index is None:
+                 # Pin the window via inc/dec_lock_ref so evict's SWA release
+                 # stops at this request's window boundary instead of walking to
+                 # root and over-decrementing locks held by other requests.
+-                lock_result = self.cache.inc_lock_ref(result.best_match_node)
+-                self.cache.evict_for_alloc(KVDemand(state_slots=1))
+-                dst_index = storage.take_state_slots(sub_pool, 1)
+-                self.cache.dec_lock_ref(
+-                    result.best_match_node, lock_result.to_dec_params()
+-                )
++                lock = self.cache.lock(result.best_match_node)
++                try:
++                    self.cache.evict_for_alloc(KVDemand(state_slots=1))
++                    dst_index = take_slot()
++                finally:
++                    if receipt is not None and lock is not None:
++                        receipt.release("temporary tree lock", self.cache.unlock, lock)
++                    else:
++                        self.cache.unlock(lock)
+                 assert dst_index is not None, "Can not alloc mamba cache"
+             req.kv.mamba_pool_idx = dst_index[0]
+         req.kv.mamba_cow_src_index = src_index
+diff --git a/test/registered/unit/managers/test_prefix_admission.py b/test/registered/unit/managers/test_prefix_admission.py
+new file mode 100644
+index 0000000000..a9373af282
+--- /dev/null
++++ b/test/registered/unit/managers/test_prefix_admission.py
+@@ -0,0 +1,476 @@
++"""CPU ownership/collective contracts; these do not certify GPU numerics."""
++
++import asyncio
++import concurrent.futures
++import threading
++import unittest
++from types import SimpleNamespace
++
++from sglang.srt.managers import prefix_admission as P
++from sglang.srt.managers.communicator import FanOutCommunicator
++from sglang.srt.managers.schedule_batch import ReqKvInfo
++from sglang.srt.managers.schedule_policy import AddReqResult as Result
++from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
++from sglang.srt.mem_cache.prefill_budget import PrefillBudget
++
++
++class Request:
++    def __init__(self, rid="r", match_len=2):
++        self.rid = rid
++        self.kv = ReqKvInfo()
++        self.session = self.lock = self.extend_end = None
++        self.prefix_len = 0
++        self.origin_input_ids = list(range(8))
++        self.full_untruncated_fill_ids = []
++        self.resources = set()
++        self.match_len = match_len
++
++    def acquire(self, name):
++        if name in self.resources:
++            raise AssertionError("resource allocated twice")
++        self.resources.add(name)
++        self._prefix_native_admission_receipt.record(
++            name, lambda: self.resources.remove(name)
++        )
++
++    def init_next_round_input(self, cache, *, max_prefix_len, defer_cow_slot=False):
++        self.full_untruncated_fill_ids[:] = self.origin_input_ids
++        self.prefix_len = min(max_prefix_len, self.match_len)
++        if self.kv.mamba_pool_idx is None:
++            self.acquire("cow")
++            self.kv.mamba_pool_idx = "cow"
++
++    def needs_host_load_back(self):
++        return False
++
++
++class Adder:
++    def __init__(self, mode="append"):
++        self.can_run_list = []
++        self.preempt_list = []
++        self.rem_chunk_tokens = None
++        self.rem_input_tokens = 100
++        self.new_chunked_req = None
++        self.memory_budget = PrefillBudget(SimpleNamespace(page_size=1), None)
++        self.mode = mode
++
++    def should_defer(self, req):
++        return False
++
++    def add_one_req(self, req, *args):
++        req.extend_end = len(req.origin_input_ids)
++        self.rem_input_tokens -= 6
++        self.memory_budget.total_offset += 13
++        self.memory_budget.swa_offset += 5
++        self.memory_budget.current_offset += 3
++        req.acquire("lock")
++        if self.mode != "no_membership":
++            self.can_run_list.append(req)
++        if self.mode == "append_then_raise":
++            raise RuntimeError("after append")
++        return Result.CONTINUE
++
++
++class Observer:
++    def __init__(self, *, rank=0, accepted=True):
++        self.rank = rank
++        self.accepted = accepted
++        self.prepares = self.polls = self.rollbacks = self.commits = 0
++        self.fail_poll = False
++        self.reservations = set()
++
++    def prepare(self, s, req):
++        self.prepares += 1
++        return P.PrefixAdmissionProposal(
++            6 if self.rank == 0 else 0, ("server", req.rid, "attempt", 0)
++        )
++
++    def after_match(self, *args):
++        pass
++
++    def reserve(self, s, req, proposal, lawful_l):
++        if self.accepted:
++            self.reservations.add(proposal.identity)
++        return self.accepted
++
++    def commit(self, s, req, proposal, lawful_l):
++        self.commits += 1
++        # Freeze is permitted only after actual row/token/tracking acquisition.
++        if not {"row", "tokens", "tracking"} <= req.resources:
++            raise AssertionError("plan froze before physical batch allocation")
++
++    def rollback(self, s, req, proposal, reason):
++        self.rollbacks += 1
++        if proposal is not None:
++            self.reservations.discard(proposal.identity)
++
++    def poll(self, s):
++        self.polls += 1
++        if self.fail_poll:
++            raise RuntimeError("rank-local reclaim failure")
++
++    def lifecycle(self, *args):
++        pass
++
++
++class Batch:
++    def __init__(self, reqs, *, fail=False):
++        self.reqs, self.fail = reqs, fail
++
++    def prepare_for_extend(self):
++        for req in self.reqs:
++            req.resources.update(("row", "tracking", "tokens"))
++            if self.fail:
++                raise RuntimeError("partial physical allocation")
++        return self
++
++
++def scheduler(observer, tp=1):
++    s = SimpleNamespace(
++        prefix_admission_observer=observer,
++        tree_cache=object(),
++        token_to_kv_pool_allocator=SimpleNamespace(pools_share_memory=False),
++        enable_hierarchical_cache=False,
++        enable_hicache_storage=False,
++        enable_lmcache=False,
++        enable_priority_preemption=False,
++        dllm_config=None,
++    )
++    parallel = SimpleNamespace(
++        tp_size=tp, pp_size=1, attn_cp_size=1, dcp_size=1, attn_dp_size=1
++    )
++    return s, parallel
++
++
++class CollectiveGroup:
++    """Deterministic two-rank rendezvous; a missing phase fails the test."""
++
++    def __init__(self):
++        self.barrier = threading.Barrier(2, timeout=3)
++        self.values = [None, None]
++
++    def gather(self, rank, value):
++        self.values[rank] = value
++        self.barrier.wait()
++        result = self.values.copy()
++        self.barrier.wait()
++        return result
++
++
++class Coordinator(P.PrefixAdmissionCoordinator):
++    def __init__(self, s, parallel, group=None, rank=0):
++        super().__init__(s, parallel=parallel)
++        self.group, self.rank, self.round = group, rank, 0
++
++    def gather(self, value):
++        if self.group is None:
++            return [value]
++        self.round += 1
++        return self.group.gather(self.rank, value)
++
++    def broadcast(self, value):
++        return self.gather(value)[0]
++
++
++class PrefixAdmissionTests(unittest.TestCase):
++    def make(self, observer=None, mode="append"):
++        observer = observer or Observer()
++        s, parallel = scheduler(observer)
++        return Coordinator(s, parallel), observer, Request(), Adder(mode)
++
++    def test_terminal_shutdown_reports_current_and_previously_deferred_errors(self):
++        for previous in (False, True):
++            with self.subTest(previous=previous):
++                c, observer, _, _ = self.make()
++
++                def fail(*args):
++                    raise RuntimeError("native drain unproven")
++
++                observer.lifecycle = fail
++                if previous:
++                    c.lifecycle(None, "cancel", ("epoch", "rid", "attempt", 1))
++                    observer.lifecycle = lambda *args: None
++                with self.assertRaisesRegex(
++                    RuntimeError, "prefix shutdown failed.*native drain unproven"
++                ):
++                    c.lifecycle(None, "shutdown")
++                self.assertEqual(len(c.lifecycle_errors), 1)
++                self.assertEqual(c.round, 0)  # Terminal cleanup must stay rank-local.
++
++    def test_release_exception_is_not_retried_and_other_resources_are_released(self):
++        _, _, req, adder = self.make()
++        receipt = P.NativeAdmissionReceipt(adder, req)
++        calls = []
++        receipt.record("safe", lambda: calls.append("safe"))
++
++        def uncertain():
++            calls.append("uncertain")
++            raise RuntimeError("failed after physical release")
++
++        receipt.record("uncertain", uncertain)
++        for _ in range(2):
++            with self.assertRaises(P.AdmissionRollbackError):
++                receipt.rollback()
++        self.assertEqual(calls, ["uncertain", "safe"])
++
++    def test_failed_temporary_unlock_is_not_retried_or_swallowed(self):
++        c, _, req, adder = self.make()
++        calls = []
++
++        def match(cache, **kwargs):
++            req.acquire("cow")
++
++            def uncertain():
++                calls.append("unlock")
++                raise RuntimeError("unlock outcome unknown")
++
++            req._prefix_native_admission_receipt.release(
++                "temporary tree lock", uncertain
++            )
++
++        req.init_next_round_input = match
++        with self.assertRaisesRegex(P.AdmissionRollbackError, "unlock outcome unknown"):
++            c.admit(req, adder, False, None)
++        self.assertEqual(calls, ["unlock"])
++        self.assertFalse(req.resources or adder.can_run_list)
++
++    def test_native_decline_restores_preexisting_state_then_readmits(self):
++        c, observer, req, adder = self.make(mode="no_membership")
++        req.kv.mamba_pool_idx = "owned"
++        self.assertEqual(c.admit(req, adder, False, None), Result.OTHER)
++        self.assertFalse(req.resources or observer.reservations)
++        self.assertEqual(req.kv.mamba_pool_idx, "owned")
++        self.assertEqual(adder.memory_budget.current_offset, 0)
++        adder.mode = "append"
++        self.assertEqual(c.admit(req, adder, False, None), Result.CONTINUE)
++        self.assertEqual(observer.commits, 0)
++        self.assertIsNotNone(req._prefix_native_admission_receipt)
++        c.commit_batch(adder, Batch([req]).prepare_for_extend)
++        self.assertEqual(observer.commits, 1)
++        self.assertIsNone(req._prefix_native_admission_receipt)
++
++    def test_exception_after_append_restores_membership_and_physical_lock(self):
++        c, observer, req, adder = self.make(mode="append_then_raise")
++        with self.assertRaises(P.PrefixAdmissionRejected):
++            c.admit(req, adder, False, None)
++        self.assertEqual(req.resources, set())
++        self.assertEqual(adder.can_run_list, [])
++        self.assertEqual(observer.reservations, set())
++
++    def test_temporary_pressure_permits_only_one_fully_rolled_back_retry(self):
++        c, observer, req, adder = self.make(Observer(accepted=False))
++        self.assertEqual(c.admit(req, adder, False, None), Result.OTHER)
++        self.assertEqual(
++            (observer.prepares, observer.polls, observer.rollbacks), (2, 1, 2)
++        )
++        self.assertEqual(req.resources, set())
++
++    def run_two(self, operation):
++        group = CollectiveGroup()
++        replicas = []
++        for rank in range(2):
++            observer = Observer(rank=rank)
++            s, parallel = scheduler(observer, tp=2)
++            replicas.append(
++                (Coordinator(s, parallel, group, rank), observer, Request(), Adder())
++            )
++        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
++            futures = [
++                executor.submit(operation, rank, *replica)
++                for rank, replica in enumerate(replicas)
++            ]
++            results = [future.result(timeout=8) for future in futures]
++        return replicas, results
++
++    def test_tp_match_disagreement_rolls_back_every_rank(self):
++        def run(rank, c, observer, req, adder):
++            req.match_len += rank
++            with self.assertRaises(P.PrefixAdmissionRejected):
++                c.admit(req, adder, False, None)
++
++        replicas, _ = self.run_two(run)
++        for c, observer, req, adder in replicas:
++            self.assertEqual(req.resources, set())
++            self.assertEqual(observer.prepares, 1)
++
++    def test_tp_reclaim_failure_prevents_all_ranks_from_retrying(self):
++        def run(rank, c, observer, req, adder):
++            observer.accepted = rank != 0
++            observer.fail_poll = rank == 0
++            with self.assertRaisesRegex(RuntimeError, "poll failed"):
++                c.admit(req, adder, False, None)
++
++        replicas, _ = self.run_two(run)
++        for c, observer, req, adder in replicas:
++            self.assertEqual((observer.prepares, observer.polls), (1, 1))
++            self.assertEqual(req.resources, set())
++            self.assertEqual(observer.reservations, set())
++
++    def test_ordinary_and_mixed_requests_split_before_native_match(self):
++        c, observer, req, adder = self.make()
++        hs_prepare = observer.prepare
++        observer.prepare = lambda *args: None
++        req.lora_id, adder.rem_chunk_tokens = "ordinary", 2
++        self.assertIsNone(c.admit(req, adder, False, None))
++        adder._prefix_pending_admissions = [object()]
++        self.assertEqual(c.admit(req, adder, False, None), Result.OTHER)
++        observer.prepare = hs_prepare
++        adder._prefix_pending_admissions.clear()
++        adder.can_run_list.append(object())
++        self.assertEqual(c.admit(req, adder, False, None), Result.OTHER)
++        self.assertFalse(req.resources)
++        self.assertEqual(observer.rollbacks, 1)
++
++    def test_host_load_error_and_defer_are_agreed_across_ranks(self):
++        for defer in (True, False):
++
++            def run(rank, c, observer, req, adder):
++                adder.should_defer = lambda req: defer
++                if rank == 1:
++
++                    def fail():
++                        raise RuntimeError("host load check")
++
++                    req.needs_host_load_back = fail
++                if defer:
++                    self.assertEqual(c.admit(req, adder, False, None), Result.OTHER)
++                else:
++                    with self.assertRaisesRegex(
++                        P.PrefixAdmissionRejected, "host load check"
++                    ):
++                        c.admit(req, adder, False, None)
++                self.assertFalse(req.resources)
++
++            self.run_two(run)
++
++    def test_writer_cap_and_batch_failures_are_collective(self):
++        for fault in ("init", "allocate", "second_commit"):
++
++            def run(rank, c, observer, first, adder):
++                second = Request("second")
++                for req in (first, second):
++                    self.assertEqual(c.admit(req, adder, False, None), Result.CONTINUE)
++                    self.assertEqual(req.prefix_len, 2)  # Nonwriter proposed zero.
++                original_commit = observer.commit
++
++                def commit(s, req, *args):
++                    if fault == "second_commit" and rank == 1 and req is second:
++                        raise RuntimeError(fault)
++                    original_commit(s, req, *args)
++
++                observer.commit = commit
++
++                def allocate():
++                    if fault == "init" and rank == 1:
++                        raise RuntimeError("batch init")
++                    return Batch(
++                        [first, second], fail=fault == "allocate" and rank == 1
++                    ).prepare_for_extend()
++
++                with self.assertRaisesRegex(
++                    RuntimeError, "TP prefix (batch allocation|commit) failed"
++                ):
++                    c.commit_batch(adder, allocate)
++                self.assertEqual(observer.rollbacks, 0)
++                self.assertFalse(adder._prefix_pending_admissions)
++
++            self.run_two(run)
++
++    def test_tp_ordinary_prepare_restoration_failure_cannot_return_early(self):
++        def run(rank, c, observer, req, adder):
++            observer.prepare = lambda *args: None
++            if rank == 0:
++
++                def fail(mark):
++                    raise RuntimeError("nested budget restore failed")
++
++                adder.memory_budget.restore_admission_checkpoint = fail
++            with self.assertRaises(P.AdmissionRollbackError):
++                c.admit(req, adder, False, None)
++
++        self.run_two(run)
++
++    def test_tp_rank_local_rollback_error_forbids_reclaim_retry(self):
++        def run(rank, c, observer, req, adder):
++            observer.accepted = False
++            if rank == 0:
++
++                def fail(*args):
++                    raise RuntimeError("plugin rollback failed")
++
++                observer.rollback = fail
++            with self.assertRaises(P.AdmissionRollbackError):
++                c.admit(req, adder, False, None)
++
++        replicas, _ = self.run_two(run)
++        for c, observer, req, adder in replicas:
++            self.assertEqual((observer.prepares, observer.polls), (1, 0))
++
++
++class PluginControlCancellationTests(unittest.IsolatedAsyncioTestCase):
++    async def test_cancelled_http_waiter_drains_reply_before_next_dispatch(self):
++        sent = []
++        events = [asyncio.Event(), asyncio.Event()]
++
++        def send(obj):
++            sent.append(obj)
++            events[len(sent) - 1].set()
++
++        comm = FanOutCommunicator(send, 1)
++        tokenizer = SimpleNamespace(
++            auto_create_handle_loop=lambda: None, plugin_control_communicator=comm
++        )
++        first = asyncio.create_task(
++            TokenizerControlMixin.plugin_control(
++                tokenizer, "plugin", {"attempt": "old"}
++            )
++        )
++        await asyncio.wait_for(events[0].wait(), 1)
++        first.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await first
++        second = asyncio.create_task(
++            TokenizerControlMixin.plugin_control(
++                tokenizer, "plugin", {"attempt": "new"}
++            )
++        )
++        await asyncio.sleep(0)
++        self.assertEqual(len(sent), 1)
++        comm.handle_recv(
++            SimpleNamespace(
++                control_id=sent[0].control_id,
++                success=True,
++                response={"attempt": "old"},
++                error="",
++            )
++        )
++        await asyncio.wait_for(events[1].wait(), 1)
++        comm.handle_recv(
++            SimpleNamespace(
++                control_id=sent[1].control_id,
++                success=True,
++                response={"attempt": "new"},
++                error="",
++            )
++        )
++        self.assertEqual(await asyncio.wait_for(second, 1), {"attempt": "new"})
++
++    async def test_wrong_control_generation_is_rejected(self):
++        event = asyncio.Event()
++        comm = FanOutCommunicator(lambda obj: event.set(), 1)
++        tokenizer = SimpleNamespace(
++            auto_create_handle_loop=lambda: None, plugin_control_communicator=comm
++        )
++        call = asyncio.create_task(
++            TokenizerControlMixin.plugin_control(tokenizer, "plugin", {})
++        )
++        await asyncio.wait_for(event.wait(), 1)
++        comm.handle_recv(
++            SimpleNamespace(control_id="stale", success=True, response={}, error="")
++        )
++        with self.assertRaisesRegex(ValueError, "stale plugin control response"):
++            await asyncio.wait_for(call, 1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/managers/test_prefix_admission_actual_req.py b/test/registered/unit/managers/test_prefix_admission_actual_req.py
+new file mode 100644
+index 0000000000..d6cf5479c1
+--- /dev/null
++++ b/test/registered/unit/managers/test_prefix_admission_actual_req.py
+@@ -0,0 +1,104 @@
++"""Exercise native slotted request state and the scheduler rejection boundary on CPU."""
++
++import unittest
++from array import array
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++from sglang.srt.managers import scheduler as scheduler_module
++from sglang.srt.managers.prefix_admission import (
++    NativeAdmissionReceipt,
++    PrefixAdmissionRejected,
++)
++from sglang.srt.managers.schedule_batch import Req
++from sglang.srt.managers.scheduler import Scheduler
++from sglang.srt.mem_cache.prefill_budget import PrefillBudget
++from sglang.srt.sampling.sampling_params import SamplingParams
++
++
++class ActualReqContracts(unittest.TestCase):
++    def setUp(self):
++        self.req = Req(
++            "actual-req",
++            "",
++            array("q", [11, 22, 33, 44]),
++            SamplingParams(max_new_tokens=0),
++        )
++        self.budget = PrefillBudget(SimpleNamespace(page_size=1), None)
++        self.adder = SimpleNamespace(
++            memory_budget=self.budget, can_run_list=[], preempt_list=[]
++        )
++
++    def test_slotted_request_restores_budget_containers_and_original_handle(self):
++        req = self.req
++        self.assertFalse(hasattr(req.kv, "__dict__"))
++        handle = object()
++        req.kv.mamba_pool_idx = handle
++        req.kv.window_evicted_seqlens["full"] = 7
++        req.kv.mamba_ping_pong_empty = [True, False]
++        before = self.budget.admission_checkpoint()
++        req.extra_key = "prior namespace"
++        receipt = NativeAdmissionReceipt(self.adder, req)
++        released = []
++        for resource in ("cow", "tree lock"):
++            receipt.record(resource, released.append, resource)
++        req.extra_key = "tentative namespace"
++        self.adder.can_run_list.append(req)
++        req.kv.mamba_pool_idx = object()
++        req.kv.window_evicted_seqlens["full"] = 9
++        req.kv.mamba_ping_pong_empty[0] = False
++        self.budget.reserve(4, 2)
++        req.init_next_round_input(None, max_prefix_len=0)
++        receipt.rollback()
++        self.assertEqual(released, ["tree lock", "cow"])
++        self.assertFalse(self.adder.can_run_list)
++        self.assertEqual(req.extra_key, "prior namespace")
++        self.assertIs(req.kv.mamba_pool_idx, handle)
++        self.assertEqual(req.kv.window_evicted_seqlens, {"full": 7})
++        self.assertEqual(req.kv.mamba_ping_pong_empty, [True, False])
++        self.assertEqual(self.budget.admission_checkpoint(), before)
++        self.assertEqual(list(req.origin_input_ids), [11, 22, 33, 44])
++        self.assertFalse(req.full_untruncated_fill_ids)
++
++    def test_native_shutdown_still_runs_if_observer_fails(self):
++        scheduler = Mock(gracefully_exit=True)
++        worker = scheduler.async_d2h_worker
++        scheduler.prefix_admission_coordinator.lifecycle.side_effect = RuntimeError(
++            "shutdown failed"
++        )
++        with (
++            patch.object(scheduler_module, "close_custom_all_reduce") as close_reduce,
++            patch.object(
++                scheduler_module, "abort_distributed_environment"
++            ) as close_dist,
++            self.assertRaisesRegex(RuntimeError, "shutdown failed"),
++        ):
++            scheduler_module._shutdown_scheduler(scheduler)
++        scheduler.metrics_reporter._shutdown_fpm.assert_called_once()
++        worker.shutdown.assert_called_once()
++        self.assertIsNone(scheduler.async_d2h_worker)
++        scheduler.release_host_resources.assert_called_once()
++        close_reduce.assert_called_once()
++        close_dist.assert_called_once()
++
++    def test_rejection_returns_400_and_preserves_cause(self):
++        retire = Mock()
++        scheduler = SimpleNamespace(request_retirer=retire)
++        with self.assertLogs("sglang.srt.managers.scheduler", level="WARNING") as logs:
++            try:
++                try:
++                    raise TypeError("invalid native request")
++                except TypeError as error:
++                    raise PrefixAdmissionRejected("prepare failed") from error
++            except PrefixAdmissionRejected as exc:
++                Scheduler._reject_prefix_admission(scheduler, self.req, exc)
++        retire.abort.assert_called_once()
++        self.assertIs(retire.abort.call_args.args[0], self.req)
++        reason = retire.abort.call_args.kwargs["finished_reason"]
++        self.assertEqual(reason["status_code"], 400)
++        self.assertEqual(reason["message"], "prepare failed")
++        self.assertIn("invalid native request", "\n".join(logs.output))
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.34.1
+

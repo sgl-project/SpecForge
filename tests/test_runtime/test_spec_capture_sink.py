@@ -10,14 +10,9 @@ import time
 import types
 import unittest
 from contextlib import nullcontext
-from pathlib import Path
 from unittest import mock
 
 import torch
-
-sys.path.insert(
-    0, str(Path(__file__).resolve().parents[2] / "plugins/sglang-spec-capture")
-)
 from specforge_sglang_capture import sink
 
 
@@ -96,6 +91,59 @@ class SpecCaptureSinkTest(unittest.TestCase):
         self.assertEqual(
             store.values["test/b/g1/hidden_states"], backing[2:].numpy().tobytes()
         )
+
+    def test_attempt_keys_are_returned_and_cancelled_independently(self):
+        store = self.sink._store = _BufferStore()
+
+        def remove(key, *, force):
+            del store.values[key]
+            return 0
+
+        store.remove = remove
+        attempts = [
+            dict(
+                self._request("shared").spec_capture,
+                object_key_layout="attempt-v1",
+                server_epoch="epoch",
+                attempt_id=attempt,
+            )
+            for attempt in ("first", "second")
+        ]
+        tensor = torch.ones(2, 4)
+        results = self.sink.submit_samples(
+            [(spec, tensor, None) for spec in attempts]
+        ).result(timeout=5)
+        keys = [result["features"]["hidden_states"]["key"] for result in results]
+        self.assertEqual(
+            keys,
+            [
+                "test/shared/g1/attempt/epoch/first/hidden_states",
+                "test/shared/g1/attempt/epoch/second/hidden_states",
+            ],
+        )
+        self.sink.discard_sample(attempts[0]).result(timeout=5)
+        self.assertEqual(set(store.values), {keys[1]})
+
+    def test_hs_startup_rejects_mooncake_without_hard_pin(self):
+        store_module = types.SimpleNamespace(ReplicateConfig=types.SimpleNamespace)
+        with mock.patch.dict(sys.modules, {"mooncake.store": store_module}):
+            with self.assertRaisesRegex(RuntimeError, "requires Mooncake hard-pin"):
+                self.sink.enable_hard_pin()
+        self.assertIsNone(self.sink._store)
+
+    def test_hs_native_failure_stops_writer_without_unregistering_sources(self):
+        store = self.sink._store = _BufferStore()
+        self.sink.require_hard_pin = True
+        spec = self._request("a").spec_capture
+        sample = [(spec, torch.ones(2, 4), None)]
+        with mock.patch.object(store, "batch_put_from", return_value=[-800]):
+            future = self.sink.submit_samples(sample)
+            with self.assertRaisesRegex(RuntimeError, "-800"):
+                future.result(timeout=5)
+        self.assertTrue(store.registrations)
+        self.assertFalse(store.unregistered)
+        with self.assertRaisesRegex(RuntimeError, "writer failed"):
+            self.sink.submit_samples(sample)
 
     def test_external_gpu_put_rejects_tcp(self):
         with mock.patch.dict(

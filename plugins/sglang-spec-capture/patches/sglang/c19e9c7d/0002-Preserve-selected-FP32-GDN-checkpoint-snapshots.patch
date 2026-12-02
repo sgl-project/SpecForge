@@ -1,0 +1,258 @@
+From 47bd80ad5237d05d139307b7be61ffe86f84a0c8 Mon Sep 17 00:00:00 2001
+From: SpecForge HS migration <specforge-hs-migration@localhost>
+Date: Tue, 1 Dec 2026 17:36:47 +0800
+Subject: [PATCH 2/3] Preserve selected FP32 GDN checkpoint snapshots
+
+Pass the FP32 snapshot buffer and selected chunk indices to the CUDA GDN kernel; keep ordinary hidden states in their original dtype.
+---
+ .../sglang/kernels/ops/attention/fla/chunk.py |  24 ++++
+ .../attention/linear/kernels/gdn_triton.py    |  13 ++-
+ .../test_gdn_track_snapshot_contract.py       | 107 ++++++++++++++++++
+ 3 files changed, 143 insertions(+), 1 deletion(-)
+ create mode 100644 test/registered/unit/managers/test_gdn_track_snapshot_contract.py
+
+diff --git a/python/sglang/kernels/ops/attention/fla/chunk.py b/python/sglang/kernels/ops/attention/fla/chunk.py
+index eebaf7cd78..aeeffec9ea 100644
+--- a/python/sglang/kernels/ops/attention/fla/chunk.py
++++ b/python/sglang/kernels/ops/attention/fla/chunk.py
+@@ -49,6 +49,8 @@ def chunk_gated_delta_rule_fwd(
+     o_chunk_indices: torch.LongTensor | None = None,
+     out: Optional[torch.Tensor] = None,
+     output_indices: Optional[torch.Tensor] = None,
++    track_state: Optional[torch.Tensor] = None,
++    track_chunk_idx: Optional[torch.Tensor] = None,
+ ):
+     g = chunk_local_cumsum(
+         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+@@ -64,6 +66,14 @@ def chunk_gated_delta_rule_fwd(
+         chunk_indices=chunk_indices,
+     )
+ 
++    if (track_state is None) != (track_chunk_idx is None):
++        raise ValueError("track_state and track_chunk_idx must be supplied together")
++    track_args = {}
++    if track_state is not None:
++        if is_intel:
++            raise NotImplementedError("the XPU GDN kernel does not support FP32 track snapshots")
++        track_args = {"track_state": track_state, "track_chunk_idx": track_chunk_idx}
++
+     h, v_new = chunk_gated_delta_rule_fwd_h(
+         k=k,
+         w=w,
+@@ -75,6 +85,7 @@ def chunk_gated_delta_rule_fwd(
+         chunk_indices=chunk_indices,
+         inplace_update=inplace_update,
+         chunk_offsets=chunk_offsets,
++        **track_args,
+     )
+     o = chunk_fwd_o(
+         q=q,
+@@ -125,6 +136,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+         chunk_offsets: Optional[torch.LongTensor] = None,
+         out: Optional[torch.Tensor] = None,
+         output_indices: Optional[torch.Tensor] = None,
++        track_state: Optional[torch.Tensor] = None,
++        track_chunk_idx: Optional[torch.Tensor] = None,
+     ):
+         q_orig = q
+         k_orig = k
+@@ -154,6 +167,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
+             o_chunk_indices=o_chunk_indices,
+             out=out,
+             output_indices=output_indices,
++            track_state=track_state,
++            track_chunk_idx=track_chunk_idx,
+         )
+         return o.to(q.dtype), h
+ 
+@@ -176,6 +191,8 @@ def chunk_gated_delta_rule(
+     chunk_offsets: Optional[torch.LongTensor] = None,
+     out: Optional[torch.Tensor] = None,
+     output_indices: Optional[torch.Tensor] = None,
++    track_state: Optional[torch.Tensor] = None,
++    track_chunk_idx: Optional[torch.Tensor] = None,
+ ):
+     r"""
+     Args:
+@@ -211,6 +228,11 @@ def chunk_gated_delta_rule(
+             The caller supplies unique, in-range destinations and initializes unmapped
+             positions. Mapped output is only supported for flattened variable lengths.
+ 
++        track_state, track_chunk_idx (Optional[torch.Tensor]):
++            Caller-owned FP32 selected checkpoint buffer and per-row snapshot
++            chunk index (-1 disables a row). Ordinary per-chunk states retain
++            their existing dtype.
++
+     Returns:
+         o (torch.Tensor):
+             Outputs of shape `[B, T, H, V]` if `head_first=False` else `[B, H, T, V]`.
+@@ -326,6 +348,8 @@ def chunk_gated_delta_rule(
+         chunk_offsets,
+         out,
+         output_indices,
++        track_state,
++        track_chunk_idx,
+     )
+     if head_first:
+         o = rearrange(o, "b t h ... -> b h t ...")
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+index 90709c9b89..b27118bfde 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+@@ -5,7 +5,7 @@ import torch
+ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
+     LinearAttnKernelBase,
+ )
+-from sglang.srt.utils import is_cpu, is_npu, is_xpu
++from sglang.srt.utils import is_cpu, is_cuda, is_npu, is_xpu
+ 
+ if not is_cpu():
+     from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+@@ -44,6 +44,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
+ 
+     supports_packed_decode: bool = not is_cpu() and not is_npu()
+     supports_strided_target_verify_qkv: bool = True
++    supports_track_state_snapshot: bool = is_cuda()
+     # The chunk kernel steps slots by the pool's stride(0) in int64.
+     extend_honors_slot_pitch: bool = True
+ 
+@@ -206,6 +207,15 @@ class TritonGDNKernel(LinearAttnKernelBase):
+                 "chunk_indices": kwargs["chunk_indices"],
+                 "chunk_offsets": kwargs["chunk_offsets"],
+             }
++        track_state = kwargs.get("track_state")
++        track_chunk_idx = kwargs.get("track_chunk_idx")
++        if (track_state is None) != (track_chunk_idx is None):
++            raise ValueError("track_state and track_chunk_idx must be supplied together")
++        track_args = {}
++        if track_state is not None:
++            if not self.supports_track_state_snapshot:
++                raise NotImplementedError("this GDN backend cannot write exact track snapshots")
++            track_args = {"track_state": track_state, "track_chunk_idx": track_chunk_idx}
+         if is_cpu():
+             if not inplace_update:
+                 raise NotImplementedError(
+@@ -237,6 +247,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
+             **inplace_update_args,
+             **graph_table_args,
+             **output_args,
++            **track_args,
+         )
+ 
+     def target_verify(
+diff --git a/test/registered/unit/managers/test_gdn_track_snapshot_contract.py b/test/registered/unit/managers/test_gdn_track_snapshot_contract.py
+new file mode 100644
+index 0000000000..990efef345
+--- /dev/null
++++ b/test/registered/unit/managers/test_gdn_track_snapshot_contract.py
+@@ -0,0 +1,107 @@
++"""CPU validation of the real GDN wrapper chain with only GPU kernels replaced."""
++
++import unittest
++from contextlib import ExitStack, nullcontext
++from unittest.mock import patch
++
++import torch
++from sglang.kernels.ops.attention.fla import chunk
++from sglang.kernels.ops.attention.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
++from sglang.srt.layers.attention.linear.kernels import gdn_triton
++
++
++class SnapshotWrapperTests(unittest.TestCase):
++    def setUp(self):
++        self.x = torch.zeros(1, 8, 2, 4, dtype=torch.bfloat16)
++        self.g = torch.zeros(1, 8, 2)
++        self.beta = self.g.bfloat16()
++        self.state = torch.zeros(1, 2, 4, 4)
++        self.indices = torch.tensor([-1], dtype=torch.int32)
++        self.kernel = gdn_triton.TritonGDNKernel()
++        self.kernel.supports_track_state_snapshot = True
++
++        kernels = ExitStack()
++        self.addCleanup(kernels.close)
++        # input_guard normally enters a CUDA stream/device context.
++        kernels.enter_context(
++            patch(
++                "sglang.kernels.ops.attention.fla.utils.custom_device_ctx",
++                return_value=nullcontext(),
++            )
++        )
++        kernels.enter_context(patch.object(gdn_triton, "is_cpu", return_value=False))
++        kernels.enter_context(patch.object(gdn_triton, "is_npu", return_value=False))
++        kernels.enter_context(
++            patch.object(
++                gdn_triton, "chunk_gated_delta_rule", chunk.chunk_gated_delta_rule
++            )
++        )
++        kernels.enter_context(
++            patch.object(chunk, "chunk_local_cumsum", return_value=self.g)
++        )
++        kernels.enter_context(
++            patch.object(
++                chunk,
++                "chunk_gated_delta_rule_fwd_intra",
++                return_value=(self.x, self.x, None),
++            )
++        )
++        kernels.enter_context(patch.object(chunk, "chunk_fwd_o", return_value=self.x))
++        self.state_kernel = kernels.enter_context(
++            patch.object(
++                chunk, "chunk_gated_delta_rule_fwd_h", return_value=(self.x, self.x)
++            )
++        )
++
++    def extend(self, **kwargs):
++        return self.kernel.extend(
++            self.x,
++            self.x,
++            self.x,
++            self.g,
++            self.beta,
++            ssm_states=self.state,
++            cache_indices=None,
++            query_start_loc=None,
++            use_qk_l2norm_in_kernel=False,
++            **kwargs,
++        )
++
++    def test_selected_buffer_and_minus_one_index_reach_the_kernel_unmodified(self):
++        snapshot = self.state.clone()
++        out, _, h = self.extend(track_state=snapshot, track_chunk_idx=self.indices)
++        args = self.state_kernel.call_args.kwargs
++        self.assertIs(args["track_state"], snapshot)
++        self.assertIs(args["track_chunk_idx"], self.indices)
++        self.assertEqual(args["track_chunk_idx"].tolist(), [-1])
++        self.assertEqual(args["k"].dtype, torch.bfloat16)
++        self.assertEqual(out.dtype, h.dtype)
++        self.assertEqual(h.dtype, torch.bfloat16)
++
++    def test_external_untracked_backend_receives_no_extra_arguments(self):
++        self.extend()
++        self.assertNotIn("track_state", self.state_kernel.call_args.kwargs)
++        self.assertNotIn("track_chunk_idx", self.state_kernel.call_args.kwargs)
++
++    def test_snapshot_requires_supported_backend_and_paired_arguments(self):
++        for partial in ({"track_state": self.state}, {"track_chunk_idx": self.indices}):
++            with self.subTest(partial=tuple(partial)), self.assertRaises(ValueError):
++                self.extend(**partial)
++        self.kernel.supports_track_state_snapshot = False
++        with self.assertRaises(NotImplementedError):
++            self.extend(track_state=self.state, track_chunk_idx=self.indices)
++        self.state_kernel.assert_not_called()
++
++    def test_state_kernel_rejects_a_rounded_snapshot_buffer(self):
++        with self.assertRaisesRegex(AssertionError, "fp32"):
++            chunk_gated_delta_rule_fwd_h(
++                k=self.x,
++                w=self.x,
++                u=self.x,
++                track_state=self.state.bfloat16(),
++                track_chunk_idx=self.indices,
++            )
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.34.1
+

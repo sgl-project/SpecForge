@@ -98,14 +98,32 @@ class RolloutWorker:
         with self._health_lock:
             self._last_commit_count += count
 
-    def run_once(self, max_tasks: int) -> List[SampleRef]:
+    def lease_tasks(self, max_tasks: int) -> List[PromptTask]:
+        """Count leased tasks while they await byte capacity or generation."""
         with self._health_lock:
             if self._state in ("stopped", "draining"):
                 return []
         tasks = self.controller.lease_prompt_tasks(self.worker_id, max_tasks)
+        if tasks:
+            self._begin_batch(len(tasks))
+        return tasks
+
+    def fail_leased(self, tasks, reason: str, *, retryable: bool) -> None:
+        self.controller.fail_prompt_tasks(
+            self.worker_id,
+            [task.task_id for task in tasks],
+            reason=reason,
+            retryable=retryable,
+        )
+        self._finish_batch(len(tasks))
+
+    def run_once(self, max_tasks: int) -> List[SampleRef]:
+        return self.run_leased(self.lease_tasks(max_tasks))
+
+    def run_leased(self, tasks: List[PromptTask]) -> List[SampleRef]:
+        """Capture and commit tasks already counted by lease_tasks."""
         if not tasks:
             return []
-        self._begin_batch(len(tasks))
         try:
             results = self.feature_source.produce_refs(tasks, capture=self.capture)
         except Exception as exc:
@@ -114,7 +132,7 @@ class RolloutWorker:
                 self.worker_id,
                 [t.task_id for t in tasks],
                 reason=f"produce_refs:{exc}",
-                retryable=True,
+                retryable=not getattr(self.feature_source, "hs_capture", False),
             )
             self._finish_batch(len(tasks))
             raise

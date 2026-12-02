@@ -31,6 +31,7 @@ from specforge.runtime.data_plane import (
     LocalFeatureStore,
     drain_feature_store_removals,
 )
+from specforge.runtime.data_plane.feature_store import abort_feature_ref
 from specforge.training.contracts import EVAL_PADDING_METADATA_KEY
 
 if TYPE_CHECKING:
@@ -473,8 +474,9 @@ def _publish_refs_with_cleanup(
         cleanup_errors = []
         for ref in transaction.unpublished_refs:
             try:
-                feature_store.abort(
-                    ref.sample_id,
+                abort_feature_ref(
+                    feature_store,
+                    ref,
                     reason="producer-ref-publication-failed",
                 )
             except Exception as cleanup_exc:
@@ -489,6 +491,11 @@ def _publish_refs_with_cleanup(
                 f"{cleanup_errors}"
             ) from publish_exc
         raise
+    finally:
+        forget = getattr(feature_store, "forget_published", None)
+        if forget is not None:
+            for ref in transaction.published_refs:
+                forget(ref)
 
 
 def _epoch_online_prompts(
@@ -939,7 +946,8 @@ def build_disagg_online_producer(
     *sequence* of sources fans out to one logical worker per source (the
     multi-server topology). Each logical worker keeps ``producer_concurrency``
     capture calls in flight and replenishes a slot as soon as that call
-    completes. There is intentionally no in-process target-model path.
+    completes. HS captures reserve their full output bytes across all endpoints
+    before dispatch.
     The producer has no training ledger or local ref queue; the consumer owns
     deduplication and durable acknowledgements. Returns ``(workers,
     drive_producer)``:
@@ -966,7 +974,8 @@ def build_disagg_online_producer(
     once unless one round of slots alone exceeds a batch (plus the prompts
     already leased).
 
-    Failure semantics: a worker whose source raises (dead/unreachable server)
+    HS transport or contract errors terminate the run. For other sources,
+    a worker whose source raises (dead/unreachable server)
     has already failed its leases retryable — the surviving workers re-lease
     those prompts. After ``max_worker_failures`` *consecutive* failures the
     worker is dropped from rotation (its health is logged); if every worker is
@@ -1179,10 +1188,12 @@ def build_disagg_online_producer(
             "accounted_consumed": channel.consumed_remote(),
             "resident_bytes": 0,
             "published_bytes": 0,
+            "reserved_bytes": 0,
         }
         published_sizes = deque()
         last_publish_log = {"t": time.perf_counter()}
         dead: dict = {}  # worker_id -> last failure reason
+        inactive: dict = {}  # explicitly stopped/draining workers
         # Set once the feeder will ingest nothing more (plan exhausted, stop,
         # or failure); only then may an empty pool end a worker.
         ingest_closed = threading.Event()
@@ -1242,10 +1253,11 @@ def build_disagg_online_producer(
             with publish_lock:
                 return reconcile_consumed_locked()
 
-        def publish_refs(w, refs, run_once_start: float) -> None:
-            if not refs:
-                return
+        def publish_refs(w, refs, run_once_start: float, reservation: int = 0) -> None:
             with publish_lock:
+                if not refs:
+                    state["reserved_bytes"] -= reservation
+                    return
                 current_bytes = reconcile_consumed_locked()
                 ref_sizes = [max(0, int(ref.estimated_bytes or 0)) for ref in refs]
                 projected_bytes = current_bytes + sum(ref_sizes)
@@ -1256,8 +1268,9 @@ def build_disagg_online_producer(
                     cleanup_errors = []
                     for ref in refs:
                         try:
-                            feature_store.abort(
-                                ref.sample_id,
+                            abort_feature_ref(
+                                feature_store,
+                                ref,
                                 reason="producer-resident-byte-hard-cap",
                             )
                         except Exception as exc:
@@ -1272,11 +1285,18 @@ def build_disagg_online_producer(
                     if cleanup_errors:
                         message += f"; cleanup errors={cleanup_errors}"
                     raise MemoryError(message)
-                _publish_refs_with_cleanup(
-                    channel=channel,
-                    feature_store=feature_store,
-                    refs=refs,
-                )
+                try:
+                    _publish_refs_with_cleanup(
+                        channel=channel,
+                        feature_store=feature_store,
+                        refs=refs,
+                    )
+                except BaseException:
+                    # A possibly visible prefix still owns its original credit.
+                    # Stop peer admissions before releasing the shared lock.
+                    abort.set()
+                    raise
+                state["reserved_bytes"] -= reservation
                 if channel.consumed_state_remote()[1] is None:
                     published_sizes.extend(ref_sizes)
                 state["published_bytes"] += sum(ref_sizes)
@@ -1312,8 +1332,9 @@ def build_disagg_online_producer(
                     continue
                 for ref in refs:
                     try:
-                        feature_store.abort(
-                            ref.sample_id,
+                        abort_feature_ref(
+                            feature_store,
+                            ref,
                             reason="producer-driver-failed-before-publication",
                         )
                     except Exception:
@@ -1322,6 +1343,10 @@ def build_disagg_online_producer(
                         )
 
         def run_worker(w) -> None:
+            hs = getattr(w.feature_source, "hs_capture", False)
+            pending = []
+            credit = 0
+            budget_wait = False
             failures = 0
             submitted = 0
             accepting = True
@@ -1338,8 +1363,15 @@ def build_disagg_online_producer(
                         stopped = abort.is_set() or (
                             should_stop is not None and should_stop()
                         )
+                        worker_state = w.health()["state"]
+                        if worker_state in ("stopped", "draining"):
+                            inactive[w.worker_id] = worker_state
+                            accepting = False
                         if stopped:
                             accepting = False
+                        if not accepting and pending:
+                            w.fail_leased(pending, "producer-stopped", retryable=True)
+                            pending = []
 
                         in_flight = channel.in_flight_remote()
                         current_resident_bytes = resident_bytes()
@@ -1354,7 +1386,7 @@ def build_disagg_online_producer(
                             resident_bytes=current_resident_bytes,
                         )
                         paused = in_flight >= consumer_quantum and policy_paused
-                        if paused:
+                        if accepting and (paused or budget_wait):
                             if backpressure_started is None:
                                 backpressure_started = time.monotonic()
                             now = time.perf_counter()
@@ -1395,14 +1427,45 @@ def build_disagg_online_producer(
                             and not paused
                             and submitted < round_budget
                             and len(futures) < producer_concurrency
-                            and status["prompts_pending"] > 0
+                            and (pending or status["prompts_pending"] > 0)
                         ):
                             request_start = time.perf_counter()
-                            future = executor.submit(
-                                w.run_once,
-                                max_tasks=worker_lease,
-                            )
-                            futures[future] = request_start
+                            if hs and feature_store_max_resident_bytes is not None:
+                                if not pending:
+                                    pending = w.lease_tasks(worker_lease)
+                                    if not pending:
+                                        break
+                                    credit = w.feature_source.estimate_output_bytes(
+                                        pending, w.capture
+                                    )
+                                    if credit > feature_store_max_resident_bytes:
+                                        raise MemoryError(
+                                            "producer feature-store hard cap exceeded: "
+                                            f"lease needs {credit} bytes"
+                                        )
+                                with publish_lock:
+                                    used = (
+                                        reconcile_consumed_locked()
+                                        + state["reserved_bytes"]
+                                    )
+                                    budget_wait = (
+                                        used + credit > feature_store_max_resident_bytes
+                                    )
+                                    if budget_wait or abort.is_set():
+                                        break
+                                    state["reserved_bytes"] += credit
+                                try:
+                                    future = executor.submit(w.run_leased, pending)
+                                except BaseException:
+                                    with publish_lock:
+                                        state["reserved_bytes"] -= credit
+                                    raise
+                                pending = []
+                            else:
+                                future = executor.submit(
+                                    w.run_once, max_tasks=worker_lease
+                                )
+                            futures[future] = (request_start, credit)
                             submitted += 1
                             status = controller.status()
 
@@ -1428,10 +1491,15 @@ def build_disagg_online_producer(
                             return_when=concurrent.futures.FIRST_COMPLETED,
                         )
                         for future in done:
-                            request_start = futures.pop(future)
+                            request_start, reservation = futures.pop(future)
                             try:
                                 refs = future.result()
                             except Exception as exc:
+                                if hs:
+                                    abort.set()
+                                    with publish_lock:
+                                        state["reserved_bytes"] -= reservation
+                                    raise
                                 # The worker already failed this call's leases
                                 # retryable. Other active calls keep draining.
                                 failures += 1
@@ -1454,9 +1522,24 @@ def build_disagg_online_producer(
                                     )
                                 continue
                             failures = 0
-                            publish_refs(w, refs, request_start)
+                            if hs and (
+                                abort.is_set() or (should_stop and should_stop())
+                            ):
+                                for ref in refs:
+                                    abort_feature_ref(
+                                        feature_store, ref, reason="producer-stopped"
+                                    )
+                                with publish_lock:
+                                    state["reserved_bytes"] -= reservation
+                            else:
+                                publish_refs(w, refs, request_start, reservation)
                 except BaseException:
+                    abort.set()
                     abort_unpublished(futures)
+                    if pending:
+                        w.fail_leased(
+                            pending, "producer-driver-failed", retryable=False
+                        )
                     raise
 
         last_ingest_log = {"t": None}
@@ -1602,6 +1685,11 @@ def build_disagg_online_producer(
                 raise RuntimeError(
                     f"all rollout workers exited with {len(dead)} dropped "
                     f"as dead and prompts remaining — dead workers: {dead}"
+                )
+            if inactive and not stopped and remaining:
+                raise RuntimeError(
+                    "rollout workers stopped or draining with prompts remaining: "
+                    f"{inactive}"
                 )
             if st["prompts_failed"] and not stopped:
                 raise RuntimeError(

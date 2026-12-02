@@ -638,6 +638,31 @@ def _producer_capture_metadata(cfg: Config, algorithm: AlgorithmRegistration):
     )
 
 
+def _cleanup_online_published_refs(store, channel):
+    """Run the existing terminal publication scan with exact-ref authority."""
+    from specforge.runtime.data_plane.feature_store import abort_feature_ref
+    from specforge.runtime.data_plane.streaming_ref_channel import StreamingRefChannel
+
+    reader = StreamingRefChannel(channel.path)
+    drained = channel.consumer_done() and channel.is_closed()
+    errors = []
+    while True:
+        refs = reader.poll(max_n=1024)
+        if not refs:
+            break
+        for ref in refs:
+            # All ranks must finish reading before terminal cleanup can free
+            # an HS publication. A failure sentinel may precede loader drain.
+            if ref.metadata.get("physical_keys") and not drained:
+                continue
+            try:
+                abort_feature_ref(store, ref, reason="online-attempt-finished")
+            except Exception as exc:
+                errors.append(f"{ref.sample_id}: {type(exc).__name__}: {exc}")
+    if errors:
+        raise RuntimeError("terminal published-ref scan unresolved: " + repr(errors))
+
+
 def _build_online(
     cfg: Config,
     *,
@@ -748,6 +773,8 @@ def _build_online(
                     request_input_adapter=input_adapter,
                     target_model_version=cfg.model.target_model_path,
                     server_capture=_server_capture(cfg),
+                    hs_capture=cfg.deployment.disaggregated.hs_capture,
+                    hs_prefix_cache=cfg.deployment.disaggregated.hs_prefix_cache,
                 )
                 for url in _server_urls(cfg)
             ]
@@ -827,20 +854,7 @@ def _build_online(
                             f"stop-external-attempts: {type(exc).__name__}: {exc}"
                         )
                     try:
-                        reader = StreamingRefChannel(channel_path)
-                        while True:
-                            refs = reader.poll(max_n=1024)
-                            if not refs:
-                                break
-                            for ref in refs:
-                                try:
-                                    store.abort(
-                                        ref.sample_id, reason="online-attempt-finished"
-                                    )
-                                except Exception as exc:
-                                    cleanup_errors.append(
-                                        f"{ref.sample_id}: {type(exc).__name__}: {exc}"
-                                    )
+                        _cleanup_online_published_refs(store, channel)
                     except Exception as exc:
                         cleanup_errors.append(
                             f"published-ref scan: {type(exc).__name__}: {exc}"

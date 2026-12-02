@@ -111,6 +111,19 @@ def object_key(store_id: str, sample_id: str, gen: int, name: str) -> str:
     return f"{store_id}/{sample_id}/g{gen}/{name}"
 
 
+def sample_object_key(spec: Dict[str, Any], name: str) -> str:
+    if spec.get("object_key_layout") == "attempt-v1":
+        if not spec.get("server_epoch") or not spec.get("attempt_id"):
+            raise ValueError("immutable capture keys require epoch and attempt ID")
+        return (
+            f"{spec['store_id']}/{spec['sample_id']}/g{int(spec.get('gen', 1))}"
+            f"/attempt/{spec['server_epoch']}/{spec['attempt_id']}/{name}"
+        )
+    return object_key(
+        str(spec["store_id"]), str(spec["sample_id"]), int(spec.get("gen", 1)), name
+    )
+
+
 class _CudaBytes:
     """Exposes a raw device allocation to ``torch.as_tensor`` without copying."""
 
@@ -303,24 +316,44 @@ class SpecCaptureSink:
     def __init__(self, aux_layer_ids: Optional[Sequence[int]] = None) -> None:
         self.aux_layer_ids = list(aux_layer_ids) if aux_layer_ids else None
         self._store = None
+        self._owns_store = False
         self._put_config = None
         self._nvlink: Optional[NvlinkArena] = None
         self._control_listener: Optional[socket.socket] = None
         self._lock = threading.Lock()
+        self._fatal_error: BaseException | None = None
+        self.require_hard_pin = False
         # One writer is enough: Mooncake stripes a batched transfer itself.
         # The thread only decouples that transfer from the scheduler.
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="spec-capture-batch-put"
         )
 
-    # -- connection ---------------------------------------------------------
+    @staticmethod
+    def _replicate_config(require_hard_pin: bool):
+        from mooncake.store import ReplicateConfig
+
+        config = ReplicateConfig()
+        config.replica_num = 1
+        if hasattr(config, "with_hard_pin"):
+            config.with_hard_pin = True
+        elif require_hard_pin:
+            raise RuntimeError("HS publication requires Mooncake hard-pin ownership")
+        elif hasattr(config, "with_soft_pin"):
+            config.with_soft_pin = True
+        return config
+
+    def enable_hard_pin(self) -> None:
+        self._put_config = self._replicate_config(require_hard_pin=True)
+        self.require_hard_pin = True
+
     def _connect(self):
         if self._store is not None:
             return self._store
         with self._lock:
             if self._store is not None:
                 return self._store
-            from mooncake.store import MooncakeDistributedStore, ReplicateConfig
+            from mooncake.store import MooncakeDistributedStore
 
             store = MooncakeDistributedStore()
             global_segment_size = int(
@@ -366,17 +399,10 @@ class SpecCaptureSink:
                     raise RuntimeError(
                         f"spec-capture mooncake mount segment failed (status {mrc})"
                     )
-            # Hard-pin every object: SpecForge, not Mooncake's LRU, owns the
-            # lifetime, so a committed feature is never evicted before use.
-            cfg = ReplicateConfig()
-            cfg.replica_num = 1
-            # Older ROCm Mooncake builds only expose `with_soft_pin`.
-            if hasattr(cfg, "with_hard_pin"):
-                cfg.with_hard_pin = True
-            elif hasattr(cfg, "with_soft_pin"):
-                cfg.with_soft_pin = True
-            self._put_config = cfg
+            if self._put_config is None:
+                self._put_config = self._replicate_config(self.require_hard_pin)
             self._store = store
+            self._owns_store = True
             logger.info("spec-capture mooncake sink connected")
             return store
 
@@ -427,17 +453,7 @@ class SpecCaptureSink:
         """
         names = list((spec.get("features") or {}).values())
         names.extend(item["name"] for item in spec.get("passthrough") or [])
-        keys = list(
-            dict.fromkeys(
-                object_key(
-                    str(spec["store_id"]),
-                    str(spec["sample_id"]),
-                    int(spec.get("gen", 1)),
-                    str(name),
-                )
-                for name in names
-            )
-        )
+        keys = list(dict.fromkeys(sample_object_key(spec, str(name)) for name in names))
         future = self._executor.submit(self._discard_keys, keys)
 
         def report_failure(done):
@@ -450,6 +466,8 @@ class SpecCaptureSink:
         return future
 
     def _discard_keys(self, keys: List[str]) -> None:
+        if self._fatal_error is not None:
+            raise RuntimeError("capture writer failed") from self._fatal_error
         if self._nvlink is not None:
             self._nvlink.free(keys)
             return
@@ -486,12 +504,31 @@ class SpecCaptureSink:
 
         ``ready_event`` orders device tensors after the work that produced them.
         """
-        return self._executor.submit(self._put_ready_samples, samples, ready_event)
+        if self._fatal_error is not None:
+            raise RuntimeError("capture writer failed") from self._fatal_error
+        return self._executor.submit(
+            self._put_ready_samples, list(samples), ready_event
+        )
 
     def _put_ready_samples(self, samples, ready_event):
-        if ready_event is not None:
-            ready_event.synchronize()
-        return self.put_samples(samples)
+        try:
+            if ready_event is not None:
+                ready_event.synchronize()
+            return self.put_samples(samples)
+        finally:
+            samples.clear()
+
+    def close(self, wait: bool = True) -> None:
+        wait = wait and self._fatal_error is None
+        self._executor.shutdown(wait=wait, cancel_futures=False)
+        if not wait:
+            return
+        if self._control_listener is not None and self._nvlink is None:
+            self._control_listener.close()
+        if self._owns_store and self._store is not None:
+            close = getattr(self._store, "close", None)
+            if close is not None:
+                close()
 
     def put_samples(self, samples: List[Sample]) -> List[Dict[str, Any]]:
         """Publish samples with one batched Mooncake call; return their results.
@@ -501,6 +538,8 @@ class SpecCaptureSink:
         """
         if not samples:
             return []
+        if self._fatal_error is not None:
+            raise RuntimeError("capture writer failed") from self._fatal_error
 
         store = None if nvlink_enabled() else self._connect()
         timing_enabled = os.environ.get("SGLANG_SPEC_CAPTURE_TIMING", "0") == "1"
@@ -513,16 +552,16 @@ class SpecCaptureSink:
         results: List[Dict[str, Any]] = []
         feature_meta: List[Dict[str, Any]] = []  # aligned with keys
 
-        def stage(result_feats, *, store_id, sample_id, gen, replace, name, tensor):
+        def stage(result_feats, *, replace, name, tensor):
             if gpu_put and tensor.is_cuda:
                 tensor = tensor.detach().contiguous()
             else:
                 tensor = tensor.detach().to("cpu").contiguous()
-            key = object_key(store_id, sample_id, gen, name)
+            key = sample_object_key(spec, name)
             keys.append(key)
             tensors.append(tensor)
             sizes.append(tensor.element_size() * tensor.numel())
-            if replace:
+            if replace and spec.get("object_key_layout") != "attempt-v1":
                 replace_keys.append(key)
             result_feats[name] = {
                 "shape": list(tensor.shape),
@@ -530,6 +569,8 @@ class SpecCaptureSink:
                     tensor.dtype, str(tensor.dtype).replace("torch.", "")
                 ),
             }
+            if spec.get("object_key_layout") == "attempt-v1":
+                result_feats[name]["key"] = key
             feature_meta.append(result_feats[name])
 
         for spec, aux, last_hidden in samples:
@@ -539,7 +580,6 @@ class SpecCaptureSink:
             replace = bool(spec.get("replace", False))
             features: Dict[str, str] = dict(spec.get("features") or {})
             result_feats: Dict[str, Dict[str, Any]] = {}
-            common = dict(store_id=store_id, sample_id=sample_id, gen=gen)
 
             for artifact, tensor in (
                 (ARTIFACT_AUX, aux),
@@ -559,7 +599,6 @@ class SpecCaptureSink:
                     replace=replace,
                     name=name,
                     tensor=tensor.unsqueeze(0),
-                    **common,
                 )
             for item in spec.get("passthrough") or []:
                 dtype = STR_DTYPE.get(str(item.get("dtype", "int64")))
@@ -576,7 +615,6 @@ class SpecCaptureSink:
                     replace=replace,
                     name=str(item["name"]),
                     tensor=tensor,
-                    **common,
                 )
             results.append(
                 {
@@ -599,6 +637,7 @@ class SpecCaptureSink:
         self._remove_many_quiet(replace_keys)
         registered: List[int] = []
         seen_storage = set()
+        submitted = False
         register_started = time.perf_counter()
         try:
             for tensor, nbytes in zip(tensors, sizes):
@@ -625,6 +664,7 @@ class SpecCaptureSink:
             register_ms = (time.perf_counter() - register_started) * 1000.0
             put_started = time.perf_counter()
             batch_put = getattr(store, "batch_put_from", None)
+            submitted = True
             if batch_put is None:
                 statuses = [
                     store.put_from(key, tensor.data_ptr(), nbytes, self._put_config)
@@ -638,35 +678,35 @@ class SpecCaptureSink:
                     self._put_config,
                 )
             put_ms = (time.perf_counter() - put_started) * 1000.0
-        except Exception:
-            self._remove_many_quiet(keys)
+            if statuses is None:
+                statuses = [0] * len(keys)
+            if len(statuses) != len(keys):
+                raise RuntimeError(
+                    f"capture sink returned {len(statuses)} statuses for {len(keys)} objects"
+                )
+            failed = [
+                (key, status)
+                for key, status in zip(keys, statuses)
+                if status is not None and int(status) < 0
+            ]
+            if failed:
+                raise RuntimeError(
+                    f"spec-capture batch_put_from failed for {len(failed)}/{len(keys)} keys; first={failed[0]}"
+                )
+        except BaseException as exc:
+            if submitted and self.require_hard_pin:
+                # The failed native call may still own the registered buffers.
+                self._fatal_error = exc
+            else:
+                self._remove_many_quiet(keys)
             raise
         finally:
-            for ptr in registered:
-                try:
-                    store.unregister_buffer(ptr)
-                except Exception:
-                    pass
-
-        if statuses is None:
-            statuses = [0] * len(keys)
-        if len(statuses) != len(keys):
-            self._remove_many_quiet(keys)
-            raise RuntimeError(
-                f"spec-capture batch_put_from returned {len(statuses)} statuses "
-                f"for {len(keys)} keys"
-            )
-        failed = [
-            (key, status)
-            for key, status in zip(keys, statuses)
-            if status is not None and int(status) < 0
-        ]
-        if failed:
-            self._remove_many_quiet(keys)
-            raise RuntimeError(
-                f"spec-capture batch_put_from failed for {len(failed)}/{len(keys)} "
-                f"keys; first={failed[0]}"
-            )
+            if self._fatal_error is None:
+                for ptr in registered:
+                    try:
+                        store.unregister_buffer(ptr)
+                    except Exception:
+                        pass
 
         if timing_enabled:
             logger.info(
