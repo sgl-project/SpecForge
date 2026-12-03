@@ -470,6 +470,7 @@ def build_bundle(cfg, algorithm, topology):
     from specforge.modeling.draft.bindings import BoundLMHead
     from specforge.modeling.draft.layers.kernels import (
         configure_kernels,
+        fp8_backbone_enabled,
         fused_qknorm_rope_enabled,
         liger_hidden_act,
     )
@@ -587,8 +588,10 @@ def build_bundle(cfg, algorithm, topology):
         use_liger=use_liger,
         use_fused_conv=cfg.model.use_fused_conv,
         use_fused_qknorm_rope=cfg.model.use_fused_qknorm_rope,
+        fp8_backbone=cfg.model.fp8_backbone,
     )
     use_fused_qknorm_rope = fused_qknorm_rope_enabled(model)
+    use_fp8_backbone = fp8_backbone_enabled(model)
     if cfg.training.attention_backend in ("flex_attention", "flex_flash"):
         _raise_flex_recompile_limit()
     if hasattr(model, "vocabulary") and cfg.model.vocab_mapping_path:
@@ -630,6 +633,7 @@ def build_bundle(cfg, algorithm, topology):
         "canonical_use_liger_kernel": use_liger,
         "canonical_use_fused_conv": use_fused_conv,
         "canonical_use_fused_qknorm_rope": use_fused_qknorm_rope,
+        "canonical_fp8_backbone": use_fp8_backbone,
         # A resume keeps drawing anchors as the run did: the host draw keys on
         # the seed, so it is part of the record.
         "canonical_anchor_sampling": (
