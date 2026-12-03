@@ -11,6 +11,7 @@ from ..diagnostics import (
 )
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
+from ..moe_balance import BalancedObjective
 from ..predictions import PredictionBatch, block_chunk_size
 from ..projection import LinearProjection
 from ..registry import TrainingRequirements, register_protocol
@@ -36,11 +37,12 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         "teacher_logits",
         "chain_positions",
         "acceptance_chain",
+        "expert_routing",
     ),
     trains=COMMON_MODULES + ("mtp_fusion",),
 )
 @dataclass
-class DFlashObjective:
+class DFlashObjective(BalancedObjective):
     num_anchors: int = 512
     teacher_metrics: bool = False
     metric_top_k: int = 16
@@ -91,6 +93,7 @@ class DFlashObjective:
         chunk_size = block_chunk_size(batch)
         return PredictionBatch(
             (predictions,),
+            statistics=runtime.observe_statistics(output, blocks.kept_tokens),
             diagnostics=block_diagnostics(
                 runtime,
                 predictions,
