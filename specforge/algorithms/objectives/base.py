@@ -48,10 +48,16 @@ class SequenceParallelGroups(Protocol):
     ring_group: Any
     #: Group of the Ulysses all-to-all.
     ulysses_group: Any
+    #: The ranks that share one sequence: the product of the two.
+    sequence_group: Any
 
     @property
     def size(self) -> int:
         """Number of ranks one sequence is split over."""
+
+    @property
+    def rank(self) -> int:
+        """This rank's position in ``sequence_group``."""
 
     def reduce_statistics(self, accepted, count, denominator):
         """Sum detached loss statistics over the ranks of one sequence."""
@@ -251,15 +257,34 @@ class ObjectiveModel(nn.Module):
         def align(value):
             return value.reshape(-1, unit_size, *value.shape[mask.ndim :])
 
+        sharded_teacher = options.pop("sharded_teacher", False)
+        if (
+            sharded_teacher
+            and self.sequence_parallel is not None
+            and self.sequence_parallel.size > 1
+        ):
+            from specforge.training.sequence_parallel import gather_sharded_rows
+
+            def _gather_teacher(source, positions):
+                return gather_sharded_rows(
+                    source, positions, group=self.sequence_parallel.sequence_group
+                )
+        else:
+            _gather_teacher = gather
+
         teacher = None
         if "target_logits" in batch:
             teacher = Teacher(
-                align(gather(batch["target_logits"], teacher_positions)).detach()
+                align(
+                    _gather_teacher(batch["target_logits"], teacher_positions)
+                ).detach()
             )
         elif self.target_head is not None and "target_last_hidden_states" in batch:
             teacher = Teacher(
                 align(
-                    gather(batch["target_last_hidden_states"], teacher_positions)
+                    _gather_teacher(
+                        batch["target_last_hidden_states"], teacher_positions
+                    )
                 ).detach(),
                 self.target_head,
             )
@@ -333,6 +358,9 @@ class ObjectiveModel(nn.Module):
             unit_size=slots,
             positions=slot_ids - protocol.prediction_positions[0],
             acceptance_slots=acceptance_slots,
+            sharded_teacher=(
+                self.sequence_parallel is not None and self.sequence_parallel.size > 1
+            ),
             **options,
         )
 
@@ -345,6 +373,9 @@ class ObjectiveModel(nn.Module):
             epoch: The epoch the batch belongs to.
         """
         training = self.registration.training if self.registration else None
+        sp_active = (
+            self.sequence_parallel is not None and self.sequence_parallel.size > 1
+        )
         if self.anchor_sampling == "host":
             # The anchors replace the anchor capacity, the only host input an
             # objective that samples anchors has (``validate_anchor_sampling``).
@@ -353,8 +384,30 @@ class ObjectiveModel(nn.Module):
             if epoch is None:
                 raise ValueError("host-drawn anchors need the batch's epoch")
             protocol = self.draft_model.config.draft.spec_config.protocol
+            anchor_tensors = tensors
+            if sp_active:
+                from specforge.training.sequence_parallel import all_gather_sequence
+
+                device = next(self.parameters()).device
+                sp_group = self.sequence_parallel.sequence_group
+                local_loss = tensors["loss_mask"].to(device)
+                full_loss = all_gather_sequence(local_loss, group=sp_group, dim=1).cpu()
+                local_attn = (
+                    tensors.get(
+                        "attention_mask",
+                        torch.ones_like(tensors["loss_mask"], dtype=torch.bool),
+                    )
+                    .bool()
+                    .to(device)
+                )
+                full_attn = all_gather_sequence(local_attn, group=sp_group, dim=1).cpu()
+                anchor_tensors = {
+                    "input_ids": torch.empty(full_loss.shape, dtype=torch.long),
+                    "loss_mask": full_loss,
+                    "attention_mask": full_attn,
+                }
             return host_anchor_inputs(
-                tensors,
+                anchor_tensors,
                 num_anchors=self.objective.num_anchors,
                 seed=self.anchor_seed,
                 sample_ids=sample_ids,
@@ -363,6 +416,9 @@ class ObjectiveModel(nn.Module):
                 min_anchor=protocol.min_anchor,
                 anchor_span=protocol.anchor_span,
             )
+        if sp_active and training is not None and training.samples_anchors:
+            # Global anchor capacity is determined after gathering the 1D mask across SP peers.
+            return {}
         prepare = training.host_inputs if training else None
         return (
             {} if prepare is None else prepare(tensors, self.draft_model.config.draft)

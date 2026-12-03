@@ -23,6 +23,8 @@ from .dflash import COMMON_MODULES
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
+        supports_sequence_parallel=True,
+        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
         capture_method="dspark",
         dataloader_workers=8,
         reduction="microbatch",
@@ -76,6 +78,7 @@ class DSparkObjective:
             batch,
             num_anchors=self.num_anchors,
             prefix=True,
+            sequence_parallel=runtime.sequence_parallel,
         )
         output = model(
             blocks.input_ids,

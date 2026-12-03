@@ -176,7 +176,10 @@ def init_distributed(
     # group below; a None group would make torch.distributed operations
     # silently use the default WORLD group instead.
     if sp_ulysses_size * sp_ring_size > 1:
-        process_group, set_seq_parallel_pg = _load_yunchang_globals()
+        try:
+            process_group, set_seq_parallel_pg = _load_yunchang_globals()
+        except ImportError:
+            process_group, set_seq_parallel_pg = None, None
     else:
         process_group, set_seq_parallel_pg = None, None
 
@@ -214,17 +217,17 @@ def _build_topology(
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     dp_size = world_size // tp_size
-    assert (
-        world_size == tp_size * dp_size
-    ), f"world size must be divisible by tp size, now {world_size=}, {(tp_size * dp_size)=} "
+    assert world_size == tp_size * dp_size, (
+        f"world size must be divisible by tp size, now {world_size=}, {(tp_size * dp_size)=} "
+    )
 
     device_mesh = dist.device_mesh.init_device_mesh(
         device_type, (dp_size, tp_size), mesh_dim_names=("dp", "tp")
     )
 
-    assert (
-        world_size % (sp_ulysses_size * sp_ring_size) == 0
-    ), f"World size ({world_size}) cannot be evenly divided by total SP size ({sp_ulysses_size*sp_ring_size})"
+    assert world_size % (sp_ulysses_size * sp_ring_size) == 0, (
+        f"World size ({world_size}) cannot be evenly divided by total SP size ({sp_ulysses_size * sp_ring_size})"
+    )
 
     draft_dp_size = world_size // (sp_ulysses_size * sp_ring_size)
     draft_device_mesh = dist.device_mesh.init_device_mesh(
@@ -244,6 +247,19 @@ def _build_topology(
     if process_group is not None:
         sp_ulysses_group = process_group.ULYSSES_PG
         sp_ring_group = process_group.RING_PG
+    elif sp_ulysses_size * sp_ring_size > 1:
+        # Build orthogonal (draft_dp, sp_ring, sp_ulysses) process groups
+        # natively via PyTorch DeviceMesh when yunchang is not installed.
+        # Placing sp_ulysses innermost matches yunchang use_ulysses_low=True
+        # so intra-node NVLink ranks share Ulysses All-to-All while outer ranks
+        # form the orthogonal Ring axis.
+        sp_mesh = dist.device_mesh.init_device_mesh(
+            device_type,
+            (draft_dp_size, sp_ring_size, sp_ulysses_size),
+            mesh_dim_names=("draft_dp", "sp_ring", "sp_ulysses"),
+        )
+        sp_ulysses_group = sp_mesh.get_group("sp_ulysses")
+        sp_ring_group = sp_mesh.get_group("sp_ring")
     else:
         # Both SP dimensions are 1 here. Reuse the per-rank singleton SP group
         # so callers always receive a real group whose world size is 1.

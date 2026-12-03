@@ -22,6 +22,7 @@ from ..registry import TrainingRequirements, register_protocol
         supports_vocab_mapping=True,
         attention_backends=frozenset({"eager", "sdpa", "flex_attention", "fa", "usp"}),
         supports_sequence_parallel=True,
+        supports_ring_sequence_parallel=True,
         # evaluation reports the expected acceptance of every depth
         evaluation_diagnostics=True,
     ),
@@ -178,7 +179,9 @@ def depth_losses(runtime, results):
     name = (
         "lk_loss"
         if kind.startswith("lk_")
-        else "kl_loss" if kind == "soft_ce" else f"{kind}_loss"
+        else "kl_loss"
+        if kind == "soft_ce"
+        else f"{kind}_loss"
     )
     ratios, total = {}, 0
     for depth, result in enumerate(results):
