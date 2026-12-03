@@ -10,6 +10,10 @@ from tempfile import TemporaryDirectory
 import torch
 from safetensors.torch import load_file, save_file
 
+from specforge.algorithms.objectives.moe_balance import (
+    count_tokens_per_expert,
+    moe_balance_loss,
+)
 from specforge.config.draft.architecture.block import DraftOnlyBlockSpec
 from specforge.config.draft.architecture.dspark import (
     ConfidenceHeadSpec,
@@ -187,8 +191,19 @@ class CanonicalDSparkTest(unittest.TestCase):
             rtol=0,
             atol=0,
         )
-        (output.logits.sum() + output.confidence_scores.sum()).backward()
-        (expected.logits.sum() + expected.confidence_scores.sum()).backward()
+        keep = torch.ones(16, dtype=torch.bool)
+
+        def total(result):  # the token terms plus the balance term on the router scores
+            (routing,) = result.expert_routing
+            load = (count_tokens_per_expert(routing.expert_ids, keep, 4),)
+            return (
+                result.logits.sum()
+                + result.confidence_scores.sum()
+                + moe_balance_loss(result, keep, load)
+            )
+
+        total(output).backward()
+        total(expected).backward()
         # The MoE layer's routing travels out as a typed output; dense layers add none.
         (routing,) = output.expert_routing
         self.assertEqual(tuple(routing.expert_ids.shape), (16, 2))
