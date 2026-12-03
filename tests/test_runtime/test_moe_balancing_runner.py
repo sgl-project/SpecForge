@@ -163,11 +163,15 @@ class MoEBalancingRunnerTest(unittest.TestCase):
         self.assertEqual(result.statistics, {})
 
 
-def _balanced_worker(rank, world, workdir, mode):
+def _balanced_worker(
+    rank, world, workdir, mode, aux_loss_type="microbatch_wise", coefficient=0.0
+):
     sharding = "NO_SHARD" if mode == "ddp" else "SHARD_GRAD_OP"
     runtime_name = "fsdp2" if mode == "fsdp2" else "fsdp"
     backend_cls = FSDP2TrainingBackend if mode == "fsdp2" else FSDPTrainingBackend
-    config, runtime, router = balanced_runtime()  # the same weights on every rank
+    config, runtime, router = balanced_runtime(  # the same weights on every rank
+        aux_loss_type=aux_loss_type, coefficient=coefficient
+    )
     backend = backend_cls(
         ParallelConfig(
             world_size=world,
@@ -196,12 +200,26 @@ def _balanced_worker(rank, world, workdir, mode):
     if rank == 0:
         bias_key = next(key for key in state.draft if key.endswith("gate.expert_bias"))
         ckpt_bias = state.draft[bias_key].detach().cpu().tolist()
-    return {
+    report = {
         "pooled": pooled.tolist(),
         "bias": router.expert_bias.detach().cpu().tolist(),
         "step_balance": materialized["moe/step_balance"],
         "ckpt_bias": ckpt_bias,
+        "aux": materialized.get("moe_balance"),
     }
+    if runner.spec.replay_statistics:
+        # batch_wise: the window's prepass counts over both ranks reached every replay.
+        load = sum(result.statistics[BALANCE_LOAD] for result in runner.prepasses)
+        dist.all_reduce(load)
+        report["load"] = load.tolist()
+        report["replays_saw_the_load"] = len(runner.loads) == 2 and all(
+            torch.equal(seen, load) for seen in runner.loads
+        )
+        report["replays_recount_the_prepass"] = all(
+            torch.equal(p.statistics[BALANCE_LOAD], q.statistics[EXPERT_COUNTS])
+            for p, q in zip(runner.prepasses, runner.results)
+        )
+    return report
 
 
 @unittest.skipUnless(_GLOO, "requires torch.distributed gloo backend")
@@ -229,6 +247,32 @@ class MoEBalancingTwoRankTest(unittest.TestCase):
                         dispatch_balance(pooled).item(),
                         places=5,
                     )
+
+    def test_two_ranks_pool_the_balance_load_for_batch_wise(self):
+        for mode in ("ddp", "fsdp1", "fsdp2"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory(
+                    prefix=f"moe_batch_wise_{mode}_"
+                ) as workdir:
+                    reports = spawn_gloo(
+                        _balanced_worker, mode, "batch_wise", 0.5, workdir=workdir
+                    )
+                self.assertEqual(len(reports), 2)
+                first, second = reports
+                self.assertEqual(first["load"], second["load"])
+                self.assertEqual(
+                    first["load"], first["pooled"]
+                )  # the replay recounts it
+                for report in reports:
+                    self.assertTrue(report["replays_saw_the_load"])
+                    self.assertTrue(report["replays_recount_the_prepass"])
+                    self.assertGreater(report["aux"], 0.0)
+                self.assertAlmostEqual(first["aux"], second["aux"], places=5)
+                self.assertEqual(first["bias"], second["bias"])
+                torch.testing.assert_close(
+                    torch.tensor(first["bias"]),
+                    sign_step(torch.tensor(first["pooled"])),
+                )
 
 
 if __name__ == "__main__":
