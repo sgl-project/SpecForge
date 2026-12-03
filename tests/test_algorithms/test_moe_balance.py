@@ -14,6 +14,7 @@ from specforge.algorithms.objectives.configuration import (
 )
 from specforge.algorithms.objectives.losses import TokenLoss
 from specforge.algorithms.objectives.moe_balance import (
+    BALANCE_LOAD,
     EXPERT_COUNTS,
     MoEBalancer,
     count_tokens_per_expert,
@@ -52,7 +53,14 @@ class MoEBalanceTest(unittest.TestCase):
         resolved = resolve_objective("DSparkDraftModel", options=options)
         # The registry takes the balancing option for objectives that provide routing.
         self.assertFalse(hasattr(resolved.objective, "bias_update_rate"))
-        self.assertEqual(resolved.statistics_settings, {"bias_update_rate": 0.001})
+        self.assertEqual(
+            resolved.statistics_settings,
+            {"bias_update_rate": 0.001, "aux_loss_type": "microbatch_wise"},
+        )
+        with self.assertRaisesRegex(ValueError, "aux_loss_type"):
+            resolve_objective(
+                "DSparkDraftModel", options={"aux_loss_type": "sequence_wise"}
+            )
         resolve_objective("DFlashDraftModel", options={"bias_update_rate": 0.5})
         for architecture in ("DFlash2DraftModel", "DominoDraftModel"):
             # Their models do not carry expert routing out yet, so no option either.
@@ -239,7 +247,7 @@ class MoEBalanceTest(unittest.TestCase):
                     target_head=head,
                 )
                 plan, values, statistics = runtime.balanced_plan(
-                    (LossTerm(),), output, keep
+                    (LossTerm(),), output, keep, {}
                 )
                 self.assertTrue(torch.equal(statistics[EXPERT_COUNTS], counts))
                 if not coefficient:
@@ -255,8 +263,93 @@ class MoEBalanceTest(unittest.TestCase):
                 self.assertTrue(values[1].requires_grad)
         # Without a balancer the plan is the protocol's own and no statistic travels.
         dense = build_objective_model(build_draft_model(dense_config()))
-        plan, values, statistics = dense.balanced_plan((LossTerm(),), output, keep)
+        plan, values, statistics = dense.balanced_plan((LossTerm(),), output, keep, {})
         self.assertEqual((len(plan.terms), values, statistics), (1, {}, {}))
+
+    def test_batch_wise_pools_the_load_through_a_replay_statistic(self):
+        """batch_wise with the term on declares a replay statistic; the pooled load reaches the loss, the counts stay the forward's."""
+        config = moe_model_config()
+        model = build_draft_model(config)
+        head = nn.Linear(32, config.vocab_size, bias=False)
+        (layer,) = [m for m in model.modules() if isinstance(m, MoEFFN)]
+        E, K = layer.config.num_experts, layer.config.num_experts_per_tok
+
+        def runtime_with(aux_loss_type, coefficient):
+            return build_objective_model(
+                model,
+                options={"num_anchors": 2, "aux_loss_type": aux_loss_type},
+                loss={"terms": {"moe_balance": {"coefficient": coefficient}}},
+                target_head=head,
+            )
+
+        # Only batch_wise with the term on needs the window pooled before the gradient pass.
+        for aux_loss_type, coefficient, declared in (
+            ("batch_wise", 0.5, (BALANCE_LOAD,)),
+            ("microbatch_wise", 0.5, ()),
+            ("batch_wise", 0.0, ()),
+        ):
+            with self.subTest(aux_loss_type=aux_loss_type, coefficient=coefficient):
+                options = {"num_anchors": 2, "aux_loss_type": aux_loss_type}
+                if not coefficient:
+                    options["bias_update_rate"] = (
+                        0.01  # the bias alone keeps no prepass
+                    )
+                runtime = build_objective_model(
+                    model,
+                    options=options,
+                    loss={"terms": {"moe_balance": {"coefficient": coefficient}}},
+                    target_head=head,
+                )
+                self.assertEqual(runtime.replay_statistics, declared)
+                self.assertEqual(program_spec(runtime).replay_statistics, declared)
+                self.assertEqual(runtime.after_step_statistics, (EXPERT_COUNTS,))
+                self.assertEqual(
+                    runtime.statistics.settings["aux_loss_type"], aux_loss_type
+                )
+        runtime = runtime_with("batch_wise", 0.5)
+        pooled = torch.tensor([7, 1, 1, 1])
+        # The pooled sums ride into the forward as they are; None otherwise.
+        self.assertEqual(
+            runtime.replay_arguments({}, prepass=True), {BALANCE_LOAD: None}
+        )
+        self.assertEqual(runtime.replay_arguments({}), {BALANCE_LOAD: None})
+        self.assertIs(
+            runtime.replay_arguments({BALANCE_LOAD: pooled})[BALANCE_LOAD], pooled
+        )
+        torch.manual_seed(0)
+        scores = torch.randn(2 * 6, E, requires_grad=True).softmax(-1)
+        ids = scores.topk(K, dim=-1).indices
+        output = SimpleNamespace(
+            expert_routing=(ExpertRouting(ids, scores),), hidden_states=scores
+        )
+        keep = torch.ones(2, 6, dtype=torch.bool)
+        counts = count_tokens_per_expert(ids, keep.reshape(-1), E)
+        plan, values, statistics = runtime.balanced_plan(
+            (LossTerm(),), output, keep, {BALANCE_LOAD: pooled}
+        )
+        torch.testing.assert_close(
+            values[1], moe_balance_loss(output, keep.reshape(-1), (pooled,))
+        )
+        self.assertTrue(torch.equal(statistics[EXPERT_COUNTS], counts))
+        own, _, _ = runtime.balanced_plan(
+            (LossTerm(),), output, keep, {BALANCE_LOAD: None}
+        )
+        # A prepass forward returns the counts under the replay statistic's name, nothing else.
+        batch = training_batch(config)
+        torch.manual_seed(1)
+        result = runtime(
+            batch, step=0, total_steps=1, prepass=True, **{BALANCE_LOAD: None}
+        )
+        self.assertEqual(set(result.statistics), {BALANCE_LOAD})
+        self.assertEqual(result.statistics[BALANCE_LOAD].sum().item(), 2 * 4 * K)
+        torch.manual_seed(1)
+        trained = runtime(batch, step=0, total_steps=1, **{BALANCE_LOAD: None})
+        self.assertEqual(set(trained.statistics), {EXPERT_COUNTS})
+        self.assertTrue(
+            torch.equal(
+                trained.statistics[EXPERT_COUNTS], result.statistics[BALANCE_LOAD]
+            )
+        )
 
     def test_an_off_term_may_stay_out_of_the_plan(self):
         """bind tolerates a configured term the plan leaves out only while its coefficient is 0."""

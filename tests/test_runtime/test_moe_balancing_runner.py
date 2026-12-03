@@ -9,7 +9,11 @@ import torch.distributed as dist
 from torch import nn
 
 from specforge.algorithms.objectives import build_objective_model
-from specforge.algorithms.objectives.moe_balance import EXPERT_COUNTS, dispatch_balance
+from specforge.algorithms.objectives.moe_balance import (
+    BALANCE_LOAD,
+    EXPERT_COUNTS,
+    dispatch_balance,
+)
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.layers.mlp import MoEFFN
 from specforge.runtime.contracts import TrainBatch
@@ -37,23 +41,33 @@ class CountingRunner(DataParallelRunner):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.counts = []
+        self.counts, self.prepasses, self.results, self.loads = [], [], [], []
 
     def _forward(self, batch, ctx, **replay):
         result = super()._forward(batch, ctx, **replay)
-        if self.program.training:
+        if replay.get("prepass"):
+            self.prepasses.append(result)
+        elif self.program.training:
             self.counts.append(result.statistics[EXPERT_COUNTS])
+            self.results.append(result)
         return result
 
+    def forward_backward(self, batch, ctx, *, is_boundary):
+        if BALANCE_LOAD in ctx.replay_values:
+            self.loads.append(ctx.replay_values[BALANCE_LOAD])
+        return super().forward_backward(batch, ctx, is_boundary=is_boundary)
 
-def balanced_runtime(seed=0):
+
+def balanced_runtime(seed=0, **options):
     """A DSpark MoE draft with bias balancing on, the same on every rank for `seed`."""
+    coefficient = options.pop("coefficient", 0.0)
     torch.manual_seed(seed)
     config = moe_model_config()
     model = build_draft_model(config)
     runtime = build_objective_model(
         model,
-        options={"num_anchors": 2, "bias_update_rate": RATE},
+        options={"num_anchors": 2, "bias_update_rate": RATE, **options},
+        loss={"terms": {"moe_balance": {"coefficient": coefficient}}},
         target_head=nn.Linear(32, config.vocab_size, bias=False),
     )
     (layer,) = [m for m in model.modules() if isinstance(m, MoEFFN)]
@@ -98,6 +112,55 @@ class MoEBalancingRunnerTest(unittest.TestCase):
         self.assertEqual(result.statistics, {})  # an evaluation forward reports none
         torch.testing.assert_close(router.expert_bias, before)
         self.assertEqual(len(runner.counts), 4)
+
+    def test_batch_wise_pools_the_window_in_a_prepass_and_replays_it(self):
+        config, runtime, router = balanced_runtime(
+            aux_loss_type="batch_wise", coefficient=0.5
+        )
+        backend = FSDPTrainingBackend(ParallelConfig())
+        backend.prepare_model(runtime, wrap=False)
+        backend.set_optimizer(torch.optim.SGD(runtime.parameters(), lr=0.0))
+        runner = CountingRunner(runtime, backend, program_spec(runtime))
+        self.assertEqual(runner.spec.replay_statistics, (BALANCE_LOAD,))
+        window = batches(config, 1)
+        ctx = StepContext(global_step=1, total_steps=10, accumulation_steps=2)
+        initial_rng = torch.get_rng_state().clone()
+        before = router.expert_bias.clone()
+        metrics = run_window(runner, window, ctx).materialize()
+        # Two prepasses pooled into one load, then two replays that saw it.
+        self.assertEqual((len(runner.prepasses), len(runner.results)), (2, 2))
+        pooled = sum(r.statistics[BALANCE_LOAD] for r in runner.prepasses)
+        self.assertEqual(len(runner.loads), 2)
+        for load in runner.loads:
+            self.assertTrue(torch.equal(load, pooled))
+        # The replay drew the same anchors as its prepass: the same counts.
+        for prepass, replay in zip(runner.prepasses, runner.results):
+            self.assertTrue(
+                torch.equal(
+                    prepass.statistics[BALANCE_LOAD], replay.statistics[EXPERT_COUNTS]
+                )
+            )
+        torch.testing.assert_close(router.expert_bias - before, sign_step(pooled))
+        self.assertAlmostEqual(
+            metrics["moe/step_balance"], dispatch_balance(pooled).item(), places=5
+        )
+        # The first replay equals a forward from the window's generator state with the pooled load.
+        with torch.random.fork_rng():
+            torch.set_rng_state(initial_rng)
+            runtime.train()
+            expected = runtime(
+                window[0].tensors, step=1, total_steps=10, **{BALANCE_LOAD: pooled}
+            )
+        torch.testing.assert_close(
+            runner.results[0].ratios["moe_balance"][0],
+            expected.ratios["moe_balance"][0],
+        )
+        self.assertGreater(expected.ratios["moe_balance"][0].item(), 0.0)
+        # Evaluation balances against its own load and reports no statistic.
+        with runner.evaluation():
+            result = runner.evaluate(batches(config, 3, count=1)[0], StepContext())
+        self.assertIn("moe_balance", result.ratios)
+        self.assertEqual(result.statistics, {})
 
 
 def _balanced_worker(rank, world, workdir, mode):

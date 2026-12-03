@@ -29,7 +29,9 @@ def program_spec(model) -> ProgramSpec:
     return ProgramSpec(
         name=model.objective_name,
         inputs=tuple(registration.inputs),
-        replay_statistics=() if statistic is None else (statistic.argument_name,),
+        # The registration's window statistic, then what the model itself pools.
+        replay_statistics=(() if statistic is None else (statistic.argument_name,))
+        + tuple(model.replay_statistics),
         after_step_statistics=model.after_step_statistics,
         evaluation_diagnostics=registration.training.evaluation_diagnostics,
         reduction=registration.training.reduction,

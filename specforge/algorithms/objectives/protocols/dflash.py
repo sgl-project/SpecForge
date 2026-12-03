@@ -94,7 +94,7 @@ class DFlashObjective(BalancedObjective):
             report_token_loss(calc)
 
         plan, term_values, statistics = runtime.balanced_plan(
-            (LossTerm(),), output, blocks.kept_tokens
+            (LossTerm(),), output, blocks.kept_tokens, context
         )
         predictions = runtime.block_predictions(
             output,
