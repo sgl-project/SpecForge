@@ -2,11 +2,17 @@
 
 from dataclasses import dataclass
 
-from specforge.data.loss_mask import has_consecutive_supervised_tokens
+import torch
 
 from ..base import check_options
 from ..configuration import LossDefinition
-from ..diagnostics import block_diagnostics, diagnostic_requirements, report_token_loss
+from ..diagnostics import (
+    accepted_length_tag,
+    block_diagnostics,
+    diagnostic_requirements,
+    report_token_loss,
+)
+from ..execution import accepted_draft_tokens
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
 from ..plan import LossPlan, LossTerm
@@ -21,9 +27,8 @@ from .dflash import COMMON_MODULES
     runtime_name="dflash",
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
+        samples_anchors=True,
         capture_method="dflash",
-        minimum_loss_tokens=2,
-        loss_mask_filter=has_consecutive_supervised_tokens,
         dataloader_workers=8,
         liger_by_default=True,
     ),
@@ -36,7 +41,7 @@ from .dflash import COMMON_MODULES
         "chain_positions",
         "acceptance_chain",
     ),
-    trains=COMMON_MODULES + ("candidate_selector",),
+    trains=COMMON_MODULES + ("mtp_fusion", "candidate_selector"),
 )
 @dataclass
 class DFlash2Objective:
@@ -102,6 +107,7 @@ class DFlash2Objective:
 
     def __call__(self, runtime, batch, *, step, total_steps, **context):
         model = runtime.draft_model
+        protocol = model.config.draft.spec_config.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
@@ -111,24 +117,32 @@ class DFlash2Objective:
             blocks.input_ids,
             batch["hidden_states"],
             blocks.layer_inputs,
+            mtp_features=blocks.mtp_features,
             output_logits=False,
         )
         scale = self.selector_scale(step, total_steps)
 
         def compute(calc):
-            calc.run((0,))
-            report_token_loss(calc)
+            top_k = model.config.draft.spec_config.selector_top_k
             predictions, labels = calc.predictions, calc.labels
-            terms = calc.evaluate(
-                "candidates",
-                TokenLoss(kind="ce"),
-                calc.outputs()["logits"],
-                labels,
-                top_k=model.config.draft.spec_config.selector_top_k,
-                term_index=0,
-            )
-            ids = terms.statistics["topk_ids"]
-            unary, hidden = terms.statistics["topk_values"], predictions.hidden
+            if calc.request.terms[0].loss.kind in ("ce", "ce_l1"):
+                calc.run((0,), top_k=top_k)
+                stats = calc.statistics[0]
+                ids, unary = stats["topk_ids"], stats["topk_values"]
+            else:
+                calc.run((0,))
+                terms = calc.evaluate(
+                    "candidates",
+                    TokenLoss(kind="ce"),
+                    calc.outputs()["logits"],
+                    labels,
+                    top_k=top_k,
+                    term_index=0,
+                )
+                ids = terms.statistics["topk_ids"]
+                unary = terms.statistics["topk_values"]
+            report_token_loss(calc)
+            hidden = predictions.hidden
             if self.selector_stop_gradient:
                 unary, hidden = unary.detach(), hidden.detach()
             scores = model.candidate_selector.score_candidates(
@@ -147,6 +161,18 @@ class DFlash2Objective:
                 ),
             ).values * covered.any(-1)
             calc.add(1, selector)
+            if predictions.acceptance_slots is not None:
+                # Up to the first miss, autoregressive greedy predecessors equal
+                # the ground-truth predecessors ``scores`` already used.
+                with torch.no_grad():
+                    selected = ids.gather(-1, scores.argmax(-1, keepdim=True)).squeeze(
+                        -1
+                    )
+                    calc.ratios["accepted_draft_tokens"] = accepted_draft_tokens(
+                        selected == labels,
+                        calc.request.terms[0].mask > 0,
+                        predictions.acceptance_slots,
+                    )
 
         predictions = runtime.block_predictions(
             output,
@@ -170,6 +196,9 @@ class DFlash2Objective:
                 selector=model.candidate_selector,
                 # a zero coefficient freezes the selector: no objective to report
                 selector_alpha=coefficient * scale if coefficient > 0 else None,
+                walk_step=protocol.step_offset,
+                prediction_start=protocol.prediction_start,
+                length_tag=accepted_length_tag(protocol),
             ),
             chunk_size=chunk_size,
         )

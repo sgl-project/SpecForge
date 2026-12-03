@@ -39,8 +39,11 @@ The supported capture setup uses this SGLang revision with
 Torch 2.14.1 and Transformers 5.19.0. SpecForge does not install SGLang as a
 package dependency. They can run in the same environment;
 the server remains a separate process. Separate environments are also supported
-through `capture_servers[].python_executable`. The plugin itself does not import
-the main SpecForge package. CI uses a separate `sf-capture` environment for
+through `capture_servers[].python_executable`. The plugin itself does not import the main SpecForge package. Optional
+`mtp_hidden` capture consumes SGLang's native
+`--enable-return-mtp-hidden-states` output (`LogitsProcessorOutput.mtp_hidden_states`)
+directly. See [DMTP training](../../docs/sections/concepts/DMTP.md#training)
+for setup and the shifted `mtp_hidden` tensor contract. CI uses a separate `sf-capture` environment for
 the live server. Both CI environments install the revision specified by
 `SGLANG_COMMIT` in `.github/workflows/test.yaml`.
 
@@ -174,7 +177,7 @@ with RDMA NICs. Without it, Mooncake installs its RDMA transport instead.
 
 | Variable | Meaning |
 |---|---|
-| `SPECFORGE_SPEC_CAPTURE=1` | Enable the plugin (otherwise it does nothing). |
+| `SPECFORGE_SPEC_CAPTURE=1` | Enable the plugin (otherwise it does nothing). Native `mtp_hidden` capture is controlled by SGLang's `--enable-return-mtp-hidden-states` flag (with `--disable-radix-cache`). |
 | `SGLANG_SPEC_CAPTURE_GPU_PUT` | `1`: publish device tensors (needs RDMA). `0`: publish from pinned host memory. Unset: device on RDMA+CUDA or NVLink, host otherwise. |
 | `SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES` | Scheduler batches the writer may hold (default 2). |
 | `SGLANG_SPEC_CAPTURE_TIMING=1` | Log per-batch publish timings. |

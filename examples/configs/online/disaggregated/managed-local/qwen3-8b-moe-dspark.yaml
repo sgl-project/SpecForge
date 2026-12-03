@@ -38,7 +38,7 @@ training:
     num_anchors: 512
     # Expert-bias load balancing: zero-mean sign step per optimizer step.
     bias_update_rate: 0.001
-    # The load the balance loss below measures against: this step's, pooled over ranks.
+    # The load the balance loss below measures against: the whole step's over every rank (a prepass per micro-batch).
     aux_loss_type: batch_wise
   loss:
     terms:

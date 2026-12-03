@@ -18,7 +18,7 @@ class TestDominoOfflineLaunch(unittest.TestCase):
     def test_domino_trains_from_precomputed_dflash_features(self):
         from tests.test_runtime import _fixtures as fx
 
-        fx.build_single_rank_distributed(port="29571")
+        topology = fx.build_single_rank_distributed(port="29571")
 
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
@@ -52,11 +52,13 @@ class TestDominoOfflineLaunch(unittest.TestCase):
             )
 
         trainer = build_offline_runtime(
+            topology=topology,
             algorithm=ALGORITHM,
             hidden_states_path=feature_dir,
             draft_model=model,
             target_head=None,
             optimizer_factory=optimizer_factory,
+            runtime=fx.reference_runtime(torch.bfloat16),
             run_id="domino-offline",
             output_dir=os.path.join(workdir, "out"),
             max_len=sequence_length,
@@ -66,8 +68,8 @@ class TestDominoOfflineLaunch(unittest.TestCase):
             total_steps=2,
         )
 
-        module = trainer.core.strategy.trainable_module()
-        self.assertIsInstance(trainer.core.strategy.model, FSDP)
+        module = trainer.runner.program
+        self.assertIsInstance(module, FSDP)
         self.assertEqual(trainer.fit(), 2)
         self.assertTrue(all(torch.isfinite(p).all() for p in module.parameters()))
 

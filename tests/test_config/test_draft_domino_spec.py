@@ -17,6 +17,7 @@ def domino_spec(**overrides):
             dict(
                 block=DominoBlockSpec(block_size=4, shift_label=False),
                 target_features=draft_config().spec_config.target_features,
+                mtp=None,
                 gru=GRUHeadSpec(hidden_size=16, projection_size=8),
                 pure_draft_prefix_len=1,
             )

@@ -17,19 +17,31 @@ in the shared payload. Run-scoped ``{run_id}-latest``/``{run_id}-best`` links an
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import json
 import logging
 import os
 import re
 import shutil
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 import torch
 
 logger = logging.getLogger(__name__)
 
 STATE_FILE = "training_state.pt"
+
+
+def unnamed_migration(resume_from: str) -> ValueError:
+    """The refusal of an ``fsdp`` checkpoint by a run that names no runtime."""
+    return ValueError(
+        f"checkpoint {resume_from} was written by training.runtime=fsdp and this "
+        "config leaves training.runtime to its default, fsdp2. Set "
+        "training.runtime=fsdp to continue on the runtime that wrote it, or "
+        "training.runtime=fsdp2 to migrate it: fsdp cannot resume an fsdp2 "
+        "checkpoint."
+    )
 
 
 class CheckpointManager:
@@ -74,28 +86,51 @@ class CheckpointManager:
         *,
         rank_state: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """Write ``step``'s checkpoint, first deleting any on-disk steps >= step
-        (fork/rollback semantics), then repoint ``{run_id}-latest`` and rotate.
-        ``state`` is the shared payload (rank0 writes it); ``rank_state`` is
-        written by every rank. Collective: any rank's failure raises on all ranks.
+        """Write ``step``'s checkpoint atomically across ranks.
+
+        Order of phases (each agreed across ranks via :meth:`_all_ok`):
+
+        1. Rank 0 deletes any on-disk steps >= ``step`` (fork/rollback semantics).
+        2. Every rank atomically writes its own ``training_state_rank{r}.pt``.
+        3. Only after every rank's shard is durable, rank 0 atomically writes
+           ``config.json`` (when present) and ``training_state.pt`` (the sole
+           completeness marker readers inspect), then updates
+           ``{run_id}-latest`` and rotates old checkpoints.
+
+        Collective: any rank's failure in any phase raises on all ranks, and a
+        failed rank shard never leaves ``training_state.pt`` visible to readers.
         """
         ckpt_dir = self.checkpoint_dir(step)
+
+        # Phase 1: rewind stale >= step dirs before any rank recreates them.
         err = ""
         try:
             if self.is_rank0():
                 self._rewind(step)
         except Exception as exc:
             err = f"rewind failed: {type(exc).__name__}: {exc}"
-        self._barrier()  # stale >= step dirs are gone before any rank recreates them
-        if not err:
-            try:
-                os.makedirs(ckpt_dir, exist_ok=True)
-                if rank_state is not None:
-                    self._atomic_save(
-                        rank_state,
-                        os.path.join(ckpt_dir, self._rank_file(self._rank())),
-                    )
-                if self.is_rank0() and state is not None:
+        self._all_ok(err)
+
+        # Phase 2: write every rank's shard before rank 0 publishes the commit
+        # marker, so a shard failure never exposes a partial checkpoint.
+        err = ""
+        try:
+            os.makedirs(ckpt_dir, exist_ok=True)
+            if rank_state is not None:
+                self._atomic_save(
+                    rank_state,
+                    os.path.join(ckpt_dir, self._rank_file(self._rank())),
+                )
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+        self._all_ok(err)
+
+        # Phase 3 (commit point): every rank's shard is durable; rank 0 writes
+        # config.json and training_state.pt, then repoints latest and rotates.
+        err = ""
+        try:
+            if self.is_rank0():
+                if state is not None:
                     if "canonical_draft_config" in state:
                         self._atomic_json(
                             state["canonical_draft_config"]
@@ -109,13 +144,11 @@ class CheckpointManager:
                         )
                     # training_state.pt marks a complete checkpoint to readers.
                     self._atomic_save(state, self._state_path(ckpt_dir))
-            except Exception as exc:
-                err = f"{type(exc).__name__}: {exc}"
+                self._point(f"{self.run_id}-latest", ckpt_dir)
+                self._rotate(keep_step=step)
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
         self._all_ok(err)
-        if self.is_rank0():
-            self._point(f"{self.run_id}-latest", ckpt_dir)
-            self._rotate(keep_step=step)
-        self._barrier()  # no rank proceeds before the checkpoint is complete
         return ckpt_dir
 
     def _rewind(self, step: int) -> None:
@@ -233,6 +266,31 @@ class CheckpointManager:
             self._state_path(target), map_location=map_location, weights_only=False
         )
 
+    @staticmethod
+    def _sync_rank_error(
+        world: int,
+        local_error: Optional[BaseException],
+        payload: Any,
+        *,
+        failure_prefix: str,
+        extract_error: Callable[[Any], Optional[str]] = lambda item: item,
+    ) -> list[Any]:
+        gathered = [None] * world
+        torch.distributed.all_gather_object(gathered, payload)
+        if local_error is not None and not isinstance(local_error, Exception):
+            raise local_error
+        failures = [
+            (rank, err)
+            for rank, item in enumerate(gathered)
+            if (err := extract_error(item)) is not None
+        ]
+        if failures:
+            raise RuntimeError(
+                f"{failure_prefix}: "
+                + "; ".join(f"rank {rank}: {err}" for rank, err in failures)
+            ) from local_error
+        return gathered
+
     @classmethod
     def read_resume_state(
         cls,
@@ -249,47 +307,53 @@ class CheckpointManager:
         """
         initialized = torch.distributed.is_initialized()
         original_path = path
-        local_error = None
+        local_error: Optional[BaseException] = None
         state = None
         try:
             path = cls.resolve_resume_dir(path)
-            state = torch.load(
+            loaded = torch.load(
                 os.path.join(path, STATE_FILE),
                 map_location=map_location,
                 weights_only=False,
             )
-        except Exception as exc:
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    f"checkpoint {path} shared state must be a dict, got "
+                    f"{type(loaded).__name__}"
+                )
+            state = loaded
+        except BaseException as exc:
             local_error = exc
 
         world = torch.distributed.get_world_size() if initialized else 1
         if initialized and world > 1:
-            descriptor = {
-                "error": (
-                    None
-                    if local_error is None
-                    else f"{type(local_error).__name__}: {local_error}"
+            descriptor = (
+                {
+                    "error": f"{type(local_error).__name__}: {local_error}",
+                    "checkpoint": None,
+                    "run_id": None,
+                    "global_step": None,
+                    "strategy": None,
+                }
+                if local_error is not None
+                else {
+                    "error": None,
+                    "checkpoint": os.path.basename(path),
+                    "run_id": state.get("run_id"),
+                    "global_step": state.get("global_step"),
+                    "strategy": state.get("strategy"),
+                }
+            )
+            descriptors = cls._sync_rank_error(
+                world,
+                local_error,
+                descriptor,
+                failure_prefix=(
+                    f"resume checkpoint {original_path!r} is not readable on every rank"
                 ),
-                "checkpoint": (
-                    None if local_error is not None else os.path.basename(path)
-                ),
-                "run_id": None if state is None else state.get("run_id"),
-                "global_step": None if state is None else state.get("global_step"),
-                "strategy": None if state is None else state.get("strategy"),
-            }
-            descriptors = [None] * world
-            torch.distributed.all_gather_object(descriptors, descriptor)
-            failures = [
-                (rank, item["error"])
-                for rank, item in enumerate(descriptors)
-                if item["error"] is not None
-            ]
-            if failures:
-                raise RuntimeError(
-                    f"resume checkpoint {original_path!r} is not readable on "
-                    "every rank: "
-                    + "; ".join(f"rank {rank}: {error}" for rank, error in failures)
-                )
-            identities = {
+                extract_error=lambda item: item["error"],
+            )
+            identities = [
                 (
                     item["checkpoint"],
                     item["run_id"],
@@ -297,39 +361,95 @@ class CheckpointManager:
                     item["strategy"],
                 )
                 for item in descriptors
-            }
-            if len(identities) != 1:
+            ]
+            if any(identity != identities[0] for identity in identities[1:]):
                 raise ValueError(
                     f"resume checkpoint {original_path!r} resolves to different "
                     f"training states across ranks: {descriptors}"
                 )
-        if local_error is not None:
+        elif local_error is not None:
             raise local_error
         assert state is not None
 
         rank = torch.distributed.get_rank() if initialized else 0
         saved_world = state.get("world_size")
         rank_path = os.path.join(path, cls._rank_file(rank))
-        if os.path.exists(rank_path) and (saved_world is None or saved_world == world):
-            state["backend"] = torch.load(
-                rank_path, map_location=map_location, weights_only=False
+        rank_error: Optional[BaseException] = None
+        try:
+            need_full_state = (
+                require_full_state and int(state.get("global_step") or 0) > 0
             )
-            if (
-                state["backend"].get("optimizer") is None
-                and "replicated_optimizer_state" in state
+            if os.path.exists(rank_path) and (
+                saved_world is None or saved_world == world
             ):
-                state["backend"]["optimizer"] = state["replicated_optimizer_state"]
-            return state
-        state["backend"] = {}
-        if require_full_state and int(state.get("global_step") or 0) > 0:
-            raise ValueError(
-                f"checkpoint {path} has no usable per-rank state for rank {rank} at "
-                f"world_size={world} (written at world_size={saved_world}): resuming "
-                f"training needs each rank's optimizer/RNG shard — resume at the "
-                f"original world size, or pass require_full_state=False to restore "
-                f"weights and counters only"
+                backend_state = torch.load(
+                    rank_path, map_location=map_location, weights_only=False
+                )
+                if not isinstance(backend_state, dict):
+                    raise ValueError(
+                        f"checkpoint {path} per-rank state for rank {rank} "
+                        f"must be a dict, got {type(backend_state).__name__}"
+                    )
+                if (
+                    backend_state.get("optimizer") is None
+                    and "replicated_optimizer_state" in state
+                ):
+                    backend_state["optimizer"] = state["replicated_optimizer_state"]
+                if need_full_state:
+                    missing = [
+                        field
+                        for field in ("optimizer", "rng")
+                        if not isinstance(backend_state.get(field), dict)
+                    ]
+                    if missing:
+                        raise ValueError(
+                            f"checkpoint {path} per-rank state for rank {rank} "
+                            f"is missing required full-state field(s): "
+                            f"{', '.join(missing)}"
+                        )
+                state["backend"] = backend_state
+            else:
+                state["backend"] = {}
+                # step-0 checkpoints may be weights-only without rank shards
+                if need_full_state:
+                    raise ValueError(
+                        f"checkpoint {path} has no usable per-rank state for rank {rank} at "
+                        f"world_size={world} (written at world_size={saved_world}): resuming "
+                        f"training needs each rank's optimizer/RNG shard — resume at the "
+                        f"original world size, or pass require_full_state=False to restore "
+                        f"weights and counters only"
+                    )
+        except BaseException as exc:
+            rank_error = exc
+
+        if initialized and world > 1:
+            cls._sync_rank_error(
+                world,
+                rank_error,
+                (
+                    None
+                    if rank_error is None
+                    else f"{type(rank_error).__name__}: {rank_error}"
+                ),
+                failure_prefix=(
+                    f"resume checkpoint {original_path!r} could not load "
+                    "per-rank state on every rank"
+                ),
             )
+        elif rank_error is not None:
+            raise rank_error
         return state
+
+    @classmethod
+    def recorded_runtime(cls, path: str) -> Optional[str]:
+        """The runtime that wrote a checkpoint; its tensors stay on disk."""
+        state = torch.load(
+            os.path.join(cls.resolve_resume_dir(path), STATE_FILE),
+            map_location="cpu",
+            weights_only=False,
+            mmap=True,
+        )
+        return state.get("runtime")
 
     @classmethod
     def resolve_resume_dir(cls, path: str) -> str:
@@ -359,11 +479,6 @@ class CheckpointManager:
         return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
 
     @staticmethod
-    def _barrier() -> None:
-        if torch.distributed.is_initialized():
-            torch.distributed.barrier()
-
-    @staticmethod
     def _bcast_flag(flag: bool) -> bool:
         if (
             not torch.distributed.is_available()
@@ -378,15 +493,27 @@ class CheckpointManager:
     @staticmethod
     def _atomic_save(obj: Any, path: str) -> None:
         tmp = path + ".tmp"
-        torch.save(obj, tmp)
-        os.replace(tmp, path)
+        try:
+            torch.save(obj, tmp)
+            os.replace(tmp, path)
+        except BaseException:
+            # Best effort: the write's own error is the one to report.
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
 
     @staticmethod
     def _atomic_json(obj: Dict[str, Any], path: str) -> None:
         tmp = path + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump(obj, fh, indent=2)
-        os.replace(tmp, path)
+        try:
+            with open(tmp, "w") as fh:
+                json.dump(obj, fh, indent=2)
+            os.replace(tmp, path)
+        except BaseException:
+            # Best effort: the write's own error is the one to report.
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
 
     def _point(self, name: str, ckpt_dir: str) -> None:
         link = os.path.join(self.output_dir, name)

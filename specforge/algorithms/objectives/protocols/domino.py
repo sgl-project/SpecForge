@@ -4,11 +4,10 @@ from dataclasses import dataclass
 from functools import partial
 
 from specforge.algorithms.metrics.domino import measure
-from specforge.data.loss_mask import has_consecutive_supervised_tokens
 
 from ..base import check_options
 from ..configuration import LossDefinition
-from ..diagnostics import prediction_diagnostics
+from ..diagnostics import accepted_length_tag, prediction_diagnostics
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
 from ..plan import LossPlan, LossTerm
@@ -22,9 +21,8 @@ from .dflash import COMMON_MODULES
     "domino",
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
+        samples_anchors=True,
         capture_method="dflash",
-        minimum_loss_tokens=2,
-        loss_mask_filter=has_consecutive_supervised_tokens,
         dataloader_workers=8,
     ),
     architectures=("DominoDraftModel",),
@@ -36,7 +34,7 @@ from .dflash import COMMON_MODULES
         "chain_positions",
         "acceptance_chain",
     ),
-    trains=COMMON_MODULES + ("gru_head",),
+    trains=COMMON_MODULES + ("mtp_fusion", "gru_head"),
 )
 @dataclass
 class DominoObjective:
@@ -71,17 +69,18 @@ class DominoObjective:
 
     def __call__(self, runtime, batch, *, step, total_steps, **context):
         model, spec = runtime.draft_model, runtime.draft_model.config.draft.spec_config
+        protocol = spec.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
-            label_offset=spec.block.label_offset,
         )
         output = model(
             blocks.input_ids,
             batch["hidden_states"],
             blocks.layer_inputs,
             predecessor_ids=blocks.predecessors.flatten(1),
+            mtp_features=blocks.mtp_features,
             output_logits=False,
         )
         if self.lambda_base_start and not total_steps:
@@ -115,10 +114,17 @@ class DominoObjective:
                 runtime,
                 predictions,
                 blocks,
-                partial(measure, base_weight=weight),
+                partial(
+                    measure,
+                    base_weight=weight,
+                    base_step=protocol.step_offset,
+                    length_tag=accepted_length_tag(protocol),
+                ),
                 enabled=context.get("collect_detailed_metrics", True),
                 chunk_size=chunk_size,
-                slots=slice(None, -1) if spec.block.shift_label else slice(1, None),
+                slots=protocol.candidate_slice,
+                step_offset=protocol.step_offset,
+                length_tag=accepted_length_tag(protocol),
             ),
             chunk_size=chunk_size,
         )

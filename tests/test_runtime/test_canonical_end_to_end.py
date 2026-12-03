@@ -24,9 +24,10 @@ from specforge.application import build_application_run
 from specforge.cli import main
 from specforge.config import load_config
 from specforge.config.draft.codec import encode_config
-from specforge.distributed import destroy_distributed
+from specforge.distributed import Topology, destroy_distributed
 from specforge.loading import load_draft
 from specforge.training.checkpoint import CheckpointManager
+from specforge.training.contracts import RUNTIMES
 from specforge.utils import get_device_type
 from tests.test_algorithms.test_objectives import training_batch
 from tests.test_config.draft_fixtures import draft_config
@@ -44,7 +45,15 @@ ROOT = Path(__file__).resolve().parents[2]
 CUT, STEPS = 2, 4
 LEARNING_RATE = 1e-3
 # torchrun's rendezvous variables; an earlier in-process test may have left them set.
-DISTRIBUTED_ENV = ("RANK", "WORLD_SIZE", "LOCAL_RANK", "MASTER_ADDR", "MASTER_PORT")
+DISTRIBUTED_ENV = (
+    "RANK",
+    "WORLD_SIZE",
+    "LOCAL_RANK",
+    "NODE_RANK",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "TORCHELASTIC_USE_AGENT_STORE",
+)
 # The pinned SGLang revision serves these; every other architecture must refuse.
 SGLANG_SERVED = {
     "DFlashDraftModel",
@@ -72,25 +81,34 @@ def drafts():
         dspark_config(bound=True),
         domino_config(bound=True),
         dspine_config(),
-        dmtp_config(bound=True),
+        dmtp_config(bound=True, mtp_hidden_size=32),
         mtp_config(),
         eagle_config(bound=True, target_width=32),
         peagle_config(target_width=32),
     ]
 
 
-def write_run(root, draft):
-    """Write a synthetic target, offline features and the run YAML; return its path."""
-    torch.manual_seed(0)
-    target = target_directory(root)
-    features = root / "features"
+def lifecycle_runs():
+    """Every architecture under each runtime."""
+    return [(draft, runtime) for draft in drafts() for runtime in RUNTIMES]
+
+
+def write_features(features, draft, records):
+    """Write fresh offline records from the current CPU RNG stream."""
     features.mkdir()
-    # Three records over two epochs: a four-step run crosses an epoch boundary.
-    for index in range(3):
+    for index in range(records):
         record = {
             name: value[0].detach() for name, value in training_batch(draft).items()
         }
         torch.save(record, features / f"{index}.ckpt")
+
+
+def write_run(root, draft, *, records=3, runtime=None):
+    """Write a synthetic target, offline features and the run YAML; return its path."""
+    torch.manual_seed(0)
+    target = target_directory(root)
+    features = root / "features"
+    write_features(features, draft, records)
     raw = dict(
         draft=encode_config(draft),
         model=dict(
@@ -121,6 +139,8 @@ def write_run(root, draft):
         ),
         output_dir=str(root / "reference"),
     )
+    if runtime is not None:
+        raw["training"]["runtime"] = runtime
     if draft.architecture == "MTPDraftModel":
         # MTP has no implicit initialization; an empty section selects scratch.
         raw["initialization"] = {}
@@ -147,13 +167,16 @@ def process_group(root):
         dist.destroy_process_group()
 
 
+def current_topology():
+    """The one-rank job of the default group that is up."""
+    return Topology(device_type=get_device_type(), world_group=dist.group.WORLD)
+
+
 def build(config, *overrides):
     """Assemble a run as the ``specforge train`` worker does, in the current group."""
     cfg = load_config(str(config), list(overrides))
     set_seed(cfg.training.seed)
-    # The worker exports the recipe's sharding for the trainer backend to read.
-    with patch.dict(os.environ, {"FSDP_SHARDING": cfg.training.fsdp_sharding}):
-        return build_application_run(cfg)
+    return build_application_run(cfg, topology=current_topology())
 
 
 def train(config, *overrides):
@@ -260,13 +283,13 @@ class CanonicalLifecycleTest(unittest.TestCase):
         cls.enterClassContext(process_group(root))
 
     def test_training_updates_the_draft_and_saves_a_loadable_checkpoint(self):
-        for draft in drafts():
+        for draft, runtime in lifecycle_runs():
             with (
-                self.subTest(architecture=draft.architecture),
+                self.subTest(architecture=draft.architecture, runtime=runtime),
                 TemporaryDirectory() as temp,
             ):
                 root = Path(temp)
-                run = build(write_run(root, draft))
+                run = build(write_run(root, draft, runtime=runtime))
                 # Saved before the first update: the initial weights.
                 initial = saved_weights(run.trainer.save_checkpoint().checkpoint_uri)
                 self.assertEqual(run.run(), STEPS)
@@ -282,13 +305,13 @@ class CanonicalLifecycleTest(unittest.TestCase):
                 assert_same_state(self, model.state_dict(), trained)
 
     def test_resumed_run_matches_the_uninterrupted_run(self):
-        for draft in drafts():
+        for draft, runtime in lifecycle_runs():
             with (
-                self.subTest(architecture=draft.architecture),
+                self.subTest(architecture=draft.architecture, runtime=runtime),
                 TemporaryDirectory() as temp,
             ):
                 root = Path(temp)
-                config = write_run(root, draft)
+                config = write_run(root, draft, runtime=runtime)
                 self.assertEqual(train(config), STEPS)
                 output = f"output_dir={root / 'interrupted'}"
                 self.assertEqual(
@@ -306,13 +329,13 @@ class CanonicalLifecycleTest(unittest.TestCase):
                 )
 
     def test_initialization_checkpoint_starts_from_the_saved_weights(self):
-        for draft in drafts():
+        for draft, runtime in lifecycle_runs():
             with (
-                self.subTest(architecture=draft.architecture),
+                self.subTest(architecture=draft.architecture, runtime=runtime),
                 TemporaryDirectory() as temp,
             ):
                 root = Path(temp)
-                config = write_run(root, draft)
+                config = write_run(root, draft, runtime=runtime)
                 train(config)
                 source = checkpoint_dir(root / "reference", STEPS)
                 run = build(
@@ -331,19 +354,22 @@ class CanonicalLifecycleTest(unittest.TestCase):
                 self.assertEqual(run.run(), 1)
 
     def test_export_round_trips_the_checkpoint_weights(self):
-        for draft in drafts():
+        for draft, runtime in lifecycle_runs():
             with (
-                self.subTest(architecture=draft.architecture),
+                self.subTest(architecture=draft.architecture, runtime=runtime),
                 TemporaryDirectory() as temp,
             ):
                 root = Path(temp)
-                train(write_run(root, draft))
+                train(write_run(root, draft, runtime=runtime))
                 saved = saved_weights(checkpoint_dir(root / "reference", STEPS))
                 self.assertEqual(export(root, "hf"), 0)
                 model = load_draft(root / "hf", target=root / "target")
                 assert_same_state(self, model.state_dict(), saved)
                 convert = ("serving", "--converter", "sglang")
-                if draft.architecture in SGLANG_SERVED:
+                if (
+                    draft.architecture in SGLANG_SERVED
+                    and draft.spec_config.mtp_conditioning is None
+                ):
                     self.assertEqual(export(root, *convert), 0)
                     weights = load_file(root / "serving" / "model.safetensors")
                     assert_same_tensors(self, weights, saved)
@@ -359,7 +385,9 @@ class TrainCommandTest(unittest.TestCase):
         if dist.is_initialized():
             self.skipTest("specforge train creates the default process group itself")
         # A worker that fails only aborts its groups; do not leak them to other tests.
-        self.addCleanup(destroy_distributed)
+        self.addCleanup(
+            lambda: dist.is_initialized() and destroy_distributed(current_topology())
+        )
         with TemporaryDirectory() as temp:
             root = Path(temp)
             config = write_run(root, drafts()[0])
@@ -417,8 +445,6 @@ class BundledRecipeTest(unittest.TestCase):
                 colocated = deployment["mode"] == "local_colocated"
                 self.assertEqual(plan["role"], "all" if colocated else "both")
                 families.update(draft["architectures"])
-        # DSpine and DMTP ship no recipe; every other architecture must stay planned.
+        # DSpine ships no recipe; every other architecture must stay planned.
         expected = {draft.architecture for draft in drafts()}
-        self.assertLessEqual(
-            expected - {"DSpineDraftModel", "DMTPDraftModel"}, families
-        )
+        self.assertLessEqual(expected - {"DSpineDraftModel"}, families)

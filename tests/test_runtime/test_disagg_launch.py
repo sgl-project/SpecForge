@@ -164,7 +164,7 @@ class TestDisaggDataEquivalence(unittest.TestCase):
 class TestDisaggLaunchFSDP(unittest.TestCase):
     def test_build_disagg_runtime_trains_through_fsdp(self):
         torch.manual_seed(0)
-        fx.build_single_rank_distributed(port="29577")
+        topology = fx.build_single_rank_distributed(port="29577")
 
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
@@ -197,12 +197,14 @@ class TestDisaggLaunchFSDP(unittest.TestCase):
             )
 
         trainer = build_disagg_offline_runtime(
+            topology=topology,
             algorithm=ALGORITHM,
             feature_store=store,
             refs=consumer_refs,
             draft_model=eagle3_model,
             target_head=target_head,
             optimizer_factory=optimizer_factory,
+            runtime=fx.reference_runtime(torch.bfloat16),
             run_id="e2e",
             output_dir=os.path.join(work, "out"),
             max_len=512,
@@ -212,10 +214,8 @@ class TestDisaggLaunchFSDP(unittest.TestCase):
             max_steps=MAX_OPT_STEPS,
         )
 
-        module = trainer.core.strategy.trainable_module()
-        self.assertIsInstance(
-            module, FSDP, "strategy must hold the FSDP-wrapped module"
-        )
+        module = trainer.runner.program
+        self.assertIsInstance(module, FSDP, "runner must hold the FSDP-wrapped module")
 
         step = trainer.fit()
         self.assertEqual(step, MAX_OPT_STEPS)

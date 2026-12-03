@@ -75,12 +75,6 @@ def minimum_loss_tokens(cfg, draft, *, count):
     return count
 
 
-def build_step(wrapped_model, *, target_head=None, **options):
-    from specforge.training.strategies.canonical import CanonicalTrainStrategy
-
-    return CanonicalTrainStrategy(wrapped_model, **options)
-
-
 def _objective_settings(cfg):
     return dict(
         name=cfg.training.objective,
@@ -101,7 +95,6 @@ def resolve_run(cfg, *, target_config=None):
         OfflineDataProvider,
         ServerCaptureLayout,
         ServerStreamingProvider,
-        StepProvider,
         make_registration,
     )
     from specforge.algorithms.contracts import (
@@ -113,6 +106,9 @@ def resolve_run(cfg, *, target_config=None):
         OfflineStorageContract,
     )
     from specforge.algorithms.objectives import resolve_objective
+    from specforge.algorithms.objectives.registry import (
+        refuse_chain_weighting_over_sequence_shards,
+    )
     from specforge.config.draft.codec import encode_config
 
     from . import canonical_data
@@ -131,6 +127,59 @@ def resolve_run(cfg, *, target_config=None):
         )
         validate_target_initialization(draft, target, cfg.initialization.from_target)
     resolved = resolve_objective(draft.architecture, **_objective_settings(cfg))
+    from specforge.algorithms.objectives.base import validate_anchor_sampling
+
+    # At resolution, before a producer ingests data for a run that cannot train.
+    validate_anchor_sampling(
+        resolved.name,
+        resolved.registration.training,
+        cfg.training.anchor_sampling,
+        cfg.training.seed,
+    )
+    from specforge.lr_scheduler import registered_lr_schedulers, validate_scheduler_spec
+    from specforge.optimizer import (
+        registered_optimizers,
+        registered_param_group_policies,
+        validate_optimizer_spec,
+    )
+    from specforge.training.contracts import OptimizerSpec, SchedulerSpec
+
+    if cfg.training.optimizer not in registered_optimizers():
+        raise ValueError(
+            f"unsupported training.optimizer={cfg.training.optimizer!r}; "
+            f"expected one of {list(registered_optimizers())}"
+        )
+    if cfg.training.param_group_policy not in registered_param_group_policies():
+        raise ValueError(
+            "unsupported training.param_group_policy="
+            f"{cfg.training.param_group_policy!r}; "
+            f"expected one of {list(registered_param_group_policies())}"
+        )
+    if cfg.training.lr_scheduler not in registered_lr_schedulers():
+        raise ValueError(
+            f"unsupported training.lr_scheduler={cfg.training.lr_scheduler!r}; "
+            f"expected one of {list(registered_lr_schedulers())}"
+        )
+    validate_optimizer_spec(
+        OptimizerSpec(
+            kind=cfg.training.optimizer,
+            lr=cfg.training.learning_rate,
+            weight_decay=cfg.training.weight_decay,
+            param_group_policy=cfg.training.param_group_policy,
+            offload_master=cfg.training.optimizer_cpu_offload,
+            extra=dict(cfg.training.optimizer_options),
+        )
+    )
+    validate_scheduler_spec(
+        SchedulerSpec(
+            kind=cfg.training.lr_scheduler,
+            total_steps=cfg.training.total_steps or cfg.training.max_steps,
+            warmup_ratio=cfg.training.warmup_ratio,
+            min_lr_ratio=cfg.training.min_lr_ratio,
+            extra=dict(cfg.training.lr_scheduler_options),
+        ),
+        require_total_steps=False,
+    )
     if resolved.execution.teacher_chunk_size and cfg.mode != "offline":
         raise ValueError("compact teacher currently requires offline training")
     from specforge.config.schema import ModelConfig
@@ -155,20 +204,13 @@ def resolve_run(cfg, *, target_config=None):
     family = entry.runtime_name or objective
     if cfg.training.tp_size != 1:
         raise ValueError("canonical objectives require trainer TP size one")
-    sequence_parallel = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size > 1
-    if sequence_parallel and (
+    sp_size = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+    if sp_size > 1 and (
         not requirements.supports_sequence_parallel
         or cfg.training.attention_backend != "usp"
     ):
         raise ValueError("sequence parallelism requires an objective supporting USP")
-    if sequence_parallel:
-        from specforge.losses.position_weights import DPACE_LOSS_TYPES
-
-        if resolved.weighting.kind in DPACE_LOSS_TYPES:
-            raise ValueError(
-                "D-PACE weighting is not supported with sequence parallelism: "
-                "chain weights are normalized within each sequence shard"
-            )
+    refuse_chain_weighting_over_sequence_shards(resolved.weighting, sp_size=sp_size)
     # Retain the established strategy name for data/rendezvous identifiers.
     options = asdict(resolved.objective)
     # The balancing options sit beside the objective's; build_bundle reads them back.
@@ -183,7 +225,8 @@ def resolve_run(cfg, *, target_config=None):
         update={"objective": objective, "objective_options": options}
     )
     cfg = cfg.model_copy(update={"draft": encode_config(draft), "training": training})
-    keys = tuple(entry.inputs)
+    keys = resolved.required_inputs(draft)
+    min_loss_tokens, loss_mask_filter = resolved.sample_requirements(draft)
     normalizer = "canonical_unshifted_v1"
     storage = OfflineStorageContract(
         format="specforge_hidden_states_v1",
@@ -203,8 +246,7 @@ def resolve_run(cfg, *, target_config=None):
             storage=storage,
         )
     ]
-    # Generic capture supplies aux/final target states. DMTP needs an external
-    # frozen-MTP feature producer, so only precomputed records are accepted.
+    mtp_hidden = "mtp_hidden_states" if "mtp_hidden_states" in keys else None
     layout = (
         None
         if requirements.capture_method is None
@@ -213,6 +255,7 @@ def resolve_run(cfg, *, target_config=None):
             aux_feature="hidden_states" if "hidden_states" in keys else None,
             last_hidden_feature="target_last_hidden_states" if target_repr else None,
             passthrough=(("input_ids", "input_ids"), ("loss_mask", "loss_mask")),
+            mtp_hidden_feature=mtp_hidden,
         )
     )
     offline = OfflineDataProvider(
@@ -222,7 +265,7 @@ def resolve_run(cfg, *, target_config=None):
         build_normalizer=partial(
             canonical_data.build_normalizer,
             keys=keys,
-            loss_mask_filter=requirements.loss_mask_filter,
+            loss_mask_filter=loss_mask_filter,
             overlap=getattr(resolved.objective, "ttt_length", 1),
         ),
         build_collator=partial(canonical_data.build_collator, keys=keys),
@@ -237,6 +280,7 @@ def resolve_run(cfg, *, target_config=None):
                 ("input_ids", "input_ids", ()),
                 ("loss_mask", "loss_mask", ()),
             ),
+            mtp_hidden_feature=layout.mtp_hidden_feature,
         )
         streaming = (
             ServerStreamingProvider(
@@ -274,21 +318,14 @@ def resolve_run(cfg, *, target_config=None):
     provider = ModelProvider(
         build_bundle=build_bundle,
         default_dataloader_num_workers=requirements.dataloader_workers,
-        loss_mask_filter=requirements.loss_mask_filter,
+        loss_mask_filter=loss_mask_filter,
         draft_config=DraftConfigProvider(architecture=draft.architecture),
         resolve_capture_layers=capture_layers,
-        minimum_loss_tokens=partial(
-            minimum_loss_tokens, count=requirements.minimum_loss_tokens
-        ),
-    )
-    step = StepProvider(
-        build=build_step,
-        uses_external_target_head=False,
+        minimum_loss_tokens=partial(minimum_loss_tokens, count=min_loss_tokens),
     )
     providers = AlgorithmProviders(
         algorithm_name=family,
         model=provider,
-        step=step,
         offline=(offline,),
         server_streaming=streaming,
         vocab_mapping_modes=spec.feature_modes if vocab else frozenset(),
@@ -425,7 +462,7 @@ def _raise_flex_recompile_limit():
     dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
 
 
-def build_bundle(cfg, algorithm):
+def build_bundle(cfg, algorithm, topology):
     import torch
 
     from specforge.algorithms.common.providers import (
@@ -579,24 +616,23 @@ def build_bundle(cfg, algorithm):
                 "vocab_mapping_path disagrees with the loaded draft vocabulary"
             )
         model.vocabulary.load_mapping(t2d=mapping["t2d"], d2t=mapping["d2t"])
+    sequence_parallel = None
+    if cfg.training.attention_backend == "usp":
+        from .sequence_parallel import sequence_parallel_groups
+
+        sequence_parallel = sequence_parallel_groups(topology)
     runtime = build_objective_model(
         model,
         **_objective_settings(cfg),
         frozen=cfg.training.frozen,
         target_head=teacher,
+        frozen_modules=[model.get_submodule(name) for name in draft.target_bindings]
+        + ([teacher] if teacher is not None else []),
+        attention_backend=cfg.training.attention_backend,
+        sequence_parallel=sequence_parallel,
+        anchor_sampling=cfg.training.anchor_sampling,
+        anchor_seed=cfg.training.seed,
     )
-    runtime.attention_backend = cfg.training.attention_backend
-    if cfg.training.attention_backend == "usp":
-        from .sequence_parallel import configure_sequence_parallel
-
-        configure_sequence_parallel(runtime)
-    runtime.frozen_target_modules = tuple(
-        dict.fromkeys(
-            [model.get_submodule(name) for name in draft.target_bindings]
-            + ([teacher] if teacher is not None else [])
-        )
-    )
-    runtime.fsdp_param_dtype = dtype
     options = objective_record(runtime.objective_name, asdict(runtime.objective))
     if runtime.statistics is not None:
         # Statistics settings join the contract only while on; earlier runs wrote none.
@@ -607,11 +643,23 @@ def build_bundle(cfg, algorithm):
         "canonical_objective_options": options,
         "canonical_use_liger_kernel": use_liger,
         "canonical_use_fused_conv": use_fused_conv,
+        # A resume keeps drawing anchors as the run did: the host draw keys on
+        # the seed, so it is part of the record.
+        "canonical_anchor_sampling": (
+            ("host", cfg.training.seed)
+            if cfg.training.anchor_sampling == "host"
+            else "device"
+        ),
         "canonical_frozen": tuple(sorted(set(cfg.training.frozen))),
         "canonical_loss": runtime.loss_configuration.to_dict(),
         "canonical_weighting": asdict(runtime.weighting),
         "canonical_loss_execution": asdict(runtime.execution),
         "canonical_loss_implementations": runtime.loss_implementations.names,
+        "canonical_optimizer": cfg.training.optimizer,
+        "canonical_param_group_policy": cfg.training.param_group_policy,
+        "canonical_optimizer_options": dict(cfg.training.optimizer_options),
+        "canonical_lr_scheduler_min_lr_ratio": float(cfg.training.min_lr_ratio),
+        "canonical_lr_scheduler_options": dict(cfg.training.lr_scheduler_options),
     }
     from specforge.training.provenance import model_resume_provenance
 

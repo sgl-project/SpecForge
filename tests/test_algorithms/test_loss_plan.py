@@ -15,6 +15,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
 
+from specforge.algorithms.objectives.base import ObjectiveResult
+from specforge.algorithms.objectives.computation import LossComputation
 from specforge.algorithms.objectives.execution import execute_batch
 from specforge.algorithms.objectives.execution_options import LossExecution
 from specforge.algorithms.objectives.implementations import domino_ce  # noqa: F401
@@ -29,8 +31,21 @@ from specforge.algorithms.objectives.losses import PositionWeighting, TokenLoss
 from specforge.algorithms.objectives.plan import LossPlan, LossTerm
 from specforge.algorithms.objectives.predictions import PredictionBatch, Predictions
 from specforge.algorithms.objectives.projection import LinearProjection, Projection
+from specforge.algorithms.objectives.reductions import PlanResult
+from specforge.losses import fused as fused_loss
 from tests.test_algorithms.test_objective_contracts import build_runtime
 from tests.test_algorithms.test_objectives import training_batch
+from tests.test_runtime._fixtures import FakeProgram, fake_spec
+
+
+def _spy_evaluate(calls):
+    orig = LossComputation.evaluate
+
+    def wrapper(calc, key, *args, **kwargs):
+        calls.append((key, kwargs))
+        return orig(calc, key, *args, **kwargs)
+
+    return patch.object(LossComputation, "evaluate", wrapper)
 
 
 def run(prediction, *, fused=False, chunk=0, reduction="sum_means"):
@@ -43,13 +58,19 @@ def run(prediction, *, fused=False, chunk=0, reduction="sum_means"):
     )
 
 
-class DistributedPlan(nn.Module):
+class DistributedPlan(FakeProgram):
+    """A program whose terms each keep a denominator of their own."""
+
+    inputs = ("hidden", "labels", "mask", "other")
+
     def __init__(self, scalar=False):
         super().__init__()
         self.scalar = scalar
         self.head = nn.Linear(4, 9).double()
 
-    def forward(self, hidden, labels, mask, other):
+    def forward(self, tensors, **context):
+        hidden, labels, mask, other = (tensors[name] for name in self.inputs)
+
         def compute(calc):
             calc.run((0,))
             calc.run((1,))
@@ -77,11 +98,14 @@ class DistributedPlan(nn.Module):
                 ),
             ),
         )
-        return run(prediction, chunk=1, reduction="global_microbatch").loss
+        return run(prediction, chunk=1, reduction="global_microbatch")
 
 
 def distributed_reduction(rank, rendezvous):
-    from torch.nn.parallel import DistributedDataParallel
+    from specforge.runtime.contracts import TrainBatch
+    from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+    from specforge.training.contracts import StepContext
+    from specforge.training.runner import DataParallelRunner
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     try:
@@ -90,7 +114,20 @@ def distributed_reduction(rank, rendezvous):
             model = DistributedPlan(scalar=scalar)
             reference = nn.Linear(4, 9).double()
             reference.load_state_dict(model.head.state_dict())
-            wrapped = DistributedDataParallel(model)
+            backend = FSDPTrainingBackend(
+                ParallelConfig(world_size=2, sharding_strategy="NO_SHARD"),
+                optimizer_factory=lambda module: torch.optim.SGD(
+                    module.parameters(), lr=0.1
+                ),
+            )
+            # The runner pools each term's denominator over the two ranks,
+            # between every forward and its backward.
+            runner = DataParallelRunner(
+                backend.prepare_model(model),
+                backend,
+                fake_spec(*model.inputs, reduction="microbatch"),
+            )
+            ctx = StepContext(accumulation_steps=2)
             expected = 0
             for step in range(2):
                 hidden = torch.arange(24, dtype=torch.float64).reshape(6, 1, 4) / (
@@ -100,9 +137,20 @@ def distributed_reduction(rank, rendezvous):
                 mask = torch.tensor([0, 0, 0, 1, 0.5, 1.0])[:, None]
                 other = torch.tensor([1, 0, 1, 0, 0.2, 0])[:, None]
                 part = slice(rank * 3, (rank + 1) * 3)
-                (
-                    wrapped(hidden[part], labels[part], mask[part], other[part]) / 2
-                ).backward()
+                runner.forward_backward(
+                    TrainBatch(
+                        [str(step)],
+                        "test",
+                        {
+                            name: tensor[part]
+                            for name, tensor in zip(
+                                model.inputs, (hidden, labels, mask, other)
+                            )
+                        },
+                    ),
+                    ctx,
+                    is_boundary=step == 1,
+                )
                 values = TokenLoss(kind="ce")(reference(hidden), labels)
                 expected = (
                     expected
@@ -122,15 +170,18 @@ def distributed_reduction(rank, rendezvous):
                 tuple(p.grad for p in reference.parameters()),
             )
             # Release DDP reducers and their autograd graphs while Gloo is alive.
-            del wrapped, model, expected
+            del runner, backend, model, expected
             gc.collect()
-        # Ranks resolve independently; the trainer's agreement point sees a mismatch.
+        # Ranks resolve independently; the runner's agreement sees a mismatch.
 
         from specforge.algorithms.objectives.implementations.registry import (
             ExecutionSelection,
             Implementation,
         )
 
+        runner = DataParallelRunner(
+            SimpleNamespace(), FSDPTrainingBackend(ParallelConfig()), fake_spec()
+        )
         request = SimpleNamespace(input_tensor=hidden)
         for mismatch in (False, True):
             entry = Implementation(f"kernel_{rank if mismatch else 0}", 0, None, None)
@@ -142,11 +193,11 @@ def distributed_reduction(rank, rendezvous):
                 selection.resolve(request, (0,), 0)
                 if mismatch:
                     with unittest.TestCase().assertRaisesRegex(
-                        ValueError, "differ across ranks"
+                        RuntimeError, "ranks disagree"
                     ):
-                        selection.agree()
+                        runner.agree(None, value=dict(selection.names))
                 else:
-                    selection.agree()
+                    runner.agree(None, value=dict(selection.names))
                     assert selection.names == {"0:0": "kernel_0"}
         # A dependency error is raised by the rank that hits it, with no collective.
         if rank:
@@ -156,13 +207,34 @@ def distributed_reduction(rank, rendezvous):
                     side_effect=ImportError("missing kernel dependency"),
                 ),
                 unittest.TestCase().assertRaisesRegex(
-                    ValueError, "missing kernel dependency"
+                    ImportError, "missing kernel dependency"
                 ),
             ):
                 ExecutionSelection().resolve(request, (0,), 0)
         dist.barrier()
     finally:
         dist.destroy_process_group()
+
+
+class PlanResultTest(unittest.TestCase):
+    def test_per_term_normalization_never_differentiates_a_denominator(self):
+        weight = torch.tensor(2.0, requires_grad=True)
+        plan = PlanResult((ObjectiveResult(weight, weight),), (1.0,), False, {})
+        result = plan.objective_result(normalize=True, with_terms=True)
+        result.loss.backward()
+        # d/dw of w / 2 with the denominator held, not of w / w.
+        self.assertEqual(weight.grad.item(), 0.5)
+        ((coefficient, numerator, denominator),) = result.terms
+        self.assertEqual(coefficient, 1.0)
+        self.assertIs(numerator, weight)
+        self.assertFalse(denominator.requires_grad)
+
+    def test_terms_come_with_per_term_normalization_only(self):
+        one = torch.ones(())
+        plan = PlanResult((ObjectiveResult(one, one),), (1.0,), True, {})
+        with self.assertRaisesRegex(ValueError, "per-term normalization only"):
+            plan.objective_result(with_terms=True)
+        self.assertEqual(plan.objective_result().terms, ())
 
 
 class LossPlanTest(unittest.TestCase):
@@ -602,6 +674,13 @@ class LossPlanTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "unknown ce options"):
             TokenLoss(kind="ce", options={"teacher_l1": True})
+        with self.assertRaisesRegex(ValueError, "Unknown CE/L1 outputs"):
+            TokenLoss("ce_l1").evaluate(
+                hidden,
+                labels,
+                teacher=teacher,
+                requested_outputs={"teacher_l1_grad": False},
+            )
 
     def test_new_statistics_belong_to_the_mathematical_loss(self):
         from specforge.algorithms.objectives.losses import _LOSSES, LossOutput
@@ -968,3 +1047,177 @@ class LossPlanTest(unittest.TestCase):
                 )
                 torch.testing.assert_close(actual_grad, gradients, rtol=5e-4, atol=3e-5)
                 torch.testing.assert_close(actual.ratios, expected.ratios)
+
+    def test_dflash2_single_pass(self):
+        for stop_grad in (False, True):
+            config, runtime = build_runtime(
+                "DFlash2DraftModel",
+                options={"num_anchors": 3, "selector_stop_gradient": stop_grad},
+            )
+            batch = training_batch(config)
+            expected = None
+            for chunk, checkpoint in ((0, False), (1, True)):
+                with self.subTest(stop_grad=stop_grad, chunk=chunk):
+                    runtime.execution = LossExecution(
+                        chunk_size=chunk, checkpoint=checkpoint, fused=False
+                    )
+                    runtime.zero_grad(set_to_none=True)
+                    torch.manual_seed(41)
+                    eval_calls = []
+                    with (
+                        patch.object(
+                            fused_loss, "ce_l1_loss", wraps=fused_loss.ce_l1_loss
+                        ) as ce_l1_calls,
+                        _spy_evaluate(eval_calls),
+                    ):
+                        actual = runtime(
+                            batch,
+                            step=1,
+                            total_steps=10,
+                            collect_detailed_metrics=False,
+                        )
+                        actual.loss.backward()
+                    self.assertNotIn("candidates", [key for key, _ in eval_calls])
+                    vocab_calls = [
+                        c
+                        for c in ce_l1_calls.call_args_list
+                        if c.args[0].shape[-1] == config.vocab_size
+                    ]
+                    if chunk == 0:
+                        self.assertEqual(len(vocab_calls), 1)
+                    grads = {
+                        n: p.grad.clone()
+                        for n, p in runtime.named_parameters()
+                        if p.grad is not None
+                    }
+                    if expected is None:
+                        expected = (actual.loss.detach(), grads, actual.ratios)
+                    else:
+                        torch.testing.assert_close(
+                            (actual.loss.detach(), grads, actual.ratios), expected
+                        )
+
+    def test_dspine_single_pass(self):
+        backbone_metrics = {}
+        shared_state = None
+        shared_batch = None
+        for token_kind in ("ce_l1", "ce"):
+            loss_cfg = (
+                None if token_kind == "ce_l1" else {"terms": {"token": {"kind": "ce"}}}
+            )
+            config, runtime = build_runtime(
+                "DSpineDraftModel",
+                options={"num_anchors": 3},
+                loss=loss_cfg,
+            )
+            if shared_state is None:
+                shared_state = {k: v.clone() for k, v in runtime.state_dict().items()}
+                shared_batch = training_batch(config)
+            else:
+                runtime.load_state_dict(shared_state)
+            batch = shared_batch
+            for alignment_ce in (None, torch.tensor(0.5)):
+                runs = (
+                    ((0, False),) if alignment_ce is None else ((0, False), (1, True))
+                )
+                expected = None
+                for chunk, checkpoint in runs:
+                    with self.subTest(
+                        token_kind=token_kind,
+                        alignment_ce=alignment_ce is not None,
+                        chunk=chunk,
+                    ):
+                        runtime.execution = LossExecution(
+                            chunk_size=chunk, checkpoint=checkpoint, fused=False
+                        )
+                        runtime.zero_grad(set_to_none=True)
+                        torch.manual_seed(43)
+                        eval_calls = []
+                        with (
+                            patch.object(
+                                fused_loss, "ce_l1_loss", wraps=fused_loss.ce_l1_loss
+                            ) as ce_l1_calls,
+                            _spy_evaluate(eval_calls),
+                        ):
+                            actual = runtime(
+                                batch,
+                                step=1,
+                                total_steps=10,
+                                alignment_ce=alignment_ce,
+                            )
+                            actual.loss.backward()
+                        self.assertNotIn("candidates", [key for key, _ in eval_calls])
+                        vocab_calls = [
+                            c
+                            for c in ce_l1_calls.call_args_list
+                            if c.args[0].shape[-1] == config.vocab_size
+                        ]
+                        if chunk == 0:
+                            self.assertEqual(len(vocab_calls), 1)
+                        if token_kind == "ce":
+                            self.assertTrue(
+                                all(
+                                    c.kwargs["teacher_l1_grad"] is False
+                                    for c in vocab_calls
+                                )
+                            )
+                        self.assertTrue(torch.isfinite(actual.loss))
+                        for metric in (
+                            "dspine/backbone_ce",
+                            "dspine/backbone_l1",
+                            "dspine/refinement_loss",
+                            "dspine/alignment_loss",
+                            "dspine/candidate_coverage",
+                        ):
+                            self.assertIn(metric, actual.ratios)
+                        grads = {
+                            n: p.grad.clone()
+                            for n, p in runtime.named_parameters()
+                            if p.grad is not None
+                        }
+                        if expected is None:
+                            expected = (actual.loss.detach(), grads, actual.ratios)
+                            if alignment_ce is not None:
+                                backbone_metrics[token_kind] = {
+                                    k: actual.ratios[k]
+                                    for k in (
+                                        "dspine/backbone_ce",
+                                        "dspine/backbone_l1",
+                                    )
+                                }
+                        else:
+                            torch.testing.assert_close(
+                                (actual.loss.detach(), grads, actual.ratios), expected
+                            )
+        torch.testing.assert_close(backbone_metrics["ce"], backbone_metrics["ce_l1"])
+
+    def test_custom_loss_falls_back_to_candidate_evaluation(self):
+        for architecture, extra_kwargs, expected_metric in (
+            ("DFlash2DraftModel", {"collect_detailed_metrics": False}, "kl_loss"),
+            (
+                "DSpineDraftModel",
+                {"alignment_ce": torch.tensor(0.5)},
+                "dspine/backbone_ce",
+            ),
+        ):
+            with self.subTest(architecture=architecture):
+                config, runtime = build_runtime(
+                    architecture,
+                    options={"num_anchors": 3},
+                    loss={"terms": {"token": {"kind": "kl"}}},
+                )
+                batch = training_batch(config)
+                eval_calls = []
+                with _spy_evaluate(eval_calls):
+                    result = runtime(batch, step=1, total_steps=10, **extra_kwargs)
+                    result.loss.backward()
+                candidate_calls = [kw for key, kw in eval_calls if key == "candidates"]
+                self.assertEqual(len(candidate_calls), 1)
+                expected_k = (
+                    config.spec_config.selector_top_k
+                    if architecture == "DFlash2DraftModel"
+                    else runtime.objective.top_k
+                )
+                self.assertEqual(candidate_calls[0]["top_k"], expected_k)
+                self.assertIn(expected_metric, result.ratios)
+                self.assertTrue(torch.isfinite(result.loss))

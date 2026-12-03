@@ -54,6 +54,7 @@ def _req(rid, prompt_len, spec=None, *, finished=True):
         rid=rid,
         origin_input_ids=list(range(prompt_len)),
         sampling_params=SimpleNamespace(custom_params=custom_params),
+        multimodal_inputs=None,
         finished=lambda: finished,
     )
 
@@ -259,7 +260,7 @@ class TestConsume(unittest.TestCase):
         self._consume(runtime, reqs, [2, 3], out)
 
         [(samples, future)] = runtime.sink.submissions
-        self.assertEqual([spec["sample_id"] for spec, _, _ in samples], ["a", "b"])
+        self.assertEqual([spec["sample_id"] for spec, _, _, _ in samples], ["a", "b"])
         torch.testing.assert_close(samples[1][1], out.hidden_states[2:5])
         torch.testing.assert_close(samples[1][2], out.last_hidden_states[2:5])
         calls = runtime.defer_response.call_args_list
@@ -281,7 +282,9 @@ class TestConsume(unittest.TestCase):
 class TestCaptureCompletion(unittest.TestCase):
     def _batch(self):
         runtime = _runtime()
-        future = runtime.pending.submit([(_spec(rid), None, None) for rid in "ab"])
+        future = runtime.pending.submit(
+            [(_spec(rid), None, None, None) for rid in "ab"]
+        )
         completions = [
             capture.CaptureCompletion(
                 future,
@@ -349,23 +352,23 @@ class TestCaptureCompletion(unittest.TestCase):
 class TestPendingCaptures(unittest.TestCase):
     def test_backpressure_waits_for_the_oldest_batch(self):
         runtime = _runtime(max_pending=1)
-        first_future = runtime.pending.submit([(_spec("a"), None, None)])
+        first_future = runtime.pending.submit([(_spec("a"), None, None, None)])
         waited = []
         with mock.patch.object(
             capture, "wait_futures", side_effect=lambda fs: waited.extend(fs)
         ):
-            runtime.pending.submit([(_spec("b"), None, None)])
+            runtime.pending.submit([(_spec("b"), None, None, None)])
         self.assertEqual(waited, [first_future])
 
     def test_completed_batches_are_released_before_the_next_submission(self):
         runtime = _runtime(max_pending=1)
-        future = runtime.pending.submit([(_spec("a"), None, None)])
+        future = runtime.pending.submit([(_spec("a"), None, None, None)])
         future.set_result([{"sample_id": "a"}])
         previous = weakref.ref(future)
         runtime.sink.submissions.clear()
         del future
         with mock.patch.object(capture, "wait_futures") as wait:
-            runtime.pending.submit([(_spec("b"), None, None)])
+            runtime.pending.submit([(_spec("b"), None, None, None)])
         wait.assert_not_called()
         self.assertIsNone(previous())
 

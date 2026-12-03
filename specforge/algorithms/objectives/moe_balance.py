@@ -1,9 +1,6 @@
 """MoE load balancing: DeepSeek-V3's aux-loss-free bias update and its auxiliary loss."""
 
-from dataclasses import dataclass
-
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 
@@ -11,11 +8,14 @@ from specforge.modeling.draft.layers.mlp import MoEFFN
 
 from .base import check_options
 
-# The load the auxiliary loss balances: this forward's, or the step's so far over ranks.
+# The load the auxiliary loss balances: this forward's own, or the window's over every rank.
 AUX_LOSS_TYPES = ("microbatch_wise", "batch_wise")
-# The options that join a resume contract only while balancing is on; the balance
-# loss's coefficient is the named loss term's (training.loss.terms.moe_balance).
+# The options that join a resume contract only while balancing is on.
 BALANCING_OPTIONS = ("bias_update_rate", "aux_loss_type")
+# The after-step statistic: every MoE layer's tokens per expert, in order, one int64 tensor.
+EXPERT_COUNTS = "moe_expert_counts"
+# The replay statistic of batch_wise balancing: the same counts, pooled over the window before the gradient pass.
+BALANCE_LOAD = "moe_balance_load"
 
 
 def check_aux_loss_type(value: str) -> None:
@@ -27,7 +27,7 @@ def check_aux_loss_type(value: str) -> None:
 
 def balancing_settings(options: dict) -> dict:
     """The balancing options with defaults filled in and checked."""
-    settings = {"bias_update_rate": 0.0, "aux_loss_type": "batch_wise", **options}
+    settings = {"bias_update_rate": 0.0, "aux_loss_type": "microbatch_wise", **options}
     check_options(nonnegative={"bias_update_rate": settings["bias_update_rate"]})
     check_aux_loss_type(settings["aux_loss_type"])
     return settings
@@ -50,18 +50,11 @@ def dispatch_balance(counts: Tensor) -> Tensor:
     return share.numel() * share.square().sum()
 
 
-@dataclass(frozen=True)
-class PreparedLoad:
-    """The load the auxiliary loss balances against: per layer [num_experts] kept tokens per expert."""
-
-    counts: tuple[Tensor, ...]
-
-
-def moe_balance_loss(output, keep: Tensor, load: PreparedLoad) -> Tensor:
-    """E * sum_e share_e * P_e per layer with its own E, averaged; 1 when balanced; gradient through P_e."""
+def moe_balance_loss(output, keep: Tensor, load) -> Tensor:
+    """E * sum_e share_e * P_e per layer with its own E, averaged; 1 when balanced; gradient through P_e only."""
     kept = keep.to(output.expert_routing[0].expert_ids.device)
     values = []
-    for routing, counts in zip(output.expert_routing, load.counts):
+    for routing, counts in zip(output.expert_routing, load):
         # P_e over the kept tokens; the L1 normalization matters for sigmoid scores only.
         probs = (F.normalize(routing.scores, p=1, dim=-1) * kept[:, None]).sum(dim=0)
         probs = probs / kept.sum().clamp(min=1)
@@ -70,12 +63,33 @@ def moe_balance_loss(output, keep: Tensor, load: PreparedLoad) -> Tensor:
     return torch.stack(values).mean()
 
 
-class MoEBalancer:
-    """The objectives' StepStatistics for MoE drafts: counts, the bias step, the aux loss."""
+class BalancedObjective:
+    """What a protocol whose draft may route adds: pooled after-step statistics go to the model's balancer."""
 
-    def __init__(self, model: nn.Module, *, rate: float, aux_loss_type="batch_wise"):
+    def apply_statistics(self, model, values):
+        return model.statistics.apply(values)
+
+
+class MoEBalancer:
+    """The objectives' StepStatistics for MoE drafts: a forward's counts and balance loss; the bias step from a window's counts."""
+
+    statistic = EXPERT_COUNTS
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        rate: float,
+        aux_loss_type: str = "microbatch_wise",
+        balance_term: bool = False,
+    ):
+        check_aux_loss_type(aux_loss_type)
         self.rate = rate
         self.aux_loss_type = aux_loss_type
+        # batch_wise balancing with the term on: the load is pooled over the window in a prepass.
+        self.replay_statistic = (
+            BALANCE_LOAD if aux_loss_type == "batch_wise" and balance_term else None
+        )
         self.layers = [m for m in model.modules() if isinstance(m, MoEFFN)]
         if not self.layers:
             raise ValueError("MoE load balancing needs a draft with MoE layers")
@@ -83,11 +97,8 @@ class MoEBalancer:
             raise ValueError(
                 "bias_update_rate needs router nodes with expert_bias: true"
             )
-        # Statistics stay per layer: the layers' expert counts may differ.
+        # Counts stay per layer: the layers' expert counts may differ.
         self.sizes = [layer.config.num_experts for layer in self.layers]
-        self.counts: list[Tensor | None] = [None] * len(self.layers)
-        # Per layer: this step's counts so far, pooled over ranks (batch_wise).
-        self.pooled: tuple[Tensor, ...] | None = None
 
     @classmethod
     def from_settings(
@@ -100,6 +111,7 @@ class MoEBalancer:
             model,
             rate=settings["bias_update_rate"],
             aux_loss_type=settings["aux_loss_type"],
+            balance_term=balance_term,
         )
 
     @property
@@ -115,52 +127,28 @@ class MoEBalancer:
             )
         return routings
 
-    def _sum_over_ranks(self, counts, process_group) -> tuple[Tensor, ...]:
-        """Sum per-layer counts over ranks with one collective: cat, all-reduce, split."""
-        flat = torch.cat(tuple(counts))
-        if dist.is_available() and dist.is_initialized():
-            dist.all_reduce(flat, group=process_group)
-        return flat.split(self.sizes)
-
-    def observe(self, output, *, keep: Tensor) -> tuple[Tensor, ...]:
-        """Count one forward per layer (training forwards accumulate for the step); this forward's counts."""
-        counting = torch.is_grad_enabled() and self.layers[0].training
+    def observe(self, output, *, keep: Tensor) -> Tensor:
+        """This forward's kept tokens per expert, every layer in order, as one int64 tensor."""
         routings = self._routings(output)
         kept = keep.to(routings[0].expert_ids.device)
-        counts = []
-        for index, (layer, routing) in enumerate(zip(self.layers, routings)):
-            tokens = count_tokens_per_expert(
-                routing.expert_ids, kept, layer.config.num_experts
-            )
-            if counting:
-                previous = self.counts[index]
-                self.counts[index] = tokens if previous is None else previous + tokens
-            counts.append(tokens)
-        return tuple(counts)
-
-    def balance(self, output, *, keep: Tensor, pooled: bool, process_group=None):
-        """Count this forward; then its balance value against its own load, or (batch_wise while `pooled`) the step's so far over micro-batches and ranks."""
-        counts = self.observe(output, keep=keep)
-        if pooled and self.aux_loss_type == "batch_wise":
-            counts = self._sum_over_ranks(counts, process_group)
-            if self.pooled is not None:
-                counts = tuple(a + b for a, b in zip(self.pooled, counts))
-            self.pooled = counts
-        return moe_balance_loss(output, keep, PreparedLoad(counts))
-
-    def step(self, *, process_group=None) -> dict[str, Tensor]:
-        """At the optimizer step: the window's counts over ranks, move the biases, reset."""
-        if any(counts is None for counts in self.counts):
-            return {}
-        # batch_wise balancing pooled this window over ranks forward by forward: a
-        # forward counts and is pooled under the same condition (training, grad on).
-        loads = (
-            self.pooled
-            if self.pooled is not None
-            else self._sum_over_ranks(self.counts, process_group)
+        return torch.cat(
+            [
+                count_tokens_per_expert(
+                    routing.expert_ids, kept, layer.config.num_experts
+                )
+                for layer, routing in zip(self.layers, routings)
+            ]
         )
-        loads = [load.float() for load in loads]
-        self.counts, self.pooled = [None] * len(self.layers), None
+
+    def balance(self, output, *, keep: Tensor, load=None) -> tuple[Tensor, Tensor]:
+        """This forward's balance loss against `load` (the pooled window's counts) or its own counts, and its counts."""
+        counts = self.observe(output, keep=keep)
+        source = counts if load is None else load.to(counts.device)
+        return moe_balance_loss(output, keep, source.split(self.sizes)), counts
+
+    def apply(self, values) -> dict[str, Tensor]:
+        """After an optimizer step: the window's pooled counts move each layer's bias; the step's balance."""
+        loads = [load.float() for load in values[self.statistic].split(self.sizes)]
         if self.rate:
             for layer, load in zip(self.layers, loads):
                 layer.gate.update_expert_bias(load, rate=self.rate)

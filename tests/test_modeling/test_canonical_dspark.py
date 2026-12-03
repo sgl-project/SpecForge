@@ -201,7 +201,7 @@ class CanonicalDSparkTest(unittest.TestCase):
             routing.scores, expected.expert_routing[0].scores, rtol=0, atol=0
         )
         dense = build_draft_model(model_config())
-        self.assertIsNone(dense(*args, predecessor_ids=previous).expert_routing)
+        self.assertEqual(dense(*args, predecessor_ids=previous).expert_routing, ())
         others = dict(checkpointed.named_parameters())
         for name, parameter in model.named_parameters():
             if not parameter.requires_grad:

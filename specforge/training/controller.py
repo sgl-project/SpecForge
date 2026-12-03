@@ -6,35 +6,36 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""TrainerCore + TrainerController: the trainer-boundary split.
+"""TrainerController: the run loop over the step frame and a step runner.
 
-``TrainerCore`` owns strategy forward/loss, optional window replay, backend
-backward/step, and the accumulation boundary. ``TrainerController`` owns
-the lifecycle: fit / evaluate / save_checkpoint.
+It owns the horizon, the optimizer windows it cuts from the training stream,
+logging, evaluation and checkpoint cadence, and sample acknowledgements. What
+happens inside a window belongs to :mod:`specforge.training.frame` and the
+runner.
 """
 
 from __future__ import annotations
 
 import itertools
 import logging
-import math
 import os
 import sys
 import threading
 import time
-from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 import torch
 
 from specforge.runtime.contracts import TrainBatch
-from specforge.training.backend import TrainingBackend
-from specforge.training.strategies.base import (
-    DraftTrainStrategy,
+from specforge.training.contracts import (
+    EPOCH_METADATA_KEY,
+    RankFailure,
     StepContext,
-    StepOutput,
+    StepMetrics,
+    StepRunner,
 )
+from specforge.training.frame import run_window
 
 logger = logging.getLogger(__name__)
 
@@ -51,625 +52,25 @@ class Checkpoint:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
-class StepResult:
-    """Result of one TrainerCore step; ``optimizer_stepped`` is the authoritative
-    grad-accumulation boundary signal.
+@dataclass
+class _PerfWindow:
+    """Wall-clock totals since the last log line."""
 
-    Metric tensors stay on the training device until a consumer actually asks
-    for host values.  This keeps ``train_step`` asynchronous on non-logging
-    steps while preserving the existing float-valued public properties.
-    """
-
-    def __init__(
-        self,
-        *,
-        optimizer_stepped: bool,
-        metric_values: Dict[str, Any],
-        has_grad_norm: bool,
-    ) -> None:
-        self.optimizer_stepped = optimizer_stepped
-        self._metric_values = metric_values
-        self._has_grad_norm = has_grad_norm
-        self._materialized_metrics: Optional[Dict[str, float]] = None
-
-    def materialize_metrics(self) -> Dict[str, float]:
-        """Copy all device metrics to the host in one synchronization."""
-        if self._materialized_metrics is None:
-            self._materialized_metrics = _materialize_metrics(self._metric_values)
-        return self._materialized_metrics
-
-    @property
-    def metrics(self) -> Dict[str, float]:
-        return self.materialize_metrics()
-
-    @property
-    def loss(self) -> float:
-        return self.materialize_metrics()["loss"]
-
-    @property
-    def grad_norm(self) -> Optional[float]:
-        if not self._has_grad_norm:
-            return None
-        return self.materialize_metrics()["grad_norm"]
+    started: float = field(default_factory=time.perf_counter)
+    steps: int = 0
+    samples: int = 0
+    data_wait_s: float = 0.0
+    #: Everything the training stream did between two batches: the wait for
+    #: the next one and, at an epoch boundary, the loader's epoch setup.
+    stream_s: float = 0.0
+    train_compute_s: float = 0.0
+    durable_ack_s: float = 0.0
 
 
-def _materialize_metrics(values: Dict[str, Any]) -> Dict[str, float]:
-    """Materialize scalar metrics with at most one device-to-host transfer."""
-    host_values: Dict[str, float] = {}
-    tensor_names = []
-    tensors = []
-    for name, value in values.items():
-        if isinstance(value, torch.Tensor):
-            if value.numel() != 1:
-                raise ValueError(
-                    f"metric {name!r} must be scalar before materialization"
-                )
-            tensor_names.append(name)
-            tensors.append(value.detach().float().reshape(()))
-        else:
-            host_values[name] = float(value)
-
-    if tensors:
-        device = tensors[0].device
-        packed = torch.stack([tensor.to(device) for tensor in tensors])
-        materialized = packed.cpu().tolist()
-        host_values.update(
-            {name: float(value) for name, value in zip(tensor_names, materialized)}
-        )
-    return host_values
-
-
-def _dp_mean_scalars(
-    values: Dict[str, Any],
-    *,
-    device: torch.device,
-    process_group: Any = None,
-) -> Dict[str, Any]:
-    """Average scalar metrics across DP ranks with one collective.
-
-    Uses the established DFlash metric convention (DP mean):
-    without it the disagg consumer logs a single rank's local-batch accuracy
-    (~1 rank x batch x anchors), which is ~sqrt(world) noisier and spikes because
-    each rank's few round-robin refs can be all-easy or all-hard. Reducing across
-    ranks recovers the ~world x larger effective sample the stock path logs.
-    The caller invokes this only at an optimizer boundary: intermediate
-    micro-step metrics are not logged, so synchronizing them only adds latency.
-    """
-    import torch.distributed as dist
-
-    normalized = {
-        name: (
-            value.detach().float().reshape(())
-            if isinstance(value, torch.Tensor)
-            else float(value)
-        )
-        for name, value in values.items()
-    }
-    if not normalized or not (dist.is_available() and dist.is_initialized()):
-        return normalized
-    world = (
-        dist.get_world_size()
-        if process_group is None
-        else dist.get_world_size(group=process_group)
-    )
-    if world <= 1:
-        return normalized
-    names = list(normalized)
-    # Host scalars become device fills, not synchronizing H2D copies.
-    packed = torch.stack(
-        [
-            (
-                value.to(device)
-                if isinstance(value, torch.Tensor)
-                else torch.full((), value, dtype=torch.float32, device=device)
-            )
-            for value in normalized.values()
-        ]
-    )
-    if process_group is None:
-        dist.all_reduce(packed)
-    else:
-        dist.all_reduce(packed, group=process_group)
-    packed /= world
-    return {name: packed[index] for index, name in enumerate(names)}
-
-
-def _reduce_ratio_metrics(
-    values: Dict[str, Any],
-    *,
-    device: torch.device,
-    process_group: Any,
-    reduce: bool,
-    sums: Optional[Dict[str, Any]] = None,
-) -> Dict[str, torch.Tensor]:
-    """Reduce ratios and additive telemetry in one collective.
-
-    Ratios with no observations retain the existing zero convention; log their
-    counts through ``sums`` when consumers need to distinguish missing data.
-    """
-
-    sums = sums or {}
-    if not values and not sums:
-        return {}
-    if values.keys() & sums.keys():
-        raise ValueError("ratio and sum metric names must be distinct")
-    normalized = []
-    for name in sorted(values):
-        pair = values[name]
-        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
-            raise TypeError(
-                f"ratio metric {name!r} must be a (numerator, denominator) pair"
-            )
-        numerator = torch.as_tensor(pair[0]).detach().float().flatten().to(device)
-        denominator = torch.as_tensor(pair[1]).detach().float().flatten().to(device)
-        if numerator.shape != denominator.shape:
-            raise ValueError(
-                f"ratio metric {name!r} shape mismatch: "
-                f"{tuple(numerator.shape)} vs {tuple(denominator.shape)}"
-            )
-        normalized.append((name, numerator, denominator))
-
-    normalized_sums = [
-        (name, torch.as_tensor(sums[name]).detach().float().flatten().to(device))
-        for name in sorted(sums)
-    ]
-    packed = torch.cat(
-        [
-            tensor
-            for _, numerator, denominator in normalized
-            for tensor in (numerator, denominator)
-        ]
-        + [tensor for _, tensor in normalized_sums]
-    )
-    if reduce:
-        import torch.distributed as dist
-
-        if dist.is_available() and dist.is_initialized():
-            world = (
-                dist.get_world_size()
-                if process_group is None
-                else dist.get_world_size(group=process_group)
-            )
-            if world > 1:
-                if process_group is None:
-                    dist.all_reduce(packed)
-                else:
-                    dist.all_reduce(packed, group=process_group)
-
-    output: Dict[str, torch.Tensor] = {}
-    cursor = 0
-    for name, numerator, _denominator in normalized:
-        width = numerator.numel()
-        summed_numerator = packed[cursor : cursor + width]
-        cursor += width
-        summed_denominator = packed[cursor : cursor + width]
-        cursor += width
-        ratios = summed_numerator / summed_denominator.clamp_min(1e-12)
-        if width == 1:
-            output[name] = ratios.reshape(())
-        else:
-            output.update({f"{name}_{index}": ratios[index] for index in range(width)})
-    for name, tensor in normalized_sums:
-        width = tensor.numel()
-        total = packed[cursor : cursor + width]
-        cursor += width
-        if width == 1:
-            output[name] = total.reshape(())
-        else:
-            output.update({f"{name}_{index}": total[index] for index in range(width)})
-    return output
-
-
-_EAGLE3_STRUCTURED_METRIC_KEYS = frozenset(
-    {
-        "acces",
-        "acceptance_rates",
-        "plosses",
-        "acc_corrects",
-        "acc_denoms",
-        "metric_losses",
-        "metric_loss_denoms",
-    }
-)
-
-
-def _metric_vector(values: Any, *, device: torch.device, name: str) -> torch.Tensor:
-    """Normalize one per-TTT metric sequence without losing its positions."""
-    if isinstance(values, torch.Tensor):
-        vector = values.detach().flatten()
-    elif isinstance(values, (list, tuple)):
-        vector = torch.stack(
-            [torch.as_tensor(value).detach().reshape(()) for value in values]
-        )
-    else:
-        raise TypeError(f"{name} must be a tensor or sequence, got {type(values)!r}")
-    if vector.numel() == 0:
-        raise ValueError(f"{name} must contain at least one TTT position")
-    return vector.to(device=device, dtype=torch.float32)
-
-
-def _reduce_eagle3_metrics(
-    raw: Dict[str, Any],
-    *,
-    device: torch.device,
-    process_group: Any,
-    ploss_decay: float,
-    reduce: bool,
-    objective_metric_name: Optional[str] = None,
-) -> Optional[Dict[str, torch.Tensor]]:
-    """Reduce EAGLE3's per-position training telemetry as numerators/counts.
-
-    Accuracy and p-loss are ratios, so averaging rank-local ratios biases the
-    result whenever ranks carry different token counts.  Pack every numerator
-    and denominator into one collective and form ratios only after the global
-    SUM.  Acceptance rate has no separate count in the model contract; weight
-    it by the corresponding p-loss token count, matching the evaluator's
-    batch-size-invariant convention.
-    """
-    required = {
-        "acc_corrects",
-        "acc_denoms",
-        "metric_losses",
-        "metric_loss_denoms",
-    }
-    if not required.issubset(raw):
-        return None
-
-    corrects = _metric_vector(raw["acc_corrects"], device=device, name="acc_corrects")
-    acc_denoms = _metric_vector(raw["acc_denoms"], device=device, name="acc_denoms")
-    losses = _metric_vector(raw["metric_losses"], device=device, name="metric_losses")
-    loss_denoms = _metric_vector(
-        raw["metric_loss_denoms"], device=device, name="metric_loss_denoms"
-    )
-    length = corrects.numel()
-    vectors = {
-        "acc_denoms": acc_denoms,
-        "metric_losses": losses,
-        "metric_loss_denoms": loss_denoms,
-    }
-    acceptance_rates = None
-    if "acceptance_rates" in raw:
-        acceptance_rates = _metric_vector(
-            raw["acceptance_rates"], device=device, name="acceptance_rates"
-        )
-        vectors["acceptance_rates"] = acceptance_rates
-    mismatched = {
-        name: value.numel()
-        for name, value in vectors.items()
-        if value.numel() != length
-    }
-    if mismatched:
-        raise ValueError(
-            "EAGLE3 structured metric lengths must match acc_corrects "
-            f"({length}); got {mismatched}"
-        )
-
-    # Rows: accuracy numerator/denominator, p-loss numerator/denominator,
-    # acceptance numerator/denominator.  The last two rows stay zero when the
-    # strategy does not expose acceptance telemetry.
-    packed = torch.stack(
-        (
-            corrects,
-            acc_denoms,
-            losses * loss_denoms,
-            loss_denoms,
-            (
-                acceptance_rates * loss_denoms
-                if acceptance_rates is not None
-                else torch.zeros_like(loss_denoms)
-            ),
-            (
-                loss_denoms
-                if acceptance_rates is not None
-                else torch.zeros_like(loss_denoms)
-            ),
-        )
-    )
-
-    import torch.distributed as dist
-
-    if reduce and dist.is_available() and dist.is_initialized():
-        world = dist.get_world_size(process_group)
-        if world > 1:
-            dist.all_reduce(packed, op=dist.ReduceOp.SUM, group=process_group)
-
-    reduced_acc = packed[0] / packed[1].clamp_min(1e-6)
-    reduced_ploss = packed[2] / packed[3].clamp_min(1e-6)
-    result: Dict[str, torch.Tensor] = {}
-    for index in range(length):
-        result[f"acc_{index}"] = reduced_acc[index]
-        result[f"ploss_{index}"] = reduced_ploss[index]
-        if objective_metric_name is not None:
-            result[f"{objective_metric_name}_{index}"] = reduced_ploss[index]
-
-    result["acc"] = packed[0].sum().div(packed[1].sum().clamp_min(1e-6))
-    weights = torch.tensor(
-        [ploss_decay**index for index in range(length)],
-        dtype=reduced_ploss.dtype,
-        device=reduced_ploss.device,
-    )
-    result["loss"] = (reduced_ploss * weights).sum()
-    if objective_metric_name is not None:
-        result[objective_metric_name] = result["loss"]
-
-    if acceptance_rates is not None:
-        reduced_acceptance = packed[4] / packed[5].clamp_min(1e-6)
-        for index in range(length):
-            result[f"acceptance_rate_{index}"] = reduced_acceptance[index]
-            result[f"expected_acceptance_{index}"] = reduced_acceptance[index]
-        result["acceptance_rate"] = reduced_acceptance.mean()
-        result["expected_acceptance"] = result["acceptance_rate"]
-    return result
-
-
-class TrainerCore:
-    """One step: forward/loss (strategy) -> backward (backend) -> optimizer boundary."""
-
-    def __init__(
-        self,
-        strategy: DraftTrainStrategy,
-        backend: TrainingBackend,
-        *,
-        accumulation_steps: int = 1,
-    ) -> None:
-        self.strategy = strategy
-        self.backend = backend
-        self.accumulation_steps = max(1, accumulation_steps)
-        self._micro = 0
-        self._ratio_totals: Dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        self._sum_totals: Dict[str, torch.Tensor] = {}
-        self._prepared_steps: List[StepOutput] = []
-
-    @property
-    def accumulation_remainder(self) -> int:
-        """Micro-batches whose gradients have not reached an optimizer step."""
-        return (self._micro + len(self._prepared_steps)) % self.accumulation_steps
-
-    def train_step(
-        self, batch: TrainBatch, ctx: Optional[StepContext] = None
-    ) -> StepResult:
-        ctx = replace(
-            ctx or StepContext(),
-            accumulation_steps=self.accumulation_steps,
-            process_group=self._process_group(),
-        )
-        is_boundary = (self._micro + 1) % self.accumulation_steps == 0
-        with ExitStack() as accumulation:
-            accumulation.enter_context(
-                self.backend.accumulation_context(is_boundary=is_boundary)
-            )
-            out: StepOutput = self.strategy.forward_loss(batch, ctx)
-            self._validate_window_mode(out)
-            if out.replay_loss is not None:
-                # Replay owns fresh accumulation contexts for its backward passes.
-                accumulation.close()
-                return self._prepare_and_replay(out)
-            return self._backward_step(out)
-
-    def _validate_window_mode(self, out: StepOutput) -> None:
-        wants_replay = out.replay_loss is not None
-        if (self._prepared_steps and not wants_replay) or (
-            self._micro % self.accumulation_steps and wants_replay
-        ):
-            raise ValueError("Cannot mix immediate and replayed losses in one window")
-
-    def _prepare_and_replay(self, out: StepOutput) -> StepResult:
-        """Collect a complete prepass window, then replay through controller backward."""
-        self._prepared_steps.append(out)
-        self._accumulate_ratio_metrics(out.ratio_metrics)
-        if len(self._prepared_steps) < self.accumulation_steps:
-            return self._result(out, None, False)
-
-        window_ratios = self._ratio_totals
-        prepared_steps = self._prepared_steps
-        self._ratio_totals = {}
-        self._prepared_steps = []
-        for prepared in prepared_steps:
-            is_boundary = (self._micro + 1) % self.accumulation_steps == 0
-            with self.backend.accumulation_context(is_boundary=is_boundary):
-                result = self._backward_step(prepared.replay_loss(window_ratios))
-        return result
-
-    def _backward_step(self, out: StepOutput) -> StepResult:
-        loss = out.loss
-        ratio_metrics = dict(out.ratio_metrics)
-        if out.loss_terms is not None:
-            numerator, denominator = out.loss_terms
-            if numerator.numel() != 1 or denominator.numel() != 1:
-                raise ValueError("loss_terms must contain scalar tensors")
-            loss = numerator.reshape(())
-            denominator = denominator.detach().reshape(())
-            ratio_metrics["loss"] = (
-                numerator.detach().reshape(()),
-                denominator,
-            )
-        self._accumulate_ratio_metrics(ratio_metrics)
-        for name, value in out.sum_metrics.items():
-            self._sum_totals[name] = (
-                self._sum_totals.get(name, 0) + torch.as_tensor(value).detach()
-            )
-        loss = loss / self.accumulation_steps
-        self._micro += 1
-        # The boundary is known before backward so the backend can defer the FSDP
-        # gradient reduction (no_sync) on non-boundary micro-steps.
-        stepped = self._micro % self.accumulation_steps == 0
-        self.backend.backward(loss, is_boundary=stepped)
-        grad_norm, step_metrics = None, None
-        if stepped:
-            loss_denominator = None
-            if out.loss_terms is not None:
-                # A capable backend validates the global denominator in the
-                # optimizer's single host read instead of syncing here.
-                defer_check = getattr(self.backend, "checks_loss_denominator", False)
-                loss_denominator = self._normalize_gradients(
-                    self._ratio_totals["loss"][1], defer_check=bool(defer_check)
-                )
-            if loss_denominator is None:
-                grad_norm = self.backend.step()
-            else:
-                grad_norm = self.backend.step(loss_denominator=loss_denominator)
-            step_metrics = self.strategy.after_step(process_group=self._process_group())
-        result_ratio_metrics = self._ratio_totals if stepped else ratio_metrics
-        result = self._result(
-            out,
-            grad_norm,
-            stepped,
-            ratio_metrics=result_ratio_metrics,
-            sum_metrics=self._sum_totals if stepped else out.sum_metrics,
-            step_metrics=step_metrics,
-        )
-        if stepped:
-            self._ratio_totals = {}
-            self._sum_totals = {}
-        return result
-
-    def _process_group(self):
-        parallel_config = getattr(self.backend, "parallel_config", None)
-        return getattr(parallel_config, "fsdp_process_group", None)
-
-    def _accumulate_ratio_metrics(self, values: Dict[str, Any]) -> None:
-        for name, (raw_numerator, raw_denominator) in values.items():
-            numerator = torch.as_tensor(raw_numerator).detach()
-            denominator = torch.as_tensor(raw_denominator).detach()
-            previous = self._ratio_totals.get(name)
-            if previous is not None:
-                numerator = previous[0] + numerator
-                denominator = previous[1] + denominator
-            self._ratio_totals[name] = (numerator, denominator)
-
-    def _normalize_gradients(
-        self, local_denominator: torch.Tensor, *, defer_check: bool = False
-    ) -> Optional[torch.Tensor]:
-        """Scale gradients by ``world * accumulation / global denominator``.
-
-        With ``defer_check`` the global denominator stays on the device and is
-        returned for the backend step to validate; otherwise it is checked
-        here with a host synchronization. Either way an invalid denominator
-        raises before the optimizer updates any state.
-        """
-        import torch.distributed as dist
-
-        denominator = local_denominator.clone()
-        process_group = self._process_group()
-        world_size = 1
-        if dist.is_available() and dist.is_initialized():
-            world_size = dist.get_world_size(group=process_group)
-            if world_size > 1:
-                dist.all_reduce(
-                    denominator,
-                    op=dist.ReduceOp.SUM,
-                    group=process_group,
-                )
-        if not defer_check:
-            denominator_value = denominator.item()
-            if not math.isfinite(denominator_value) or denominator_value <= 0:
-                raise ValueError("global loss denominator must be finite and positive")
-        # new_full fills on the device; new_tensor would be a synchronizing H2D.
-        scale = (
-            denominator.new_full((), world_size * self.accumulation_steps) / denominator
-        )
-        self.backend.scale_gradients(scale)
-        return denominator if defer_check else None
-
-    def _result(
-        self,
-        out: StepOutput,
-        grad_norm,
-        stepped: bool,
-        *,
-        ratio_metrics: Optional[Dict[str, Any]] = None,
-        sum_metrics: Optional[Dict[str, Any]] = None,
-        step_metrics: Optional[Dict[str, Any]] = None,
-    ) -> StepResult:
-        # EAGLE3 carries per-TTT numerators and denominators.  Preserve those
-        # positions and reduce counts before ratios; scalarizing its lists here
-        # would both collapse the TTT structure and log one rank's local data.
-        metric_device = (
-            out.loss.device
-            if isinstance(out.loss, torch.Tensor)
-            else torch.device("cpu")
-        )
-        process_group = self._process_group()
-        eagle3_model = getattr(self.strategy, "eagle3_model", None)
-        if eagle3_model is not None and not hasattr(eagle3_model, "lk_loss_type"):
-            eagle3_model = getattr(eagle3_model, "module", eagle3_model)
-        objective_metric_name = (
-            "lk_loss"
-            if eagle3_model is not None
-            and getattr(eagle3_model, "lk_loss_type", None) is not None
-            else "kl_loss"
-        )
-        structured = _reduce_eagle3_metrics(
-            out.metrics,
-            device=metric_device,
-            process_group=process_group,
-            ploss_decay=float(getattr(self.strategy, "ploss_decay", 1.0)),
-            reduce=stepped,
-            objective_metric_name=objective_metric_name,
-        )
-        # Structured EAGLE3 metrics are already globally reduced.  Remaining
-        # scalar diagnostics are DP-averaged in a single collective at optimizer
-        # boundaries; non-boundary results stay rank-local.
-        metrics: Dict[str, Any] = dict(structured or {})
-        metrics.update(
-            _reduce_ratio_metrics(
-                out.ratio_metrics if ratio_metrics is None else ratio_metrics,
-                device=metric_device,
-                process_group=process_group,
-                reduce=stepped,
-                sums=out.sum_metrics if sum_metrics is None else sum_metrics,
-            )
-        )
-        scalar_metrics: Dict[str, Any] = {}
-        if "loss" not in metrics:
-            scalar_metrics["loss"] = out.loss.detach()
-        if "accuracy" in out.metrics and "acc" not in metrics:
-            accuracy = out.metrics["accuracy"]
-            if isinstance(accuracy, torch.Tensor):
-                scalar_metrics["acc"] = accuracy.detach().float().mean()
-            elif isinstance(accuracy, (int, float)) and not isinstance(accuracy, bool):
-                scalar_metrics["acc"] = float(accuracy)
-        # Strategies may expose additional scalar diagnostics without teaching
-        # the generic trainer their algorithm-specific names. Keep host schedule
-        # scalars (for example Domino's lambda_base) on the host unless a real
-        # multi-rank DP reduction requires moving them to the loss device.
-        reserved_metric_keys = _EAGLE3_STRUCTURED_METRIC_KEYS | {
-            "accuracy",
-            "accuracy_denom",
-            "loss",
-        }
-        for key, value in out.metrics.items():
-            if key in reserved_metric_keys:
-                continue
-            if isinstance(value, torch.Tensor):
-                if value.numel() != 1:
-                    continue
-                scalar = value.detach().reshape(())
-            elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                scalar = float(value)
-            else:
-                continue
-            scalar_metrics[key] = scalar
-        if stepped:
-            scalar_metrics = _dp_mean_scalars(
-                scalar_metrics,
-                device=metric_device,
-                process_group=process_group,
-            )
-        metrics.update(scalar_metrics)
-        # Strategy step metrics are already identical on every rank.
-        metrics.update(step_metrics or {})
-        if grad_norm is not None:
-            if isinstance(grad_norm, torch.Tensor):
-                grad_norm_metric = grad_norm.detach().float().mean()
-            else:
-                grad_norm_metric = float(grad_norm)
-            metrics["grad_norm"] = grad_norm_metric
-        return StepResult(
-            optimizer_stepped=stepped,
-            metric_values=metrics,
-            has_grad_norm=grad_norm is not None,
-        )
+def _take(items: List[TrainBatch]) -> Iterator[TrainBatch]:
+    """Yield the items and forget them."""
+    while items:
+        yield items.pop()
 
 
 class _AsyncAckRunner:
@@ -791,8 +192,13 @@ class TrainerController:
 
     def __init__(
         self,
-        core: TrainerCore,
+        runner: StepRunner,
         *,
+        strategy_name: str,
+        rank: int,
+        world_size: int,
+        accumulation_steps: int = 1,
+        data_parallel_size: int = 1,
         run_id: str,
         output_dir: str = "./output",
         save_interval: int = 0,
@@ -822,7 +228,16 @@ class TrainerController:
                 f"describe the same mid-epoch position and must be zero or "
                 f"nonzero together"
             )
-        self.core = core
+        self.runner = runner
+        # Recorded in every checkpoint and checked on resume.
+        self.strategy_name = strategy_name
+        # This process's place in the job, from its topology.
+        self.rank = rank
+        self.world_size = world_size
+        # Micro-batches per optimizer update.
+        self.accumulation_steps = max(1, accumulation_steps)
+        # Ranks that receive different samples; scales the logged throughput.
+        self.data_parallel_size = data_parallel_size
         self.run_id = run_id
         self.output_dir = output_dir
         self.save_interval = save_interval
@@ -837,7 +252,7 @@ class TrainerController:
         self.max_steps = max_steps
         # Schedule horizon for step-dependent losses (Domino's lambda_base decay);
         # distinct from max_steps, an optional early-stop CAP. Falls back to
-        # max_steps; None means schedule-reading strategies decay nothing.
+        # max_steps; None means schedule-reading objectives decay nothing.
         self.total_steps = total_steps if total_steps is not None else max_steps
         self.num_epochs = num_epochs
         self.logger = logger
@@ -866,7 +281,13 @@ class TrainerController:
         # with its trained prefix already removed. Suppress the generic iterable
         # seek exactly once; consuming ``start_batch`` again would skip fresh data.
         self._data_prepositioned = bool(data_prepositioned)
-        self._last_result: Optional[StepResult] = None
+        self._last_result: Optional[StepMetrics] = None
+        self._pending_ack: List[str] = []
+        self._perf = _PerfWindow()
+        # Set once fit() has raised. Whatever failed (a window, a batch pull,
+        # an acknowledgement), the data position is then ahead of the work
+        # that was committed, so the run can neither continue nor be saved.
+        self._failed: Optional[str] = None
         self._last_eval_metrics: Dict[str, Any] = {}
         self.last_checkpoint_step: Optional[int] = None
         from specforge.training.profiling import ProfilingOptions, StepProfiler
@@ -880,7 +301,7 @@ class TrainerController:
     @property
     def last_metrics(self) -> Dict[str, Any]:
         metrics = (
-            dict(self._last_result.materialize_metrics())
+            dict(self._last_result.materialize())
             if self._last_result is not None
             else {}
         )
@@ -893,9 +314,7 @@ class TrainerController:
             self.max_steps is not None and self.global_step >= self.max_steps
         ):
             return None
-        import torch.distributed as dist
-
-        if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+        if self.rank != 0:
             return None
         from tqdm import tqdm
 
@@ -910,6 +329,7 @@ class TrainerController:
         )
 
     def fit(self, data: Iterable[TrainBatch]) -> int:
+        self._refuse_after_failure("continue")
         progress = self._make_progress_bar()
         if self.async_ack and self.ack_fn is not None:
             self._ack_runner = _AsyncAckRunner(self.ack_fn)
@@ -919,11 +339,20 @@ class TrainerController:
             self._close_ack_runner(None)
             return step
         except BaseException as exc:
+            self._failed = f"{type(exc).__name__}: {exc}"
             self._close_ack_runner(exc)
             raise
         finally:
             if progress is not None:
                 progress.close()
+
+    def _refuse_after_failure(self, action: str) -> None:
+        if self._failed is not None:
+            raise RuntimeError(
+                f"training cannot {action}: an earlier fit() of this run failed "
+                "after consuming work that was never committed "
+                f"({self._failed}); resume from its last checkpoint"
+            )
 
     def _close_ack_runner(self, primary: Optional[BaseException]) -> None:
         runner, self._ack_runner = self._ack_runner, None
@@ -961,20 +390,162 @@ class TrainerController:
                 self.max_steps,
             )
             return self.global_step
-        module = self.core.strategy.trainable_module()
-        module.train()
         # Rank0-broadcast once: rank-local assembly must not let ranks enter or
         # skip the evaluator's collectives independently.
         eval_enabled = self._rank0_decision(
             self.eval_interval > 0 and self.eval_data_factory is not None
         )
-        pending_ack: List[str] = []
-        perf_window_started = time.perf_counter()
-        perf_window_steps = 0
-        perf_window_samples = 0
-        perf_data_wait_s = 0.0
-        perf_train_compute_s = 0.0
-        perf_durable_ack_s = 0.0
+        self._pending_ack = []
+        self._perf = perf = _PerfWindow()
+        for window in self._windows(data):
+            ctx = StepContext(
+                global_step=self.global_step,
+                total_steps=self.total_steps,
+                collect_detailed_metrics=(
+                    self.logger is not None
+                    and (self.global_step + 1) % max(1, self.log_interval) == 0
+                ),
+                accumulation_steps=self.accumulation_steps,
+            )
+            # The frame pulls the rest of the window while it runs; that time
+            # is the data path's, not the step's.
+            window_started = time.perf_counter()
+            stream_before = perf.stream_s
+            result = run_window(self.runner, window, ctx)
+            perf.train_compute_s += (time.perf_counter() - window_started) - (
+                perf.stream_s - stream_before
+            )
+            # Everything keyed on optimizer steps fires only here, once the
+            # window's update is applied.
+            self.global_step += 1
+            self._last_result = result
+            self._last_eval_metrics = {}
+            perf.steps += 1
+            self._step_profiler.after_optimizer_step(self.global_step)
+            if self.ack_fn is not None:
+                # durable ack transaction at the optimizer-step boundary
+                durable_ack_started = time.perf_counter()
+                if self._ack_runner is None:
+                    self.ack_fn(self._pending_ack, self.global_step)
+                else:
+                    # Waits only for step N-1's ack; step N's overlaps
+                    # the next step's compute.
+                    self._ack_runner.submit(self._pending_ack, self.global_step)
+                perf.durable_ack_s += time.perf_counter() - durable_ack_started
+                self._pending_ack = []
+            if self.logger and self.global_step % max(1, self.log_interval) == 0:
+                log_metrics = dict(result.materialize())
+                learning_rate = result.learning_rate
+                if learning_rate is not None:
+                    log_metrics["lr"] = learning_rate
+                perf_elapsed_s = max(time.perf_counter() - perf.started, 1e-12)
+                # Time the training thread was BLOCKED on durable acks; in
+                # async mode the ack itself runs behind the next step.
+                perf.durable_ack_s += self._ack_flush_wait_s
+                self._ack_flush_wait_s = 0.0
+                if self._ack_runner is not None:
+                    background_s = self._ack_runner.pop_exec_seconds()
+                    log_metrics["perf/durable_ack_background_time_s"] = (
+                        background_s / max(1, perf.steps)
+                    )
+                log_metrics.update(
+                    {
+                        "perf/optimizer_steps_per_hour": (
+                            perf.steps * 3600.0 / perf_elapsed_s
+                        ),
+                        "perf/optimizer_step_time_s": (
+                            perf_elapsed_s / max(1, perf.steps)
+                        ),
+                        "perf/data_wait_time_s": (
+                            perf.data_wait_s / max(1, perf.steps)
+                        ),
+                        "perf/train_compute_time_s": (
+                            perf.train_compute_s / max(1, perf.steps)
+                        ),
+                        "perf/durable_ack_time_s": (
+                            perf.durable_ack_s / max(1, perf.steps)
+                        ),
+                        "perf/global_samples_per_second": (
+                            perf.samples * self.data_parallel_size / perf_elapsed_s
+                        ),
+                    }
+                )
+                # Loader wait attribution: producer bucket = capture or
+                # dispatch cannot keep up, fetch bucket = transfer is slow.
+                perf_snapshot = getattr(data, "perf_counters_snapshot", None)
+                if callable(perf_snapshot):
+                    loader = perf_snapshot(reset=True)
+                    steps = max(1, perf.steps)
+                    samples = max(1.0, loader["fetch_samples"])
+                    log_metrics.update(
+                        {
+                            "perf/data_wait_producer_s": (
+                                loader["wait_producer_s"] / steps
+                            ),
+                            "perf/data_wait_fetch_s": (loader["wait_fetch_s"] / steps),
+                            "perf/fetch_seconds_per_sample": (
+                                loader["fetch_s"] / samples
+                            ),
+                            "perf/fetch_delivered_gib_per_s": (
+                                loader["fetch_bytes"]
+                                / (1 << 30)
+                                / max(1e-12, perf_elapsed_s)
+                            ),
+                        }
+                    )
+                self.logger(log_metrics, self.global_step)
+                self._perf = perf = _PerfWindow()
+            eval_metrics: Optional[Dict[str, Any]] = None
+            if eval_enabled and self.global_step % self.eval_interval == 0:
+                eval_metrics = self.evaluate_configured()
+                if eval_metrics:
+                    if self.logger:
+                        self.logger(eval_metrics, self.global_step)
+                    self._last_eval_metrics = dict(eval_metrics)
+            # ``is_better`` is collective (rank0 verdict broadcast inside
+            # the manager); its guard is rank-identical because eval metrics
+            # are DP-reduced. Empty eval metrics skip best tracking.
+            interval_hit = bool(
+                self.save_interval and self.global_step % self.save_interval == 0
+            )
+            is_best = bool(
+                eval_metrics and self._checkpoint_manager().is_better(eval_metrics)
+            )
+            if interval_hit or is_best:
+                self.save_checkpoint(self.global_step)
+            if is_best:
+                self._checkpoint_manager().update_best(self.global_step, eval_metrics)
+            if progress is not None:
+                progress.update(1)
+            if self.max_steps is not None and self.global_step >= self.max_steps:
+                return self.global_step
+        return self.global_step
+
+    def _windows(self, data: Iterable[TrainBatch]) -> Iterator[Iterator[TrainBatch]]:
+        """Cut the training stream into optimizer windows, lazily.
+
+        A window spans epoch boundaries, so accumulation does not restart at
+        an epoch. Each window has its first micro-batch in hand, which is how
+        the end of the stream at a boundary differs from its end inside a
+        window; the rest is pulled as the frame consumes it. The run loop
+        keeps no reference to a micro-batch it has handed over.
+        """
+        stream = self._batches(data)
+        first: List[TrainBatch] = []
+        for batch in stream:
+            first.append(batch)
+            del batch
+            yield itertools.chain(
+                _take(first), itertools.islice(stream, self.accumulation_steps - 1)
+            )
+
+    def _batches(self, data: Iterable[TrainBatch]) -> Iterator[TrainBatch]:
+        """Yield the training stream epoch after epoch, keeping its position.
+
+        The position, the pending acknowledgements and the data wait are
+        updated as each batch is pulled, whoever pulls it.
+        """
+        resumed = time.perf_counter()
         for epoch in range(self.epoch, self.num_epochs):
             self.epoch = epoch
             if hasattr(data, "set_epoch"):
@@ -1003,154 +574,25 @@ class TrainerController:
                     batch = next(_it)
                 except StopIteration:
                     break
-                perf_data_wait_s += time.perf_counter() - data_wait_started
-                perf_window_samples += len(batch.sample_ids)
+                self._perf.data_wait_s += time.perf_counter() - data_wait_started
+                self._perf.samples += len(batch.sample_ids)
                 self._epoch_batch += 1
                 self._epoch_samples += len(batch.sample_ids)
                 self.micro_step += 1
                 if self.ack_fn is not None:
-                    pending_ack.extend(batch.sample_ids)
+                    self._pending_ack.extend(batch.sample_ids)
                 self._step_profiler.before_micro_step(self.global_step)
-                train_compute_started = time.perf_counter()
-                result = self.core.train_step(
-                    batch,
-                    ctx=StepContext(
-                        global_step=self.global_step,
-                        total_steps=self.total_steps,
-                        collect_detailed_metrics=(
-                            self.logger is not None
-                            and (self.global_step + 1) % max(1, self.log_interval) == 0
-                        ),
-                    ),
-                )
-                perf_train_compute_s += time.perf_counter() - train_compute_started
-                # grad accumulated but optimizer has not stepped yet; everything
-                # keyed on optimizer steps fires only at the boundary.
-                if not result.optimizer_stepped:
-                    continue
-                self.global_step += 1
-                self._last_result = result
-                self._last_eval_metrics = {}
-                perf_window_steps += 1
-                self._step_profiler.after_optimizer_step(self.global_step)
-                if self.ack_fn is not None:
-                    # durable ack transaction at the optimizer-step boundary
-                    durable_ack_started = time.perf_counter()
-                    if self._ack_runner is None:
-                        self.ack_fn(pending_ack, self.global_step)
-                    else:
-                        # Waits only for step N-1's ack; step N's overlaps
-                        # the next step's compute.
-                        self._ack_runner.submit(pending_ack, self.global_step)
-                    perf_durable_ack_s += time.perf_counter() - durable_ack_started
-                    pending_ack = []
-                if self.logger and self.global_step % max(1, self.log_interval) == 0:
-                    log_metrics = dict(result.materialize_metrics())
-                    optimizer = getattr(self.core.backend, "optimizer", None)
-                    get_learning_rate = getattr(optimizer, "get_learning_rate", None)
-                    if callable(get_learning_rate):
-                        log_metrics["lr"] = float(get_learning_rate())
-                    perf_elapsed_s = max(
-                        time.perf_counter() - perf_window_started,
-                        1e-12,
+                self._perf.stream_s += time.perf_counter() - resumed
+                # Suspended here until the next batch is asked for, which may
+                # be a whole replay later: hold no reference meanwhile.
+                handed = [
+                    replace(
+                        batch, metadata={**batch.metadata, EPOCH_METADATA_KEY: epoch}
                     )
-                    parallel = getattr(self.core.backend, "parallel_config", None)
-                    world_size = int(getattr(parallel, "world_size", 1))
-                    tp_size = int(getattr(parallel, "tp_size", 1))
-                    sp_size = int(getattr(parallel, "sp_size", 1))
-                    data_parallel_size = max(1, world_size // (tp_size * sp_size))
-                    # Time the training thread was BLOCKED on durable acks; in
-                    # async mode the ack itself runs behind the next step.
-                    perf_durable_ack_s += self._ack_flush_wait_s
-                    self._ack_flush_wait_s = 0.0
-                    if self._ack_runner is not None:
-                        background_s = self._ack_runner.pop_exec_seconds()
-                        log_metrics["perf/durable_ack_background_time_s"] = (
-                            background_s / max(1, perf_window_steps)
-                        )
-                    log_metrics.update(
-                        {
-                            "perf/optimizer_steps_per_hour": (
-                                perf_window_steps * 3600.0 / perf_elapsed_s
-                            ),
-                            "perf/optimizer_step_time_s": (
-                                perf_elapsed_s / max(1, perf_window_steps)
-                            ),
-                            "perf/data_wait_time_s": (
-                                perf_data_wait_s / max(1, perf_window_steps)
-                            ),
-                            "perf/train_compute_time_s": (
-                                perf_train_compute_s / max(1, perf_window_steps)
-                            ),
-                            "perf/durable_ack_time_s": (
-                                perf_durable_ack_s / max(1, perf_window_steps)
-                            ),
-                            "perf/global_samples_per_second": (
-                                perf_window_samples
-                                * data_parallel_size
-                                / perf_elapsed_s
-                            ),
-                        }
-                    )
-                    # Loader wait attribution: producer bucket = capture or
-                    # dispatch cannot keep up, fetch bucket = transfer is slow.
-                    perf_snapshot = getattr(data, "perf_counters_snapshot", None)
-                    if callable(perf_snapshot):
-                        loader = perf_snapshot(reset=True)
-                        steps = max(1, perf_window_steps)
-                        samples = max(1.0, loader["fetch_samples"])
-                        log_metrics.update(
-                            {
-                                "perf/data_wait_producer_s": (
-                                    loader["wait_producer_s"] / steps
-                                ),
-                                "perf/data_wait_fetch_s": (
-                                    loader["wait_fetch_s"] / steps
-                                ),
-                                "perf/fetch_seconds_per_sample": (
-                                    loader["fetch_s"] / samples
-                                ),
-                                "perf/fetch_delivered_gib_per_s": (
-                                    loader["fetch_bytes"]
-                                    / (1 << 30)
-                                    / max(1e-12, perf_elapsed_s)
-                                ),
-                            }
-                        )
-                    self.logger(log_metrics, self.global_step)
-                    perf_window_started = time.perf_counter()
-                    perf_window_steps = 0
-                    perf_window_samples = 0
-                    perf_data_wait_s = 0.0
-                    perf_train_compute_s = 0.0
-                    perf_durable_ack_s = 0.0
-                eval_metrics: Optional[Dict[str, Any]] = None
-                if eval_enabled and self.global_step % self.eval_interval == 0:
-                    eval_metrics = self.evaluate_configured()
-                    module.train()
-                    if eval_metrics:
-                        if self.logger:
-                            self.logger(eval_metrics, self.global_step)
-                        self._last_eval_metrics = dict(eval_metrics)
-                # ``is_better`` is collective (rank0 verdict broadcast inside
-                # the manager); its guard is rank-identical because eval metrics
-                # are DP-reduced. Empty eval metrics skip best tracking.
-                interval_hit = bool(
-                    self.save_interval and self.global_step % self.save_interval == 0
-                )
-                is_best = bool(
-                    eval_metrics and self._checkpoint_manager().is_better(eval_metrics)
-                )
-                if interval_hit or is_best:
-                    self.save_checkpoint(self.global_step)
-                if is_best:
-                    self._checkpoint_manager().update_best(
-                        self.global_step, eval_metrics
-                    )
-                if progress is not None:
-                    progress.update(1)
-                if self.max_steps is not None and self.global_step >= self.max_steps:
-                    return self.global_step
+                ]
+                del batch
+                yield handed.pop()
+                resumed = time.perf_counter()
             self._epoch_batch = 0
             self._epoch_samples = 0
             # Persist the *next* epoch after a naturally exhausted pass.  A
@@ -1158,15 +600,7 @@ class TrainerController:
             # work, not epoch ``N`` at batch zero (which would replay that
             # entire epoch on resume).
             self.epoch = epoch + 1
-        remainder = self.core.accumulation_remainder
-        if remainder:
-            raise RuntimeError(
-                "training stream ended with incomplete gradient accumulation: "
-                f"received {remainder} of {self.core.accumulation_steps} "
-                "micro-batches after the last optimizer step; no partial "
-                "optimizer step or durable acknowledgement was committed"
-            )
-        return self.global_step
+        self._perf.stream_s += time.perf_counter() - resumed
 
     def close_profiler(self) -> None:
         """Finalize a partial profiling window on every training exit path."""
@@ -1191,7 +625,6 @@ class TrainerController:
         with data as entered:
             return self.evaluate(data if entered is None else entered)
 
-    @torch.no_grad()
     def evaluate(self, data: Optional[Iterable[TrainBatch]]) -> Dict[str, Any]:
         """Full-pass eval via :class:`Evaluator`.
 
@@ -1202,35 +635,16 @@ class TrainerController:
         from specforge.eval import Evaluator
 
         self._flush_durable_ack()
-        module = self.core.strategy.trainable_module()
-        was_training = module.training
-        module.eval()
         # Use the train path's live context so schedule-dependent losses (for
         # example Domino's lambda_base) are not evaluated as if at step zero.
-        # The evaluator reads loss and accuracy: skip the diagnostics unless
-        # the strategy's evaluation reports them.
-        ctx = StepContext(
-            global_step=self.global_step,
-            total_steps=self.total_steps,
-            collect_detailed_metrics=self.core.strategy.evaluation_diagnostics,
-        )
-        try:
-            return Evaluator().run(
-                lambda batch: self.core.strategy.forward_loss(batch, ctx), data
-            )
-        finally:
-            module.train(was_training)
+        ctx = StepContext(global_step=self.global_step, total_steps=self.total_steps)
+        return Evaluator().run(self.runner, data, ctx)
 
-    @staticmethod
-    def _rank0_decision(flag: bool) -> bool:
+    def _rank0_decision(self, flag: bool) -> bool:
         """Broadcast rank0's verdict for a collective-bearing branch."""
-        if (
-            not torch.distributed.is_available()
-            or not torch.distributed.is_initialized()
-            or torch.distributed.get_world_size() == 1
-        ):
+        if self.world_size == 1:
             return bool(flag)
-        box = [bool(flag)] if torch.distributed.get_rank() == 0 else [False]
+        box = [bool(flag)] if self.rank == 0 else [False]
         torch.distributed.broadcast_object_list(box, src=0)
         return bool(box[0])
 
@@ -1244,57 +658,63 @@ class TrainerController:
         return self._checkpoint_mgr
 
     def save_checkpoint(self, step: int) -> Checkpoint:
+        # After a failed fit() the data position is ahead of the applied
+        # updates; saving it would replace a good checkpoint of this step.
+        self._refuse_after_failure("be saved")
         # A checkpoint must never be ahead of its durable ack: resume requires
         # the ledger marker to equal the checkpoint step.
         self._flush_durable_ack()
-        self.core.strategy.before_checkpoint()
-        # Every rank participates: FSDP model gathering is collective and every
-        # rank persists its RNG. Sharded optimizer state stays rank-local; the
-        # identical DDP optimizer is written once in the shared rank0 payload.
-        full = self.core.backend.state_dict()
+        # Every rank participates: gathering a sharded model is collective and
+        # every rank saves its own state. A rank that fails once the gather is
+        # over, copying its optimizer state for one, reports it through the
+        # agreement; raising here would leave the others waiting in it. A
+        # failure inside the gather propagates: the ranks are apart already.
+        state = failure = None
+        try:
+            state = self.runner.checkpoint_state()
+        except RankFailure as error:
+            failure = error
+        # What rank 0 records for resume has to hold for every rank; a
+        # difference raises here, before anything is written.
+        try:
+            self.runner.agree(
+                None if failure is None else str(failure),
+                value=None if state is None else ("loss kernels", state.kernels),
+            )
+        except Exception:
+            if failure is not None:
+                # The rank that failed raises what it failed with.
+                raise failure.__cause__ or failure
+            raise
         mgr = self._checkpoint_manager()
-        replicated_optimizer = bool(
-            getattr(self.core.backend, "optimizer_state_is_replicated", False)
-        )
         shared = None
         if mgr.is_rank0():
             shared = {
-                "draft_state_dict": self.core.strategy.checkpoint_state_filter(
-                    full["model"]
-                ),
+                "draft_state_dict": state.draft,
                 "global_step": step,
                 "epoch": self.epoch,
                 "epoch_batch": self._epoch_batch,
                 "epoch_samples": self._epoch_samples,
-                "strategy": self.core.strategy.name,
+                "strategy": self.strategy_name,
                 "run_id": self.run_id,
-                "world_size": (
-                    torch.distributed.get_world_size()
-                    if torch.distributed.is_initialized()
-                    else 1
-                ),
+                "world_size": self.world_size,
                 **self.checkpoint_extra,
             }
-            if replicated_optimizer:
-                # DDP ranks have identical parameters, gradients, optimizer
-                # moments, and scheduler state. Persist that large state once;
-                # rank files still preserve their distinct RNG streams.
-                shared["replicated_optimizer_state"] = full["optimizer"]
-        ckpt_dir = mgr.save(
-            shared,
-            step,
-            rank_state={
-                "optimizer": None if replicated_optimizer else full["optimizer"],
-                "rng": full["rng"],
-            },
-        )
+            if "canonical_loss_implementations" in shared:
+                # Write the exact kernel snapshot that was agreed across ranks above.
+                shared["canonical_loss_implementations"] = dict(state.kernels)
+            if state.replicated is not None:
+                # Saved once in the shared payload; the rank files still keep
+                # each rank's own state.
+                shared["replicated_optimizer_state"] = state.replicated
+        ckpt_dir = mgr.save(shared, step, rank_state=state.rank)
         self.last_checkpoint_step = step
         return Checkpoint(
             checkpoint_uri=f"file://{os.path.abspath(ckpt_dir)}",
             global_step=step,
             epoch=self.epoch,
-            strategy=self.core.strategy.name,
+            strategy=self.strategy_name,
         )
 
 
-__all__ = ["TrainerCore", "TrainerController", "Checkpoint", "StepResult"]
+__all__ = ["TrainerController", "Checkpoint"]

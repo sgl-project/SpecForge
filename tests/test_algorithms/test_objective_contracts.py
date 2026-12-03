@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from specforge.algorithms.objectives import build_objective_model
-from specforge.algorithms.objectives.base import ObjectiveResult, microbatch_mean
+from specforge.algorithms.objectives.base import ObjectiveResult
 from specforge.algorithms.objectives.execution import evaluate_predictions
 from specforge.algorithms.objectives.inputs import prepare_blocks
 from specforge.algorithms.objectives.losses import PositionWeighting, TokenLoss
@@ -49,17 +49,9 @@ def build_runtime(architecture, *, dtype=None, **selection):
 
 
 class ObjectiveContractTest(unittest.TestCase):
-    def test_fractional_denominator_and_microbatch_mean(self):
+    def test_fractional_denominator_and_default_weighting(self):
         first = ObjectiveResult(torch.tensor(0.6), torch.tensor(0.2))
-        second = ObjectiveResult(torch.tensor(10.0), torch.tensor(2.0))
         self.assertAlmostEqual(first.loss.item(), 3)
-        means = [microbatch_mean(x) for x in (first, second)]
-        self.assertAlmostEqual(
-            (
-                sum(x.numerator for x in means) / sum(x.denominator for x in means)
-            ).item(),
-            4,
-        )
         self.assertEqual(
             ObjectiveResult(torch.tensor(0.0), torch.tensor(0.0)).loss.item(), 0
         )
@@ -315,6 +307,20 @@ class ObjectiveContractTest(unittest.TestCase):
         ).sum(-1)
         torch.testing.assert_close(result.loss, ce[:, [0, 1, 3, 4]].mean())
         self.assertEqual(result.denominator.item(), 1)
+
+    def test_peagle_accuracy_counts_out_of_vocabulary_teacher_tokens(self):
+        config = peagle_config()
+        model = build_draft_model(config)
+        install_mapping(model)
+        batch = training_batch(config)
+        batch["target_logits"] = torch.zeros(1, 9, config.vocab_size)
+        batch["target_logits"][..., 1] = 20  # Outside the even-ID draft vocabulary.
+        runtime = build_objective_model(model, options={"num_depths": 1})
+        result = runtime(batch, step=0, total_steps=None)
+        # the loss skips all six supervised positions; the accuracy misses them
+        for name in ("acc_0", "acc"):
+            self.assertEqual(result.ratios[name][0].item(), 0)
+            self.assertEqual(result.ratios[name][1].item(), 6)
 
     def test_registered_loss_extends_existing_algorithm(self):
         from specforge.algorithms.objectives import register_loss
@@ -580,9 +586,70 @@ class ObjectiveContractTest(unittest.TestCase):
         _, mtp = build_runtime("MTPDraftModel")
         self.assertEqual(mtp.weighting, PositionWeighting())
 
+    def test_window_statistic_cannot_take_a_keyword_of_the_forward(self):
+        from specforge.algorithms.objectives.registry import WindowStatistic
+
+        for name in (
+            "prepass",
+            "step",
+            "total_steps",
+            "batch",
+            "collect_detailed_metrics",
+        ):
+            with self.subTest(argument=name):
+                with self.assertRaisesRegex(ValueError, "takes that keyword itself"):
+                    WindowStatistic(ratio_name="ce", argument_name=name)
+        WindowStatistic(ratio_name="ce", argument_name="alignment_ce")
+
+    def test_statistic_argument_is_given_in_every_call(self):
+        """Zero in a prepass, the pooled ratio in a replay, None otherwise."""
+        _, dspine = build_runtime("DSpineDraftModel")
+        self.assertEqual(dspine.replay_arguments({}), {"alignment_ce": None})
+        prepass = dspine.replay_arguments({}, prepass=True)["alignment_ce"]
+        self.assertEqual((prepass.item(), prepass.requires_grad), (0.0, False))
+        sums = {"alignment_ce": torch.tensor([768.0, 257.0])}
+        replay = dspine.replay_arguments(sums)["alignment_ce"]
+        self.assertEqual(replay.item(), (torch.tensor(768.0) / 257).item())
+        empty = {"alignment_ce": torch.tensor([3.0, 0.0])}
+        self.assertEqual(dspine.replay_arguments(empty)["alignment_ce"].item(), 3.0)
+        # An objective without a statistic takes no such argument.
+        _, dflash = build_runtime("DFlashDraftModel")
+        self.assertEqual(dflash.replay_arguments({}), {})
+        self.assertEqual(dflash.replay_arguments({}, prepass=True), {})
+
     def test_dspark_returns_a_per_microbatch_mean(self):
         """Microbatches are averaged as means, like main, not pooled by token."""
         config, runtime = build_runtime("DSparkDraftModel")
-        result = runtime(training_batch(config), step=0, total_steps=1)
+        batch = training_batch(config)
+        torch.manual_seed(3)
+        result = runtime(batch, step=0, total_steps=1)
         self.assertEqual(result.denominator.item(), 1)
         torch.testing.assert_close(result.loss, result.numerator)
+        # A training call also hands every term to the runner, which pools
+        # each denominator over the ranks; on one rank that is this loss.
+        self.assertEqual(runtime.registration.training.reduction, "microbatch")
+        self.assertEqual(len(result.terms), 2)
+        self.assertTrue(all(not d.requires_grad for _, _, d in result.terms))
+        torch.testing.assert_close(
+            sum(c * n / d for c, n, d in result.terms), result.loss, rtol=0, atol=0
+        )
+        # A protocol whose batches contradict its declaration is refused where
+        # both are in hand, in evaluation as well.
+        registration = runtime.registration
+        runtime.registration = replace(
+            registration, training=replace(registration.training, reduction="window")
+        )
+        for mode in (runtime.train, runtime.eval):
+            mode()
+            with self.assertRaisesRegex(
+                ValueError, "declares the 'window' reduction and returned a 'global_"
+            ):
+                runtime(batch, step=0, total_steps=1)
+        runtime.registration = registration
+        # Outside training every term is normalized on its own rank.
+        runtime.eval()
+        torch.manual_seed(3)
+        with torch.no_grad():
+            evaluated = runtime(batch, step=0, total_steps=1)
+        self.assertEqual(evaluated.terms, ())
+        self.assertEqual(evaluated.denominator.item(), 1)

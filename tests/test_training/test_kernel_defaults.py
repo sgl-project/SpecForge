@@ -1,14 +1,12 @@
 """Unset kernel settings resolve to the validated defaults; explicit ones are strict."""
 
 import unittest
-from unittest.mock import Mock
 
 import torch
 
 from specforge.modeling.draft.layers.conv.grouped_causal import GroupedCausalConv
 from specforge.modeling.draft.layers.kernels import configure_kernels, liger_hidden_act
 from specforge.training.canonical import liger_choice
-from specforge.training.strategies.canonical import CanonicalTrainStrategy
 from tests.test_algorithms.test_objective_contracts import build_runtime
 from tests.test_config.test_recipe_execution_defaults import protocol_chunk
 
@@ -101,17 +99,13 @@ class KernelDefaultsTest(unittest.TestCase):
             with self.subTest(architecture=architecture):
                 self.assertEqual(protocol_chunk(architecture), expected)
 
-    def test_implementations_are_agreed_before_a_checkpoint(self):
+    def test_objective_model_reports_the_implementations_it_resolved(self):
         _, runtime = build_runtime("DFlashDraftModel")
-        strategy = CanonicalTrainStrategy(
-            runtime,
-            name="dflash",
-            objective="dflash",
-            required_features=runtime.registration.inputs,
-        )
-        runtime.loss_implementations.agree = Mock()
-        strategy.before_checkpoint()
-        runtime.loss_implementations.agree.assert_called_once_with()
+        runtime.loss_implementations.names["0:0"] = "reference"
+        kernels = runtime.kernel_record()
+        self.assertEqual(kernels, {"0:0": "reference"})
+        # A copy: what a checkpoint compares must not change under it.
+        self.assertIsNot(kernels, runtime.loss_implementations.names)
 
 
 if __name__ == "__main__":

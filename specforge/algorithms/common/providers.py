@@ -150,10 +150,10 @@ class DraftConfigProvider:
 class StepRuntimeConfig(Mapping[str, Any]):
     """Resolved step options and checkpoint policy for one training run.
 
-    The mapping interface exposes only strategy constructor options, so the
-    existing runtime builders can forward this object through their
-    ``strategy_kwargs`` seam. ``Trainer`` additionally reads the immutable
-    checkpoint metadata carried alongside those options.
+    The mapping interface exposes only the step options, which the resume
+    contract records. The runtime builders forward this object through their
+    ``strategy_kwargs`` argument; ``Trainer`` reads the immutable checkpoint
+    metadata carried alongside the options.
     """
 
     options: Mapping[str, Any]
@@ -232,19 +232,6 @@ class StepRuntimeConfig(Mapping[str, Any]):
 
 
 @dataclass(frozen=True)
-class StepProvider:
-    """Factories and persistence hooks for one algorithm's training step."""
-
-    build: Factory
-    uses_external_target_head: bool
-
-    def __post_init__(self) -> None:
-        _factories_are_callable((("build", self.build),))
-        if not isinstance(self.uses_external_target_head, bool):
-            raise TypeError("uses_external_target_head must be a bool")
-
-
-@dataclass(frozen=True)
 class ModelProvider:
     """Algorithm-owned model assembly hooks.
 
@@ -296,10 +283,11 @@ class OfflineCaptureLayout:
     aux_feature: str | None
     last_hidden_feature: str | None
     passthrough: Tuple[Tuple[str, str], ...]
+    mtp_hidden_feature: str | None = None
 
     def __post_init__(self) -> None:
         _non_empty(self.capture_method, field_name="capture_method")
-        for field_name in ("aux_feature", "last_hidden_feature"):
+        for field_name in ("aux_feature", "last_hidden_feature", "mtp_hidden_feature"):
             value = getattr(self, field_name)
             if value is not None:
                 _non_empty(value, field_name=field_name)
@@ -330,6 +318,8 @@ class OfflineCaptureLayout:
             names.append(self.aux_feature)
         if self.last_hidden_feature is not None:
             names.append(self.last_hidden_feature)
+        if self.mtp_hidden_feature is not None:
+            names.append(self.mtp_hidden_feature)
         return tuple(names)
 
     def materialize(self, sources: Mapping[str, Any]) -> dict[str, Any]:
@@ -340,6 +330,8 @@ class OfflineCaptureLayout:
             mappings.append((self.aux_feature, "aux_hidden_states"))
         if self.last_hidden_feature is not None:
             mappings.append((self.last_hidden_feature, "last_hidden_states"))
+        if self.mtp_hidden_feature is not None:
+            mappings.append((self.mtp_hidden_feature, "mtp_hidden_states"))
 
         record = {}
         for feature_name, source_key in mappings:
@@ -394,12 +386,14 @@ class ServerCaptureLayout:
     last_hidden_feature: str | None
     passthrough: Tuple[Tuple[str, str, Tuple[int, ...]], ...]
     attention_mask_feature: str | None = None
+    mtp_hidden_feature: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
             "aux_feature",
             "last_hidden_feature",
             "attention_mask_feature",
+            "mtp_hidden_feature",
         ):
             value = getattr(self, field_name)
             if value is not None:
@@ -429,6 +423,7 @@ class ServerCaptureLayout:
                         self.aux_feature,
                         self.last_hidden_feature,
                         self.attention_mask_feature,
+                        self.mtp_hidden_feature,
                     )
                     if feature is not None
                 ),
@@ -505,7 +500,6 @@ class AlgorithmProviders:
     """Executable providers paired with one pure ``AlgorithmSpec``."""
 
     algorithm_name: str
-    step: StepProvider
     model: ModelProvider
     offline: Tuple[OfflineDataProvider, ...] = ()
     server_streaming: Tuple[ServerStreamingProvider, ...] = ()
@@ -513,8 +507,6 @@ class AlgorithmProviders:
 
     def __post_init__(self) -> None:
         _non_empty(self.algorithm_name, field_name="algorithm_name")
-        if not isinstance(self.step, StepProvider):
-            raise TypeError("step must be a StepProvider")
         if not isinstance(self.model, ModelProvider):
             raise TypeError("model must be a ModelProvider")
         offline = tuple(self.offline)
@@ -692,6 +684,7 @@ def resolve_server_capture_layout(
             "aux_feature",
             "last_hidden_feature",
             "attention_mask_feature",
+            "mtp_hidden_feature",
         ):
             selected = getattr(layout, field_name)
             if selected is not None and selected != getattr(
@@ -732,7 +725,6 @@ __all__ = [
     "ServerCaptureLayout",
     "ServerInputAdapter",
     "ServerStreamingProvider",
-    "StepProvider",
     "StepRuntimeConfig",
     "checkpoint_key_fingerprint",
     "make_registration",

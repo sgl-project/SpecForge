@@ -1,7 +1,6 @@
 import tempfile
 import unittest
 from copy import deepcopy
-from dataclasses import replace
 from datetime import timedelta
 
 import torch
@@ -9,23 +8,26 @@ import torch.distributed as dist
 import torch.multiprocessing as multiprocessing
 from torch import nn
 
+from specforge.algorithms.objectives.base import ObjectiveResult
 from specforge.runtime.contracts import TrainBatch
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
-from specforge.training.controller import TrainerCore
-from specforge.training.strategies.base import StepOutput
+from specforge.training.contracts import StepContext
+from specforge.training.frame import run_window
+from specforge.training.runner import DataParallelRunner
+from tests.test_runtime._fixtures import FakeProgram, fake_spec
 
 
-class _Strategy:
-    def __init__(self, model):
-        self.model = model
+class _Program(FakeProgram):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(4, 2, bias=False)
 
-    def forward_loss(self, batch, ctx=None):
-        return StepOutput(
-            loss=self.model(batch.tensors["input"]).square().mean(), metrics={}
+    def forward(
+        self, tensors, *, step, total_steps, collect_detailed_metrics, **replay
+    ):
+        return ObjectiveResult(
+            self.linear(tensors["input"]).square().mean(), torch.ones(())
         )
-
-    def after_step(self, *, process_group=None):
-        return {}
 
 
 class _Optimizer(torch.optim.SGD):
@@ -34,15 +36,14 @@ class _Optimizer(torch.optim.SGD):
         self.zero_grad(set_to_none=True)
 
 
-class _ReplayStrategy(_Strategy):
-    def forward_loss(self, batch, ctx=None):
-        with torch.no_grad():
-            output = super().forward_loss(batch, ctx)
+class _ReplayProgram(_Program):
+    """Declares the ``count`` statistic; a prepass reports one per micro-batch."""
 
-        def replay_loss(window_ratios):
-            return _Strategy.forward_loss(self, batch, ctx)
-
-        return replace(output, replay_loss=replay_loss)
+    def forward(self, tensors, *, prepass=False, replay_values=None, **context):
+        result = super().forward(tensors, **context)
+        if prepass:
+            result.statistics["count"] = torch.ones(1)
+        return result
 
 
 def _count_allreduce(state, bucket):
@@ -72,42 +73,57 @@ def _worker(rank, directory, replay):
     )
     try:
         torch.manual_seed(77)
-        model = nn.Linear(4, 2, bias=False)
-        reference = deepcopy(model)
+        program = _ReplayProgram() if replay else _Program()
+        reference = deepcopy(program.linear)
         backend = FSDPTrainingBackend(
             ParallelConfig(world_size=2, sharding_strategy="NO_SHARD"),
             optimizer_factory=lambda target: _Optimizer(target.parameters(), lr=0.01),
         )
-        wrapped = backend.prepare_model(model)
+        wrapped = backend.prepare_model(program)
         state = {"calls": 0}
         wrapped.register_comm_hook(state, _count_allreduce)
-        strategy = _ReplayStrategy(wrapped) if replay else _Strategy(wrapped)
-        core = TrainerCore(strategy, backend, accumulation_steps=2)
+        spec = fake_spec("input", replay_statistics=("count",) if replay else ())
+        runner = DataParallelRunner(wrapped, backend, spec)
+        ctx = StepContext(accumulation_steps=2)
         reference_optimizer = _Optimizer(reference.parameters(), lr=0.01)
         check = unittest.TestCase()
-        for micro_step in range(4):
-            batch = TrainBatch(
-                sample_ids=[str(micro_step)],
-                strategy="dflash",
-                tensors={"input": _input(rank, micro_step)},
-            )
-            core.train_step(batch)
-            check.assertEqual(state["calls"], (micro_step + 1) // 2)
+        for window in range(2):
+            batches = [
+                TrainBatch(
+                    sample_ids=[str(micro_step)],
+                    strategy="dflash",
+                    tensors={"input": _input(rank, micro_step)},
+                )
+                for micro_step in (2 * window, 2 * window + 1)
+            ]
+            if replay:
+                run_window(runner, iter(batches), ctx)
+            else:
+                check.assertIsNone(
+                    runner.forward_backward(batches[0], ctx, is_boundary=False)
+                )
+                # Inside the window nothing is synchronized.
+                check.assertEqual(state["calls"], window)
+                check.assertTrue(wrapped.require_backward_grad_sync)
+                runner.apply_step(
+                    runner.forward_backward(batches[1], ctx, is_boundary=True)
+                )
+            # One gradient synchronization per window, replayed or not.
+            check.assertEqual(state["calls"], window + 1)
             check.assertTrue(wrapped.require_backward_grad_sync)
-            if micro_step % 2 == 1:
-                # One effective batch spans both ranks and both microsteps.
-                inputs = torch.cat(
-                    [
-                        _input(r, step)
-                        for r in range(2)
-                        for step in (micro_step - 1, micro_step)
-                    ]
-                )
-                reference(inputs).square().mean().backward()
-                reference_optimizer.step()
-                torch.testing.assert_close(
-                    model.weight, reference.weight, rtol=0, atol=1e-6
-                )
+            # One effective batch spans both ranks and both microsteps.
+            inputs = torch.cat(
+                [
+                    _input(r, step)
+                    for r in range(2)
+                    for step in (2 * window, 2 * window + 1)
+                ]
+            )
+            reference(inputs).square().mean().backward()
+            reference_optimizer.step()
+            torch.testing.assert_close(
+                program.linear.weight, reference.weight, rtol=0, atol=1e-6
+            )
     finally:
         dist.destroy_process_group()
 

@@ -2,8 +2,10 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import Optional
 
-from .base import ObjectiveModel
+from .base import ObjectiveModel, SequenceParallelGroups, validate_anchor_sampling
 from .configuration import (
     LossConfiguration,
     loss_definitions,
@@ -21,6 +23,21 @@ class WindowStatistic:
     ratio_name: str
     argument_name: str
 
+    def __post_init__(self):
+        # The objective model's forward and the step runner pass these keywords
+        # explicitly alongside ``**replay``.
+        if self.argument_name in (
+            "batch",
+            "step",
+            "total_steps",
+            "prepass",
+            "collect_detailed_metrics",
+        ):
+            raise ValueError(
+                f"a window statistic cannot be passed as {self.argument_name!r}: "
+                "the objective model's forward takes that keyword itself"
+            )
+
 
 @dataclass(frozen=True)
 class TrainingRequirements:
@@ -30,11 +47,15 @@ class TrainingRequirements:
     explicit_initialization: bool = False
     supports_vocab_mapping: bool = False
     required_batch_size: int | None = None
-    minimum_loss_tokens: int = 1
+    minimum_loss_tokens: int | None = None
     loss_mask_filter: Callable[[object], bool] | None = None
     supports_sequence_parallel: bool = False
     attention_backends: frozenset[str] = frozenset({"eager", "sdpa", "flex_attention"})
     window_statistic: WindowStatistic | None = None
+    #: Additive statistics returned in ``ObjectiveResult.statistics`` on every
+    #: training forward, summed over the window and all data-parallel ranks and
+    #: delivered to ``apply_statistics`` after the optimizer update succeeds.
+    after_step_statistics: tuple[str, ...] = ()
     host_inputs: Callable | None = (
         None  # (batch tensors, draft config) -> extra tensors
     )
@@ -48,6 +69,40 @@ class TrainingRequirements:
     #: Whether evaluation runs the objective's diagnostics, for an objective
     #: whose evaluation reports them.
     evaluation_diagnostics: bool = False
+    #: How a runner normalizes the loss: "window" pools one denominator over
+    #: the optimizer window and the ranks; "microbatch" pools every term's
+    #: denominator over the ranks of each micro-batch (the protocol's batches
+    #: use the "global_microbatch" reduction).
+    reduction: str = "window"
+    #: Whether the objective samples block anchors (``prepare_blocks``); only
+    #: such an objective can have its anchors drawn on the host.
+    samples_anchors: bool = False
+    #: Uniform numbers the objective draws per anchor besides the anchors
+    #: (DSpine's replacement draw); a host draw provides them with the anchors.
+    draws_per_anchor: int = 0
+
+    def __post_init__(self):
+        if self.reduction not in ("window", "microbatch"):
+            raise ValueError(f"unknown reduction: {self.reduction!r}")
+        if self.draws_per_anchor and not self.samples_anchors:
+            raise ValueError("draws_per_anchor needs an objective that samples anchors")
+        if len(set(self.after_step_statistics)) != len(self.after_step_statistics):
+            raise ValueError(
+                f"duplicate after_step_statistics: {self.after_step_statistics!r}"
+            )
+        if any(not isinstance(n, str) or not n for n in self.after_step_statistics):
+            raise ValueError(
+                "after_step_statistics entries must be non-empty strings, got "
+                f"{self.after_step_statistics!r}"
+            )
+        if (
+            self.window_statistic is not None
+            and self.window_statistic.argument_name in self.after_step_statistics
+        ):
+            raise ValueError(
+                f"statistic {self.window_statistic.argument_name!r} cannot be both "
+                "a replay window_statistic and an after_step statistic"
+            )
 
 
 @dataclass(frozen=True)
@@ -134,7 +189,43 @@ class ResolvedObjective:
     weighting: PositionWeighting
     execution: LossExecution
     losses: LossConfiguration
+    # The balancing options (defaults filled in) when the registration provides routing.
     statistics_settings: dict = field(default_factory=dict)
+
+    def required_inputs(self, draft_config) -> tuple[str, ...]:
+        """Union protocol inputs with any active MTP conditioning inputs."""
+        mtp = draft_config.spec_config.mtp_conditioning
+        if mtp is None:
+            return self.registration.inputs
+        return tuple(dict.fromkeys(self.registration.inputs + mtp.REQUIRED_INPUTS))
+
+    def sample_requirements(self, draft_config) -> tuple[int, Callable | None]:
+        """Resolve (minimum_loss_tokens, loss_mask_filter) from static overrides or protocol."""
+        from specforge.data.loss_mask import has_valid_anchor
+
+        training = self.registration.training
+        protocol = draft_config.spec_config.protocol
+        if protocol is None:
+            return (
+                training.minimum_loss_tokens
+                if training.minimum_loss_tokens is not None
+                else 1
+            ), training.loss_mask_filter
+        min_tokens = (
+            training.minimum_loss_tokens
+            if training.minimum_loss_tokens is not None
+            else protocol.anchor_span
+        )
+        loss_filter = (
+            training.loss_mask_filter
+            if training.loss_mask_filter is not None
+            else partial(
+                has_valid_anchor,
+                min_anchor=protocol.min_anchor,
+                anchor_span=protocol.anchor_span,
+            )
+        )
+        return min_tokens, loss_filter
 
     @property
     def frozen_parameters(self):
@@ -198,7 +289,7 @@ def resolve_objective(
     if architecture not in entry.architectures:
         raise ValueError(f"objective {name!r} does not support {architecture}")
     options = dict(options or {})
-    # Balancing options go with the registration that provides routing, not the protocol.
+    # Balancing options go with a registration that provides routing, not the protocol.
     statistics = {}
     if "expert_routing" in entry.provides:
         taken = {key: options.pop(key) for key in BALANCING_OPTIONS if key in options}
@@ -222,6 +313,14 @@ def resolve_objective(
     if weighting is None:
         weighting = getattr(objective, "default_weighting", None) or {}
     position_weighting = PositionWeighting(**weighting)
+    if "teacher_logits" in position_weighting.requires:
+        if entry.training.supports_vocab_mapping:
+            raise ValueError(
+                f"{position_weighting.chain_name} weighting is not supported for "
+                "protocols with vocabulary mapping: its weights would read a "
+                "teacher renormalized over the draft vocabulary"
+            )
+        entry = replace(entry, requires=entry.requires | {"teacher_logits"})
     if execution.teacher_chunk_size and not entry.training.supports_vocab_mapping:
         raise ValueError("compact teacher requires a vocabulary-aware protocol")
     missing = (
@@ -252,8 +351,25 @@ def resolve_objective(
         position_weighting,
         execution,
         loss_configuration,
-        statistics,
+        statistics_settings=statistics,
     )
+
+
+def refuse_chain_weighting_over_sequence_shards(weighting, *, sp_size):
+    """Refuse complete-chain weighting (D-PACE / D-PAL) for a sequence split over ranks.
+
+    Args:
+        weighting: The resolved position weighting.
+        sp_size: Number of ranks one sequence is split over.
+
+    Raises:
+        ValueError: The weighting is a chain weighting and ``sp_size`` is above one.
+    """
+    if sp_size > 1 and weighting.is_chain:
+        raise ValueError(
+            f"{weighting.chain_name} weighting is not supported with sequence "
+            "parallelism: chain weights are normalized within each sequence shard"
+        )
 
 
 def build_objective_model(
@@ -266,6 +382,11 @@ def build_objective_model(
     target_head=None,
     loss=None,
     weighting=None,
+    frozen_modules=(),
+    attention_backend=None,
+    sequence_parallel: Optional[SequenceParallelGroups] = None,
+    anchor_sampling="device",
+    anchor_seed=None,
 ):
     """Compose a draft model with its objective and selected loss execution.
 
@@ -278,6 +399,20 @@ def build_objective_model(
         target_head: Optional teacher head; it is frozen and kept in eval mode.
         loss: Common mathematical loss configuration.
         weighting: Common position-weighting configuration.
+        frozen_modules: Frozen modules of the composed model that a runner
+            keeps out of sharding and out of the optimizer (bound target
+            tables, the teacher head).
+        attention_backend: The attention backend the run trains with, for a
+            protocol whose rollout depends on it.
+        sequence_parallel: The process groups of the sequence-parallel axis
+            (the ring group, the Ulysses group and their product, over which
+            loss statistics of one sequence are reduced). Given with the
+            ``usp`` backend and with no other.
+        anchor_sampling: "device" draws block anchors in the forward from the
+            global generator; "host" draws them before placement from
+            (anchor_seed, sample id, epoch). Only an objective that samples
+            anchors accepts "host".
+        anchor_seed: The run's seed for host-drawn anchors.
 
     Returns:
         ObjectiveModel wrapping the existing draft and optional teacher head.
@@ -296,6 +431,32 @@ def build_objective_model(
         weighting=weighting,
     )
     name, entry, objective = resolved.name, resolved.registration, resolved.objective
+    entry = replace(entry, inputs=resolved.required_inputs(draft_model.config.draft))
+    # Before anything below changes the supplied draft (freezing).
+    validate_anchor_sampling(name, entry.training, anchor_sampling, anchor_seed)
+    if (
+        attention_backend is not None
+        and attention_backend not in entry.training.attention_backends
+    ):
+        raise ValueError(
+            f"objective {name!r} does not train with attention backend "
+            f"{attention_backend!r}; it supports "
+            f"{sorted(entry.training.attention_backends)}"
+        )
+    if sequence_parallel is not None and not entry.training.supports_sequence_parallel:
+        raise ValueError(f"objective {name!r} does not support sequence parallelism")
+    if attention_backend == "usp" and sequence_parallel is None:
+        raise ValueError("attention backend 'usp' needs the sequence-parallel groups")
+    if sequence_parallel is not None:
+        if attention_backend != "usp":
+            raise ValueError(
+                "sequence-parallel groups need attention backend 'usp', not "
+                f"{attention_backend!r}: no other backend splits the sequence, "
+                "and its loss statistics would still be reduced over the groups"
+            )
+        refuse_chain_weighting_over_sequence_shards(
+            resolved.weighting, sp_size=sequence_parallel.size
+        )
     if resolved.execution.teacher_chunk_size:
         from torch import nn
 
@@ -349,7 +510,6 @@ def build_objective_model(
         )
     for module in to_freeze:
         module.requires_grad_(False)
-
     balance = resolved.losses.terms.get("moe_balance")
     return ObjectiveModel(
         draft_model,
@@ -361,6 +521,11 @@ def build_objective_model(
         weighting=resolved.weighting,
         frozen_parameters=frozen,
         execution=resolved.execution,
+        frozen_modules=frozen_modules,
+        attention_backend=attention_backend,
+        sequence_parallel=sequence_parallel,
+        anchor_sampling=anchor_sampling,
+        anchor_seed=anchor_seed,
         statistics=MoEBalancer.from_settings(
             draft_model,
             resolved.statistics_settings,

@@ -1,6 +1,6 @@
 """Deferred prediction heads and aligned targets, independent of loss execution."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 
 import torch
@@ -85,6 +85,11 @@ class Predictions:
     procedure, all plan groups execute directly. Statistics retain gradients;
     the algorithm decides where supervision must be detached.
 
+    ``acceptance_slots`` (bool over a unit's positions) marks the slots the
+    verifier accepts in order as one chain. Objectives whose chains span
+    prediction units (EAGLE3, P-EAGLE) leave it None and report per-depth
+    ``acc_<depth>`` pairs instead.
+
     term_values holds already normalized scalars for scalar terms whose value
     the algorithm computed once over the whole set (a routing regularizer);
     the executor adds each once after chunking and runs no formula for it.
@@ -109,11 +114,21 @@ class Predictions:
     draft_to_target: Tensor | None = None
     denominator: Tensor | None = None
     accuracy_name: str = "acc"
+    acceptance_slots: Tensor | None = None
     chunk_safe: bool = True
     reduce_statistics: Callable | None = None
 
     def __post_init__(self):
         shape = self.hidden.shape[:2]
+        if self.acceptance_slots is not None and (
+            self.acceptance_slots.dtype != torch.bool
+            or self.acceptance_slots.shape != shape[1:]
+            or self.acceptance_slots.device != self.hidden.device
+        ):
+            raise ValueError(
+                "acceptance_slots must be a bool vector over a unit's positions "
+                "on the hidden states' device"
+            )
         if (
             self.hidden.ndim != 3
             or self.mask.shape != shape
@@ -228,3 +243,5 @@ class PredictionBatch:
     set_metrics: Callable | None = None
     # Optional protocol reduction after all chunks of a microbatch are combined.
     finalize: Callable | None = None
+    # This forward's after-step statistics by name (ObjectiveModel.balanced_plan).
+    statistics: Mapping[str, Tensor] = field(default_factory=dict)

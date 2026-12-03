@@ -1,18 +1,19 @@
 """DSpark CE/L1 distillation and acceptance-confidence supervision."""
 
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
 from specforge.algorithms.metrics.dspark import measure
-from specforge.data.loss_mask import has_consecutive_supervised_tokens
 
 from ..base import check_options
 from ..configuration import LossDefinition
-from ..diagnostics import prediction_diagnostics
+from ..diagnostics import accepted_length_tag, prediction_diagnostics
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
-from ..plan import LossPlan, LossTerm
+from ..moe_balance import BalancedObjective
+from ..plan import LossTerm
 from ..predictions import PredictionBatch, block_chunk_size
 from ..registry import TrainingRequirements, register_protocol
 from .dflash import COMMON_MODULES
@@ -22,10 +23,10 @@ from .dflash import COMMON_MODULES
     "dspark",
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
+        samples_anchors=True,
         capture_method="dspark",
-        minimum_loss_tokens=2,
-        loss_mask_filter=has_consecutive_supervised_tokens,
         dataloader_workers=8,
+        reduction="microbatch",
     ),
     requires=("teacher_logits",),
     architectures=("DSparkDraftModel",),
@@ -38,10 +39,10 @@ from .dflash import COMMON_MODULES
         "acceptance_chain",
         "expert_routing",
     ),
-    trains=COMMON_MODULES + ("markov_head", "confidence_head"),
+    trains=COMMON_MODULES + ("mtp_fusion", "markov_head", "confidence_head"),
 )
 @dataclass
-class DSparkObjective:
+class DSparkObjective(BalancedObjective):
     num_anchors: int = 512
     loss_decay_gamma: float | None = None
 
@@ -52,7 +53,7 @@ class DSparkObjective:
             "confidence": LossDefinition(
                 TokenLoss("bce"), modules=("confidence_head",)
             ),
-            # the MoE balance term, off by default; the training layer prepares its load
+            # The MoE balance term, off by default (ObjectiveModel.balance_term).
             "moe_balance": LossDefinition(TokenLoss("value"), coefficient=0.0),
         }
 
@@ -72,11 +73,11 @@ class DSparkObjective:
 
     def __call__(self, runtime, batch, **context):
         model = runtime.draft_model
+        protocol = model.config.draft.spec_config.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
-            label_offset=1,
             prefix=True,
         )
         output = model(
@@ -84,6 +85,7 @@ class DSparkObjective:
             batch["hidden_states"],
             blocks.layer_inputs,
             predecessor_ids=blocks.predecessors.flatten(1),
+            mtp_features=blocks.mtp_features,
             output_logits=False,
         )
 
@@ -109,29 +111,40 @@ class DSparkObjective:
             values = calc.evaluate_term(1, confidence, acceptance).values
             calc.add(1, values)
 
-        balance, value = runtime.balance_term(output, blocks.kept_tokens, context)
+        plan, term_values, statistics = runtime.balanced_plan(
+            (LossTerm(), LossTerm("confidence")), output, blocks.kept_tokens, context
+        )
         predictions = runtime.block_predictions(
             output,
             blocks,
             batch,
             projection_inputs={"predecessor_ids": blocks.predecessors},
             compute=compute,
-            plan=LossPlan((LossTerm(), LossTerm("confidence"), balance)),
-            term_values={2: value},
+            plan=plan,
+            term_values=term_values,
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,
         )
         chunk_size = block_chunk_size(batch)
         return PredictionBatch(
             (predictions,),
+            statistics=statistics,
             reduction="global_microbatch",
             diagnostics=prediction_diagnostics(
                 runtime,
                 predictions,
                 blocks,
-                measure,
+                partial(
+                    measure,
+                    pred_slice=protocol.prediction_slice,
+                    base_step=protocol.step_offset,
+                    length_tag=accepted_length_tag(protocol),
+                ),
                 enabled=context.get("collect_detailed_metrics", True),
                 chunk_size=chunk_size,
+                slots=protocol.candidate_slice,
+                step_offset=protocol.step_offset,
+                length_tag=accepted_length_tag(protocol),
             ),
             chunk_size=chunk_size,
         )

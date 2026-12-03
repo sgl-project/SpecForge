@@ -20,23 +20,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import gzip
-import io
 import json
 import os
-import re
 import warnings
 from collections import Counter
+from collections.abc import Sequence
+from numbers import Integral
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import torch
-import torch.nn.functional as F
 from datasets import Dataset as HFDataset
 from tqdm import tqdm
 from transformers import PreTrainedTokenizer
 
-from ..distributed import get_draft_sp_group, get_sp_ring_group
-from .loss_mask import has_consecutive_supervised_tokens
+from .loss_mask import normalize_loss_mask_1d
 from .parse import (
     DeepSeekV4Parser,
     GeneralParser,
@@ -50,66 +47,39 @@ from .template import TEMPLATE_REGISTRY, ChatTemplate
 # define a type called conversation
 Conversation = List[Dict[str, str]]
 
+_PARSER_CLASSES = {
+    "general": GeneralParser,
+    "thinking": ThinkingParser,
+    "deepseek-v4": DeepSeekV4Parser,
+    "glm": GLMParser,
+    "openai-harmony": HarmonyParser,
+    "muse": MuseParser,
+}
+
+
+def _resolve_parser_class(chat_template: ChatTemplate):
+    parser_cls = _PARSER_CLASSES.get(chat_template.parser_type)
+    if parser_cls is None:
+        raise ValueError(f"Invalid parser type: {chat_template.parser_type}")
+    return parser_cls
+
+
+def _require_int(
+    value, message: str, *, min_value: int = 0, max_value: Optional[int] = None
+) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Integral)
+        or value < min_value
+        or (max_value is not None and value >= max_value)
+    ):
+        raise ValueError(message)
+    return int(value)
+
 
 # ==============================
 # This file is for preprocessing the data
 # ==============================
-
-
-def _apply_loss_mask_from_chat_template(
-    text: str,
-    offsets: torch.Tensor,
-    chat_template: ChatTemplate,
-) -> torch.Tensor:
-    """
-    Apply loss mask to identify assistant response spans using chat template.
-
-    Args:
-        text: The formatted conversation text.
-        offsets: Token offset mapping from tokenizer.
-        chat_template: The chat template to use for identifying assistant spans.
-
-    Returns:
-        A tensor indicating which tokens should contribute to the loss (1) or not (0).
-    """
-    loss_mask = torch.zeros(len(offsets), dtype=torch.long)
-
-    user_message_separator = (
-        f"{chat_template.end_of_turn_token}{chat_template.user_header}"
-    )
-    assistant_message_separator = (
-        f"{chat_template.end_of_turn_token}{chat_template.assistant_header}"
-    )
-
-    # Find spans of assistant responses using regex
-    assistant_pattern = (
-        re.escape(assistant_message_separator)
-        + r"(.*?)(?="
-        + re.escape(user_message_separator)
-        + "|$)"
-    )
-
-    matches_found = 0
-
-    for match in re.finditer(assistant_pattern, text, re.DOTALL):
-        matches_found += 1
-        # Assistant response text span (excluding assistant_header itself)
-        assistant_start_char = match.start(1)
-        assistant_end_char = match.end(1)
-
-        # Mark tokens overlapping with assistant response
-        for idx, (token_start, token_end) in enumerate(offsets):
-            # Token is part of the assistant response span
-            if token_end <= assistant_start_char:
-                continue  # token before assistant text
-            if token_start > assistant_end_char:
-                continue  # token after assistant text
-            loss_mask[idx] = 1
-
-    if matches_found == 0:
-        print("WARNING: No assistant response spans found in the conversation text.")
-
-    return loss_mask
 
 
 # Copied from https://github.com/SafeAILab/EAGLE/blob/main/eagle/traineagle3/cnets.py
@@ -120,7 +90,7 @@ def preprocess_conversations(
     max_length: int = 2048,
     is_preformatted: bool = False,
     train_only_last_turn: bool = False,
-    tools: Optional[List[List[Dict]]] = [[]],
+    tools: Optional[List[List[Dict]]] = None,
     **kwargs,
 ) -> Dict[str, List[torch.Tensor]]:
     """
@@ -144,24 +114,24 @@ def preprocess_conversations(
     """
     # prepare result
     results = {"input_ids": [], "loss_mask": [], "attention_mask": []}
-    if chat_template.parser_type == "general":
-        parser = GeneralParser(tokenizer, chat_template)
-    elif chat_template.parser_type == "thinking":
-        parser = ThinkingParser(tokenizer, chat_template)
-    elif chat_template.parser_type == "deepseek-v4":
-        parser = DeepSeekV4Parser(tokenizer, chat_template)
-    elif chat_template.parser_type == "glm":
-        parser = GLMParser(tokenizer, chat_template)
-    elif chat_template.parser_type == "openai-harmony":
-        parser = HarmonyParser(tokenizer, chat_template)
-    elif chat_template.parser_type == "muse":
-        parser = MuseParser(tokenizer, chat_template)
-    else:
-        raise ValueError(f"Invalid parser type: {chat_template.parser_type}")
+    parser = _resolve_parser_class(chat_template)(tokenizer, chat_template)
+    if tools is None:
+        tools = [[] for _ in range(len(conversations))]
+    elif len(tools) != len(conversations):
+        raise ValueError(
+            f"tools length ({len(tools)}) must match conversations length ({len(conversations)})"
+        )
     kwargs_list = [{} for _ in range(len(conversations))]
     for key, value_list in kwargs.items():
+        if len(value_list) != len(conversations):
+            raise ValueError(
+                f"keyword argument {key!r} length ({len(value_list)}) must match "
+                f"conversations length ({len(conversations)})"
+            )
         for i, value in enumerate(value_list):
-            kwargs_list[i][key] = value
+            # null: the row never set this column, so the template default applies
+            if value is not None:
+                kwargs_list[i][key] = value
     for source, tool, kwargs_item in zip(conversations, tools, kwargs_list):
         if not source:
             # if the source is None, skip it
@@ -196,7 +166,7 @@ def build_eagle3_dataset(
     is_preformatted: Optional[bool] = False,
     train_only_last_turn: Optional[bool] = False,
     minimum_valid_tokens: Optional[int] = None,
-    loss_mask_filter: Optional[Callable[[object], bool]] = None,
+    loss_mask_filter: Optional[Callable[[Sequence[int]], bool]] = None,
 ) -> HFDataset:
     """
     build eagle3 dataset
@@ -243,6 +213,7 @@ def build_eagle3_dataset(
     ), f"Chat template {chat_template} not found in TEMPLATE_REGISTRY, you may need to register it first"
 
     template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template)
+    accepted_columns = _resolve_parser_class(template).accepted_dataset_columns
 
     dataset = dataset.shuffle(seed=shuffle_seed)
     original_cols = dataset.column_names
@@ -270,11 +241,9 @@ def build_eagle3_dataset(
                 raise ValueError(
                     f"Expected 'conversations' column for is_preformatted=False, but found columns: {list(examples.keys())}"
                 )
-            conversations = examples.pop("conversations")
-            if "id" in examples:
-                examples.pop("id")
+            conversations = examples["conversations"]
             if "tools" in examples:
-                tools_raw = examples.pop("tools")
+                tools_raw = examples["tools"]
                 # Parse tools: handle JSON strings from safe_conversations_generator
                 tools = []
                 for tool_item in tools_raw:
@@ -297,6 +266,11 @@ def build_eagle3_dataset(
                         tools.append([])
             else:
                 tools = [[] for _ in range(len(conversations))]
+            # Probe accepted keys before indexing so HF lazy batches never decode
+            # unused columns such as Image or Audio features.
+            template_kwargs = {
+                key: examples[key] for key in accepted_columns if key in examples
+            }
             processed = preprocess_conversations(
                 tokenizer,
                 conversations,
@@ -305,7 +279,7 @@ def build_eagle3_dataset(
                 is_preformatted=False,
                 train_only_last_turn=train_only_last_turn,
                 tools=tools,
-                **examples,
+                **template_kwargs,
             )
 
         return processed
@@ -319,10 +293,12 @@ def build_eagle3_dataset(
     elif cache_dir is None and cache_key is None:
         load_from_cache_file = False
         cache_file_name = None
-        print(f"dataset is not cached")
+        print("dataset is not cached")
     else:
+        load_from_cache_file = False
+        cache_file_name = None
         warnings.warn(
-            f"cache_dir and cache_key must be provided together to make caching work"
+            "cache_dir and cache_key must be provided together to make caching work"
         )
 
     # Disable tokenizers internal parallelism when using multiprocessing to avoid
@@ -369,7 +345,8 @@ def build_eagle3_dataset(
         before_filter = len(dataset)
 
         def has_eligible_loss_mask(example):
-            return loss_mask_filter(example["loss_mask"])
+            # preprocess_conversations stores batch-1 rows; loss_mask_filter expects 1D
+            return bool(loss_mask_filter(normalize_loss_mask_1d(example["loss_mask"])))
 
         dataset = dataset.filter(
             has_eligible_loss_mask,
@@ -382,218 +359,6 @@ def build_eagle3_dataset(
 
     dataset.set_format(type="torch")
     return dataset
-
-
-# ==============================
-# Offline Eagle3 Dataset
-# ==============================
-# modified from https://github.com/NickL77/BaldEagle/blob/master/train/modules/data/data.py
-def list_local_files(path, suffixes=None):
-    if suffixes is None:
-        suffixes = [".ckpt", ".ckpt.gz"]
-    datapaths = []
-    for root, directories, files in os.walk(path):
-        for file in files:
-            file_path = os.path.join(root, file)
-            datapaths.append(file_path)
-    if suffixes:
-        datapaths = [
-            f_name
-            for f_name in datapaths
-            if any(f_name.endswith(suffix) for suffix in suffixes)
-        ]
-    datapaths.sort()  # Sort to ensure deterministic order across ranks
-    return datapaths
-
-
-class OfflineEagle3Dataset(torch.utils.data.Dataset):
-    def __init__(
-        self,
-        datapath,
-        transform=None,
-        max_len=2048,
-        ttt_length=1,
-        use_usp_preprocess=False,
-    ):
-        """
-        Args:
-            datapath: List of file paths.
-            transform: Optional transform to apply.
-            max_len: Maximum sequence length to load.
-            ttt_length: TTT overlap length used in USP preprocessing.
-            use_usp_preprocess: Whether to shard all sequences with USP overlap in preprocessing.
-        """
-        self.datapaths = datapath
-        self.transform = transform
-        self._epoch = 0
-        self.max_len = max_len
-        self.ttt_length = ttt_length
-        self.use_usp_preprocess = use_usp_preprocess
-        if use_usp_preprocess:
-            sp_group = get_draft_sp_group()
-            self.sp_rank = torch.distributed.get_rank(sp_group)
-            self.sp_size = torch.distributed.get_world_size(sp_group)
-            ring_group = get_sp_ring_group()
-            self.ring_rank = torch.distributed.get_rank(ring_group)
-            self.sp_ring_size = torch.distributed.get_world_size(ring_group)
-
-    @staticmethod
-    def process_data(data, max_len, transform=None):
-        new_data = {}
-        # Squeeze due to our data generation script adding a batch dimension
-        hidden_state = data["aux_hidden_state"].squeeze(0)[:max_len][None, :]
-        target = data["hidden_state"].squeeze(0)[:max_len][None, :]
-
-        input_ids = data["input_ids"][:max_len][None, :]
-        loss_mask = data["loss_mask"][:max_len][None, :]
-        loss_mask[0, -1] = 0
-
-        new_data["attention_mask"] = torch.ones_like(loss_mask, dtype=torch.long)
-        new_data["loss_mask"] = loss_mask
-        new_data["target"] = target
-        new_data["hidden_state"] = hidden_state
-        new_data["input_ids"] = input_ids
-        if transform:
-            new_data = transform(new_data)
-        return new_data
-
-    @staticmethod
-    def process_data_usp(
-        data,
-        max_len,
-        ttt_length=1,
-        transform=None,
-        sp_rank=0,
-        sp_size=1,
-        ring_rank=0,
-        sp_ring_size=1,
-    ):
-        """
-        USP preprocess: shard all sequences by sp_rank and add TTT overlap.
-        Each local sequence length = ceil(max_len / sp_size) + ttt_length.
-        """
-        new_data = {}
-
-        input_ids = data["input_ids"]
-        if input_ids.ndim == 1:
-            input_ids = input_ids.unsqueeze(0)
-
-        global_len = min(max_len, input_ids.shape[1])
-        chunk_size = (global_len + sp_size - 1) // sp_size
-        start = sp_rank * chunk_size
-        local_len = chunk_size + ttt_length
-
-        end = min(start + local_len, global_len)
-
-        def _slice_and_pad(tensor):
-            if tensor.ndim == 1:
-                tensor = tensor.unsqueeze(0)
-            tensor = tensor[:, :global_len]
-            sliced = tensor[:, start : min(end, tensor.shape[1])]
-            valid_len = sliced.shape[1]
-            if valid_len < local_len:
-                pad_len = local_len - valid_len
-                if tensor.ndim == 2:
-                    sliced = F.pad(sliced, (0, pad_len))
-                else:
-                    sliced = F.pad(sliced, (0, 0, 0, pad_len))
-            return sliced.contiguous(), valid_len
-
-        if "aux_hidden_state" not in data or data["aux_hidden_state"] is None:
-            raise KeyError("aux_hidden_state is required for OfflineEagle3Dataset")
-        new_data["hidden_state"], _ = _slice_and_pad(data["aux_hidden_state"])
-        new_data["target"], _ = _slice_and_pad(data["hidden_state"])
-
-        new_data["input_ids"], valid_len = _slice_and_pad(input_ids)
-
-        full_loss_mask = data["loss_mask"]
-        if full_loss_mask.ndim == 1:
-            full_loss_mask = full_loss_mask.unsqueeze(0)
-
-        full_loss_mask = full_loss_mask[:, :global_len].clone()
-        if full_loss_mask.numel() > 0:
-            full_loss_mask[0, -1] = 0
-        new_data["loss_mask"], _ = _slice_and_pad(full_loss_mask)
-
-        local_len = new_data["input_ids"].shape[1]
-        attention_mask = torch.zeros((1, local_len), dtype=torch.long)
-        attention_mask[:, :valid_len] = 1
-        new_data["attention_mask"] = attention_mask
-
-        # RoPE runs on local Q/K before Ulysses all-to-all. Each rank needs
-        # the global positions of its own chunk, excluding rollout overlap.
-        # Preserve both Ring-block and Ulysses-peer offsets.
-        sp_ulysses_size = max(1, sp_size // sp_ring_size)
-        usp_chunk_size = max(local_len - ttt_length, 0)
-        ring_chunk = usp_chunk_size * sp_ulysses_size
-        ulysses_rank = sp_rank % sp_ulysses_size
-        ring_start = ring_rank * ring_chunk + ulysses_rank * usp_chunk_size
-        new_data["position_ids"] = torch.arange(
-            ring_start, ring_start + usp_chunk_size, dtype=torch.long
-        ).unsqueeze(0)
-
-        if transform:
-            new_data = transform(new_data)
-
-        return new_data
-
-    def __len__(self):
-        return len(self.datapaths)
-
-    def _open_file(self, index):
-        """
-        Opens the file with memory mapping.
-        This operation is virtually instant and consumes negligible RAM
-        because no data is actually read from disk yet.
-        """
-        data_path = self.datapaths[index]
-        if data_path.endswith(".gz"):
-            with gzip.open(data_path, "rb") as f:
-                return torch.load(io.BytesIO(f.read()), weights_only=False)
-        return torch.load(data_path, weights_only=False, mmap=True)
-
-    def __getitem__(self, index):
-        try:
-            data = self._open_file(index)
-        except Exception as e:
-            print(f"ERROR Failed to load {self.datapaths[index]} with error {e}")
-            data = self._open_file(0)
-
-        # 2. Read only specific bytes from disk
-        if self.use_usp_preprocess:
-            return self.process_data_usp(
-                data,
-                self.max_len,
-                ttt_length=self.ttt_length,
-                transform=self.transform,
-                sp_rank=self.sp_rank,
-                sp_size=self.sp_size,
-                ring_rank=self.ring_rank,
-                sp_ring_size=self.sp_ring_size,
-            )
-        return self.process_data(
-            data,
-            self.max_len,
-            self.transform,
-        )
-
-    def set_epoch(self, epoch):
-        self._epoch = epoch
-
-
-def build_offline_eagle3_dataset(
-    hidden_states_path: str,
-    max_len: int = 2048,
-    ttt_length: int = 1,
-    use_usp_preprocess: bool = False,
-) -> torch.utils.data.Dataset:
-
-    return OfflineEagle3Dataset(
-        list_local_files(hidden_states_path),
-        max_len=max_len,
-        ttt_length=ttt_length,
-        use_usp_preprocess=use_usp_preprocess,
-    )
 
 
 # ==============================
@@ -655,83 +420,6 @@ def generate_vocab_mapping_file(
     return vocab_mapping_path
 
 
-def process_offline_eagle3_sample(
-    raw: Dict[str, torch.Tensor], max_len: int
-) -> Dict[str, torch.Tensor]:
-    """Normalize one prepared EAGLE3 feature sample for the canonical loader.
-
-    Hidden-state preparation stores the target final state under
-    hidden_state and auxiliary layers under aux_hidden_state. Training consumes
-    those tensors as target and hidden_state respectively.
-    """
-    hidden_state = raw["aux_hidden_state"].squeeze(0)[:max_len].unsqueeze(0)
-    target = raw["hidden_state"].squeeze(0)[:max_len].unsqueeze(0)
-    input_ids = raw["input_ids"][:max_len].unsqueeze(0)
-    loss_mask = raw["loss_mask"][:max_len].clone().unsqueeze(0)
-    if loss_mask.numel() > 0:
-        loss_mask[0, -1] = 0
-
-    return {
-        "attention_mask": torch.ones_like(loss_mask, dtype=torch.long),
-        "loss_mask": loss_mask,
-        "target": target,
-        "hidden_state": hidden_state,
-        "input_ids": input_ids,
-    }
-
-
-def process_offline_dflash_sample(
-    raw: Dict[str, torch.Tensor], max_len: int
-) -> Dict[str, torch.Tensor]:
-    """Normalize one prepared DFlash-family feature sample.
-
-    DFlash and Domino consume the same capture contract: token ids, a loss
-    mask, and the concatenated target-layer states.  Unlike EAGLE3, there is no
-    auxiliary/final-state swap and no target distribution.  Offline feature
-    files may store ``hidden_states`` as either ``[seq, width]`` or
-    ``[1, seq, width]``; the canonical loader always receives a leading batch
-    dimension.
-    """
-    input_ids = raw["input_ids"][:max_len].unsqueeze(0)
-    loss_mask = raw["loss_mask"][:max_len].unsqueeze(0)
-    hidden_states = raw["hidden_states"]
-    if hidden_states.dim() == 3:
-        if hidden_states.shape[0] != 1:
-            raise ValueError(
-                "offline DFlash hidden_states must have shape [seq, width] or "
-                f"[1, seq, width], got {tuple(hidden_states.shape)}"
-            )
-        hidden_states = hidden_states.squeeze(0)
-    if hidden_states.dim() != 2:
-        raise ValueError(
-            "offline DFlash hidden_states must have shape [seq, width] or "
-            f"[1, seq, width], got {tuple(hidden_states.shape)}"
-        )
-    hidden_states = hidden_states[:max_len].unsqueeze(0)
-
-    sequence_lengths = {
-        input_ids.shape[1],
-        loss_mask.shape[1],
-        hidden_states.shape[1],
-    }
-    if len(sequence_lengths) != 1:
-        raise ValueError(
-            "offline DFlash features have mismatched sequence lengths after "
-            f"truncation: input_ids={input_ids.shape[1]}, "
-            f"loss_mask={loss_mask.shape[1]}, "
-            f"hidden_states={hidden_states.shape[1]}"
-        )
-    if not has_consecutive_supervised_tokens(loss_mask[0]):
-        raise ValueError(
-            "offline DFlash samples require two consecutive supervised tokens"
-        )
-    return {
-        "input_ids": input_ids,
-        "loss_mask": loss_mask,
-        "hidden_states": hidden_states,
-    }
-
-
 def process_token_dict_to_mappings(
     token_dict: Counter,
     draft_vocab_size: int,
@@ -750,17 +438,45 @@ def process_token_dict_to_mappings(
             - d2t: A tensor mapping draft token ids to target token ids.
             - t2d: A tensor mapping target token ids to draft token ids.
     """
-    if len(token_dict) < draft_vocab_size:
-        existing_tokens = set(token_dict.keys())
-        missing_tokens = set(range(draft_vocab_size)) - existing_tokens
-        for token in missing_tokens:
-            token_dict[token] = 0
-            if len(token_dict) >= draft_vocab_size:
-                break
+    draft_vocab_size = _require_int(
+        draft_vocab_size,
+        f"draft_vocab_size must be a positive integer, got {draft_vocab_size!r}",
+        min_value=1,
+    )
+    target_vocab_size = _require_int(
+        target_vocab_size,
+        f"target_vocab_size must be a positive integer, got {target_vocab_size!r}",
+        min_value=1,
+    )
+    if draft_vocab_size > target_vocab_size:
+        raise ValueError(
+            f"draft_vocab_size ({draft_vocab_size}) cannot exceed "
+            f"target_vocab_size ({target_vocab_size})"
+        )
+
+    token_counts: Counter = Counter()
+    for token, count in token_dict.items():
+        token_id = _require_int(
+            token,
+            f"token_dict contains token ID outside [0, {target_vocab_size}): {token!r}",
+            max_value=target_vocab_size,
+        )
+        token_counts[token_id] = _require_int(
+            count,
+            f"token_dict contains invalid count for token {token_id}: {count!r} "
+            "(expected a non-negative integer)",
+        )
+
+    if len(token_counts) < draft_vocab_size:
+        for token in range(draft_vocab_size):
+            if token not in token_counts:
+                token_counts[token] = 0
+                if len(token_counts) >= draft_vocab_size:
+                    break
     print(f"Added missing tokens to reach draft vocab size: {draft_vocab_size}")
-    print(f"Total tokens after addition: {len(token_dict)}")
-    total_frequency = sum(token_dict.values())
-    top_N = token_dict.most_common(draft_vocab_size)
+    print(f"Total tokens after addition: {len(token_counts)}")
+    total_frequency = sum(token_counts.values())
+    top_N = token_counts.most_common(draft_vocab_size)
     top_N_frequency_sum = sum(freq for key, freq in top_N)
 
     if total_frequency == 0:
@@ -775,9 +491,9 @@ def process_token_dict_to_mappings(
     used_tokens = [key for key, freq in top_N]
     used_tokens.sort()
 
-    d2t = [used_tokens[i] - i for i in range(len(used_tokens))]
-    t2d = [i in used_tokens for i in range(target_vocab_size)]
-    d2t = torch.tensor(d2t)
-    t2d = torch.tensor(t2d)
+    used = torch.tensor(used_tokens, dtype=torch.long)
+    d2t = used - torch.arange(len(used_tokens), dtype=torch.long)
+    t2d = torch.zeros(target_vocab_size, dtype=torch.bool)
+    t2d[used] = True
 
     return d2t, t2d

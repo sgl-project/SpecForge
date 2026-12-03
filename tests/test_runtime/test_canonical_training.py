@@ -16,12 +16,12 @@ from specforge.config import Config
 from specforge.config.draft.codec import encode_config
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.mlp import DenseFFNSpec
+from specforge.distributed import Topology
 from specforge.loading import load_draft
 from specforge.modeling.draft.layers.mlp import MoEFFN
 from specforge.runtime.contracts import TrainBatch
 from specforge.training.assembly import build_model_bundle
-from specforge.training.strategies.base import StepContext
-from specforge.training.strategies.canonical import CanonicalTrainStrategy
+from specforge.training.contracts import StepContext
 from tests.test_algorithms.test_objectives import configurations, training_batch
 from tests.test_config.draft_fixtures import draft_config
 from tests.test_modeling.test_canonical_eagle3 import model_config as eagle_config
@@ -105,7 +105,13 @@ def moe_draft_config(intermediate_size=16):
     )
 
 
-def moe_run_config(target, draft, bias_update_rate=0.0, aux_loss_coef=0.0):
+def moe_run_config(
+    target,
+    draft,
+    bias_update_rate=0.0,
+    aux_loss_coef=0.0,
+    aux_loss_type="microbatch_wise",
+):
     return run_config(
         target,
         draft,
@@ -119,7 +125,7 @@ def moe_run_config(target, draft, bias_update_rate=0.0, aux_loss_coef=0.0):
             "objective_options": {
                 "num_anchors": 2,
                 "bias_update_rate": bias_update_rate,
-                "aux_loss_type": "batch_wise",
+                "aux_loss_type": aux_loss_type,
             },
             "loss": {"terms": {"moe_balance": {"coefficient": aux_loss_coef}}},
         },
@@ -136,6 +142,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                 world_size=1,
             )
             self.addCleanup(torch.distributed.destroy_process_group)
+        return Topology(world_group=torch.distributed.group.WORLD)
 
     def test_loss_execution_reaches_runtime_and_resume_contract(self):
         with TemporaryDirectory() as temp:
@@ -155,7 +162,9 @@ class CanonicalTrainingTest(unittest.TestCase):
                 },
             )
             resolved = resolve_run(cfg)
-            bundle = build_model_bundle(resolved.config, algorithm=resolved.algorithm)
+            bundle = build_model_bundle(
+                resolved.config, algorithm=resolved.algorithm, topology=Topology()
+            )
             self.assertEqual(bundle.model.execution.chunk_size, 2)
             self.assertFalse(bundle.model.execution.checkpoint)
             contract = bundle.strategy_kwargs.resume_contract[
@@ -163,6 +172,38 @@ class CanonicalTrainingTest(unittest.TestCase):
             ]
             self.assertTrue(contract["trim"])
             self.assertEqual(contract["chunk_size"], 2)
+
+    def test_anchor_sampling_reaches_the_model_and_the_resume_contract(self):
+        with TemporaryDirectory() as temp:
+            target = target_directory(Path(temp))
+            for sampling, recorded in (("device", "device"), ("host", ("host", 7))):
+                cfg = run_config(
+                    target,
+                    draft_config(),
+                    training={
+                        "attention_backend": "eager",
+                        "anchor_sampling": sampling,
+                        "seed": 7,
+                    },
+                )
+                resolved = resolve_run(cfg)
+                bundle = build_model_bundle(
+                    resolved.config, algorithm=resolved.algorithm, topology=Topology()
+                )
+                self.assertEqual(bundle.model.anchor_sampling, sampling)
+                self.assertEqual(
+                    bundle.strategy_kwargs.resume_contract["canonical_anchor_sampling"],
+                    recorded,
+                )
+            # Refused while the run is resolved, before any data is read.
+            with self.assertRaisesRegex(ValueError, "block objectives only"):
+                resolve_run(
+                    run_config(
+                        target,
+                        eagle_config(target_width=32),
+                        training={"anchor_sampling": "host"},
+                    )
+                )
 
     def test_named_loss_settings_reach_capture_and_resume_contract(self):
         with TemporaryDirectory() as temp:
@@ -179,7 +220,9 @@ class CanonicalTrainingTest(unittest.TestCase):
                 },
             )
             resolved = resolve_run(cfg)
-            bundle = build_model_bundle(resolved.config, algorithm=resolved.algorithm)
+            bundle = build_model_bundle(
+                resolved.config, algorithm=resolved.algorithm, topology=Topology()
+            )
             self.assertIsNotNone(bundle.model.target_head)
             term = bundle.model.loss_configuration.terms["token"]
             self.assertEqual(term.loss.kind, "kl")
@@ -196,11 +239,15 @@ class CanonicalTrainingTest(unittest.TestCase):
             cfg = run_config(target, owned_mtp_config())
             resolved = resolve_run(cfg)  # Capture planning does not initialize weights.
             with self.assertRaisesRegex(ValueError, "initialization: {}"):
-                build_model_bundle(resolved.config, algorithm=resolved.algorithm)
+                build_model_bundle(
+                    resolved.config, algorithm=resolved.algorithm, topology=Topology()
+                )
             raw = cfg.model_dump()
             raw["initialization"] = {}
             resolved = resolve_run(Config.model_validate(raw))
-            bundle = build_model_bundle(resolved.config, algorithm=resolved.algorithm)
+            bundle = build_model_bundle(
+                resolved.config, algorithm=resolved.algorithm, topology=Topology()
+            )
             self.assertIsNotNone(bundle.draft_model)
 
     def test_target_tables_are_reused_and_owned_embedding_is_initialized(self):
@@ -229,13 +276,17 @@ class CanonicalTrainingTest(unittest.TestCase):
             )
             with patch.object(TensorStore, "read", read):
                 bundle = build_model_bundle(
-                    resolved.config, algorithm=resolved.algorithm
+                    resolved.config,
+                    algorithm=resolved.algorithm,
+                    topology=Topology(),
                 )
             self.assertIs(bundle.target_head, bundle.draft_model.lm_head)
             self.assertEqual(reads.count("lm_head.weight"), 1)
             draft = peagle_config(target_width=32)
             resolved = resolve_run(run_config(target, draft))
-            bundle = build_model_bundle(resolved.config, algorithm=resolved.algorithm)
+            bundle = build_model_bundle(
+                resolved.config, algorithm=resolved.algorithm, topology=Topology()
+            )
             expected = load_file(target / "model.safetensors")[
                 "model.embed_tokens.weight"
             ]
@@ -255,7 +306,9 @@ class CanonicalTrainingTest(unittest.TestCase):
             (target / "config.json").write_text(json.dumps(payload))
             cfg = Config.model_validate(run_config(target, draft_config()).model_dump())
             resolved = resolve_run(cfg)
-            bundle = build_model_bundle(resolved.config, algorithm=resolved.algorithm)
+            bundle = build_model_bundle(
+                resolved.config, algorithm=resolved.algorithm, topology=Topology()
+            )
             torch.testing.assert_close(
                 bundle.draft_model.embed_tokens.weight,
                 bundle.draft_model.lm_head.weight,
@@ -331,7 +384,9 @@ class CanonicalTrainingTest(unittest.TestCase):
                 resolved.config.draft["target_logit_transform"],
                 {"type": "mup", "multiplier": 8},
             )
-            bundle = build_model_bundle(resolved.config, algorithm=resolved.algorithm)
+            bundle = build_model_bundle(
+                resolved.config, algorithm=resolved.algorithm, topology=Topology()
+            )
             self.assertEqual(bundle.draft_config.target_logit_transform.multiplier, 8)
             from safetensors.torch import load_file
 
@@ -344,7 +399,11 @@ class CanonicalTrainingTest(unittest.TestCase):
             ] = [99]
             with patch("specforge.loading.initialize_draft") as initialize:
                 with self.assertRaisesRegex(ValueError, "target_layer_ids"):
-                    build_model_bundle(resolved.config, algorithm=resolved.algorithm)
+                    build_model_bundle(
+                        resolved.config,
+                        algorithm=resolved.algorithm,
+                        topology=Topology(),
+                    )
                 initialize.assert_not_called()
 
     def test_all_architectures_resolve_and_assemble(self):
@@ -359,15 +418,26 @@ class CanonicalTrainingTest(unittest.TestCase):
                     cfg = run_config(target, draft, initialization={})
                     resolved = resolve_run(cfg)
                     bundle = build_model_bundle(
-                        resolved.config, algorithm=resolved.algorithm
+                        resolved.config,
+                        algorithm=resolved.algorithm,
+                        topology=Topology(),
                     )
                     self.assertEqual(bundle.draft_config, draft)
                     self.assertIs(bundle.model.draft_model, bundle.draft_model)
                     layout = resolved.algorithm.providers.offline_for(
                         "text"
                     ).capture_layout
+                    self.assertIsNotNone(layout)
                     self.assertEqual(
-                        layout is None, draft.architecture == "DMTPDraftModel"
+                        layout.mtp_hidden_feature == "mtp_hidden_states",
+                        draft.spec_config.mtp_conditioning is not None,
+                    )
+                    server_layout = resolved.algorithm.providers.server_streaming_for(
+                        "text"
+                    ).layout
+                    self.assertEqual(
+                        server_layout.mtp_hidden_feature == "mtp_hidden_states",
+                        draft.spec_config.mtp_conditioning is not None,
                     )
                     self.assertEqual(
                         bundle.strategy_kwargs.resume_contract["canonical_objective"],
@@ -379,8 +449,14 @@ class CanonicalTrainingTest(unittest.TestCase):
 
         with TemporaryDirectory() as temp:
             target = target_directory(Path(temp))
-            for kind in ("ce", "kl", "lk_lambda"):
-                with self.subTest(loss=kind):
+            for kind, weighting in (
+                ("ce", "dpace"),
+                ("kl", "dpace"),
+                ("lk_lambda", "dpace"),
+                ("ce", "dpal"),
+                ("renyi_half", "dpal"),
+            ):
+                with self.subTest(loss=kind, weighting=weighting):
                     loss = {"kind": kind}
                     if kind == "lk_lambda":
                         loss["options"] = {"target": "teacher", "kl_scale": 0.7}
@@ -390,14 +466,16 @@ class CanonicalTrainingTest(unittest.TestCase):
                         training={
                             "attention_backend": "eager",
                             "loss": {"terms": {"token": loss}},
-                            "weighting": {"kind": "dpace", "alpha": 0.3},
+                            "weighting": {"kind": weighting, "alpha": 0.3},
                         },
                     )
                     resolved = resolve_run(cfg)
                     bundle = build_model_bundle(
-                        resolved.config, algorithm=resolved.algorithm
+                        resolved.config,
+                        algorithm=resolved.algorithm,
+                        topology=Topology(),
                     )
-                    needs_teacher = kind != "ce"
+                    needs_teacher = kind != "ce" or weighting == "dpal"
                     layout = resolved.algorithm.providers.offline_for(
                         "text"
                     ).capture_layout
@@ -413,6 +491,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                     self.assertEqual(
                         contract["canonical_loss"]["terms"]["token"]["kind"], kind
                     )
+                    self.assertEqual(contract["canonical_weighting"]["kind"], weighting)
                     self.assertEqual(contract["canonical_weighting"]["alpha"], 0.3)
                     if bundle.target_head is not None:
                         self.assertFalse(
@@ -457,10 +536,10 @@ class CanonicalTrainingTest(unittest.TestCase):
     def test_mtp_native_copy_sdpa_chunking_and_resume(self):
         self._train_and_resume(False, mtp=True)
 
-    def _train_and_resume(self, tied, mtp=False):
+    def _train_and_resume(self, tied, mtp=False, *, fsdp_sharding="SHARD_GRAD_OP"):
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            self._init_group(root)
+            topology = self._init_group(root)
             target = target_directory(root)
             draft = draft_config(
                 tie_word_embeddings=tied,
@@ -494,6 +573,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                 draft,
                 training={
                     "attention_backend": "sdpa" if mtp else "eager",
+                    "fsdp_sharding": fsdp_sharding,
                     "max_steps": 1,
                     "total_steps": 2,
                     "save_interval": 1,
@@ -512,7 +592,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                 raw = cfg.model_dump()
                 raw["initialization"] = {"from_target": NATIVE_MAPPING}
                 cfg = Config.model_validate(raw)
-            first = build_application_run(cfg)
+            first = build_application_run(cfg, topology=topology)
             first.run()
             checkpoint = root / "output" / "specforge-run-step1"
             self.assertTrue((checkpoint / "config.json").exists())
@@ -538,7 +618,7 @@ class CanonicalTrainingTest(unittest.TestCase):
             }
             torch.save(old, checkpoint / "training_state.pt")
             with self.assertRaisesRegex(ValueError, "canonical_loss"):
-                build_application_run(Config.model_validate(raw))
+                build_application_run(Config.model_validate(raw), topology=topology)
             # A checkpoint from before fused had an unset (auto) setting records
             # False. A run that leaves fused unset continues it as it was written.
             self.assertIsNone(saved["canonical_loss_execution"]["fused"])
@@ -550,7 +630,9 @@ class CanonicalTrainingTest(unittest.TestCase):
                 },
             }
             torch.save(saved, checkpoint / "training_state.pt")
-            second = build_application_run(Config.model_validate(raw))
+            second = build_application_run(
+                Config.model_validate(raw), topology=topology
+            )
             second.run()
             final = root / "output" / "specforge-run-step2"
             state = torch.load(
@@ -587,21 +669,37 @@ class CanonicalTrainingTest(unittest.TestCase):
                     incompatible = Config.model_validate(raw)
                     setattr(incompatible.training, key, changed)
                     with self.assertRaisesRegex(ValueError, f"canonical_{key}"):
-                        build_application_run(incompatible)
+                        build_application_run(incompatible, topology=topology)
             raw["draft"] = encode_config(
                 draft_config(hidden_size=32, layer_types=("full_dense",))
             )
             with self.assertRaisesRegex(ValueError, "exactly match"):
                 resolve_run(Config.model_validate(raw))
 
-    def _train_and_resume_moe(self, root, bias_update_rate=0.0, aux_loss_coef=0.0):
-        self._init_group(root)
+    def _train_and_resume_moe(
+        self,
+        root,
+        bias_update_rate=0.0,
+        aux_loss_coef=0.0,
+        aux_loss_type="microbatch_wise",
+    ):
+        topology = self._init_group(root)
         target = target_directory(root)
         draft = moe_draft_config()
         write_features(root, draft)
-        cfg = moe_run_config(target, draft, bias_update_rate, aux_loss_coef)
-        build_application_run(cfg).run()
+        cfg = moe_run_config(
+            target, draft, bias_update_rate, aux_loss_coef, aux_loss_type
+        )
+        build_application_run(cfg, topology=topology).run()
         checkpoint = root / "output" / "specforge-run-step1"
+        record = torch.load(
+            checkpoint / "training_state.pt", map_location="cpu", weights_only=True
+        )["canonical_objective_options"]
+        # The balancer's settings are recorded while it exists (a rate or the term).
+        self.assertEqual(
+            record.get("aux_loss_type"),
+            aux_loss_type if bias_update_rate or aux_loss_coef else None,
+        )
         model = load_draft(checkpoint, target=target, dtype=torch.float32)
         (layer,) = [m for m in model.modules() if isinstance(m, MoEFFN)]
         bias = layer.gate.expert_bias
@@ -617,7 +715,7 @@ class CanonicalTrainingTest(unittest.TestCase):
         raw = cfg.model_dump()
         raw.update(draft=None, resume=str(checkpoint))
         raw["training"]["max_steps"] = 2
-        build_application_run(Config.model_validate(raw)).run()
+        build_application_run(Config.model_validate(raw), topology=topology).run()
         final = root / "output" / "specforge-run-step2"
         state = torch.load(
             final / "training_state.pt", map_location="cpu", weights_only=True
@@ -641,25 +739,25 @@ class CanonicalTrainingTest(unittest.TestCase):
             0.0 if bias_update_rate else 0.001
         )
         with self.assertRaisesRegex(ValueError, "canonical_objective_options"):
-            build_application_run(Config.model_validate(raw)).run()
-        # The balance term's coefficient is part of the named loss record; turning
-        # the term on also brings the statistics' settings into the record.
+            build_application_run(Config.model_validate(raw), topology=topology).run()
+        # The term's coefficient is part of the named loss record; turning the
+        # term on also brings the balancer's settings into the record.
         raw["training"]["objective_options"]["bias_update_rate"] = bias_update_rate
         raw["training"]["loss"]["terms"]["moe_balance"]["coefficient"] = (
             0.0 if aux_loss_coef else 0.01
         )
         with self.assertRaisesRegex(
             ValueError,
-            "canonical_loss" if aux_loss_coef else "canonical_objective_options",
+            "canonical_loss" if bias_update_rate else "canonical_objective_options",
         ):
-            build_application_run(Config.model_validate(raw)).run()
+            build_application_run(Config.model_validate(raw), topology=topology).run()
 
     @unittest.skipUnless(torch.cuda.is_available(), "FSDP integration requires CUDA")
     def test_dense_checkpoints_from_before_the_moe_options_still_resume(self):
         """A dense run's contract is what pre-MoE runs wrote: off balancing adds nothing, and older records resume."""
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            self._init_group(root)
+            topology = self._init_group(root)
             target = target_directory(root)
             draft = draft_config()
             write_features(root, draft)
@@ -676,7 +774,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                     "objective_options": {"num_anchors": 2},
                 },
             )
-            build_application_run(cfg).run()
+            build_application_run(cfg, topology=topology).run()
             checkpoint = root / "output" / "specforge-run-step1"
             state = torch.load(
                 checkpoint / "training_state.pt", map_location="cpu", weights_only=True
@@ -698,8 +796,10 @@ class CanonicalTrainingTest(unittest.TestCase):
             raw = cfg.model_dump()
             raw.update(draft=None, resume=str(checkpoint))
             raw["training"]["max_steps"] = 2
-            raw["training"]["objective_options"].update(aux_loss_type="microbatch_wise")
-            build_application_run(Config.model_validate(raw)).run()
+            raw["training"]["objective_options"].update(
+                bias_update_rate=0.0, aux_loss_type="microbatch_wise"
+            )
+            build_application_run(Config.model_validate(raw), topology=topology).run()
             final = torch.load(
                 root / "output" / "specforge-run-step2" / "training_state.pt",
                 map_location="cpu",
@@ -715,8 +815,23 @@ class CanonicalTrainingTest(unittest.TestCase):
                 Path(temp), bias_update_rate=0.001, aux_loss_coef=0.01
             )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "FSDP integration requires CUDA")
+    def test_moe_draft_trains_with_batch_wise_balancing(self):
+        # batch_wise: every window runs a prepass and a replay through the trainer.
+        with TemporaryDirectory() as temp:
+            self._train_and_resume_moe(
+                Path(temp),
+                bias_update_rate=0.001,
+                aux_loss_coef=0.01,
+                aux_loss_type="batch_wise",
+            )
+
     def test_dspine_replay_uses_window_ce_and_restores_rng(self):
         from specforge.algorithms.objectives import build_objective_model
+        from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+        from specforge.training.frame import run_window
+        from specforge.training.program import program_spec
+        from specforge.training.runner import DataParallelRunner
         from tests.test_modeling.test_canonical_dspine import initialized_model
 
         model = initialized_model()
@@ -725,39 +840,46 @@ class CanonicalTrainingTest(unittest.TestCase):
             options={"num_anchors": 2, "alignment_warmup_steps": 0},
             target_head=torch.nn.Linear(32, 64, bias=False),
         )
-        strategy = CanonicalTrainStrategy(
-            runtime,
-            name="dspine",
-            objective="dspine",
-            required_features=runtime.registration.inputs,
-        )
+
+        class Runner(DataParallelRunner):
+            """Pools to fixed sums and keeps what each replayed forward returned."""
+
+            pooled = []
+            replayed = []
+
+            def reduce_sum(self, values):
+                if values.numel() == 2:
+                    self.pooled.append(torch.get_rng_state().clone())
+                    # A fractional denominator must remain exact.
+                    return torch.tensor([0.1, 0.2])
+                return values
+
+            def _forward(self, batch, ctx, **replay):
+                result = super()._forward(batch, ctx, **replay)
+                if replay["alignment_ce"] is not None and not replay.get("prepass"):
+                    self.replayed.append(result)
+                return result
+
+        backend = FSDPTrainingBackend(ParallelConfig())
+        backend.prepare_model(runtime, wrap=False)
+        backend.set_optimizer(torch.optim.SGD(model.parameters(), lr=0.0))
+        runner = Runner(runtime, backend, program_spec(runtime))
         batch = TrainBatch(["a"], "dspine", training_batch(model.config.draft))
         for accumulation in (1, 2):
             with self.subTest(accumulation=accumulation):
+                runner.replayed.clear()
+                runner.pooled.clear()
+                model.zero_grad(set_to_none=True)
                 initial_rng = torch.get_rng_state().clone()
                 ctx = StepContext(
                     global_step=1, total_steps=10, accumulation_steps=accumulation
                 )
-                with (
-                    patch(
-                        "specforge.training.strategies.canonical.dist.is_initialized",
-                        return_value=True,
-                    ),
-                    patch(
-                        "specforge.training.strategies.canonical.dist.all_reduce"
-                    ) as reduce,
-                ):
-                    output = strategy.forward_loss(batch, ctx)
-                    reduce.assert_not_called()
-                    state = torch.get_rng_state().clone()
-                    # A fractional denominator must remain exact.
-                    window = {
-                        "dspine/backbone_ce": (torch.tensor(0.1), torch.tensor(0.2))
-                    }
-                    replayed = output.replay_loss(window)
-                    output.replay_loss(window)
-                    reduce.assert_called_once()
-                torch.testing.assert_close(state, torch.get_rng_state())
+                run_window(runner, [batch] * accumulation, ctx)
+                # One reduction for the window, after its prepasses; the replay
+                # leaves the generator where they left it.
+                self.assertEqual(len(runner.pooled), 1)
+                torch.testing.assert_close(runner.pooled[0], torch.get_rng_state())
+                self.assertEqual(len(runner.replayed), accumulation)
                 with torch.random.fork_rng():
                     torch.set_rng_state(initial_rng)
                     expected = runtime(
@@ -766,8 +888,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                         total_steps=10,
                         alignment_ce=torch.tensor(0.5),
                     )
-                torch.testing.assert_close(replayed.loss, expected.loss)
-                replayed.loss.backward()
+                torch.testing.assert_close(runner.replayed[0].loss, expected.loss)
                 self.assertTrue(
                     all(
                         p.grad is not None
@@ -775,12 +896,169 @@ class CanonicalTrainingTest(unittest.TestCase):
                         if p.requires_grad
                     )
                 )
-        strategy.trainable_module().eval()
-        self.assertFalse(runtime.training)
-        with patch("specforge.training.strategies.canonical.dist.all_reduce") as reduce:
-            evaluated = strategy.forward_loss(batch, StepContext(global_step=1))
-            self.assertIsNone(evaluated.replay_loss)
-            reduce.assert_not_called()
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.all_reduce") as reduce,
+            runner.evaluation(),
+        ):
+            self.assertFalse(runtime.training)
+            evaluated = runner.evaluate(batch, StepContext(global_step=1))
+        self.assertEqual(evaluated.statistics, {})
+        reduce.assert_not_called()
+
+    def test_dspine_replay_ratio_is_formed_before_a_wrapper_casts(self):
+        """A wrapper that casts the forward's inputs rounds the ratio, not its sums.
+
+        FSDP's mixed precision did cast them until the backend turned the root
+        cast off; ``test_fsdp_hands_the_program_its_inputs_uncast`` checks that.
+        """
+        from unittest.mock import Mock
+
+        from specforge.algorithms.objectives import build_objective_model
+        from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+        from specforge.training.frame import run_window
+        from specforge.training.program import program_spec
+        from specforge.training.runner import DataParallelRunner
+        from tests.test_modeling.test_canonical_dspine import initialized_model
+
+        model = initialized_model()
+        runtime = build_objective_model(
+            model,
+            options={"num_anchors": 2, "alignment_warmup_steps": 0},
+            target_head=torch.nn.Linear(32, 64, bias=False),
+        )
+
+        class Casting(torch.nn.Module):
+            """Casts floating keyword tensors to bfloat16, nested ones included."""
+
+            def __init__(self, module):
+                super().__init__()
+                self.module = module
+
+            def __getattr__(self, name):
+                try:
+                    return super().__getattr__(name)
+                except AttributeError:
+                    return getattr(self.module, name)
+
+            def cast(self, value):
+                if isinstance(value, dict):
+                    return {name: self.cast(item) for name, item in value.items()}
+                if torch.is_tensor(value) and value.is_floating_point():
+                    return value.to(torch.bfloat16)
+                return value
+
+            def forward(self, tensors, **keywords):
+                return self.module(tensors, **self.cast(keywords))
+
+        class Runner(DataParallelRunner):
+            def reduce_sum(self, values):
+                # Sums whose ratio is not the ratio of their bfloat16 values:
+                # 257 rounds to 256 there.
+                return torch.tensor([768.0, 257.0]) if values.numel() == 2 else values
+
+        backend = FSDPTrainingBackend(ParallelConfig())
+        backend.prepare_model(runtime, wrap=False)
+        backend.set_optimizer(torch.optim.SGD(model.parameters(), lr=0.0))
+        runner = Runner(Casting(runtime), backend, program_spec(runtime))
+        objective = runtime.objective
+        runtime.objective = Mock(wraps=objective)
+        batch = TrainBatch(["a"], "dspine", training_batch(model.config.draft))
+        run_window(runner, [batch], StepContext(global_step=1, total_steps=10))
+        prepass, replay = (
+            call.kwargs["alignment_ce"] for call in runtime.objective.call_args_list
+        )
+        # Both pass through the casting wrapper.
+        self.assertEqual((prepass.item(), prepass.dtype), (0.0, torch.bfloat16))
+        self.assertEqual(replay.dtype, torch.bfloat16)
+        # 768 / 257 in fp32, then cast; the cast sums would give exactly 3.
+        self.assertEqual(replay.item(), 2.984375)
+
+    def test_fsdp_hands_the_program_its_inputs_uncast(self):
+        """The sharding wrapper casts parameters for compute, not the program's tensors."""
+        from unittest.mock import Mock
+
+        import torch.distributed as dist
+        from torch.distributed.fsdp import FullyShardedDataParallel
+
+        from specforge.algorithms.objectives import build_objective_model
+        from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+        from specforge.training.frame import run_window
+        from specforge.training.program import program_spec
+        from specforge.training.runner import DataParallelRunner
+        from tests.test_modeling.test_canonical_dspine import initialized_model
+        from tests.test_runtime._fixtures import reference_runtime
+
+        if not (dist.is_available() and dist.is_gloo_available()):
+            self.skipTest("needs gloo")
+        original = FullyShardedDataParallel.__init__
+
+        def on_host(self, module, *args, **kwargs):
+            kwargs.setdefault("device_id", torch.device("cpu"))
+            original(self, module, *args, **kwargs)
+
+        class Runner(DataParallelRunner):
+            def reduce_sum(self, values):
+                # Sums whose ratio is not the ratio of their bfloat16 values.
+                return torch.tensor([768.0, 257.0]) if values.numel() == 2 else values
+
+        with TemporaryDirectory() as directory:
+            dist.init_process_group(
+                "gloo",
+                init_method=f"file://{Path(directory) / 'store'}",
+                rank=0,
+                world_size=1,
+            )
+            try:
+                model = initialized_model(dtype=torch.bfloat16)
+                head = torch.nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
+                runtime = build_objective_model(
+                    model,
+                    options={"num_anchors": 2, "alignment_warmup_steps": 0},
+                    target_head=head,
+                    frozen_modules=[model.embed_tokens, model.lm_head, head],
+                )
+                spec = program_spec(runtime)
+                backend = FSDPTrainingBackend(
+                    ParallelConfig(
+                        sharding_strategy="SHARD_GRAD_OP",
+                        fsdp_process_group=dist.group.WORLD,
+                    ),
+                    optimizer_factory=lambda module: torch.optim.SGD(
+                        module.parameters(), lr=0.0
+                    ),
+                    precision=reference_runtime(
+                        torch.bfloat16, master_dtype=None
+                    ).precision,
+                )
+                with patch.object(FullyShardedDataParallel, "__init__", on_host):
+                    wrapped = backend.prepare_model(
+                        runtime,
+                        optimizer_target=runtime.draft_model,
+                        frozen_modules=runtime.frozen_modules,
+                        blocks=spec.partition.blocks,
+                    )
+                features = []
+                runtime.draft_model.register_forward_pre_hook(
+                    lambda _module, args: features.append(args[1].dtype)
+                )
+                runtime.objective = Mock(wraps=runtime.objective)
+                batch = TrainBatch(["a"], "dspine", training_batch(model.config.draft))
+                run_window(
+                    Runner(wrapped, backend, spec),
+                    [batch],
+                    StepContext(global_step=1, total_steps=10),
+                )
+            finally:
+                dist.destroy_process_group()
+        replay = runtime.objective.call_args_list[-1].kwargs["alignment_ce"]
+        self.assertEqual(replay.dtype, torch.float32)
+        self.assertEqual(
+            replay.item(), (torch.tensor(768.0) / torch.tensor(257.0)).item()
+        )
+        # The draft still computes in bfloat16: the program casts its features.
+        self.assertTrue(features)
+        self.assertEqual(set(features), {torch.bfloat16})
 
     def test_eagle3_sdpa_is_selectable_and_matches_eager_loss(self):
         """EAGLE3 declares SDPA; switching backends must not change its loss."""
