@@ -470,6 +470,7 @@ def build_bundle(cfg, algorithm, topology):
     from specforge.modeling.draft.bindings import BoundLMHead
     from specforge.modeling.draft.layers.kernels import (
         configure_kernels,
+        fused_qknorm_rope_enabled,
         liger_hidden_act,
     )
     from specforge.training.assembly import ModelBundle, _device
@@ -582,9 +583,13 @@ def build_bundle(cfg, algorithm, topology):
     logger.info(liger.describe())
     use_liger = liger.enabled
     use_fused_conv = configure_kernels(
-        model, use_liger=use_liger, use_fused_conv=cfg.model.use_fused_conv
+        model,
+        use_liger=use_liger,
+        use_fused_conv=cfg.model.use_fused_conv,
+        use_fused_qknorm_rope=cfg.model.use_fused_qknorm_rope,
     )
-    if cfg.training.attention_backend == "flex_attention":
+    use_fused_qknorm_rope = fused_qknorm_rope_enabled(model)
+    if cfg.training.attention_backend in ("flex_attention", "flex_flash"):
         _raise_flex_recompile_limit()
     if hasattr(model, "vocabulary") and cfg.model.vocab_mapping_path:
         mapping = torch.load(
@@ -624,6 +629,7 @@ def build_bundle(cfg, algorithm, topology):
         ),
         "canonical_use_liger_kernel": use_liger,
         "canonical_use_fused_conv": use_fused_conv,
+        "canonical_use_fused_qknorm_rope": use_fused_qknorm_rope,
         # A resume keeps drawing anchors as the run did: the host draw keys on
         # the seed, so it is part of the record.
         "canonical_anchor_sampling": (

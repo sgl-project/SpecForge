@@ -55,9 +55,17 @@ class ContextBlocks:
     context_lengths: Tensor
     context_valid: Tensor
     active_blocks: Tensor
+    #: Structural invariants set by producers (e.g. ``prepare_blocks``) so
+    #: ``context_only_mask_mod`` avoids unnecessary gathers without host syncs.
+    contiguous_block_positions: bool = False
+    all_context_valid: bool = False
+    unit_context_positions: bool = False
 
     def __post_init__(self):
         positive_int("block_size", self.block_size)
+        boolean("contiguous_block_positions", self.contiguous_block_positions)
+        boolean("all_context_valid", self.all_context_valid)
+        boolean("unit_context_positions", self.unit_context_positions)
         lengths, valid, active = (
             self.context_lengths,
             self.context_valid,
@@ -118,6 +126,53 @@ class ContextBlocks:
         visible = torch.cat((context_visible, draft_visible), dim=-1)
         visible &= self.compute_active_queries()[..., None]
         return visible[:, None]
+
+    def context_only_mask_mod(
+        self,
+        *,
+        query_positions: Tensor,
+        key_positions: Tensor,
+        sliding_window: int | None,
+    ) -> MaskMod:
+        """Context-only ``MaskMod`` over ``[B, 1, num_queries, num_context_rows]``.
+
+        Separates the target-context prefix from intra-block draft keys so
+        FlexAttention skips the ``is_context`` branch and the sparse draft
+        quadrant; intra-block attention is merged afterwards by
+        :func:`merge_context_and_block_attention`.
+        """
+        num_queries = self.num_queries
+        num_context = self.num_context_rows
+        block_size = self.block_size
+        lengths = self.context_lengths
+        valid = self.context_valid
+        active = self.active_blocks
+        all_valid = self.all_context_valid
+        unit_ctx = self.unit_context_positions
+        qpos = query_positions
+        kpos = key_positions
+
+        def mask(b, h, q, k):
+            valid_q, valid_k = q < num_queries, k < num_context
+            safe_q = torch.where(valid_q, q, 0)
+            safe_k = torch.where(valid_k, k, 0)
+            block_id = safe_q // block_size
+            b_blocks = b % lengths.shape[0]
+            allowed = (safe_k < lengths[b_blocks, block_id]) & active[
+                b_blocks, block_id
+            ]
+            if not all_valid:
+                allowed = allowed & valid[b % valid.shape[0], safe_k]
+            if sliding_window is not None:
+                qp = qpos[b % qpos.shape[0], safe_q]
+                kp = safe_k if unit_ctx else kpos[b % kpos.shape[0], safe_k]
+                distance = qp - kp
+                allowed = allowed & (
+                    (distance < sliding_window) & (distance > -sliding_window)
+                )
+            return valid_q & valid_k & allowed
+
+        return mask
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)

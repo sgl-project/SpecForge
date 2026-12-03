@@ -1,0 +1,736 @@
+"""Tests for lossless DFlash2/draft kernel and objective optimizations (PR 1)."""
+
+import copy
+import math
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from specforge.algorithms.objectives.inputs import prepare_blocks
+from specforge.algorithms.objectives.projection import LinearProjection
+from specforge.config.draft.attention import GQASpec
+from specforge.config.draft.mlp import DenseFFNSpec
+from specforge.config.draft.norm import RMSNormSpec
+from specforge.config.draft.residual import StandardResidualSpec
+from specforge.config.draft.rope import RotarySpec
+from specforge.modeling.draft.heads.candidate_selector import CandidateSelector
+from specforge.modeling.draft.layers.attention.backends import (
+    AttentionPreparationScope,
+    EagerAttentionBackend,
+    FlexAttentionBackend,
+    resolve_attention_backend,
+)
+from specforge.modeling.draft.layers.attention.block_merge import (
+    merge_context_and_block_attention,
+)
+from specforge.modeling.draft.layers.attention.gqa import GQAAttention
+from specforge.modeling.draft.layers.attention.masks import AttentionLayout
+from specforge.modeling.draft.layers.decoder import DecoderLayer
+from specforge.modeling.draft.layers.inputs import LayerInputs
+from specforge.modeling.draft.layers.kernels import (
+    configure_kernels,
+    fused_qknorm_rope_enabled,
+)
+from specforge.modeling.draft.layers.kernels_triton import (
+    fused_add_rmsnorm,
+    fused_qknorm_rope,
+    fused_rmsnorm,
+)
+from specforge.modeling.draft.layers.mlp.dense import DenseFFN
+from specforge.modeling.draft.layers.residual import StandardResidualConnection
+from specforge.modeling.draft.layers.rope import apply_rotary
+from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
+
+
+def _reference_block_merge(
+    q: torch.Tensor,
+    k_blk: torch.Tensor,
+    v_blk: torch.Tensor,
+    o_ctx: torch.Tensor,
+    lse_ctx: torch.Tensor,
+    *,
+    block_size: int,
+    scale: float,
+    active_blocks: torch.Tensor | None = None,
+) -> torch.Tensor:
+    batch, num_heads, total_q, head_dim = q.shape
+    num_kv_heads = k_blk.shape[1]
+    group = num_heads // num_kv_heads
+    num_blocks = total_q // block_size
+
+    qf = q.float().view(batch, num_heads, num_blocks, block_size, head_dim)
+    kf = (
+        k_blk.float()
+        .repeat_interleave(group, dim=1)
+        .view(batch, num_heads, num_blocks, block_size, head_dim)
+    )
+    vf = (
+        v_blk.float()
+        .repeat_interleave(group, dim=1)
+        .view(batch, num_heads, num_blocks, block_size, head_dim)
+    )
+    scores = torch.matmul(qf, kf.transpose(-1, -2)) * scale
+    m_blk = scores.max(dim=-1, keepdim=True).values
+    p_blk = torch.exp(scores - m_blk)
+    s_blk = p_blk.sum(dim=-1, keepdim=True)
+    lse_blk = m_blk.squeeze(-1) + torch.log(s_blk.squeeze(-1))
+    o_blk_num = torch.matmul(p_blk, vf)
+
+    lse_c = lse_ctx.float().view(batch, num_heads, num_blocks, block_size)
+    o_c = o_ctx.float().view(batch, num_heads, num_blocks, block_size, head_dim)
+    m_all = torch.maximum(lse_c, lse_blk)
+    w_ctx = torch.where(torch.isfinite(lse_c), torch.exp(lse_c - m_all), 0.0)
+    w_blk = torch.exp(m_blk.squeeze(-1) - m_all)
+    denom = w_ctx + w_blk * s_blk.squeeze(-1)
+    out = (
+        w_ctx.unsqueeze(-1) * o_c + w_blk.unsqueeze(-1) * o_blk_num
+    ) / denom.unsqueeze(-1)
+    if active_blocks is not None:
+        out = out.masked_fill(~active_blocks[:, None, :, None, None], 0.0)
+    return out.view(batch, num_heads, total_q, head_dim).to(q.dtype)
+
+
+class CandidateSelectorEmbeddingLookupTest(unittest.TestCase):
+    def _check(self, device: str):
+        torch.manual_seed(11)
+        selector = CandidateSelector(
+            hidden_size=16,
+            vocab_size=32,
+            state_rank=8,
+            top_k=4,
+            initializer_range=0.02,
+            device=device,
+            dtype=torch.float32,
+        )
+        with torch.no_grad():
+            selector.successor_codebook.normal_(std=0.05)
+
+        hidden = torch.randn(2, 10, 16, device=device, requires_grad=True)
+        unary = torch.randn(2, 10, 4, device=device, requires_grad=True)
+        cand_ids = torch.randint(0, 32, (2, 10, 4), device=device)
+        pred_ids = torch.randint(0, 32, (2, 10), device=device)
+
+        scores = selector.score_candidates(
+            candidate_ids=cand_ids,
+            unary_logits=unary,
+            hidden_states=hidden,
+            predecessor_ids=pred_ids,
+        )
+        # Direct gather reference.
+        ref_selector = copy.deepcopy(selector)
+        h_ref = hidden.detach().clone().requires_grad_()
+        u_ref = unary.detach().clone().requires_grad_()
+        predecessor = ref_selector.predecessor_codebook[pred_ids]
+        successor = ref_selector.successor_codebook[cand_ids]
+        context = predecessor * ref_selector.hidden_projection(h_ref)
+        expected = u_ref + torch.einsum("...r,...kr->...k", context, successor)
+        torch.testing.assert_close(scores, expected, rtol=1e-5, atol=1e-5)
+
+        grad_out = torch.randn_like(scores)
+        scores.backward(grad_out)
+        expected.backward(grad_out)
+        torch.testing.assert_close(hidden.grad, h_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(unary.grad, u_ref.grad, rtol=1e-5, atol=1e-5)
+        for p, q in zip(selector.parameters(), ref_selector.parameters()):
+            torch.testing.assert_close(p.grad, q.grad, rtol=1e-5, atol=1e-5)
+
+        # Verify build_lattice matches direct gather.
+        anchor_ids = torch.randint(0, 32, (2,), device=device)
+        lattice = selector.build_lattice(
+            candidate_ids=cand_ids,
+            unary_logits=unary.detach(),
+            hidden_states=hidden.detach(),
+            anchor_token_ids=anchor_ids,
+        )
+        pred_lat = torch.cat(
+            [anchor_ids[:, None, None].expand(-1, 1, 4), cand_ids[:, :-1]], dim=1
+        )
+        ref_ctx = (
+            ref_selector.predecessor_codebook[pred_lat]
+            * ref_selector.hidden_projection(hidden.detach())[:, :, None]
+        )
+        expected_lattice = unary.detach()[:, :, None] + torch.einsum(
+            "blpr,blcr->blpc", ref_ctx, ref_selector.successor_codebook[cand_ids]
+        )
+        torch.testing.assert_close(lattice, expected_lattice, rtol=1e-5, atol=1e-5)
+
+    def test_cpu_parity(self):
+        self._check("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_parity(self):
+        self._check("cuda")
+
+
+class FlexFlashBackendContractTest(unittest.TestCase):
+    def test_flex_flash_is_registered_and_fails_loudly_without_cute(self):
+        backend = resolve_attention_backend("flex_flash")
+        self.assertIsInstance(backend, FlexAttentionBackend)
+        self.assertEqual(backend.kernel_backend, "FLASH")
+        q = torch.randn(1, 2, 4, 16)
+        with patch.dict("sys.modules", {"flash_attn": None, "flash_attn.cute": None}):
+            with self.assertRaisesRegex(ValueError, "flash_attn.cute"):
+                backend.attend(
+                    q,
+                    q,
+                    q,
+                    mask=object(),
+                    scale=0.25,
+                    dropout_p=0.0,
+                    training=False,
+                    return_lse=False,
+                )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class BlockMergeAndSplitFlexTest(unittest.TestCase):
+    def test_block_merge_forward_and_all_gradients_match_reference(self):
+        torch.manual_seed(17)
+        cases = (
+            (torch.bfloat16, 4, 4, 8, 64, True, False),
+            (torch.bfloat16, 6, 2, 16, 64, False, False),
+            (torch.float16, 8, 1, 4, 128, True, False),
+            (torch.float32, 4, 2, 8, 64, False, True),
+        )
+        for (
+            dtype,
+            num_heads,
+            num_kv_heads,
+            block_size,
+            head_dim,
+            use_active,
+            empty_ctx,
+        ) in cases:
+            with self.subTest(
+                dtype=dtype,
+                heads=num_heads,
+                kv=num_kv_heads,
+                bs=block_size,
+                empty_ctx=empty_ctx,
+            ):
+                batch, num_blocks = 2, 5
+                total_q = num_blocks * block_size
+                scale = head_dim**-0.5
+
+                q = torch.randn(
+                    batch,
+                    num_heads,
+                    total_q,
+                    head_dim,
+                    device="cuda",
+                    dtype=dtype,
+                    requires_grad=True,
+                )
+                # Exercise non-contiguous K/V slice like key[:, :, num_ctx:].
+                k_full = torch.randn(
+                    batch,
+                    num_kv_heads,
+                    12 + total_q,
+                    head_dim,
+                    device="cuda",
+                    dtype=dtype,
+                    requires_grad=True,
+                )
+                v_full = torch.randn(
+                    batch,
+                    num_kv_heads,
+                    12 + total_q,
+                    head_dim,
+                    device="cuda",
+                    dtype=dtype,
+                    requires_grad=True,
+                )
+                o_ctx = torch.randn(
+                    batch,
+                    num_heads,
+                    total_q,
+                    head_dim,
+                    device="cuda",
+                    dtype=dtype,
+                    requires_grad=True,
+                )
+                if empty_ctx:
+                    lse_ctx = torch.full(
+                        (batch, num_heads, total_q),
+                        float("-inf"),
+                        device="cuda",
+                        dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                else:
+                    lse_ctx = (
+                        torch.randn(
+                            batch,
+                            num_heads,
+                            total_q,
+                            device="cuda",
+                            dtype=torch.float32,
+                        )
+                        * 0.5
+                    ).requires_grad_()
+
+                active = (
+                    torch.tensor(
+                        [
+                            [True, True, False, True, False],
+                            [True, False, True, True, True],
+                        ],
+                        device="cuda",
+                    )
+                    if use_active
+                    else None
+                )
+
+                out, total_lse = merge_context_and_block_attention(
+                    q,
+                    k_full[:, :, 12:],
+                    v_full[:, :, 12:],
+                    o_ctx,
+                    lse_ctx,
+                    block_size=block_size,
+                    scale=scale,
+                    active_blocks=active,
+                )
+                self.assertTrue(out.transpose(1, 2).is_contiguous())
+                self.assertFalse(torch.isnan(out).any())
+                self.assertEqual(total_lse.shape, lse_ctx.shape)
+
+                q_ref = q.detach().clone().requires_grad_()
+                k_ref = k_full.detach().clone().requires_grad_()
+                v_ref = v_full.detach().clone().requires_grad_()
+                o_ref = o_ctx.detach().clone().requires_grad_()
+                lse_ref = lse_ctx.detach().clone().requires_grad_()
+                expected = _reference_block_merge(
+                    q_ref,
+                    k_ref[:, :, 12:],
+                    v_ref[:, :, 12:],
+                    o_ref,
+                    lse_ref,
+                    block_size=block_size,
+                    scale=scale,
+                    active_blocks=active,
+                )
+
+                tol = (
+                    2e-2
+                    if dtype == torch.bfloat16
+                    else 5e-3 if dtype == torch.float16 else 1e-4
+                )
+                torch.testing.assert_close(out, expected, rtol=tol, atol=tol)
+
+                grad_out = torch.randn_like(out)
+                out.backward(grad_out)
+                expected.backward(grad_out)
+
+                for name, got, want in (
+                    ("dq", q.grad, q_ref.grad),
+                    ("dk", k_full.grad, k_ref.grad),
+                    ("dv", v_full.grad, v_ref.grad),
+                    ("do_ctx", o_ctx.grad, o_ref.grad),
+                    ("dlse_ctx", lse_ctx.grad, lse_ref.grad),
+                ):
+                    self.assertFalse(torch.isnan(got).any(), msg=f"NaN in {name}")
+                    torch.testing.assert_close(got, want, rtol=tol, atol=tol, msg=name)
+
+    def test_split_flex_attention_matches_eager_on_context_blocks(self):
+        torch.manual_seed(23)
+        config, _ = build_runtime("DFlash2DraftModel", dtype=torch.bfloat16)
+        batch, ctx_len = 2, 32
+        block_size = config.spec_config.protocol.num_model_slots
+        num_blocks = 4
+        head_dim, num_heads, num_kv_heads = 64, 4, 2
+        total_q = num_blocks * block_size
+
+        anchors = torch.tensor([[2, 10, 18, 22], [0, 8, 16, 20]], device="cuda")
+        anchor_keep = torch.tensor(
+            [[True, True, True, True], [True, True, False, True]], device="cuda"
+        )
+        batch_dict = {
+            "input_ids": torch.randint(0, 64, (batch, ctx_len), device="cuda"),
+            "loss_mask": torch.ones((batch, ctx_len), device="cuda", dtype=torch.long),
+            "anchors": anchors,
+            "anchor_keep": anchor_keep,
+        }
+        blocks = prepare_blocks(config, batch_dict, num_anchors=num_blocks)
+        layout = blocks.layer_inputs[0].attention_layout
+        self.assertTrue(layout.context_blocks.contiguous_block_positions)
+        self.assertTrue(layout.context_blocks.all_context_valid)
+        self.assertTrue(layout.context_blocks.unit_context_positions)
+
+        split_backend = FlexAttentionBackend(split_context_blocks=True)
+        eager_backend = EagerAttentionBackend()
+
+        for sliding_window in (None, 16):
+            with self.subTest(sliding_window=sliding_window):
+                q = torch.randn(
+                    batch,
+                    num_heads,
+                    total_q,
+                    head_dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    requires_grad=True,
+                )
+                k = torch.randn(
+                    batch,
+                    num_kv_heads,
+                    ctx_len + total_q,
+                    head_dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    requires_grad=True,
+                )
+                v = torch.randn(
+                    batch,
+                    num_kv_heads,
+                    ctx_len + total_q,
+                    head_dim,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    requires_grad=True,
+                )
+                q_e = q.detach().clone().requires_grad_()
+                k_e = k.detach().clone().requires_grad_()
+                v_e = v.detach().clone().requires_grad_()
+
+                with AttentionPreparationScope() as scope:
+                    split_prep = scope.prepare(
+                        split_backend,
+                        layout,
+                        batch_size=batch,
+                        num_heads=num_heads,
+                        is_causal=False,
+                        sliding_window=sliding_window,
+                    )
+                with AttentionPreparationScope() as scope:
+                    eager_prep = scope.prepare(
+                        eager_backend,
+                        layout,
+                        batch_size=batch,
+                        num_heads=num_heads,
+                        is_causal=False,
+                        sliding_window=sliding_window,
+                    )
+
+                scale = head_dim**-0.5
+                out_s = split_prep.attend(
+                    q, k, v, scale=scale, dropout_p=0.0, training=True
+                ).output
+                out_e = eager_prep.attend(
+                    q_e, k_e, v_e, scale=scale, dropout_p=0.0, training=True
+                ).output
+                torch.testing.assert_close(out_s, out_e, rtol=2e-2, atol=2e-2)
+
+                grad_out = torch.randn_like(out_s)
+                out_s.backward(grad_out)
+                out_e.backward(grad_out)
+                torch.testing.assert_close(q.grad, q_e.grad, rtol=3e-2, atol=3e-2)
+                torch.testing.assert_close(k.grad, k_e.grad, rtol=3e-2, atol=3e-2)
+                torch.testing.assert_close(v.grad, v_e.grad, rtol=3e-2, atol=3e-2)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
+    def test_fused_qknorm_rope_matches_eager(self):
+        torch.manual_seed(31)
+        for dtype in (torch.bfloat16, torch.float16):
+            for weight_offset in (0.0, 1.0):
+                for rope_batch in (1, 2):
+                    with self.subTest(
+                        dtype=dtype, offset=weight_offset, rope_batch=rope_batch
+                    ):
+                        batch, seq_len, heads, head_dim = 2, 64, 8, 128
+                        x = torch.randn(
+                            batch,
+                            seq_len,
+                            heads,
+                            head_dim,
+                            device="cuda",
+                            dtype=dtype,
+                            requires_grad=True,
+                        )
+                        w = torch.randn(
+                            head_dim, device="cuda", dtype=dtype, requires_grad=True
+                        )
+                        angles = torch.randn(
+                            rope_batch, seq_len, head_dim, device="cuda"
+                        )
+                        cos, sin = angles.cos(), angles.sin()
+                        eps = 1e-6
+
+                        out = fused_qknorm_rope(
+                            x, w, cos, sin, eps, weight_offset=weight_offset
+                        )
+
+                        # Compare against FP32 RMSNorm+RoPE reference (avoids extra
+                        # intermediate BF16 round-trip between norm and rotary).
+                        x_ref = x.detach().clone().requires_grad_()
+                        w_ref = w.detach().clone().requires_grad_()
+                        xf = x_ref.float()
+                        normed = xf * torch.rsqrt(
+                            xf.pow(2).mean(-1, keepdim=True) + eps
+                        )
+                        normed = normed * (w_ref.float() + weight_offset)
+                        expected = apply_rotary(
+                            normed.transpose(1, 2), (cos, sin), interleaved=False
+                        ).to(dtype)
+
+                        tol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+                        torch.testing.assert_close(out, expected, rtol=tol, atol=tol)
+
+                        grad = torch.randn_like(out) / math.sqrt(
+                            batch * seq_len * heads
+                        )
+                        out.backward(grad)
+                        expected.backward(grad)
+                        torch.testing.assert_close(
+                            x.grad, x_ref.grad, rtol=tol, atol=tol
+                        )
+                        torch.testing.assert_close(
+                            w.grad, w_ref.grad, rtol=tol, atol=tol
+                        )
+
+    def test_fused_rmsnorm_and_add_rmsnorm_match_eager(self):
+        torch.manual_seed(37)
+        for dtype in (torch.bfloat16, torch.float16):
+            for weight_offset in (0.0, 1.0):
+                with self.subTest(dtype=dtype, offset=weight_offset):
+                    x = torch.randn(
+                        2, 128, 384, device="cuda", dtype=dtype, requires_grad=True
+                    )
+                    r = torch.randn(
+                        2, 128, 384, device="cuda", dtype=dtype, requires_grad=True
+                    )
+                    w = torch.randn(384, device="cuda", dtype=dtype, requires_grad=True)
+                    eps = 1e-6
+
+                    y = fused_rmsnorm(x, w, eps, weight_offset=weight_offset)
+                    x_ref = x.detach().clone().requires_grad_()
+                    w_ref = w.detach().clone().requires_grad_()
+                    y_ref = (
+                        x_ref.float()
+                        * torch.rsqrt(x_ref.float().pow(2).mean(-1, keepdim=True) + eps)
+                        * (w_ref.float() + weight_offset)
+                    ).to(dtype)
+                    tol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+                    torch.testing.assert_close(y, y_ref, rtol=tol, atol=tol)
+                    gy = torch.randn_like(y) / math.sqrt(2 * 128)
+                    y.backward(gy)
+                    y_ref.backward(gy)
+                    torch.testing.assert_close(x.grad, x_ref.grad, rtol=tol, atol=tol)
+                    torch.testing.assert_close(w.grad, w_ref.grad, rtol=tol, atol=tol)
+
+                    xa = x.detach().clone().requires_grad_()
+                    ra = r.detach().clone().requires_grad_()
+                    wa = w.detach().clone().requires_grad_()
+                    s, yn = fused_add_rmsnorm(
+                        xa, ra, wa, eps, weight_offset=weight_offset
+                    )
+
+                    xr = x.detach().clone().requires_grad_()
+                    rr = r.detach().clone().requires_grad_()
+                    wr = w.detach().clone().requires_grad_()
+                    sr = xr + rr
+                    ynr = (
+                        sr.float()
+                        * torch.rsqrt(sr.float().pow(2).mean(-1, keepdim=True) + eps)
+                        * (wr.float() + weight_offset)
+                    ).to(dtype)
+                    torch.testing.assert_close(s, sr, rtol=tol, atol=tol)
+                    torch.testing.assert_close(yn, ynr, rtol=tol, atol=tol)
+                    gs = torch.randn_like(s) / math.sqrt(2 * 128)
+                    gyn = torch.randn_like(yn) / math.sqrt(2 * 128)
+                    (s * gs + yn * gyn).sum().backward()
+                    (sr * gs + ynr * gyn).sum().backward()
+                    torch.testing.assert_close(xa.grad, xr.grad, rtol=tol, atol=tol)
+                    torch.testing.assert_close(ra.grad, rr.grad, rtol=tol, atol=tol)
+                    torch.testing.assert_close(wa.grad, wr.grad, rtol=tol, atol=tol)
+
+    def test_decoder_layer_fused_qknorm_rope_and_add_rmsnorm_parity(self):
+        torch.manual_seed(41)
+        hidden_size = 128
+        rope = RotarySpec(
+            rope_theta=10000.0, partial_rotary_factor=1.0, interleaved=False
+        )
+        norm = RMSNormSpec(eps=1e-6, weight_offset=0, has_weight=True)
+        attn_cfg = GQASpec(
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            rope_parameters=None,
+            attention_bias=False,
+            output_gate=False,
+            sliding_window=None,
+            attention_dropout=0.0,
+            qk_norm=True,
+            qk_norm_config=None,
+            qk_norm_scope="head",
+            qk_norm_position="before_rope",
+            is_causal=True,
+        )
+        mlp_cfg = DenseFFNSpec(hidden_act="silu", intermediate_size=256)
+        res_cfg = StandardResidualSpec()
+
+        eager_layer = DecoderLayer(
+            GQAAttention(
+                attn_cfg,
+                input_size=hidden_size,
+                hidden_size=hidden_size,
+                norm=norm,
+                rope=rope,
+                backend="sdpa",
+                device="cuda",
+                dtype=torch.bfloat16,
+            ),
+            DenseFFN(
+                mlp_cfg,
+                hidden_size=hidden_size,
+                device="cuda",
+                dtype=torch.bfloat16,
+            ),
+            hidden_size=hidden_size,
+            norm=norm,
+            attention_connection=StandardResidualConnection(res_cfg),
+            mlp_connection=StandardResidualConnection(res_cfg),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        fused_layer = copy.deepcopy(eager_layer)
+        configure_kernels(fused_layer, use_liger=True, use_fused_qknorm_rope=True)
+        self.assertTrue(fused_qknorm_rope_enabled(fused_layer))
+        self.assertTrue(fused_layer.post_attention_layernorm.use_fused_triton)
+
+        batch, seq_len = 2, 32
+        x = torch.randn(
+            batch, seq_len, hidden_size, device="cuda", dtype=torch.bfloat16
+        ).requires_grad_()
+        xf = x.detach().clone().requires_grad_()
+        angles = torch.randn(batch, seq_len, 32, device="cuda")
+        pos_emb = (angles.cos(), angles.sin())
+
+        positions = torch.arange(seq_len, device="cuda").unsqueeze(0).expand(batch, -1)
+        layout = AttentionLayout(
+            query_positions=positions,
+            key_positions=positions,
+            visibility=torch.ones(
+                (batch, 1, seq_len, seq_len), dtype=torch.bool, device="cuda"
+            ),
+        )
+        with AttentionPreparationScope() as scope:
+            prep_e = eager_layer.self_attn.prepare(
+                layout,
+                scope,
+                batch_size=batch,
+            )
+        with AttentionPreparationScope() as scope:
+            prep_f = fused_layer.self_attn.prepare(
+                layout,
+                scope,
+                batch_size=batch,
+            )
+        inputs_e = LayerInputs(attention=prep_e, position_embeddings=pos_emb)
+        inputs_f = LayerInputs(attention=prep_f, position_embeddings=pos_emb)
+
+        out_e = eager_layer(x, inputs_e)
+        out_f = fused_layer(xf, inputs_f)
+        torch.testing.assert_close(out_f, out_e, rtol=3e-2, atol=3e-2)
+        grad = torch.randn_like(out_e) / math.sqrt(batch * seq_len)
+        out_e.backward(grad)
+        out_f.backward(grad)
+        torch.testing.assert_close(xf.grad, x.grad, rtol=3e-2, atol=3e-2)
+        for p_e, p_f in zip(eager_layer.parameters(), fused_layer.parameters()):
+            torch.testing.assert_close(p_f.grad, p_e.grad, rtol=3e-2, atol=3e-2)
+
+
+class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
+    def test_cpu_auto_and_explicit_errors(self):
+        _, runtime = build_runtime("DFlash2DraftModel")
+        model = runtime.draft_model
+        configure_kernels(model, use_fused_qknorm_rope=None)
+        self.assertFalse(fused_qknorm_rope_enabled(model))
+        with self.assertRaisesRegex(ValueError, "CUDA/ROCm FP16/BF16"):
+            configure_kernels(model, use_fused_qknorm_rope=True)
+        configure_kernels(model, use_fused_qknorm_rope=False)
+        self.assertFalse(fused_qknorm_rope_enabled(model))
+
+
+class SlotZeroTrimmingAndIdentityProjectionTest(unittest.TestCase):
+    def test_trim_leading_unsupervised_slots_preserves_loss_grads_and_metrics(self):
+        torch.manual_seed(43)
+        for arch in ("DFlash2DraftModel", "DFlashDraftModel"):
+            with self.subTest(architecture=arch):
+                config, runtime = build_runtime(arch, dtype=torch.float32)
+                batch_data = training_batch(config)
+                model = runtime.draft_model
+
+                torch.manual_seed(99)
+                step_out = runtime(batch_data, step=0, total_steps=10)
+                loss = step_out.loss
+                loss.backward()
+                grads_trimmed = [
+                    p.grad.detach().clone()
+                    for p in model.parameters()
+                    if p.requires_grad and p.grad is not None
+                ]
+
+                model.zero_grad()
+                with patch(
+                    f"specforge.algorithms.objectives.protocols.{runtime.objective_name}.trim_leading_unsupervised_slots",
+                    side_effect=lambda predictions, protocol: predictions,
+                ):
+                    torch.manual_seed(99)
+                    ref_out = runtime(batch_data, step=0, total_steps=10)
+                    ref_loss = ref_out.loss
+                    ref_loss.backward()
+                grads_ref = [
+                    p.grad.detach().clone()
+                    for p in model.parameters()
+                    if p.requires_grad and p.grad is not None
+                ]
+
+                torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-5)
+                self.assertEqual(len(grads_trimmed), len(grads_ref))
+                for g_t, g_r in zip(grads_trimmed, grads_ref):
+                    torch.testing.assert_close(g_t, g_r, rtol=1e-5, atol=1e-5)
+                self.assertEqual(step_out.ratios.keys(), ref_out.ratios.keys())
+                for key in step_out.ratios:
+                    torch.testing.assert_close(
+                        step_out.ratios[key], ref_out.ratios[key], rtol=1e-5, atol=1e-5
+                    )
+
+    def test_dflash2_exposes_linear_projection_when_identity_transform(self):
+        from dataclasses import replace
+
+        from specforge.algorithms.objectives import build_objective_model
+        from specforge.modeling import build_draft_model
+
+        config, runtime = build_runtime("DFlash2DraftModel", dtype=torch.float32)
+        batch_data = training_batch(config)
+        # Non-identity fixture (output_multiplier != 1 / softcap) keeps full Projection.
+        prepared_non_id = runtime.objective(runtime, batch_data, step=0, total_steps=10)
+        self.assertNotIsInstance(
+            prepared_non_id.predictions[0].projection, LinearProjection
+        )
+
+        # Identity transform exposes LinearProjection and trims Slot-0.
+        id_config = replace(
+            config,
+            spec_config=replace(
+                config.spec_config,
+                output_multiplier=1.0,
+                final_logit_softcapping=None,
+            ),
+        )
+        id_model = build_draft_model(id_config, dtype=torch.float32)
+        id_runtime = build_objective_model(id_model)
+        torch.manual_seed(123)
+        prepared = id_runtime.objective(id_runtime, batch_data, step=0, total_steps=10)
+        pred = prepared.predictions[0]
+        self.assertIsInstance(pred.projection, LinearProjection)
+        slots = id_config.spec_config.protocol.num_model_slots
+        self.assertEqual(pred.hidden.shape[1], slots - 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
