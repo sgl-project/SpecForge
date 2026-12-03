@@ -79,6 +79,7 @@ class ExecutionRequest:
     unreduced: bool = False
     requested_outputs: dict = field(default_factory=dict)
     tensors: dict[int, torch.Tensor] = field(default_factory=dict)
+    frozen_head_precision: str = "none"
 
     def tensor(self, index):
         """Get a supplied tensor or lazily project the named model output."""
@@ -168,7 +169,13 @@ def register_implementation(
 
 def implementation_registrations():
     """Return registered contracts for inspection and generated documentation."""
-    from . import domino_ce, linear_ce, reference, token_kernels  # noqa: F401
+    from . import (  # noqa: F401
+        domino_ce,
+        linear_ce,
+        quantized_frozen_head,
+        reference,
+        token_kernels,
+    )
 
     return dict(_IMPLEMENTATIONS)
 
@@ -186,6 +193,22 @@ def select_implementation(request, group=(0,), *, rejections=None, fused=False):
 
     Support checks must not materialize predictions.
     """
+    if (
+        request.frozen_head_precision != "none"
+        and request.predictions is not None
+        and not request.unreduced
+        and any(request.predictions.plan.terms[i].output == "logits" for i in group)
+    ):
+        non_ce = [
+            request.terms[i].loss.kind
+            for i in group
+            if request.terms[i].loss.kind != "ce" or request.terms[i].loss.options
+        ]
+        if non_ce or len(group) != 1:
+            raise ValueError(
+                f"frozen_head_precision={request.frozen_head_precision!r} supports "
+                f"a single ordinary hard-label CE logits term only, got {non_ce or list(group)}"
+            )
     candidates = sorted(
         (
             entry
@@ -219,7 +242,7 @@ def select_implementation(request, group=(0,), *, rejections=None, fused=False):
             try:
                 reason = entry.supports(request, group)
             except (ImportError, ValueError) as error:
-                if fused is not None:
+                if fused is not None or request.frozen_head_precision != "none":
                     raise
                 reason = str(error)
             if reason is not None:
