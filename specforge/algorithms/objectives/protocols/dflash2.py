@@ -16,7 +16,12 @@ from ..execution import accepted_draft_tokens
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
 from ..plan import LossPlan, LossTerm
-from ..predictions import PredictionBatch, block_chunk_size
+from ..predictions import (
+    PredictionBatch,
+    block_chunk_size,
+    trim_leading_unsupervised_slots,
+)
+from ..projection import LinearProjection
 from ..registry import TrainingRequirements, register_protocol
 from .dflash import COMMON_MODULES
 
@@ -174,6 +179,14 @@ class DFlash2Objective:
                         predictions.acceptance_slots,
                     )
 
+        projection = (
+            LinearProjection(
+                lambda hidden: {"logits": model.lm_head(hidden)},
+                model.lm_head,
+            )
+            if model.unary_logits_transform_is_identity()
+            else None
+        )
         predictions = runtime.block_predictions(
             output,
             blocks,
@@ -181,11 +194,26 @@ class DFlash2Objective:
             compute=compute,
             plan=LossPlan((LossTerm(), LossTerm("selector", scale))),
             context_inputs={"predecessors": blocks.predecessors},
+            projection=projection,
+        )
+        can_trim_leading = (
+            (
+                predictions.projection is projection
+                if projection is not None
+                else predictions.projection.project == model.project
+            )
+            and not model.lm_head._forward_hooks
+            and not model.lm_head._forward_pre_hooks
+        )
+        loss_predictions = (
+            trim_leading_unsupervised_slots(predictions, protocol)
+            if can_trim_leading
+            else predictions
         )
         chunk_size = block_chunk_size(batch)
         coefficient = runtime.loss_configuration.terms["selector"].coefficient
         return PredictionBatch(
-            (predictions,),
+            (loss_predictions,),
             diagnostics=block_diagnostics(
                 runtime,
                 predictions,

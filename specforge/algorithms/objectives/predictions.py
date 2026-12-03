@@ -70,6 +70,10 @@ class Teacher:
         """Return teacher input indexed by a slice/tensor of complete units."""
         return replace(self, values=self.values[units])
 
+    def select_positions(self, positions):
+        """Return teacher input indexed along the position dimension."""
+        return replace(self, values=self.values[:, positions])
+
 
 @dataclass(frozen=True, kw_only=True)
 class Predictions:
@@ -193,6 +197,60 @@ class Predictions:
                 key: value[units] for key, value in self.context_inputs.items()
             },
         )
+
+    def select_positions(self, positions: slice):
+        """Select a slice along the position axis across all aligned tensors.
+
+        Used to drop statically unsupervised leading slots (such as DFlash /
+        DFlash2 anchor slot 0) before vocabulary projection without altering
+        loss values, gradients, or acceptance chains.
+        """
+        return replace(
+            self,
+            hidden=self.hidden[:, positions],
+            plan=self.plan.select_positions(positions),
+            mask=self.mask[:, positions],
+            positions=self.positions[:, positions],
+            chain_ids=None if self.chain_ids is None else self.chain_ids[:, positions],
+            sequence_ids=(
+                None if self.sequence_ids is None else self.sequence_ids[:, positions]
+            ),
+            labels=None if self.labels is None else self.labels[:, positions],
+            teacher=(
+                None
+                if self.teacher is None
+                else self.teacher.select_positions(positions)
+            ),
+            projection_inputs={
+                key: value[:, positions]
+                for key, value in self.projection_inputs.items()
+            },
+            context_inputs={
+                key: value[:, positions] for key, value in self.context_inputs.items()
+            },
+            acceptance_slots=(
+                None
+                if self.acceptance_slots is None
+                else self.acceptance_slots[positions]
+            ),
+        )
+
+
+def trim_leading_unsupervised_slots(predictions: Predictions, protocol) -> Predictions:
+    """Drop statically unsupervised leading block slots before loss projection.
+
+    Returns ``predictions`` unchanged unless every slot before
+    ``protocol.prediction_start`` is outside both ``prediction_positions`` and
+    ``candidate_positions``.
+    """
+    start = protocol.prediction_start
+    if (
+        start <= 0
+        or min(protocol.prediction_positions) < start
+        or min(protocol.candidate_positions) < start
+    ):
+        return predictions
+    return predictions.select_positions(slice(start, None))
 
 
 #: Proposal blocks projected per loss chunk for each batch row. The block

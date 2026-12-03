@@ -252,6 +252,7 @@ def prepare_blocks(config, batch, *, num_anchors=512, prefix=False):
     query = positions.flatten(1)
     context = torch.arange(ids.shape[1], device=ids.device).expand(ids.shape[0], -1)
     keys = torch.cat((context, query), dim=1)
+    has_attention_mask = "attention_mask" in batch
     padding = batch.get("attention_mask", torch.ones_like(ids, dtype=torch.bool))
     layout = AttentionLayout(
         query_positions=query,
@@ -263,6 +264,9 @@ def prepare_blocks(config, batch, *, num_anchors=512, prefix=False):
             ).clamp(0, ids.shape[1]),
             context_valid=padding.bool(),
             active_blocks=keep,
+            contiguous_block_positions=True,
+            all_context_valid=not has_attention_mask,
+            unit_context_positions=True,
         ),
     )
     entries = tuple(

@@ -11,7 +11,11 @@ from ..diagnostics import (
 )
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
-from ..predictions import PredictionBatch, block_chunk_size
+from ..predictions import (
+    PredictionBatch,
+    block_chunk_size,
+    trim_leading_unsupervised_slots,
+)
 from ..projection import LinearProjection
 from ..registry import TrainingRequirements, register_protocol
 
@@ -81,16 +85,27 @@ class DFlashObjective:
             calc.run()
             report_token_loss(calc)
 
+        projection = LinearProjection(model.project, model.lm_head)
         predictions = runtime.block_predictions(
             output,
             blocks,
             batch,
             compute=compute,
-            projection=LinearProjection(model.project, model.lm_head),
+            projection=projection,
+        )
+        can_trim_leading = (
+            predictions.projection is projection
+            and not model.lm_head._forward_hooks
+            and not model.lm_head._forward_pre_hooks
+        )
+        loss_predictions = (
+            trim_leading_unsupervised_slots(predictions, protocol)
+            if can_trim_leading
+            else predictions
         )
         chunk_size = block_chunk_size(batch)
         return PredictionBatch(
-            (predictions,),
+            (loss_predictions,),
             diagnostics=block_diagnostics(
                 runtime,
                 predictions,

@@ -298,6 +298,11 @@ class ModelConfig(StrictConfigModel):
     #: it (CUDA/ROCm, FP16/BF16/FP32, power-of-two group size up to 1024);
     #: ``true`` fails when it cannot be used; ``false`` keeps the eager one.
     use_fused_conv: Optional[bool] = None
+    #: Triton kernel fusing head-wise RMSNorm, full-head non-interleaved RoPE,
+    #: and layout transpose in GQA/MHA attention. ``None`` (auto) enables it on
+    #: CUDA/ROCm FP16/BF16 when supported; ``true`` fails when unsupported;
+    #: ``false`` keeps the eager path.
+    use_fused_qknorm_rope: Optional[bool] = None
     embedding_key: str = "model.embed_tokens.weight"
     lm_head_key: str = "lm_head.weight"
     #: t2d/d2t vocab-mapping tensor file for the draft ("" = model has none).
@@ -1104,9 +1109,9 @@ class TrainingConfig(StrictConfigModel):
     #: Keep FP32 Adam masters and moments on CPU while the trainable draft
     #: remains on the accelerator.
     optimizer_cpu_offload: bool = False
-    attention_backend: Literal["eager", "sdpa", "flex_attention", "fa", "usp"] = (
-        "flex_attention"
-    )
+    attention_backend: Literal[
+        "eager", "sdpa", "flex_attention", "flex_flash", "fa", "usp"
+    ] = "flex_attention"
     #: Trainer tensor parallelism. The unified runtime currently requires one;
     #: target-model TP belongs to external or managed capture servers.
     tp_size: int = Field(default=1, gt=0)

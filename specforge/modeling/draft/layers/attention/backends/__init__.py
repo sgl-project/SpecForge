@@ -16,6 +16,7 @@ _BACKENDS = {
     "eager": EagerAttentionBackend(),
     "sdpa": SDPAAttentionBackend(),
     "flex_attention": FlexAttentionBackend(),
+    "flex_flash": FlexAttentionBackend(kernel_backend="FLASH"),
     "fa": FlashAttentionBackend(),
 }
 

@@ -8,6 +8,7 @@ from specforge.config.draft.attention import GQASpec, MHASpec
 from specforge.config.draft.norm import NormSpec
 from specforge.config.draft.rope import RopeSpec, attention_rotary_dim
 
+from ..norm.rms import RMSNorm
 from ..registry import build_component, register_component_builder
 from ..rope import apply_rotary
 from .backends import (
@@ -52,6 +53,7 @@ class GQAAttention(nn.Module):
         self.train(training)  # Validate the backend before allocating parameters.
         self.rotary_dim = rotary_dim
         self.rope = rope
+        self.use_fused_qknorm_rope = False
         norm = config.qk_norm_config or norm
         self.q_norm = (
             build_component(
@@ -130,6 +132,38 @@ class GQAAttention(nn.Module):
             sliding_window=self.config.sliding_window,
         )
 
+    def supports_fused_qknorm_rope_config(self) -> bool:
+        """Whether this attention's static config matches the fused QK-Norm+RoPE kernel."""
+        node = self.config
+        return (
+            node.qk_norm
+            and node.qk_norm_scope == "head"
+            and node.qk_norm_position == "before_rope"
+            and isinstance(self.q_norm, RMSNorm)
+            and isinstance(self.k_norm, RMSNorm)
+            and self.q_norm.weight is not None
+            and self.k_norm.weight is not None
+            and not self.rope.interleaved
+            and self.rotary_dim == node.head_dim
+        )
+
+    def _can_fuse_qknorm_rope(
+        self,
+        hidden: Tensor,
+        position_embeddings: tuple[Tensor, Tensor] | None,
+    ) -> bool:
+        return (
+            self.use_fused_qknorm_rope
+            and position_embeddings is not None
+            and hidden.is_cuda
+            and hidden.dtype in (torch.float16, torch.bfloat16)
+            and not torch.compiler.is_compiling()
+            and self.supports_fused_qknorm_rope_config()
+            and not hasattr(self.q_norm.weight, "_local_tensor")
+            and not hasattr(self.k_norm.weight, "_local_tensor")
+            and position_embeddings[0].shape[-1] == self.config.head_dim
+        )
+
     def forward(
         self,
         hidden: Tensor,
@@ -162,33 +196,73 @@ class GQAAttention(nn.Module):
         )
         keys = context_length + length
         node = self.config
-        query, gate = self.project_query(hidden)
-        key, value = self.k_proj(hidden), self.v_proj(hidden)
-        if target_context is not None:
-            # Keep separate projections to preserve the existing context path's
-            # GEMM shapes and accumulation order, including its input gradients.
-            key = torch.cat((self.k_proj(target_context), key), dim=1)
-            value = torch.cat((self.v_proj(target_context), value), dim=1)
-        key = key.view(batch, keys, node.num_key_value_heads, node.head_dim).transpose(
-            1, 2
-        )
-        value = value.view(
-            batch, keys, node.num_key_value_heads, node.head_dim
-        ).transpose(1, 2)
-        if node.qk_norm_position == "before_rope":
-            key = self._normalize(key, self.k_norm)
-        if position_embeddings is not None:
+        if self._can_fuse_qknorm_rope(hidden, position_embeddings):
+            from ..kernels_triton import fused_qknorm_rope
+
             cos, sin = position_embeddings
-            query = apply_rotary(
-                query,
-                (cos[:, context_length:], sin[:, context_length:]),
-                interleaved=self.rope.interleaved,
+            q_raw = self.q_proj(hidden).view(
+                batch,
+                length,
+                node.num_attention_heads,
+                node.head_dim * (2 if node.output_gate else 1),
             )
-            key = apply_rotary(key, (cos, sin), interleaved=self.rope.interleaved)
-        if node.qk_norm_position == "after_rope":
-            query, key = self._normalize(query, self.q_norm), self._normalize(
-                key, self.k_norm
+            gate = None
+            if node.output_gate:
+                q_raw, gate = q_raw.chunk(2, dim=-1)
+                gate = gate.reshape(
+                    batch, length, node.num_attention_heads * node.head_dim
+                )
+            query = fused_qknorm_rope(
+                q_raw,
+                self.q_norm.weight,
+                cos[:, context_length:],
+                sin[:, context_length:],
+                self.q_norm.config.eps,
+                weight_offset=self.q_norm.config.weight_offset,
             )
+            k_raw, value = self.k_proj(hidden), self.v_proj(hidden)
+            if target_context is not None:
+                k_raw = torch.cat((self.k_proj(target_context), k_raw), dim=1)
+                value = torch.cat((self.v_proj(target_context), value), dim=1)
+            key = fused_qknorm_rope(
+                k_raw.view(batch, keys, node.num_key_value_heads, node.head_dim),
+                self.k_norm.weight,
+                cos,
+                sin,
+                self.k_norm.config.eps,
+                weight_offset=self.k_norm.config.weight_offset,
+            )
+            value = value.view(
+                batch, keys, node.num_key_value_heads, node.head_dim
+            ).transpose(1, 2)
+        else:
+            query, gate = self.project_query(hidden)
+            key, value = self.k_proj(hidden), self.v_proj(hidden)
+            if target_context is not None:
+                # Keep separate projections to preserve the existing context path's
+                # GEMM shapes and accumulation order, including its input gradients.
+                key = torch.cat((self.k_proj(target_context), key), dim=1)
+                value = torch.cat((self.v_proj(target_context), value), dim=1)
+            key = key.view(
+                batch, keys, node.num_key_value_heads, node.head_dim
+            ).transpose(1, 2)
+            value = value.view(
+                batch, keys, node.num_key_value_heads, node.head_dim
+            ).transpose(1, 2)
+            if node.qk_norm_position == "before_rope":
+                key = self._normalize(key, self.k_norm)
+            if position_embeddings is not None:
+                cos, sin = position_embeddings
+                query = apply_rotary(
+                    query,
+                    (cos[:, context_length:], sin[:, context_length:]),
+                    interleaved=self.rope.interleaved,
+                )
+                key = apply_rotary(key, (cos, sin), interleaved=self.rope.interleaved)
+            if node.qk_norm_position == "after_rope":
+                query, key = self._normalize(query, self.q_norm), self._normalize(
+                    key, self.k_norm
+                )
         boolean("output_kv", output_kv)
         current_kv = (
             AttentionKV(key, value) if output_kv or kv_prefix is not None else None

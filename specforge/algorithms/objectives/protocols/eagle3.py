@@ -20,7 +20,9 @@ from ..registry import TrainingRequirements, register_protocol
     training=TrainingRequirements(
         capture_method="eagle3",
         supports_vocab_mapping=True,
-        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "fa", "usp"}),
+        attention_backends=frozenset(
+            {"eager", "sdpa", "flex_attention", "flex_flash", "fa", "usp"}
+        ),
         supports_sequence_parallel=True,
         # evaluation reports the expected acceptance of every depth
         evaluation_diagnostics=True,
@@ -90,7 +92,7 @@ class Eagle3Objective:
                 ring_group=groups.ring_group if groups else None,
                 ulysses_group=groups.ulysses_group if groups else None,
             )
-            if backend in ("fa", "usp", "flex_attention")
+            if backend in ("fa", "usp", "flex_attention", "flex_flash")
             else None
         )
         anchor = torch.arange(length, device=ids.device)
