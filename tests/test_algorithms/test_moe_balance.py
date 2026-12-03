@@ -1,20 +1,29 @@
-"""MoE load balancing: a forward's counts per expert as an after-step statistic, and the expert-bias update."""
+"""MoE load balancing: a forward's counts per expert as an after-step statistic, the expert-bias update, and the aux loss."""
 
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 
 import torch
 from torch import nn
 
 from specforge.algorithms.objectives import build_objective_model
+from specforge.algorithms.objectives.configuration import (
+    ConfiguredLoss,
+    LossConfiguration,
+)
+from specforge.algorithms.objectives.losses import TokenLoss
 from specforge.algorithms.objectives.moe_balance import (
     EXPERT_COUNTS,
     MoEBalancer,
     count_tokens_per_expert,
     dispatch_balance,
+    moe_balance_loss,
 )
+from specforge.algorithms.objectives.plan import LossPlan, LossTerm
 from specforge.algorithms.objectives.registry import resolve_objective
 from specforge.modeling import build_draft_model
+from specforge.modeling.draft.layers.inputs import ExpertRouting
 from specforge.modeling.draft.layers.mlp import MoEFFN
 from specforge.training.program import program_spec
 from tests.test_algorithms.test_objectives import configurations, training_batch
@@ -68,6 +77,14 @@ class MoEBalanceTest(unittest.TestCase):
         )
         self.assertIsNone(runtime.statistics)
         self.assertEqual(runtime.after_step_statistics, ())
+        # The balance term alone needs the balancer too; the bias then stays.
+        balanced = build_objective_model(
+            build_draft_model(moe_model_config()),
+            options={"num_anchors": 2},
+            loss={"terms": {"moe_balance": {"coefficient": 0.5}}},
+        )
+        self.assertEqual(balanced.statistics.rate, 0.0)
+        self.assertEqual(balanced.after_step_statistics, (EXPERT_COUNTS,))
 
     def test_a_windows_pooled_counts_move_each_bias_zero_mean(self):
         config = moe_model_config()
@@ -160,6 +177,158 @@ class MoEBalanceTest(unittest.TestCase):
                     torch.testing.assert_close(
                         (layer.gate.expert_bias - old).sum(), torch.zeros(())
                     )
+
+    def test_the_loss_matches_transformers(self):
+        from transformers.models.qwen3_moe.modeling_qwen3_moe import (
+            load_balancing_loss_func,
+        )
+
+        torch.manual_seed(0)
+        B, S, E, K = 2, 6, 4, 2
+        logits = torch.randn(B * S, E, requires_grad=True)
+        scores = logits.softmax(-1)
+        expert_ids = scores.topk(K, dim=-1).indices
+        output = SimpleNamespace(expert_routing=(ExpertRouting(expert_ids, scores),))
+        mask = torch.tensor([[1, 1, 1, 0, 0, 0], [1, 1, 1, 1, 1, 0]])
+        for attention_mask in (None, mask):
+            with self.subTest(masked=attention_mask is not None):
+                want = load_balancing_loss_func((logits,), E, K, attention_mask)
+                keep = (
+                    torch.ones(B * S, dtype=torch.bool)
+                    if attention_mask is None
+                    else attention_mask.reshape(-1).bool()
+                )
+                load = (count_tokens_per_expert(expert_ids, keep, E),)
+                # Transformers sums the K slots of each token: K times the per-token form.
+                torch.testing.assert_close(
+                    K * moe_balance_loss(output, keep, load), want
+                )
+        uniform = SimpleNamespace(
+            expert_routing=(ExpertRouting(expert_ids, torch.full((B * S, E), 1.0 / E)),)
+        )
+        torch.testing.assert_close(
+            moe_balance_loss(
+                uniform, torch.ones(B * S, dtype=torch.bool), (torch.full((E,), 2),)
+            ),
+            torch.tensor(1.0),
+        )
+        none = torch.zeros(B * S, dtype=torch.bool)
+        loss = moe_balance_loss(
+            output, none, (count_tokens_per_expert(expert_ids, none, E),)
+        )
+        self.assertEqual(loss.item(), 0.0)
+        loss.backward()
+        self.assertTrue(torch.all(logits.grad == 0))
+
+    def test_the_balanced_plan_adds_the_term_while_on_and_counts_the_given_mask(self):
+        """The plan gains the term only while it is on; the counts take the forward's token mask in routing order either way."""
+        config = moe_model_config()
+        model = build_draft_model(config)
+        (layer,) = [m for m in model.modules() if isinstance(m, MoEFFN)]
+        E, K = layer.config.num_experts, layer.config.num_experts_per_tok
+        torch.manual_seed(0)
+        scores = torch.randn(2 * 6, E, requires_grad=True).softmax(-1)
+        ids = scores.topk(K, dim=-1).indices
+        output = SimpleNamespace(
+            expert_routing=(ExpertRouting(ids, scores),), hidden_states=scores
+        )
+        keep = torch.tensor([[True] * 4 + [False] * 2, [False] + [True] * 5])
+        counts = count_tokens_per_expert(ids, keep.reshape(-1), E)
+        self.assertEqual(counts.sum().item(), 9 * K)
+        head = nn.Linear(32, config.vocab_size, bias=False)
+        for coefficient in (0.0, 0.5):
+            with self.subTest(coefficient=coefficient):
+                runtime = build_objective_model(
+                    model,
+                    options={"num_anchors": 2, "bias_update_rate": 0.01},
+                    loss={"terms": {"moe_balance": {"coefficient": coefficient}}},
+                    target_head=head,
+                )
+                plan, values, statistics = runtime.balanced_plan(
+                    (LossTerm(),), output, keep
+                )
+                self.assertTrue(torch.equal(statistics[EXPERT_COUNTS], counts))
+                if not coefficient:
+                    self.assertEqual((len(plan.terms), values), (1, {}))
+                    continue
+                term = plan.terms[1]
+                self.assertEqual(
+                    (term.output, term.reduction), ("moe_balance", "scalar")
+                )
+                self.assertEqual(set(values), {1})
+                expected = moe_balance_loss(output, keep.reshape(-1), (counts,))
+                torch.testing.assert_close(values[1], expected)
+                self.assertTrue(values[1].requires_grad)
+        # Without a balancer the plan is the protocol's own and no statistic travels.
+        dense = build_objective_model(build_draft_model(dense_config()))
+        plan, values, statistics = dense.balanced_plan((LossTerm(),), output, keep)
+        self.assertEqual((len(plan.terms), values, statistics), (1, {}, {}))
+
+    def test_an_off_term_may_stay_out_of_the_plan(self):
+        """bind tolerates a configured term the plan leaves out only while its coefficient is 0."""
+        token = ConfiguredLoss(TokenLoss("ce"), 1.0)
+        off = LossConfiguration(
+            {"token": token, "moe_balance": ConfiguredLoss(TokenLoss("value"), 0.0)}
+        )
+        self.assertEqual(len(off.bind(LossPlan((LossTerm(),))).terms), 1)
+        on = LossConfiguration(
+            {"token": token, "moe_balance": ConfiguredLoss(TokenLoss("value"), 0.5)}
+        )
+        with self.assertRaisesRegex(ValueError, "do not match configured terms"):
+            on.bind(LossPlan((LossTerm(),)))
+        balance = LossTerm("moe_balance", 1.0, TokenLoss("value"), reduction="scalar")
+        self.assertEqual(len(on.bind(LossPlan((LossTerm(), balance))).terms), 2)
+        with self.assertRaisesRegex(ValueError, "do not match configured terms"):
+            off.bind(LossPlan((LossTerm(), LossTerm("confidence"))))
+
+    def test_the_term_folds_into_the_loss_for_dflash_and_dspark(self):
+        """The executor adds the term once, weighted by its coefficient, beside the token loss."""
+        node = moe_spec(experts=expert_spec(16), router=router_spec(expert_bias=True))
+        configs = [c for c in configurations() if c.architecture in BALANCED]
+        for config in configs:
+            with self.subTest(architecture=config.architecture):
+                moe_config = replace(
+                    config,
+                    mlp_configs={"moe": node},
+                    layer_configs={
+                        name: replace(layer, mlp="moe")
+                        for name, layer in config.layer_configs.items()
+                    },
+                )
+                torch.manual_seed(11)
+                model = build_draft_model(moe_config)
+                head = nn.Linear(32, config.vocab_size, bias=False)
+                batch = training_batch(config)
+                plain = build_objective_model(
+                    model, options={"num_anchors": 2}, target_head=head
+                )
+                runtime = build_objective_model(
+                    model,
+                    options={"num_anchors": 2},
+                    loss={"terms": {"moe_balance": {"coefficient": 0.5}}},
+                    target_head=head,
+                )
+                torch.manual_seed(1)
+                base = plain(batch, step=1, total_steps=10)
+                torch.manual_seed(1)
+                result = runtime(batch, step=1, total_steps=10)
+                aux, one = result.ratios["moe_balance"]
+                self.assertEqual(one.item(), 1.0)
+                self.assertGreater(aux.item(), 0.0)
+                self.assertNotIn("moe_balance", base.ratios)
+                torch.testing.assert_close(result.loss, base.loss + 0.5 * aux)
+                self.assertEqual(
+                    result.statistics[EXPERT_COUNTS].numel(),
+                    sum(runtime.statistics.sizes),
+                )
+                result.loss.backward()
+                gate = [m for m in model.modules() if isinstance(m, MoEFFN)][0].gate
+                self.assertIsNotNone(gate.weight.grad)
+                # The bias stays with no rate; the step still reports its balance.
+                before = gate.expert_bias.clone()
+                metrics = runtime.apply_statistics(result.statistics)
+                self.assertEqual(set(metrics), {"moe/step_balance"})
+                torch.testing.assert_close(gate.expert_bias, before)
 
     def test_layers_with_different_expert_counts_keep_their_own_statistics(self):
         """An 8-expert and a 4-expert layer each move their bias on their own load."""

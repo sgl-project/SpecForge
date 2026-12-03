@@ -1,6 +1,7 @@
-"""MoE load balancing: DeepSeek-V3's aux-loss-free expert-bias update from a step's counts."""
+"""MoE load balancing: DeepSeek-V3's aux-loss-free bias update and its auxiliary loss."""
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 from specforge.modeling.draft.layers.mlp import MoEFFN
@@ -41,6 +42,19 @@ def dispatch_balance(counts: Tensor) -> Tensor:
     return share.numel() * share.square().sum()
 
 
+def moe_balance_loss(output, keep: Tensor, load) -> Tensor:
+    """E * sum_e share_e * P_e per layer with its own E, averaged; 1 when balanced; gradient through P_e only."""
+    kept = keep.to(output.expert_routing[0].expert_ids.device)
+    values = []
+    for routing, counts in zip(output.expert_routing, load):
+        # P_e over the kept tokens; the L1 normalization matters for sigmoid scores only.
+        probs = (F.normalize(routing.scores, p=1, dim=-1) * kept[:, None]).sum(dim=0)
+        probs = probs / kept.sum().clamp(min=1)
+        share = counts.float() / counts.sum().clamp(min=1)
+        values.append(probs.numel() * (share * probs).sum())
+    return torch.stack(values).mean()
+
+
 class BalancedObjective:
     """What a protocol whose draft may route adds: pooled after-step statistics go to the model's balancer."""
 
@@ -49,7 +63,7 @@ class BalancedObjective:
 
 
 class MoEBalancer:
-    """The objectives' StepStatistics for MoE drafts: a forward's counts per expert; the bias step from a window's."""
+    """The objectives' StepStatistics for MoE drafts: a forward's counts and balance loss; the bias step from a window's counts."""
 
     statistic = EXPERT_COUNTS
 
@@ -66,9 +80,11 @@ class MoEBalancer:
         self.sizes = [layer.config.num_experts for layer in self.layers]
 
     @classmethod
-    def from_settings(cls, model: nn.Module, settings: dict) -> "MoEBalancer | None":
-        """A balancer from balancing_settings; None while the bias stays."""
-        if not settings.get("bias_update_rate"):
+    def from_settings(
+        cls, model: nn.Module, settings: dict, *, balance_term: bool = False
+    ) -> "MoEBalancer | None":
+        """A balancer from balancing_settings; None while the bias stays and no balance term is on."""
+        if not settings.get("bias_update_rate") and not balance_term:
             return None
         return cls(model, rate=settings["bias_update_rate"])
 
@@ -97,6 +113,11 @@ class MoEBalancer:
                 for layer, routing in zip(self.layers, routings)
             ]
         )
+
+    def balance(self, output, *, keep: Tensor) -> tuple[Tensor, Tensor]:
+        """This forward's balance loss against its own load, and the counts the loss used."""
+        counts = self.observe(output, keep=keep)
+        return moe_balance_loss(output, keep, counts.split(self.sizes)), counts
 
     def apply(self, values) -> dict[str, Tensor]:
         """After an optimizer step: the window's pooled counts move each layer's bias; the step's balance."""
