@@ -275,7 +275,7 @@ def prepare_blocks(config, batch, *, num_anchors=512, prefix=False):
         if protocol.t1_input_slot is not None
         else None
     )
-    # The model's tokens: every slot of a kept block; a padded block's are inert.
+    # Every slot of a kept block; padded blocks are masked out.
     kept_tokens = keep.repeat_interleave(size, dim=1)
     return Blocks(
         noisy.flatten(1),

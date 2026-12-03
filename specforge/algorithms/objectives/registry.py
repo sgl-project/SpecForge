@@ -189,7 +189,6 @@ class ResolvedObjective:
     weighting: PositionWeighting
     execution: LossExecution
     losses: LossConfiguration
-    # The balancing options (defaults filled in) when the registration provides routing.
     statistics_settings: dict = field(default_factory=dict)
 
     def required_inputs(self, draft_config) -> tuple[str, ...]:
@@ -289,7 +288,6 @@ def resolve_objective(
     if architecture not in entry.architectures:
         raise ValueError(f"objective {name!r} does not support {architecture}")
     options = dict(options or {})
-    # Balancing options go with a registration that provides routing, not the protocol.
     statistics = {}
     if "expert_routing" in entry.provides:
         taken = {key: options.pop(key) for key in BALANCING_OPTIONS if key in options}

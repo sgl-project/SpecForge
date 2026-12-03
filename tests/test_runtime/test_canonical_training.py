@@ -720,6 +720,21 @@ class CanonicalTrainingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "canonical_objective_options"):
             build_application_run(Config.model_validate(raw), topology=topology).run()
 
+    def test_resolve_run_keeps_balancing_options_out_of_dense_defaults(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = target_directory(root)
+            dense_cfg = run_config(target, draft_config())
+            resolved_dense = resolve_run(dense_cfg).config
+            self.assertNotIn(
+                "bias_update_rate", resolved_dense.training.objective_options
+            )
+            moe_cfg = moe_run_config(target, moe_draft_config(), bias_update_rate=0.001)
+            resolved_moe = resolve_run(moe_cfg).config
+            self.assertEqual(
+                resolved_moe.training.objective_options["bias_update_rate"], 0.001
+            )
+
     @unittest.skipUnless(torch.cuda.is_available(), "FSDP integration requires CUDA")
     def test_dense_checkpoints_from_before_the_moe_options_still_resume(self):
         """A dense run's contract is what pre-MoE runs wrote: off balancing adds nothing, and older records resume."""

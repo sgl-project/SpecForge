@@ -2,6 +2,7 @@
 
 import unittest
 from dataclasses import replace
+from unittest import mock
 
 import torch
 from torch import nn
@@ -37,6 +38,8 @@ class MoEBalanceTest(unittest.TestCase):
         torch.testing.assert_close(dispatch_balance(uniform), torch.tensor(1.0))
         torch.testing.assert_close(dispatch_balance(collapsed), torch.tensor(4.0))
         self.assertEqual(dispatch_balance(torch.zeros(4, dtype=torch.long)).item(), 0)
+        with self.assertRaisesRegex(ValueError, "keep mask shape"):
+            count_tokens_per_expert(expert_ids, torch.tensor([True]), 4)
 
     def test_option_is_validated_and_needs_a_biased_moe_draft(self):
         options = {"num_anchors": 2, "bias_update_rate": 0.001}
@@ -63,6 +66,18 @@ class MoEBalanceTest(unittest.TestCase):
             build_objective_model(
                 build_draft_model(moe_model_config(expert_bias=False)), options=options
             )
+        with self.assertRaisesRegex(ValueError, "frozen MoE routers"):
+            build_objective_model(
+                build_draft_model(moe_model_config()),
+                options=options,
+                frozen=("backbone.layers.1.mlp.gate",),
+            )
+        frozen_idle = build_objective_model(
+            build_draft_model(moe_model_config()),
+            options={"num_anchors": 2},
+            frozen=("backbone.layers.1.mlp.gate",),
+        )
+        self.assertIsNone(frozen_idle.statistics)
         runtime = build_objective_model(
             build_draft_model(moe_model_config()), options={"num_anchors": 2}
         )
@@ -96,7 +111,14 @@ class MoEBalanceTest(unittest.TestCase):
             self.assertEqual(counts.sum().item(), 2 * slots * 2)
             window.append(counts)
         runtime.eval()
-        with torch.no_grad():  # an evaluation forward reports no statistic
+        with (
+            mock.patch.object(
+                runtime.statistics,
+                "observe",
+                side_effect=AssertionError("eval must skip observe"),
+            ),
+            torch.no_grad(),
+        ):
             result = runtime(training_batch(config), step=0, total_steps=2)
         self.assertEqual(result.statistics, {})
         runtime.train()
