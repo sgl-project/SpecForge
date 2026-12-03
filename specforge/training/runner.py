@@ -589,6 +589,9 @@ class DataParallelRunner:
         # The update is applied; a step that raised above leaves the handle in
         # place, so the runner starts no window on top of its gradients.
         self._pending = None
+        from specforge.modeling.draft.layers.fp8_triton import step_fp8_scales
+
+        step_fp8_scales(self._unwrapped, process_group=self.backend.process_group)
         try:
             post_metrics = self._apply_after_step_statistics(window.after_step_totals)
         except BaseException as error:

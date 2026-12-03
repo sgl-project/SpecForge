@@ -33,6 +33,7 @@ class TargetFeatureFusion(nn.Module):
         self.input_size = config.input_width()
         component_builder("norm", norm.type)
         self.config = config
+        self._fp8_bundle = None
         self.fc = nn.Linear(
             self.input_size, hidden_size, bias=False, device=device, dtype=dtype
         )
@@ -44,5 +45,11 @@ class TargetFeatureFusion(nn.Module):
         if features.ndim != 3 or features.shape[-1] != self.input_size:
             raise ValueError(
                 "target features must be [batch, context, concatenated_width]"
+            )
+        if self._fp8_bundle is not None:
+            from ..layers.fp8_triton import delayed_fp8_linear
+
+            return self.hidden_norm(
+                delayed_fp8_linear(features, self.fc, self._fp8_bundle[0])
             )
         return self.hidden_norm(self.fc(features))
