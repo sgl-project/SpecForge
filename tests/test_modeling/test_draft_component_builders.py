@@ -17,7 +17,7 @@ from specforge.config.draft.logits import MuPLogitTransformSpec, NoLogitTransfor
 from specforge.config.draft.mlp import DenseFFNSpec
 from specforge.config.draft.norm import NormSpec, RMSNormSpec
 from specforge.config.draft.registry import _SCHEMAS, register_component_schema
-from specforge.config.draft.residual import StandardResidualSpec
+from specforge.config.draft.residual import MHCResidualSpec, StandardResidualSpec
 from specforge.modeling.draft import layers
 from specforge.modeling.draft.layers import (
     build_component,
@@ -40,6 +40,25 @@ class TestNorm(nn.Module):
 
     def forward(self, hidden):
         return hidden * self.weight
+
+
+def mhc_reference(streams, module, *, rms_eps=1e-6, eps=1e-6, iters=20):
+    """mHC coefficients on [tokens, streams, hidden], after SGLang's torch reference."""
+    tokens, n, _ = streams.shape
+    flat = streams.reshape(tokens, -1)
+    mixes = nn.functional.linear(flat, module.fn)
+    mixes = mixes * torch.rsqrt(flat.square().mean(-1, keepdim=True) + rms_eps)
+    pre = torch.sigmoid(mixes[:, :n] * module.scale[0] + module.base[:n]) + eps
+    if module.fn.shape[0] == n:  # the head only reads
+        return pre
+    post = mixes[:, n : 2 * n] * module.scale[1] + module.base[n : 2 * n]
+    comb = mixes[:, 2 * n :] * module.scale[2] + module.base[2 * n :]
+    comb = comb.view(tokens, n, n).softmax(-1) + eps
+    comb = comb / (comb.sum(-2, keepdim=True) + eps)
+    for _ in range(iters - 1):
+        comb = comb / (comb.sum(-1, keepdim=True) + eps)
+        comb = comb / (comb.sum(-2, keepdim=True) + eps)
+    return pre, 2 * torch.sigmoid(post), comb
 
 
 class ComponentBuilderTest(unittest.TestCase):
@@ -108,6 +127,55 @@ class ComponentBuilderTest(unittest.TestCase):
             atol=0,
         )
 
+    def test_mhc_residual_matches_the_reference_and_trains_its_coefficients(self):
+        node = MHCResidualSpec(num_streams=4, sinkhorn_iters=20, eps=1e-6)
+        norm = RMSNormSpec(has_weight=True, eps=1e-6, weight_offset=0)
+        residual = build_component("residual", node, hidden_size=8, norm=norm)
+        connections = [
+            residual.build_connection(hidden_size=8, layer_index=0, sublayer=name)
+            for name in ("attention", "mlp")
+        ]
+        self.assertIsNot(connections[0], connections[1])
+        modules = (*connections, residual.head)
+        with torch.no_grad():
+            for module in modules:  # away from the fresh values, so every term counts
+                module.scale.normal_()
+                module.base.normal_(std=0.5)
+        sublayers = (nn.Linear(8, 8), nn.Linear(8, 8))
+        hidden = torch.randn(2, 3, 8)
+        streams = residual.expand(hidden)
+        self.assertEqual(streams.shape, (2, 3, 4, 8))
+        expected = streams.reshape(6, 4, 8)
+        for connection, sublayer in zip(connections, sublayers):
+            streams = connection(streams, sublayer)
+            pre, post, comb = mhc_reference(expected, connection)
+            update = sublayer((pre.unsqueeze(-1) * expected).sum(1))
+            mixed = (comb.unsqueeze(-1) * expected.unsqueeze(2)).sum(1)
+            expected = mixed + post.unsqueeze(-1) * update.unsqueeze(1)
+        actual = residual.reduce(streams)
+        pre = mhc_reference(expected, residual.head)
+        expected = (pre.unsqueeze(-1) * expected).sum(1).reshape(2, 3, 8)
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        actual.sum().backward()
+        for module in modules:
+            for parameter in module.parameters():
+                self.assertGreater(parameter.grad.abs().sum().item(), 0)
+        with self.assertRaisesRegex(ValueError, "read shape"):
+            connections[0](residual.expand(hidden), lambda stream: stream[:, :1])
+        # Parameters follow the build dtype; coefficients stay float32 under autocast.
+        half = dict(hidden_size=8, dtype=torch.bfloat16)
+        residual = build_component("residual", node, norm=norm, **half)
+        connection = residual.build_connection(layer_index=0, sublayer="mlp", **half)
+        stored = {p.dtype for m in (residual, connection) for p in m.parameters()}
+        self.assertEqual(stored, {torch.bfloat16})
+        streams = residual.expand(torch.randn(2, 3, 8, dtype=torch.bfloat16))
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            coefficients = connection.coefficients(streams)
+        self.assertEqual({value.dtype for value in coefficients}, {torch.float32})
+        torch.testing.assert_close(
+            coefficients, connection.coefficients(streams), rtol=0, atol=0
+        )
+
     def test_external_schema_and_builder_can_register_without_shared_edits(self):
         register_component_builder("norm", TestNormSpec, TestNorm)
         register_component_builder("norm", TestNormSpec, TestNorm)
@@ -158,10 +226,9 @@ class ComponentBuilderTest(unittest.TestCase):
         for kind, node_type, extras in (
             ("norm", RMSNormSpec, {"hidden_size", "device", "dtype"}),
             ("mlp", DenseFFNSpec, {"hidden_size", "device", "dtype"}),
-            (
-                "residual",
-                StandardResidualSpec,
-                {"hidden_size", "norm", "device", "dtype"},
+            *(
+                ("residual", node, {"hidden_size", "norm", "device", "dtype"})
+                for node in (StandardResidualSpec, MHCResidualSpec)
             ),
             ("logits", NoLogitTransformSpec, set()),
             ("logits", MuPLogitTransformSpec, set()),

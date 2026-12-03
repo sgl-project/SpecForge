@@ -14,6 +14,7 @@ from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.logits import MuPLogitTransformSpec, NoLogitTransformSpec
 from specforge.config.draft.registry import register_component_schema, register_spec
+from specforge.config.draft.residual import MHCResidualSpec
 from specforge.config.draft.rope import DefaultRoPESpec
 from tests.test_config.draft_fixtures import draft_config
 
@@ -180,6 +181,13 @@ class DraftConfigNodesTest(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "requires target_context_kv"):
                 draft_config(attention_configs={"full": node})
+
+    def test_mhc_residual_fields_are_validated(self):
+        valid = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6)
+        self.assertNotIn("single_stream", MHCResidualSpec(**valid).capabilities())
+        for field, value in (("num_streams", 0), ("sinkhorn_iters", 1.5), ("eps", 0.0)):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                MHCResidualSpec(**valid | {field: value})
 
     def test_architecture_registration_keeps_validation_separate(self):
         seen = []
