@@ -19,9 +19,7 @@ from .token_feature_fusion import apply_mtp_conditioning, build_mtp_conditioner
 class DFlashOutput(ModelOutput):
     hidden_states: Tensor | None = None
     logits: Tensor | None = None
-    expert_routing: tuple[ExpertRouting, ...] | None = (
-        None  # per MoE layer; () when dense
-    )
+    expert_routing: tuple[ExpertRouting, ...] | None = None
 
 
 @register_draft_model
@@ -87,8 +85,8 @@ class DFlashDraftModel(DraftPreTrainedModel):
             layer_inputs,
             num_layers=self.backbone.num_layers,
         )
-        hidden, expert_routing = self.backbone.forward_with_routing(
-            embeddings, prepared
+        hidden, expert_routing = self.backbone(
+            embeddings, prepared, return_routing=True
         )
         return DFlashOutput(
             hidden_states=hidden,

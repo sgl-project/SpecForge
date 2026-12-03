@@ -23,9 +23,7 @@ class DSparkOutput(ModelOutput):
     hidden_states: Tensor | None = None
     logits: Tensor | None = None
     confidence_scores: Tensor | None = None
-    expert_routing: tuple[ExpertRouting, ...] | None = (
-        None  # per MoE layer; () when dense
-    )
+    expert_routing: tuple[ExpertRouting, ...] | None = None
 
 
 @register_draft_model
@@ -108,8 +106,8 @@ class DSparkDraftModel(DraftPreTrainedModel):
             slots=protocol.num_model_slots,
             t1_slot=protocol.t1_input_slot,
         )
-        hidden, expert_routing = self.backbone.forward_with_routing(
-            embeddings, prepared
+        hidden, expert_routing = self.backbone(
+            embeddings, prepared, return_routing=True
         )
         if not output_logits:
             return DSparkOutput(hidden_states=hidden, expert_routing=expert_routing)

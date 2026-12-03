@@ -83,7 +83,7 @@ class TopKRouter(nn.Module):
 
     @torch.no_grad()
     def update_expert_bias(self, tokens_per_expert: Tensor, *, rate: float) -> None:
-        """One DeepSeek-V3 step: nudge under-used experts up by `rate`, zero-mean overall."""
+        """Shift fp32 expert_bias toward under-loaded experts with a zero-mean sign step."""
         if self.expert_bias is None or rate == 0:
             return
         load = tokens_per_expert.to(self.expert_bias.device, torch.float32)

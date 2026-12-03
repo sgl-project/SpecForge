@@ -45,14 +45,14 @@ class LayerOutput:
 
 @dataclass(frozen=True, eq=False)
 class ExpertRouting:
-    """One MoE layer's routing, carried out of the forward for load balancing."""
+    """Routing decisions of one MoE layer."""
 
-    expert_ids: Tensor  # [tokens, top_k] chosen experts
+    expert_ids: Tensor  # [tokens, top_k]
 
 
 @dataclass(frozen=True, eq=False)
 class MoEOutput:
-    """A MoE FFN's stream update together with its routing."""
+    """MoE FFN update paired with its routing decisions."""
 
     update: Tensor
     routing: ExpertRouting
@@ -60,6 +60,6 @@ class MoEOutput:
 
 @dataclass(frozen=True, eq=False)
 class MoELayerOutput(LayerOutput):
-    """A decoder layer whose FFN routed: the hidden result plus its routing."""
+    """Decoder layer output paired with its MoE routing decisions."""
 
     routing: ExpertRouting

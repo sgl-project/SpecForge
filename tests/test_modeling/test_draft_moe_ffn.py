@@ -67,8 +67,6 @@ class MoEFFNTest(unittest.TestCase):
     def _run(module, x, upstream):
         inputs = x.detach().clone().requires_grad_()
         output = module(inputs)
-        if isinstance(output, MoEOutput):
-            output = output.update
         output.backward(upstream)
         grads = {name: p.grad for name, p in module.named_parameters()}
         return output.detach(), inputs.grad, grads
@@ -210,8 +208,18 @@ class MoEFFNTest(unittest.TestCase):
         plain.validate_export_state(dict(plain.state_dict()))
         self.assertEqual(sorted(plain.state_dict()), ["weight"])
 
+    def test_return_routing_opt_in_contract(self):
+        module = MoEFFN(qwen_spec(), hidden_size=H)
+        x = torch.randn(2, 3, H)
+        plain = module(x)
+        self.assertIsInstance(plain, torch.Tensor)
+        routed = module(x, return_routing=True)
+        self.assertIsInstance(routed, MoEOutput)
+        torch.testing.assert_close(routed.update, plain, rtol=0, atol=0)
+        self.assertEqual(tuple(routed.routing.expert_ids.shape), (6, 2))
+
     def test_empty_input_runs_forward_and_backward(self):
-        """Zero tokens: a [0, H] update, [0, K] routing, and zero gradients on every weight."""
+        """Zero tokens: a [0, H] update, [0, K] routing when requested, and zero gradients."""
         cases = [("cpu", torch.float32)]
         if CUDA:
             cases += [("cuda", torch.float32), ("cuda", torch.bfloat16)]
@@ -219,7 +227,8 @@ class MoEFFNTest(unittest.TestCase):
             with self.subTest(device=device, dtype=dtype):
                 module = MoEFFN(qwen_spec(), hidden_size=H, device=device, dtype=dtype)
                 x = torch.empty(0, H, device=device, dtype=dtype, requires_grad=True)
-                output = module(x)
+                self.assertEqual(tuple(module(x).shape), (0, H))
+                output = module(x, return_routing=True)
                 self.assertEqual(tuple(output.update.shape), (0, H))
                 self.assertEqual(tuple(output.routing.expert_ids.shape), (0, 2))
                 output.update.sum().backward()
