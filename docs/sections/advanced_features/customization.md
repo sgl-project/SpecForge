@@ -94,6 +94,34 @@ selects one named layer per position. Attention direction and sliding windows ar
 explicit on each attention node. Changing components does not require a new
 training launcher.
 
+`residual_config` sets the residual layout of the whole model. `standard` is one
+stream. `mhc` is DeepSeek's manifold-constrained hyper-connections: every sublayer
+reads `num_streams` parallel streams as one weighted sum, then writes its update back
+while a Sinkhorn-normalized matrix mixes the streams.
+
+```yaml
+residual_config:
+  type: mhc
+  num_streams: 4
+  sinkhorn_iters: 20
+  eps: 1.0e-06          # read floor and Sinkhorn epsilon
+  pre_from_prev: false  # false: DeepSeek-V4; true: DeepSeek-V4.1
+```
+
+With `pre_from_prev: false` each sublayer reads with the mix of its own input and a
+learned head collapses the streams; with `true` it reads with the mix the previous
+sublayer computed, and the last mix collapses them. DFlash, DFlash2, DSpark and Domino
+accept `mhc`; DSpine, EAGLE3, P-EAGLE and MTP need a single stream and reject it
+during validation. The coefficient parameters are stored in the draft dtype and
+computed in FP32, and the mix input's RMS uses the `eps` of `norm_config`.
+
+Attention and FFN still run on one stream, so `mhc` adds few parameters, but carrying
+the streams costs about 1.6x the step time and peak memory of `standard` (measured on
+the DeepSeek-V4-Flash DSpark preset: one 8192-token sequence, BF16, SDPA, one B200).
+The SGLang converter targets SGLang's generic draft models, which have no
+hyper-connections, so `specforge export --converter sglang` refuses an `mhc` draft; the
+standalone export works.
+
 The canonical codec parses complete configurations into frozen nodes before model
 construction. Architecture schemas register in `config.draft`; model classes use
 `register_draft_model` in `modeling.draft.models`. Component schemas and builders
