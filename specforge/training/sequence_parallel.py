@@ -222,6 +222,26 @@ class SequenceParallel:
             accepted, count, denominator, group=self.sequence_group
         )
 
+    def all_gather_sequence(
+        self, tensor: torch.Tensor, *, dim: int = 1
+    ) -> torch.Tensor:
+        """Gather equal-length sequence shards along ``dim`` over ``sequence_group``."""
+        return all_gather_sequence(tensor, group=self.sequence_group, dim=dim)
+
+    def broadcast_anchors(
+        self, anchors: torch.Tensor, keep: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Broadcast device-sampled global anchors from SP rank 0 over ``sequence_group``."""
+        return broadcast_anchors(anchors, keep, group=self.sequence_group)
+
+    def gather_sharded_rows(
+        self, local_sequence: torch.Tensor, local_positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Gather rows at global ``local_positions`` from this rank's sequence shard."""
+        return gather_sharded_rows(
+            local_sequence, local_positions, group=self.sequence_group
+        )
+
 
 def sequence_parallel_groups(topology: "Topology") -> SequenceParallel:
     """This process's sequence-parallel groups, as the job's topology holds them."""

@@ -62,6 +62,17 @@ class SequenceParallelGroups(Protocol):
     def reduce_statistics(self, accepted, count, denominator):
         """Sum detached loss statistics over the ranks of one sequence."""
 
+    def all_gather_sequence(self, tensor: Tensor, *, dim: int = 1) -> Tensor:
+        """Gather equal-length sequence shards along ``dim`` over one sequence."""
+
+    def broadcast_anchors(self, anchors: Tensor, keep: Tensor) -> tuple[Tensor, Tensor]:
+        """Broadcast device-sampled global anchors from SP rank 0."""
+
+    def gather_sharded_rows(
+        self, local_sequence: Tensor, local_positions: Tensor
+    ) -> Tensor:
+        """Gather rows at global ``local_positions`` from a sequence-sharded tensor."""
+
 
 def validate_anchor_sampling(name, training, anchor_sampling, anchor_seed):
     """Refuse an anchor sampling an objective cannot honour, before any work.
@@ -263,13 +274,7 @@ class ObjectiveModel(nn.Module):
             and self.sequence_parallel is not None
             and self.sequence_parallel.size > 1
         ):
-            from specforge.training.sequence_parallel import gather_sharded_rows
-
-            def _gather_teacher(source, positions):
-                return gather_sharded_rows(
-                    source, positions, group=self.sequence_parallel.sequence_group
-                )
-
+            _gather_teacher = self.sequence_parallel.gather_sharded_rows
         else:
             _gather_teacher = gather
 
@@ -387,12 +392,11 @@ class ObjectiveModel(nn.Module):
             protocol = self.draft_model.config.draft.spec_config.protocol
             anchor_tensors = tensors
             if sp_active:
-                from specforge.training.sequence_parallel import all_gather_sequence
-
                 device = next(self.parameters()).device
-                sp_group = self.sequence_parallel.sequence_group
                 local_loss = tensors["loss_mask"].to(device)
-                full_loss = all_gather_sequence(local_loss, group=sp_group, dim=1).cpu()
+                full_loss = self.sequence_parallel.all_gather_sequence(
+                    local_loss, dim=1
+                ).cpu()
                 local_attn = (
                     tensors.get(
                         "attention_mask",
@@ -401,7 +405,9 @@ class ObjectiveModel(nn.Module):
                     .bool()
                     .to(device)
                 )
-                full_attn = all_gather_sequence(local_attn, group=sp_group, dim=1).cpu()
+                full_attn = self.sequence_parallel.all_gather_sequence(
+                    local_attn, dim=1
+                ).cpu()
                 anchor_tensors = {
                     "input_ids": torch.empty(full_loss.shape, dtype=torch.long),
                     "loss_mask": full_loss,

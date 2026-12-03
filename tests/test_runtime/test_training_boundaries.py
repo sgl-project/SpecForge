@@ -149,6 +149,17 @@ EXCEPTED_COLLECTIVES = {
         "than one rank",
         reads=(_T, f"{_T}.get_world_size"),
     ),
+    "specforge/modeling/draft/layers/attention/backends/usp.py": Excepted(
+        "sequence-parallel axis: Ulysses all-to-all exchange over ulysses_group",
+        {f"{_T}.all_to_all_single": 2},
+        reads=(
+            _T,
+            f"{_T}.get_rank",
+            f"{_T}.get_world_size",
+            f"{_T}.is_available",
+            f"{_T}.is_initialized",
+        ),
+    ),
     "specforge/layers/ring/utils.py": Excepted(
         "sequence-parallel axis: ring attention's exchange between neighbours",
         {

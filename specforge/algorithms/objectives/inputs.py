@@ -230,19 +230,12 @@ def prepare_blocks(
 
     sp_active = sequence_parallel is not None and sequence_parallel.size > 1
     if sp_active:
-        from specforge.training.sequence_parallel import (
-            all_gather_sequence,
-            broadcast_anchors,
-            gather_sharded_rows,
-        )
-
-        sp_group = sequence_parallel.sequence_group
         sp_size = sequence_parallel.size
         sp_rank = sequence_parallel.rank
         local_chunk = local_ids.shape[1]
-        ids = all_gather_sequence(local_ids, group=sp_group, dim=1)
-        supervised = all_gather_sequence(local_supervised, group=sp_group, dim=1)
-        padding = all_gather_sequence(local_padding, group=sp_group, dim=1)
+        ids = sequence_parallel.all_gather_sequence(local_ids, dim=1)
+        supervised = sequence_parallel.all_gather_sequence(local_supervised, dim=1)
+        padding = sequence_parallel.all_gather_sequence(local_padding, dim=1)
     else:
         ids = local_ids
         supervised = local_supervised
@@ -261,7 +254,7 @@ def prepare_blocks(
             valid, num_anchors, None if capacity is None else capacity.numel()
         )
         if sp_active:
-            anchors, keep = broadcast_anchors(anchors, keep, group=sp_group)
+            anchors, keep = sequence_parallel.broadcast_anchors(anchors, keep)
 
     if sp_active:
         pad_blocks = (-anchors.shape[1]) % sp_size
@@ -340,8 +333,8 @@ def prepare_blocks(
     )
     if protocol.t1_input_slot is not None:
         if sp_active:
-            mtp_features = gather_sharded_rows(
-                batch["mtp_hidden_states"], local_anchors, group=sp_group
+            mtp_features = sequence_parallel.gather_sharded_rows(
+                batch["mtp_hidden_states"], local_anchors
             ).masked_fill(~local_keep[..., None], 0)
         else:
             mtp_features = gather(
