@@ -28,6 +28,10 @@ def check_aux_loss_type(value: str) -> None:
 def balancing_settings(options: dict) -> dict:
     """The balancing options with defaults filled in and checked."""
     settings = {"bias_update_rate": 0.0, "aux_loss_type": "microbatch_wise", **options}
+    if settings["bias_update_rate"] is None:  # check_options lets None through
+        raise ValueError(
+            "bias_update_rate takes a number; 0 leaves the expert bias still"
+        )
     check_options(nonnegative={"bias_update_rate": settings["bias_update_rate"]})
     check_aux_loss_type(settings["aux_loss_type"])
     return settings

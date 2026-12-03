@@ -42,7 +42,7 @@ training:
     aux_loss_type: batch_wise
   loss:
     terms:
-      # A zero confidence coefficient also freezes confidence_head.
+      # This preset has no confidence head: the term stays off.
       confidence:
         coefficient: 0.0
       # Load-balance loss on the router scores (0 = off).

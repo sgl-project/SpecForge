@@ -751,6 +751,32 @@ class CanonicalTrainingTest(unittest.TestCase):
             "canonical_loss" if bias_update_rate else "canonical_objective_options",
         ):
             build_application_run(Config.model_validate(raw), topology=topology).run()
+        if bias_update_rate and aux_loss_type == "microbatch_wise":
+            # A record from the bias update alone (no aux loss yet) knows neither aux_loss_type nor the term.
+            options = state["canonical_objective_options"]
+            terms = state["canonical_loss"]["terms"]
+            old = {
+                **state,
+                "canonical_objective_options": {
+                    k: v for k, v in options.items() if k != "aux_loss_type"
+                },
+                "canonical_loss": {
+                    **state["canonical_loss"],
+                    "terms": {k: v for k, v in terms.items() if k != "moe_balance"},
+                },
+            }
+            torch.save(old, final / "training_state.pt")
+            raw = cfg.model_dump()
+            raw.update(draft=None, resume=str(final))
+            raw["training"]["max_steps"] = 3
+            raw["training"]["loss"]["terms"]["moe_balance"]["coefficient"] = 0.0
+            # It resumes under the default; asking for batch_wise is a change.
+            build_application_run(Config.model_validate(raw), topology=topology).run()
+            raw["training"]["objective_options"]["aux_loss_type"] = "batch_wise"
+            with self.assertRaisesRegex(ValueError, "canonical_objective_options"):
+                build_application_run(
+                    Config.model_validate(raw), topology=topology
+                ).run()
 
     @unittest.skipUnless(torch.cuda.is_available(), "FSDP integration requires CUDA")
     def test_dense_checkpoints_from_before_the_moe_options_still_resume(self):

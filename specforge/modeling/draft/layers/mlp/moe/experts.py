@@ -63,6 +63,8 @@ class RoutedExperts(nn.Module):
                 num_experts, hidden_size, intermediate_size, device=device, dtype=dtype
             )
         )
+        # Standalone experts start initialized; the model re-initializes with its own range.
+        self.reset_draft_parameters(initializer_range=0.02)
 
     def reset_draft_parameters(self, *, initializer_range: float) -> None:
         init.normal_(self.gate_up_proj, mean=0.0, std=initializer_range)

@@ -111,6 +111,7 @@ def combine_results(results):
         result.coefficients != first.coefficients
         or result.shared_reduction != first.shared_reduction
         or result.scalar_terms != first.scalar_terms
+        or result.shared_positions != first.shared_positions
         for result in results[1:]
     ):
         raise ValueError("Additive prediction sets must use the same loss plan")

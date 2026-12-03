@@ -426,6 +426,8 @@ class Trainer:
                 comparison_persisted = persisted
                 if (
                     key == "canonical_loss"
+                    and isinstance(current, dict)
+                    and isinstance(current.get("terms"), dict)
                     and isinstance(persisted, dict)
                     and isinstance(persisted.get("terms"), dict)
                 ):
@@ -438,6 +440,18 @@ class Trainer:
                     comparison_persisted = {
                         **persisted,
                         "terms": {**unknown, **persisted["terms"]},
+                    }
+                if (
+                    key == "canonical_objective_options"
+                    and isinstance(current, dict)
+                    and isinstance(persisted, dict)
+                    and "aux_loss_type" not in persisted
+                    and current.get("aux_loss_type") == "microbatch_wise"
+                ):
+                    # A record from before aux_loss_type existed resumes under its default.
+                    comparison_persisted = {
+                        **persisted,
+                        "aux_loss_type": "microbatch_wise",
                     }
                 if resuming_from_fsdp and key == "precision" and persisted_available:
                     # Migration preserves compute and artifact dtypes; parameter,

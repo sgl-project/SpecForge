@@ -31,7 +31,7 @@ from specforge.algorithms.objectives.losses import PositionWeighting, TokenLoss
 from specforge.algorithms.objectives.plan import LossPlan, LossTerm
 from specforge.algorithms.objectives.predictions import PredictionBatch, Predictions
 from specforge.algorithms.objectives.projection import LinearProjection, Projection
-from specforge.algorithms.objectives.reductions import PlanResult
+from specforge.algorithms.objectives.reductions import PlanResult, combine_results
 from specforge.losses import fused as fused_loss
 from tests.test_algorithms.test_objective_contracts import build_runtime
 from tests.test_algorithms.test_objectives import training_batch
@@ -228,6 +228,23 @@ class PlanResultTest(unittest.TestCase):
         self.assertEqual(coefficient, 1.0)
         self.assertIs(numerator, weight)
         self.assertFalse(denominator.requires_grad)
+
+    def test_combining_chunks_needs_one_plan_shape(self):
+        one = torch.ones(())
+        plan = PlanResult((ObjectiveResult(one, one),), (1.0,), False, {})
+        for other in (
+            PlanResult(
+                (ObjectiveResult(one, one),), (1.0,), False, {}, scalar_terms=(0,)
+            ),
+            PlanResult(
+                (ObjectiveResult(one, one),), (1.0,), False, {}, shared_positions=True
+            ),
+        ):
+            with (
+                self.subTest(other=other),
+                self.assertRaisesRegex(ValueError, "same loss plan"),
+            ):
+                combine_results((plan, other))
 
     def test_terms_come_with_per_term_normalization_only(self):
         one = torch.ones(())

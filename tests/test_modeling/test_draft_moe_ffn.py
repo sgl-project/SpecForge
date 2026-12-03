@@ -210,10 +210,13 @@ class MoEFFNTest(unittest.TestCase):
 
     def test_empty_input_runs_forward_and_backward(self):
         """Zero tokens: a [0, H] update, [0, ...] routing, and zero gradients on every weight."""
-        for device in ("cpu", "cuda") if CUDA else ("cpu",):
-            with self.subTest(device=device):
-                module = MoEFFN(qwen_spec(), hidden_size=H, device=device)
-                x = torch.empty(0, H, device=device, requires_grad=True)
+        cases = [("cpu", torch.float32)]
+        if CUDA:
+            cases += [("cuda", torch.float32), ("cuda", torch.bfloat16)]
+        for device, dtype in cases:
+            with self.subTest(device=device, dtype=dtype):
+                module = MoEFFN(qwen_spec(), hidden_size=H, device=device, dtype=dtype)
+                x = torch.empty(0, H, device=device, dtype=dtype, requires_grad=True)
                 output = module(x)
                 self.assertEqual(tuple(output.update.shape), (0, H))
                 self.assertEqual(tuple(output.routing.expert_ids.shape), (0, 2))
