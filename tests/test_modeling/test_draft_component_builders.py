@@ -158,7 +158,11 @@ class ComponentBuilderTest(unittest.TestCase):
         for kind, node_type, extras in (
             ("norm", RMSNormSpec, {"hidden_size", "device", "dtype"}),
             ("mlp", DenseFFNSpec, {"hidden_size", "device", "dtype"}),
-            ("residual", StandardResidualSpec, set()),
+            (
+                "residual",
+                StandardResidualSpec,
+                {"hidden_size", "norm", "device", "dtype"},
+            ),
             ("logits", NoLogitTransformSpec, set()),
             ("logits", MuPLogitTransformSpec, set()),
             *(

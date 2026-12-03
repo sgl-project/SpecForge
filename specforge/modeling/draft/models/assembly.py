@@ -85,7 +85,9 @@ def build_decoder_backbone(
     protocol = config.spec_config.protocol
     block_size = None if protocol is None else protocol.num_model_slots
     options = dict(hidden_size=config.hidden_size, device=device, dtype=dtype)
-    residual = build_component("residual", config.residual_config)
+    residual = build_component(
+        "residual", config.residual_config, norm=config.norm_config, **options
+    )
     layers = []
     for index, (layer, attention, rope) in enumerate(
         zip(definitions, attentions, ropes)
