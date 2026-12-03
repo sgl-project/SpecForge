@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 import torch
 import torch.distributed as dist
@@ -32,8 +32,13 @@ from ..masks import AttentionLayout
 from .base import AttentionBackend
 from .flex import FlexAttentionBackend
 
-if TYPE_CHECKING:
-    from specforge.algorithms.objectives.base import SequenceParallelGroups
+
+class SequenceParallelGroups(Protocol):
+    """Structural protocol for 2D sequence-parallel process groups."""
+
+    ring_group: Any
+    ulysses_group: Any
+    sequence_group: Any
 
 
 def _group_size(group: Any) -> int:

@@ -269,6 +269,7 @@ class ObjectiveModel(nn.Module):
                 return gather_sharded_rows(
                     source, positions, group=self.sequence_parallel.sequence_group
                 )
+
         else:
             _gather_teacher = gather
 

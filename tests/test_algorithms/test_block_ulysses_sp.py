@@ -506,9 +506,9 @@ def _fsdp2_trainer_worker(rank: int, world_size: int, port: int, workdir: str):
         assert len(logged) == 1, f"rank {rank} expected 1 logged record, got {logged}"
         metrics = logged[0][1]
         assert math.isfinite(float(metrics["loss"])), f"non-finite loss: {metrics}"
-        assert math.isfinite(float(metrics["grad_norm"])), (
-            f"non-finite grad_norm: {metrics}"
-        )
+        assert math.isfinite(
+            float(metrics["grad_norm"])
+        ), f"non-finite grad_norm: {metrics}"
         assert float(metrics["grad_norm"]) > 0.0, f"zero grad_norm: {metrics}"
 
         with open(work / f"rank_{rank}.json", "w") as fh:

@@ -30,10 +30,7 @@ from specforge.modeling.draft.layers.attention.masks import (
 )
 from specforge.modeling.draft.layers.attention.mla import MLAAttention
 from specforge.modeling.draft.models import build_draft_model
-from specforge.training.sequence_parallel import (
-    SequenceParallel,
-    gather_sharded_rows,
-)
+from specforge.training.sequence_parallel import SequenceParallel, gather_sharded_rows
 from tests.test_config.draft_fixtures import draft_config as dflash_config
 from tests.test_modeling.test_canonical_dflash2 import dflash2_config
 from tests.test_modeling.test_canonical_domino import model_config as domino_config

@@ -217,17 +217,17 @@ def _build_topology(
     rank = dist.get_rank()
     world_size = dist.get_world_size()
     dp_size = world_size // tp_size
-    assert world_size == tp_size * dp_size, (
-        f"world size must be divisible by tp size, now {world_size=}, {(tp_size * dp_size)=} "
-    )
+    assert (
+        world_size == tp_size * dp_size
+    ), f"world size must be divisible by tp size, now {world_size=}, {(tp_size * dp_size)=} "
 
     device_mesh = dist.device_mesh.init_device_mesh(
         device_type, (dp_size, tp_size), mesh_dim_names=("dp", "tp")
     )
 
-    assert world_size % (sp_ulysses_size * sp_ring_size) == 0, (
-        f"World size ({world_size}) cannot be evenly divided by total SP size ({sp_ulysses_size * sp_ring_size})"
-    )
+    assert (
+        world_size % (sp_ulysses_size * sp_ring_size) == 0
+    ), f"World size ({world_size}) cannot be evenly divided by total SP size ({sp_ulysses_size * sp_ring_size})"
 
     draft_dp_size = world_size // (sp_ulysses_size * sp_ring_size)
     draft_device_mesh = dist.device_mesh.init_device_mesh(

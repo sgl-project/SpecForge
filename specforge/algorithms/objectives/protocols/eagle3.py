@@ -179,9 +179,7 @@ def depth_losses(runtime, results):
     name = (
         "lk_loss"
         if kind.startswith("lk_")
-        else "kl_loss"
-        if kind == "soft_ce"
-        else f"{kind}_loss"
+        else "kl_loss" if kind == "soft_ce" else f"{kind}_loss"
     )
     ratios, total = {}, 0
     for depth, result in enumerate(results):
