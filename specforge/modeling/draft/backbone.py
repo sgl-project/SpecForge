@@ -141,13 +141,13 @@ class DraftBackbone(nn.Module):
             raise ValueError("finalize requires every layer to have run")
         return self.final_norm(self.residual.reduce(state.hidden))
 
-    def forward(self, hidden: Tensor, layer_inputs: Sequence[LayerInputs]) -> Tensor:
-        return self.forward_with_routing(hidden, layer_inputs)[0]
-
-    def forward_with_routing(
-        self, hidden: Tensor, layer_inputs: Sequence[LayerInputs]
-    ) -> tuple[Tensor, tuple[ExpertRouting, ...]]:
-        """The forward, and the routing of each MoE layer in order; empty for a dense draft."""
+    def forward(
+        self,
+        hidden: Tensor,
+        layer_inputs: Sequence[LayerInputs],
+        *,
+        return_routing: bool = False,
+    ) -> Tensor | tuple[Tensor, tuple[ExpertRouting, ...]]:
         state = self.begin(hidden, layer_inputs)
         routing: list[ExpertRouting] = []
         for _ in self.layers:
@@ -155,4 +155,11 @@ class DraftBackbone(nn.Module):
             # A layer's output is overwritten by the next one: keep a MoE layer's routing as it lands.
             if isinstance(state.layer_output, MoELayerOutput):
                 routing.append(state.layer_output.routing)
-        return self.finalize(state), tuple(routing)
+        output = self.finalize(state)
+        return (output, tuple(routing)) if return_routing else output
+
+    def forward_with_routing(
+        self, hidden: Tensor, layer_inputs: Sequence[LayerInputs]
+    ) -> tuple[Tensor, tuple[ExpertRouting, ...]]:
+        """The forward and the routing of each MoE layer in order, () for a dense draft; a module call, so hooks see it."""
+        return self(hidden, layer_inputs, return_routing=True)
