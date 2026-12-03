@@ -38,7 +38,7 @@ training:
     num_anchors: 512
   loss:
     terms:
-      # A zero confidence coefficient also freezes confidence_head.
+      # This preset has no confidence head: the term stays off.
       confidence:
         coefficient: 0.0
   weighting:
