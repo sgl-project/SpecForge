@@ -6,7 +6,6 @@ from torch import nn
 
 from specforge.config.draft import DraftConfig
 from specforge.config.draft.architecture.features import TargetFeatureSpec
-from specforge.config.draft.residual import StandardResidualSpec
 
 from ..backbone import DraftBackbone
 from ..layers import DecoderLayer, build_component, component_builder
@@ -43,7 +42,7 @@ class DecoderBackbone(DraftBackbone):
 def build_decoder_backbone(
     config: DraftConfig, *, backend: str, device=None, dtype=None
 ) -> DraftBackbone:
-    """Build an H→H, single-stream stack with independent parameters per layer.
+    """Build an H→H stack with independent parameters per layer.
 
     Algorithm models still own fusion, inter-layer execution, and heads. Models
     whose attention input width differs from H must assemble that stage explicitly.
@@ -51,8 +50,6 @@ def build_decoder_backbone(
     """
     if type(config) is not DraftConfig:
         raise TypeError("decoder assembly requires a resolved DraftConfig")
-    if type(config.residual_config) is not StandardResidualSpec:
-        raise ValueError("decoder assembly currently requires standard residuals")
     if any(
         config.spec_config.attention_input_width(config.hidden_size, index)
         != config.hidden_size

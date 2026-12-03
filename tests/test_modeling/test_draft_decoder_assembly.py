@@ -3,6 +3,7 @@
 import copy
 import unittest
 from dataclasses import dataclass, replace
+from itertools import product
 from typing import ClassVar
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from specforge.config.draft.architecture import DFlash2Spec
 from specforge.config.draft.conv import ConvSpec, GroupedCausalConvSpec
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.registry import _SCHEMAS, register_component_schema
+from specforge.config.draft.residual import MHCResidualSpec, StandardResidualSpec
 from specforge.config.draft.rope import DefaultRoPESpec, NoRoPESpec
 from specforge.modeling.draft.layers import GQAAttention, MLAAttention
 from specforge.modeling.draft.layers.inputs import LayerInputs
@@ -71,6 +73,15 @@ def mixed_config(*, convolution=False, latent_rope=None):
     )
 
 
+def residual_nodes():
+    mhc = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6)
+    return (
+        StandardResidualSpec(),
+        MHCResidualSpec(**mhc, pre_from_prev=False),
+        MHCResidualSpec(**mhc, pre_from_prev=True),
+    )
+
+
 class DecoderAssemblyTest(unittest.TestCase):
     def test_named_layers_reuse_nodes_but_not_parameters(self):
         config = mixed_config(convolution=True)
@@ -106,18 +117,20 @@ class DecoderAssemblyTest(unittest.TestCase):
         self.assertEqual(hash(config), config_hash)
 
     def test_explicit_meta_device_and_dtype(self):
-        model = build_decoder_backbone(
-            mixed_config(convolution=True),
-            backend="eager",
-            device="meta",
-            dtype=torch.bfloat16,
-        )
-        for parameter in model.parameters():
-            self.assertEqual(parameter.device.type, "meta")
-            self.assertEqual(parameter.dtype, torch.bfloat16)
+        for residual in residual_nodes():
+            with self.subTest(residual=residual):
+                model = build_decoder_backbone(
+                    replace(mixed_config(convolution=True), residual_config=residual),
+                    backend="eager",
+                    device="meta",
+                    dtype=torch.bfloat16,
+                )
+                for parameter in model.parameters():
+                    self.assertEqual(parameter.device.type, "meta")
+                    self.assertEqual(parameter.dtype, torch.bfloat16)
 
     def _assert_checkpoint_parity(self, device):
-        for convolution, latent_rope in (
+        stacks = (
             (
                 False,
                 DefaultRoPESpec(
@@ -125,9 +138,13 @@ class DecoderAssemblyTest(unittest.TestCase):
                 ),
             ),
             (True, None),
-        ):
-            with self.subTest(device=device, convolution=convolution):
+        )
+        for (convolution, latent_rope), residual in product(stacks, residual_nodes()):
+            with self.subTest(
+                device=device, convolution=convolution, residual=residual
+            ):
                 config = mixed_config(convolution=convolution, latent_rope=latent_rope)
+                config = replace(config, residual_config=residual)
                 model = build_decoder_backbone(config, backend="eager", device=device)
                 checkpointed = copy.deepcopy(model)
                 checkpointed.gradient_checkpointing = True
