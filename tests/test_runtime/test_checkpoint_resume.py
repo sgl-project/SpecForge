@@ -999,6 +999,7 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
             )
             sequence_parallel = None
             after_step_statistics = ()
+            replay_statistics = ()
 
             def __init__(self):
                 super().__init__(Draft())
