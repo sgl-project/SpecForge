@@ -6,6 +6,7 @@ from torch import Tensor, nn
 from specforge.config.draft._validation import positive_int
 from specforge.config.draft.mlp import MoEFFNSpec
 
+from ...inputs import ExpertRouting, MoEOutput
 from ...registry import register_component_builder
 from .experts import RoutedExperts, SharedExpert
 from .router import TopKRouter
@@ -53,7 +54,7 @@ class MoEFFN(nn.Module):
             else None
         )
 
-    def forward(self, hidden: Tensor) -> Tensor:
+    def forward(self, hidden: Tensor) -> MoEOutput:
         x = hidden.reshape(-1, hidden.shape[-1])
         _, indices, weights = self.gate(x)
         out = self.experts(x, indices, weights)
@@ -63,7 +64,8 @@ class MoEFFN(nn.Module):
                 shared = torch.sigmoid(self.shared_expert_gate(x)) * shared
             out = out + shared
         # routed sum is fp32; cast back once after adding shared expert
-        return out.to(hidden.dtype).view(hidden.shape)
+        update = out.to(hidden.dtype).view(hidden.shape)
+        return MoEOutput(update=update, routing=ExpertRouting(indices))
 
 
 register_component_builder("mlp", MoEFFNSpec, MoEFFN)
