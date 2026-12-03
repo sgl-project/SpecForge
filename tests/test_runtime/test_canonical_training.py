@@ -750,10 +750,23 @@ class CanonicalTrainingTest(unittest.TestCase):
             self.assertTrue(
                 set(BALANCING_OPTIONS).isdisjoint(state["canonical_objective_options"])
             )
+            # A record from before the balance term existed resumes with it off.
+            terms = state["canonical_loss"]["terms"]
+            self.assertEqual(terms["moe_balance"]["coefficient"], 0.0)
+            old = {
+                **state,
+                "canonical_loss": {
+                    **state["canonical_loss"],
+                    "terms": {k: v for k, v in terms.items() if k != "moe_balance"},
+                },
+            }
+            torch.save(old, checkpoint / "training_state.pt")
             raw = cfg.model_dump()
             raw.update(draft=None, resume=str(checkpoint))
             raw["training"]["max_steps"] = 2
-            raw["training"]["objective_options"].update(bias_update_rate=0.0)
+            raw["training"]["objective_options"].update(
+                bias_update_rate=0.0, aux_loss_type="microbatch_wise"
+            )
             build_application_run(Config.model_validate(raw), topology=topology).run()
             final = torch.load(
                 root / "output" / "specforge-run-step2" / "training_state.pt",

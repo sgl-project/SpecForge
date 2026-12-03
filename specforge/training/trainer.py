@@ -424,6 +424,21 @@ class Trainer:
                     continue
                 comparison_current = current
                 comparison_persisted = persisted
+                if (
+                    key == "canonical_loss"
+                    and isinstance(persisted, dict)
+                    and isinstance(persisted.get("terms"), dict)
+                ):
+                    # A term the record never knew counts as off: older records resume with it off.
+                    unknown = {
+                        name: term
+                        for name, term in current["terms"].items()
+                        if name not in persisted["terms"] and term["coefficient"] == 0
+                    }
+                    comparison_persisted = {
+                        **persisted,
+                        "terms": {**unknown, **persisted["terms"]},
+                    }
                 if resuming_from_fsdp and key == "precision" and persisted_available:
                     # Migration preserves compute and artifact dtypes; parameter,
                     # gradient, master and buffer dtypes change by design.
