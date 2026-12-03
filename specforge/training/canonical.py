@@ -423,9 +423,7 @@ def preflight_kernels(cfg):
         if trainer_platform() not in _LIGER_VALIDATED_PLATFORMS:
             return  # auto never enables Liger here, so there is nothing to read
         draft = resolve_config(cfg)
-        acts = (
-            set()
-        )  # what Liger's SwiGLU would replace: dense FFNs, gated shared experts
+        acts = set()
         for node in draft.mlp_configs.values():
             if isinstance(node, DenseFFNSpec):
                 acts.add(node.hidden_act)
@@ -436,7 +434,6 @@ def preflight_kernels(cfg):
         choice = liger_choice(
             None,
             by_default=resolved.registration.training.liger_by_default,
-            # routed experts never use SwiGLU; with nothing else Liger has its RMSNorm
             hidden_act=(
                 None if not acts else "silu" if acts <= {"silu", "swish"} else "other"
             ),
@@ -595,9 +592,7 @@ def build_bundle(cfg, algorithm, topology):
     logger.info(liger.describe())
     use_liger = liger.enabled
     use_fused_conv = configure_kernels(
-        model,
-        use_liger=use_liger,
-        use_fused_conv=cfg.model.use_fused_conv,
+        model, use_liger=use_liger, use_fused_conv=cfg.model.use_fused_conv
     )
     if cfg.training.attention_backend == "flex_attention":
         _raise_flex_recompile_limit()
@@ -631,11 +626,12 @@ def build_bundle(cfg, algorithm, topology):
         anchor_sampling=cfg.training.anchor_sampling,
         anchor_seed=cfg.training.seed,
     )
-    options = objective_record(runtime.objective_name, asdict(runtime.objective))
     contract = {
         "canonical_draft_config": encode_config(draft),
         "canonical_objective": runtime.objective_name,
-        "canonical_objective_options": options,
+        "canonical_objective_options": objective_record(
+            runtime.objective_name, asdict(runtime.objective)
+        ),
         "canonical_use_liger_kernel": use_liger,
         "canonical_use_fused_conv": use_fused_conv,
         # A resume keeps drawing anchors as the run did: the host draw keys on

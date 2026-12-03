@@ -1,4 +1,4 @@
-"""MoEFFN composing the router and experts, and its registration."""
+"""MoEFFN composing the router, routed experts, and optional shared expert."""
 
 import torch
 from torch import Tensor, nn
@@ -12,7 +12,7 @@ from .router import TopKRouter
 
 
 class MoEFFN(nn.Module):
-    """Top-k routed experts plus the optional shared expert, built from one MoEFFNSpec."""
+    """Top-k routed experts plus an optional shared expert."""
 
     def __init__(
         self, config: MoEFFNSpec, *, hidden_size: int, device=None, dtype=None
@@ -54,7 +54,6 @@ class MoEFFN(nn.Module):
         )
 
     def forward(self, hidden: Tensor) -> Tensor:
-        """The stream update in `hidden`'s shape."""
         x = hidden.reshape(-1, hidden.shape[-1])
         _, indices, weights = self.gate(x)
         out = self.experts(x, indices, weights)
@@ -63,7 +62,7 @@ class MoEFFN(nn.Module):
             if self.shared_expert_gate is not None:
                 shared = torch.sigmoid(self.shared_expert_gate(x)) * shared
             out = out + shared
-        # The routed sum is fp32; cast back once, after adding the shared expert.
+        # routed sum is fp32; cast back once after adding shared expert
         return out.to(hidden.dtype).view(hidden.shape)
 
 

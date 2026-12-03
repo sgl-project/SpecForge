@@ -1,4 +1,4 @@
-"""Routed experts over fused weights via F.grouped_mm, and the always-on shared expert."""
+"""Fused routed experts via F.grouped_mm and the shared expert FFN."""
 
 import torch
 import torch.nn.functional as F
@@ -13,23 +13,22 @@ from specforge.config.draft.mlp import MoEExpertSpec
 def grouped_mm_experts(
     x_sorted: Tensor,
     w_sorted: Tensor,
-    counts: Tensor,
+    offsets: Tensor,
     *,
     gate_up_proj: Tensor,
     down_proj: Tensor,
     act_fn,
 ) -> Tensor:
-    """Expert-sorted tokens [S, H] -> [S, H] via F.grouped_mm; `counts` [E] sizes the groups."""
-    offsets = counts.cumsum(0, dtype=torch.int32)
+    """Run fused gated experts on expert-sorted tokens [S, H] with int32 `offsets` [E]."""
     gate_up = F.grouped_mm(x_sorted, gate_up_proj.transpose(-1, -2), offs=offsets)
     gate, up = gate_up.chunk(2, dim=-1)
-    # Weighting before the down GEMM keeps the [S, H] output out of autograd's saved tensors.
+    # weight before down GEMM so autograd does not retain [S, H]
     hidden = (act_fn(gate) * up * w_sorted).to(gate_up.dtype)
     return F.grouped_mm(hidden, down_proj.transpose(-1, -2), offs=offsets)
 
 
 class RoutedExperts(nn.Module):
-    """Gated experts fused as gate_up_proj [E, 2I, H] and down_proj [E, H, I]."""
+    """Gated experts fused as `gate_up_proj` [E, 2I, H] and `down_proj` [E, H, I]."""
 
     def __init__(
         self,
@@ -63,7 +62,6 @@ class RoutedExperts(nn.Module):
                 num_experts, hidden_size, intermediate_size, device=device, dtype=dtype
             )
         )
-        # Standalone experts start initialized; the model re-initializes with its own range.
         self.reset_draft_parameters(initializer_range=0.02)
 
     def reset_draft_parameters(self, *, initializer_range: float) -> None:
@@ -83,28 +81,31 @@ class RoutedExperts(nn.Module):
         """`x` [T, H], `indices` and `weights` [T, K] -> fp32 [T, H] summed over k."""
         num_tokens, top_k = indices.shape
         expert_ids, order = torch.sort(indices.reshape(-1), stable=True)
-        # scatter_add_, not bincount: bincount reads the index range on the host.
-        counts = expert_ids.new_zeros(self.num_experts).scatter_add_(
-            0, expert_ids, torch.ones_like(expert_ids)
+        # searchsorted avoids host sync (bincount) and non-deterministic atomics (scatter_add_)
+        boundaries = torch.arange(
+            1, self.num_experts + 1, device=expert_ids.device, dtype=expert_ids.dtype
+        )
+        offsets = torch.searchsorted(expert_ids, boundaries, side="left").to(
+            torch.int32
         )
         x_sorted = x[order // top_k]
         w_sorted = weights.reshape(-1)[order, None]
         out = grouped_mm_experts(
             x_sorted,
             w_sorted,
-            counts,
+            offsets,
             gate_up_proj=self.gate_up_proj,
             down_proj=self.down_proj,
             act_fn=self.act_fn,
         )
-        # index_copy_ is deterministic where index_add_ is not; sum the k slots in fp32.
+        # index_copy_ is deterministic where index_add_ is not
         out = torch.empty_like(out).index_copy_(0, order, out)
-        # The explicit width lets zero tokens through, where -1 cannot be inferred.
+        # explicit width lets 0-token inputs through
         return out.view(num_tokens, top_k, x.shape[-1]).sum(dim=1, dtype=torch.float32)
 
     @torch.no_grad()
     def probe(self) -> None:
-        """Run the forward on zeros routed to expert 0, so widths F.grouped_mm rejects fail at startup."""
+        """Exercise `F.grouped_mm` once at startup so unsupported widths fail early."""
         x = self.gate_up_proj.new_zeros(16, self.gate_up_proj.shape[-1])
         indices = torch.zeros(16, 1, dtype=torch.long, device=x.device)
         weights = torch.ones(16, 1, dtype=torch.float32, device=x.device)
@@ -112,7 +113,7 @@ class RoutedExperts(nn.Module):
 
 
 class SharedExpert(nn.Module):
-    """Always-on FFN added to the routed output; gated (Qwen) or act(up) only (Nemotron)."""
+    """Always-on FFN added to routed output; gated (`act(gate) * up`) or `act(up)`."""
 
     def __init__(
         self,
@@ -127,7 +128,6 @@ class SharedExpert(nn.Module):
             raise TypeError("SharedExpert requires MoEExpertSpec")
         positive_int("hidden_size", hidden_size)
         self.config = config
-        # Set by configure_kernels; fuses act(gate)·up, so the gated branch only.
         self.liger_swiglu = None
         self.act_fn = ACT2FN[config.hidden_act]
         width = config.intermediate_size

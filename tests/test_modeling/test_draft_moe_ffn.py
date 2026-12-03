@@ -13,7 +13,11 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 from specforge.config.draft.mlp import MoEExpertSpec, MoEFFNSpec, MoERouterSpec
 from specforge.modeling.draft.layers.kernels import configure_kernels, liger_hidden_act
 from specforge.modeling.draft.layers.mlp import MoEFFN
-from specforge.modeling.draft.layers.mlp.moe import RoutedExperts, Router, TopKRouter
+from specforge.modeling.draft.layers.mlp.moe import (
+    RoutedExperts,
+    SharedExpert,
+    TopKRouter,
+)
 
 # Widths are multiples of 8: F.grouped_mm needs 16-byte strides in every dtype.
 H = 32
@@ -154,8 +158,6 @@ class MoEFFNTest(unittest.TestCase):
 
     def test_router_contract(self):
         spec = router_spec(scoring="sigmoid", route_scale=2.0, expert_bias=True)
-        with self.assertRaises(NotImplementedError):
-            Router(spec, num_experts=4, top_k=2)(torch.randn(3, H))
         router = TopKRouter(spec, num_experts=4, hidden_size=H, top_k=2)
         router.reset_draft_parameters(initializer_range=0.2)
         self.assertEqual(router.expert_bias.dtype, torch.float32)
@@ -214,6 +216,22 @@ class MoEFFNTest(unittest.TestCase):
                 for name, parameter in module.named_parameters():
                     self.assertIsNotNone(parameter.grad, name)
                     self.assertEqual(parameter.grad.abs().sum().item(), 0.0, name)
+
+    def test_ungated_shared_expert_forward_and_backward(self):
+        torch.manual_seed(0)
+        expert = SharedExpert(
+            expert_spec(intermediate_size=16, hidden_act="relu2", gated=False),
+            hidden_size=H,
+        )
+        self.assertIsNone(expert.gate_proj)
+        x = torch.randn(3, 4, H, requires_grad=True)
+        output = expert(x)
+        expected = expert.down_proj(torch.relu(expert.up_proj(x)).square())
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        output.sum().backward()
+        self.assertIsNotNone(x.grad)
+        for name, param in expert.named_parameters():
+            self.assertIsNotNone(param.grad, name)
 
     def test_configure_kernels_probes_the_expert_widths(self):
         aligned = torch.nn.Sequential(

@@ -60,7 +60,6 @@ def read_draft(
 
 
 def _fixed_state(config, backend):
-    """State entries whose dtype their module fixes whatever dtype the draft is built with, as the modules declare them."""
     preview = build_draft_model(
         config, device="meta", dtype=torch.float32, backend=backend
     )
@@ -76,7 +75,6 @@ def _dtype(requested, checkpoint, backend):
         if not isinstance(requested, torch.dtype) or not requested.is_floating_point:
             raise ValueError("dtype must be a floating-point torch.dtype")
         return requested
-    # The checkpoint's one floating dtype, past the entries their modules fix.
     fixed = _fixed_state(checkpoint.config, backend)
     types = {
         ref.info.dtype

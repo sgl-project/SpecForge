@@ -27,7 +27,7 @@ class _ZeroLinear(nn.Linear):
             init.zeros_(self.bias)
 
     def reset_draft_parameters(self, *, initializer_range: float) -> None:
-        self._reset()  # zero whatever the range: the adapter starts at identity
+        self._reset()
 
 
 class NormalizedTokenFeatureFusion(nn.Module):

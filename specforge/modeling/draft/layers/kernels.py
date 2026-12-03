@@ -16,19 +16,13 @@ from .norm.rms import RMSNorm
 
 
 def _uses_swiglu(module) -> bool:
-    """Whether Liger's SwiGLU could replace this module: dense FFNs and gated shared experts."""
     return isinstance(module, DenseFFN) or (
         isinstance(module, SharedExpert) and module.config.gated
     )
 
 
 def liger_hidden_act(model):
-    """Activation Liger's SwiGLU has to implement for this draft, or None when nothing uses SwiGLU.
-
-    Routed experts never use it, and a non-gated shared expert runs act(up);
-    a draft with neither a dense FFN nor a gated shared expert leaves Liger
-    its RMSNorm only.
-    """
+    """Activation required by Liger SwiGLU, or None when no module uses SwiGLU."""
     activations = sorted(
         {m.config.hidden_act for m in model.modules() if _uses_swiglu(m)}
     )

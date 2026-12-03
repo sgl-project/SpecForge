@@ -722,9 +722,6 @@ class CanonicalTrainingTest(unittest.TestCase):
             )
             build_application_run(cfg, topology=topology).run()
             checkpoint = root / "output" / "specforge-run-step1"
-            state = torch.load(
-                checkpoint / "training_state.pt", map_location="cpu", weights_only=True
-            )
             raw = cfg.model_dump()
             raw.update(draft=None, resume=str(checkpoint))
             raw["training"]["max_steps"] = 2

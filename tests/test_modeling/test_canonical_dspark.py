@@ -21,7 +21,7 @@ from specforge.loading import load_draft
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.layers.inputs import LayerInputs
 from specforge.modeling.draft.layers.mlp import MoEFFN
-from specforge.modeling.draft.layers.mlp.moe import Router
+from specforge.modeling.draft.layers.mlp.moe import TopKRouter
 from specforge.modeling.draft.models import DSparkDraftModel
 from tests.test_config.draft_fixtures import draft_config
 from tests.test_config.test_draft_dspark_spec import dspark_spec
@@ -203,7 +203,10 @@ class CanonicalDSparkTest(unittest.TestCase):
         model = build_draft_model(config)
         (layer,) = moe_layers(model)
         with torch.no_grad():
-            layer.gate.expert_bias.copy_(torch.tensor([0.5, -0.25, 0.0, 0.125]))
+            # Non-bf16-exact values verify fp32 precision survives a bf16 restore.
+            layer.gate.expert_bias.copy_(
+                torch.tensor([0.001, -0.002, 0.1234567, -0.0001])
+            )
         args, previous = model_inputs(config)
         output = model(*args, predecessor_ids=previous).logits
         with TemporaryDirectory() as path:
@@ -234,9 +237,7 @@ class CanonicalDSparkTest(unittest.TestCase):
                 DSparkDraftModel.from_pretrained(path)
 
     def test_moe_load_infers_the_dtype_past_the_fixed_fp32_expert_bias(self):
-        """dtype omitted: the checkpoint's one dtype, the fp32 expert_bias aside; mixed weights need it explicit."""
-        # The router declares the buffer; the loader reads the declaration, not a name.
-        self.assertEqual(Router.fixed_dtype_buffers, ("expert_bias",))
+        self.assertEqual(TopKRouter.fixed_dtype_buffers, ("expert_bias",))
         model = build_draft_model(moe_model_config(), dtype=torch.bfloat16)
         with TemporaryDirectory() as path:
             model.save_pretrained(path)

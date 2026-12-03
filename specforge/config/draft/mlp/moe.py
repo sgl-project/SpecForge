@@ -7,15 +7,13 @@ from .._validation import boolean, nonempty_string, positive_int, positive_numbe
 from .base import FFNSpec
 from .dense import SUPPORTED_ACTIVATIONS
 
-# Router affinity functions. softmax is Qwen3.5-MoE; sigmoid is DeepSeek-V3/V4.
 ROUTER_SCORINGS = frozenset({"softmax", "sigmoid"})
-# Expert activations: the dense set plus relu2 for Nemotron's non-gated MLP.
 EXPERT_ACTIVATIONS = SUPPORTED_ACTIVATIONS | {"relu2"}
 
 
 @dataclass(frozen=True, kw_only=True)
 class MoERouterSpec:
-    """Top-k routing on `scoring` affinities; `expert_bias` shifts the choice only."""
+    """Top-k routing on `scoring` affinities; `expert_bias` shifts selection only."""
 
     scoring: str
     normalize_top_k: bool
@@ -36,7 +34,7 @@ class MoERouterSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class MoEExpertSpec:
-    """One expert FFN; `gated` is act(gate)·up as in Qwen, else act(up) as in Nemotron."""
+    """One expert FFN; `gated` selects `act(gate) * up`, else `act(up)`."""
 
     intermediate_size: int
     hidden_act: str
@@ -55,7 +53,7 @@ class MoEExpertSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class MoEFFNSpec(FFNSpec):
-    """Top-k of `num_experts` routed experts plus an optional (sigmoid-gated) shared expert."""
+    """Top-k routed experts plus an optional shared expert."""
 
     type: ClassVar[str] = "moe"
 
