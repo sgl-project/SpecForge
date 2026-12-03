@@ -217,7 +217,13 @@ def evaluate_predictions(
         return projected.output
 
     request = ExecutionRequest(
-        p, tuple(inputs), projected.labels, projected.teacher, outputs, projected.output
+        p,
+        tuple(inputs),
+        projected.labels,
+        projected.teacher,
+        outputs,
+        projected.output,
+        frozen_head_precision=execution.frozen_head_precision,
     )
 
     computation = LossComputation(request, selection, execution, prediction_index)

@@ -1050,6 +1050,9 @@ class LossExecutionConfig(StrictConfigModel):
     checkpoint: bool = Field(default=True, strict=True)
     trim: bool = Field(default=False, strict=True)
     teacher_chunk_size: int | None = Field(default=None, strict=True, gt=0)
+    #: Opt-in quantized frozen LM-head CE projection ("none", "fp8",
+    #: "nvfp4_fwd", or "nvfp4"). Default "none" preserves BF16/FP16/FP32.
+    frozen_head_precision: Literal["none", "fp8", "nvfp4_fwd", "nvfp4"] = "none"
 
 
 class LossConfig(StrictConfigModel):
