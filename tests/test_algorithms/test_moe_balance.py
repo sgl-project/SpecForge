@@ -49,8 +49,14 @@ class MoEBalanceTest(unittest.TestCase):
             # Their models do not carry expert routing out yet, so no option either.
             with self.subTest(architecture=architecture), self.assertRaises(TypeError):
                 resolve_objective(architecture, options={"bias_update_rate": 0.5})
-        with self.assertRaises(ValueError):
-            resolve_objective("DSparkDraftModel", options={"bias_update_rate": -1.0})
+        for rate in (-1.0, None):
+            with (
+                self.subTest(rate=rate),
+                self.assertRaisesRegex(ValueError, "bias_update_rate"),
+            ):
+                resolve_objective(
+                    "DSparkDraftModel", options={"bias_update_rate": rate}
+                )
         with self.assertRaisesRegex(ValueError, "MoE layers"):
             build_objective_model(build_draft_model(dense_config()), options=options)
         with self.assertRaisesRegex(ValueError, "expert_bias"):
