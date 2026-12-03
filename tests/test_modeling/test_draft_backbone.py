@@ -138,6 +138,15 @@ class BackboneTest(unittest.TestCase):
         torch.testing.assert_close(output, mixed(hidden, inputs), rtol=0, atol=0)
         (layer_routing,) = routing
         self.assertEqual(tuple(layer_routing.expert_ids.shape), (3, 2))
+        seen = []
+        hook = mixed.register_forward_pre_hook(lambda _, args: seen.append(args[0]))
+        try:
+            mixed.forward_with_routing(hidden, inputs)
+        finally:
+            hook.remove()
+        self.assertIs(
+            seen[0], hidden
+        )  # the routing forward is a module call: hooks see it
 
     def test_model_owned_injection_keeps_intermediate_gradients(self):
         backbone = make_backbone()
