@@ -112,7 +112,7 @@ class DSparkObjective(BalancedObjective):
             calc.add(1, values)
 
         plan, term_values, statistics = runtime.balanced_plan(
-            (LossTerm(), LossTerm("confidence")), output, blocks.kept_tokens, context
+            (LossTerm(), LossTerm("confidence")), output, blocks.kept_tokens
         )
         predictions = runtime.block_predictions(
             output,

@@ -8,32 +8,20 @@ from specforge.modeling.draft.layers.mlp import MoEFFN
 
 from .base import check_options
 
-# The load the auxiliary loss balances: this forward's own, or the window's over every rank.
-AUX_LOSS_TYPES = ("microbatch_wise", "batch_wise")
 # The options that join a resume contract only while balancing is on.
-BALANCING_OPTIONS = ("bias_update_rate", "aux_loss_type")
+BALANCING_OPTIONS = ("bias_update_rate",)
 # The after-step statistic: every MoE layer's tokens per expert, in order, one int64 tensor.
 EXPERT_COUNTS = "moe_expert_counts"
-# The replay statistic of batch_wise balancing: the same counts, pooled over the window before the gradient pass.
-BALANCE_LOAD = "moe_balance_load"
-
-
-def check_aux_loss_type(value: str) -> None:
-    if value not in AUX_LOSS_TYPES:
-        raise ValueError(
-            f"invalid aux_loss_type: {value!r}; expected one of {AUX_LOSS_TYPES}"
-        )
 
 
 def balancing_settings(options: dict) -> dict:
     """The balancing options with defaults filled in and checked."""
-    settings = {"bias_update_rate": 0.0, "aux_loss_type": "microbatch_wise", **options}
+    settings = {"bias_update_rate": 0.0, **options}
     if settings["bias_update_rate"] is None:  # check_options lets None through
         raise ValueError(
             "bias_update_rate takes a number; 0 leaves the expert bias still"
         )
     check_options(nonnegative={"bias_update_rate": settings["bias_update_rate"]})
-    check_aux_loss_type(settings["aux_loss_type"])
     return settings
 
 
@@ -79,21 +67,8 @@ class MoEBalancer:
 
     statistic = EXPERT_COUNTS
 
-    def __init__(
-        self,
-        model: nn.Module,
-        *,
-        rate: float,
-        aux_loss_type: str = "microbatch_wise",
-        balance_term: bool = False,
-    ):
-        check_aux_loss_type(aux_loss_type)
+    def __init__(self, model: nn.Module, *, rate: float):
         self.rate = rate
-        self.aux_loss_type = aux_loss_type
-        # batch_wise balancing with the term on: the load is pooled over the window in a prepass.
-        self.replay_statistic = (
-            BALANCE_LOAD if aux_loss_type == "batch_wise" and balance_term else None
-        )
         self.layers = [m for m in model.modules() if isinstance(m, MoEFFN)]
         if not self.layers:
             raise ValueError("MoE load balancing needs a draft with MoE layers")
@@ -111,17 +86,12 @@ class MoEBalancer:
         """A balancer from balancing_settings; None while the bias stays and no balance term is on."""
         if not settings.get("bias_update_rate") and not balance_term:
             return None
-        return cls(
-            model,
-            rate=settings["bias_update_rate"],
-            aux_loss_type=settings["aux_loss_type"],
-            balance_term=balance_term,
-        )
+        return cls(model, rate=settings["bias_update_rate"])
 
     @property
     def settings(self) -> dict:
         """The StepStatistics contract: the options that built this balancer."""
-        return {"bias_update_rate": self.rate, "aux_loss_type": self.aux_loss_type}
+        return {"bias_update_rate": self.rate}
 
     def _routings(self, output):
         routings = output.expert_routing or ()
@@ -144,11 +114,10 @@ class MoEBalancer:
             ]
         )
 
-    def balance(self, output, *, keep: Tensor, load=None) -> tuple[Tensor, Tensor]:
-        """This forward's balance loss against `load` (the pooled window's counts) or its own counts, and its counts."""
+    def balance(self, output, *, keep: Tensor) -> tuple[Tensor, Tensor]:
+        """This forward's balance loss against its own counts, and those counts."""
         counts = self.observe(output, keep=keep)
-        source = counts if load is None else load.to(counts.device)
-        return moe_balance_loss(output, keep, source.split(self.sizes)), counts
+        return moe_balance_loss(output, keep, counts.split(self.sizes)), counts
 
     def apply(self, values) -> dict[str, Tensor]:
         """After an optimizer step: the window's pooled counts move each layer's bias; the step's balance."""

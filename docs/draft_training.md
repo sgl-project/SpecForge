@@ -270,18 +270,10 @@ balanced). It is the named loss term `moe_balance`, weighted by
 `training.loss.terms.moe_balance.coefficient` (`0`, the default, skips it; the
 recipe uses `0.005`) and reported under that name; the objective supplies its
 value and the shared loss flow adds it once beside the token terms, so chunking
-stays on. `aux_loss_type` in `training.objective_options` picks the load behind
-share_e. `microbatch_wise` (the default) is this forward's own, DeepSeek-V3's
-complement to the bias and torchtitan's micro-batch-wise loss; it costs
-nothing. `batch_wise` is the whole optimizer window's over every rank, as the
-global-batch loss of Megatron and torchtitan: the model declares a replay
-statistic, so the step runner runs each window's micro-batches once without
-gradients to collect their counts, pools them, and replays the window with
-the pooled load in the forward, like DSpine's alignment statistic; that extra
-forward, which for DFlash and DSpark stops at the counts without projecting the
-loss, is its price. Either way the objective issues no collective, and
-evaluation forwards balance against their own load. `aux_loss_type` matters only
-while the term is on; a record from before it existed resumes under the default.
+stays on. share_e is this forward's own load, DeepSeek-V3's complement to the
+bias and torchtitan's micro-batch-wise loss: it costs nothing, the objective
+issues no collective, and evaluation forwards balance against their own load
+too.
 
 ### Loss execution
 
