@@ -1,6 +1,6 @@
 """Deferred prediction heads and aligned targets, independent of loss execution."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 
 import torch
@@ -228,3 +228,5 @@ class PredictionBatch:
     set_metrics: Callable | None = None
     # Optional protocol reduction after all chunks of a microbatch are combined.
     finalize: Callable | None = None
+    # This forward's after-step statistics by name (ObjectiveModel.observe_statistics).
+    statistics: Mapping[str, Tensor] = field(default_factory=dict)

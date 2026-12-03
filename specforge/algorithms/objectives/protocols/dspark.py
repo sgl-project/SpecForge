@@ -12,6 +12,7 @@ from ..configuration import LossDefinition
 from ..diagnostics import accepted_length_tag, prediction_diagnostics
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
+from ..moe_balance import BalancedObjective
 from ..plan import LossPlan, LossTerm
 from ..predictions import PredictionBatch, block_chunk_size
 from ..registry import TrainingRequirements, register_protocol
@@ -36,11 +37,12 @@ from .dflash import COMMON_MODULES
         "teacher_logits",
         "chain_positions",
         "acceptance_chain",
+        "expert_routing",
     ),
     trains=COMMON_MODULES + ("mtp_fusion", "markov_head", "confidence_head"),
 )
 @dataclass
-class DSparkObjective:
+class DSparkObjective(BalancedObjective):
     num_anchors: int = 512
     loss_decay_gamma: float | None = None
 
@@ -127,6 +129,7 @@ class DSparkObjective:
         chunk_size = block_chunk_size(batch)
         return PredictionBatch(
             (predictions,),
+            statistics=runtime.observe_statistics(output, blocks.kept_tokens),
             reduction="global_microbatch",
             diagnostics=prediction_diagnostics(
                 runtime,
