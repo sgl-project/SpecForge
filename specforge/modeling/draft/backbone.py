@@ -7,7 +7,7 @@ import torch
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from .layers.inputs import LayerInputs, LayerOutput
+from .layers.inputs import ExpertRouting, LayerInputs, LayerOutput, MoELayerOutput
 from .layers.residual import ResidualStreams
 from .layers.rope import NODE_DETERMINED_ROTARY_TYPES
 
@@ -142,7 +142,17 @@ class DraftBackbone(nn.Module):
         return self.final_norm(self.residual.reduce(state.hidden))
 
     def forward(self, hidden: Tensor, layer_inputs: Sequence[LayerInputs]) -> Tensor:
+        return self.forward_with_routing(hidden, layer_inputs)[0]
+
+    def forward_with_routing(
+        self, hidden: Tensor, layer_inputs: Sequence[LayerInputs]
+    ) -> tuple[Tensor, tuple[ExpertRouting, ...]]:
+        """The forward, and the routing of each MoE layer in order; empty for a dense draft."""
         state = self.begin(hidden, layer_inputs)
+        routing: list[ExpertRouting] = []
         for _ in self.layers:
             state = self.run_next_layer(state)
-        return self.finalize(state)
+            # A layer's output is overwritten by the next one: keep a MoE layer's routing as it lands.
+            if isinstance(state.layer_output, MoELayerOutput):
+                routing.append(state.layer_output.routing)
+        return self.finalize(state), tuple(routing)
