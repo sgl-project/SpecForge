@@ -12,7 +12,8 @@ from ..configuration import LossDefinition
 from ..diagnostics import accepted_length_tag, prediction_diagnostics
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
-from ..plan import LossPlan, LossTerm
+from ..moe_balance import BalancedObjective
+from ..plan import LossTerm
 from ..predictions import PredictionBatch, block_chunk_size
 from ..registry import TrainingRequirements, register_protocol
 from .dflash import COMMON_MODULES
@@ -36,11 +37,12 @@ from .dflash import COMMON_MODULES
         "teacher_logits",
         "chain_positions",
         "acceptance_chain",
+        "expert_routing",
     ),
     trains=COMMON_MODULES + ("mtp_fusion", "markov_head", "confidence_head"),
 )
 @dataclass
-class DSparkObjective:
+class DSparkObjective(BalancedObjective):
     num_anchors: int = 512
     loss_decay_gamma: float | None = None
 
@@ -51,6 +53,8 @@ class DSparkObjective:
             "confidence": LossDefinition(
                 TokenLoss("bce"), modules=("confidence_head",)
             ),
+            # The MoE balance term, off by default (ObjectiveModel.balanced_plan).
+            "moe_balance": LossDefinition(TokenLoss("value"), coefficient=0.0),
         }
 
     default_weighting_options = ("loss_decay_gamma",)
@@ -107,26 +111,24 @@ class DSparkObjective:
             values = calc.evaluate_term(1, confidence, acceptance).values
             calc.add(1, values)
 
+        plan, term_values, statistics = runtime.balanced_plan(
+            (LossTerm(), LossTerm("confidence")), output, blocks.kept_tokens
+        )
         predictions = runtime.block_predictions(
             output,
             blocks,
             batch,
             projection_inputs={"predecessor_ids": blocks.predecessors},
             compute=compute,
-            plan=LossPlan(
-                (
-                    LossTerm(),
-                    LossTerm(
-                        "confidence",
-                    ),
-                )
-            ),
+            plan=plan,
+            term_values=term_values,
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,
         )
         chunk_size = block_chunk_size(batch)
         return PredictionBatch(
             (predictions,),
+            statistics=statistics,
             reduction="global_microbatch",
             diagnostics=prediction_diagnostics(
                 runtime,

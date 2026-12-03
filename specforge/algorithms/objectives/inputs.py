@@ -78,6 +78,7 @@ class Blocks:
     keep: Tensor
     label_positions: Tensor
     layer_inputs: tuple[LayerInputs, ...]
+    kept_tokens: Tensor  # [batch, blocks * slots]: every model token of a kept block
     mtp_features: Tensor | None = None
 
 
@@ -274,6 +275,8 @@ def prepare_blocks(config, batch, *, num_anchors=512, prefix=False):
         if protocol.t1_input_slot is not None
         else None
     )
+    # The model's tokens: every slot of a kept block; a padded block's are inert.
+    kept_tokens = keep.repeat_interleave(size, dim=1)
     return Blocks(
         noisy.flatten(1),
         labels,
@@ -283,5 +286,6 @@ def prepare_blocks(config, batch, *, num_anchors=512, prefix=False):
         keep,
         label_positions,
         entries,
+        kept_tokens,
         mtp_features,
     )
