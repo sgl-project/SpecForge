@@ -12,7 +12,6 @@ from specforge.data.template import TEMPLATE_REGISTRY
 class CharacterTokenizer:
     pad_token_id = 0
     unk_token_id = 0
-    truncation_side = "right"
 
     @staticmethod
     def _ids(text, max_length=None):
@@ -44,7 +43,7 @@ class TestDeepseekV4Template(unittest.TestCase):
     @staticmethod
     def _render(messages, tools=None, **kwargs):
         template = TEMPLATE_REGISTRY.get("deepseek-v4")
-        parser = DeepSeekV4Parser(CharacterTokenizer(), template)
+        parser = DeepSeekV4Parser(None, template)
         return parser.apply_chat_template(messages, tool=tools, **kwargs)
 
     def test_registered_with_python_encoder(self):
@@ -167,7 +166,7 @@ class TestDeepseekV4Template(unittest.TestCase):
 
     def test_sanitizer_preserves_encoder_tool_argument_contract(self):
         template = TEMPLATE_REGISTRY.get("deepseek-v4")
-        parser = DeepSeekV4Parser(CharacterTokenizer(), template)
+        parser = DeepSeekV4Parser(None, template)
         message = parser._sanitize_message(
             {
                 "role": "assistant",

@@ -24,7 +24,9 @@ __all__ = [
 
 
 def require_right_truncation(tokenizer: PreTrainedTokenizer) -> None:
-    side = tokenizer.truncation_side
+    side = getattr(tokenizer, "truncation_side", None)
+    if side is None:
+        side = "right"
     if side != "right":
         raise ValueError(
             f"Training preprocessing requires tokenizer.truncation_side='right', got {side!r}."

@@ -25,7 +25,6 @@ class _CharTokenizer:
 
     pad_token_id = 0
     unk_token_id = 0
-    truncation_side = "right"
 
     def apply_chat_template(
         self,

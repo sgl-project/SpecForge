@@ -329,8 +329,17 @@ class PreprocessingTest(unittest.TestCase):
         tokenizer = _offline_hf_tokenizer()
         with tempfile.TemporaryDirectory() as cache_dir:
             self._build(dataset, tokenizer, cache_dir=cache_dir, cache_key="same")
-            with self.assertRaises(AttributeError):
-                self._build(dataset, None, cache_dir=cache_dir, cache_key="same")
+            self.assertEqual(
+                len(
+                    self._build(
+                        dataset,
+                        DummyTokenizer(),
+                        cache_dir=cache_dir,
+                        cache_key="same",
+                    )
+                ),
+                1,
+            )
             tokenizer.truncation_side = "left"
             for key in ("same", "new"):
                 with (
@@ -342,9 +351,12 @@ class PreprocessingTest(unittest.TestCase):
                     self._build(dataset, tokenizer, cache_dir=cache_dir, cache_key=key)
 
     def test_direct_parsers_and_preprocess_reject_non_right_truncation(self):
-        for bad in (None, object()):
-            with self.subTest(bad=bad), self.assertRaises(AttributeError):
-                require_right_truncation(bad)
+        for omitted in (DummyTokenizer(), types.SimpleNamespace(truncation_side=None)):
+            with self.subTest(omitted=omitted):
+                require_right_truncation(omitted)
+
+        with self.assertRaisesRegex(ValueError, "truncation_side='right', got ''"):
+            require_right_truncation(types.SimpleNamespace(truncation_side=""))
 
         left_tok = _offline_hf_tokenizer()
         left_tok.truncation_side = "left"
