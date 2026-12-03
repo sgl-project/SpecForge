@@ -105,13 +105,7 @@ def moe_draft_config(intermediate_size=16):
     )
 
 
-def moe_run_config(
-    target,
-    draft,
-    bias_update_rate=0.0,
-    aux_loss_coef=0.0,
-    aux_loss_type="microbatch_wise",
-):
+def moe_run_config(target, draft, bias_update_rate=0.0, aux_loss_coef=0.0):
     return run_config(
         target,
         draft,
@@ -125,7 +119,6 @@ def moe_run_config(
             "objective_options": {
                 "num_anchors": 2,
                 "bias_update_rate": bias_update_rate,
-                "aux_loss_type": aux_loss_type,
             },
             "loss": {"terms": {"moe_balance": {"coefficient": aux_loss_coef}}},
         },
@@ -676,20 +669,12 @@ class CanonicalTrainingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly match"):
                 resolve_run(Config.model_validate(raw))
 
-    def _train_and_resume_moe(
-        self,
-        root,
-        bias_update_rate=0.0,
-        aux_loss_coef=0.0,
-        aux_loss_type="microbatch_wise",
-    ):
+    def _train_and_resume_moe(self, root, bias_update_rate=0.0, aux_loss_coef=0.0):
         topology = self._init_group(root)
         target = target_directory(root)
         draft = moe_draft_config()
         write_features(root, draft)
-        cfg = moe_run_config(
-            target, draft, bias_update_rate, aux_loss_coef, aux_loss_type
-        )
+        cfg = moe_run_config(target, draft, bias_update_rate, aux_loss_coef)
         build_application_run(cfg, topology=topology).run()
         checkpoint = root / "output" / "specforge-run-step1"
         record = torch.load(
@@ -697,8 +682,7 @@ class CanonicalTrainingTest(unittest.TestCase):
         )["canonical_objective_options"]
         # The balancer's settings are recorded while it exists (a rate or the term).
         self.assertEqual(
-            record.get("aux_loss_type"),
-            aux_loss_type if bias_update_rate or aux_loss_coef else None,
+            "bias_update_rate" in record, bool(bias_update_rate or aux_loss_coef)
         )
         model = load_draft(checkpoint, target=target, dtype=torch.float32)
         (layer,) = [m for m in model.modules() if isinstance(m, MoEFFN)]
@@ -751,32 +735,6 @@ class CanonicalTrainingTest(unittest.TestCase):
             "canonical_loss" if bias_update_rate else "canonical_objective_options",
         ):
             build_application_run(Config.model_validate(raw), topology=topology).run()
-        if bias_update_rate and aux_loss_type == "microbatch_wise":
-            # A record from the bias update alone (no aux loss yet) knows neither aux_loss_type nor the term.
-            options = state["canonical_objective_options"]
-            terms = state["canonical_loss"]["terms"]
-            old = {
-                **state,
-                "canonical_objective_options": {
-                    k: v for k, v in options.items() if k != "aux_loss_type"
-                },
-                "canonical_loss": {
-                    **state["canonical_loss"],
-                    "terms": {k: v for k, v in terms.items() if k != "moe_balance"},
-                },
-            }
-            torch.save(old, final / "training_state.pt")
-            raw = cfg.model_dump()
-            raw.update(draft=None, resume=str(final))
-            raw["training"]["max_steps"] = 3
-            raw["training"]["loss"]["terms"]["moe_balance"]["coefficient"] = 0.0
-            # It resumes under the default; asking for batch_wise is a change.
-            build_application_run(Config.model_validate(raw), topology=topology).run()
-            raw["training"]["objective_options"]["aux_loss_type"] = "batch_wise"
-            with self.assertRaisesRegex(ValueError, "canonical_objective_options"):
-                build_application_run(
-                    Config.model_validate(raw), topology=topology
-                ).run()
 
     @unittest.skipUnless(torch.cuda.is_available(), "FSDP integration requires CUDA")
     def test_dense_checkpoints_from_before_the_moe_options_still_resume(self):
@@ -822,9 +780,7 @@ class CanonicalTrainingTest(unittest.TestCase):
             raw = cfg.model_dump()
             raw.update(draft=None, resume=str(checkpoint))
             raw["training"]["max_steps"] = 2
-            raw["training"]["objective_options"].update(
-                bias_update_rate=0.0, aux_loss_type="microbatch_wise"
-            )
+            raw["training"]["objective_options"].update(bias_update_rate=0.0)
             build_application_run(Config.model_validate(raw), topology=topology).run()
             final = torch.load(
                 root / "output" / "specforge-run-step2" / "training_state.pt",
@@ -842,16 +798,6 @@ class CanonicalTrainingTest(unittest.TestCase):
             )
 
     @unittest.skipUnless(torch.cuda.is_available(), "FSDP integration requires CUDA")
-    def test_moe_draft_trains_with_batch_wise_balancing(self):
-        # batch_wise: every window runs a prepass and a replay through the trainer.
-        with TemporaryDirectory() as temp:
-            self._train_and_resume_moe(
-                Path(temp),
-                bias_update_rate=0.001,
-                aux_loss_coef=0.01,
-                aux_loss_type="batch_wise",
-            )
-
     def test_dspine_replay_uses_window_ce_and_restores_rng(self):
         from specforge.algorithms.objectives import build_objective_model
         from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
