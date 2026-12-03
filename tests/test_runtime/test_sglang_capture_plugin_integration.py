@@ -289,6 +289,129 @@ class TestCapturePluginOnSGLang(unittest.TestCase):
             },
         )
 
+    def test_chunked_prefill_capture_assembles_and_publishes_meta_info(self):
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.managers.io_struct import GenerateReqInput, unwrap_from_pickle
+        from sglang.srt.managers.schedule_batch import FINISH_LENGTH
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            SchedulerBatchResultProcessor,
+        )
+        from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+        from sglang.srt.managers.utils import GenerationBatchResult
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from specforge_sglang_capture.capture import CaptureRuntime
+        from specforge_sglang_capture.sink import SpecCaptureSink
+
+        from specforge.inference.adapters.server_capture import _capture_result_for_task
+
+        store = FakeMooncakeStore()
+        sink = SpecCaptureSink(aux_layer_ids=[1, 3])
+        sink._store, sink._put_config = store, object()
+        runtime = CaptureRuntime(
+            sink=sink,
+            is_writer=True,
+            gpu_put=False,
+            max_pending_batches=2,
+            defer_response=mock.Mock(),
+        )
+        self.addCleanup(sink._executor.shutdown)
+        outputs = []
+        scheduler = self._scheduler(outputs, runtime)
+
+        spec = _spec("cap_chunked")
+        spec["passthrough"] = [
+            {
+                "name": "input_ids",
+                "data": [10, 11, 12, 13, 14],
+                "shape": [1, 5],
+                "dtype": "int64",
+            }
+        ]
+        cap_req = _req("cap_chunked", 5, spec)
+        cap_req.finished_reason = None
+        full_aux = torch.randn(5, 6, dtype=torch.bfloat16)
+        full_last = torch.randn(5, 2, dtype=torch.bfloat16)
+
+        for start, length, is_last in ((0, 2, False), (2, 2, False), (4, 1, True)):
+            if is_last:
+                cap_req.finished_reason = FINISH_LENGTH(0)
+            batch = SimpleNamespace(reqs=[cap_req])
+            forward_batch = SimpleNamespace(
+                forward_mode=SimpleNamespace(is_extend=lambda: True),
+                extend_seq_lens_cpu=[length],
+                extend_prefix_lens_cpu=[start],
+            )
+            logits_output = LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=full_aux[start : start + length].clone(),
+                last_hidden_states=full_last[start : start + length].clone(),
+            )
+            result = GenerationBatchResult(
+                logits_output=logits_output,
+                next_token_ids=torch.tensor([0]),
+                copy_done=_CopyDone(),
+                forward_auxiliary_output=runtime.observer.after_forward(
+                    batch, forward_batch, logits_output, can_run_graph=False
+                ),
+            )
+            result.copy_to_cpu(return_logprob=False)
+            SchedulerBatchResultProcessor.consume_auxiliary_output(
+                batch, result.auxiliary_host_output, [0]
+            )
+            if not is_last:
+                self.assertFalse(scheduler.deferred_responses.has_pending())
+                self.assertEqual(store.objects, {})
+            else:
+                scheduler.output_streamer.stream_output(batch.reqs, False)
+
+        self.assertEqual(outputs, [])
+        self.assertTrue(scheduler.deferred_responses.has_pending())
+        deadline = time.monotonic() + 30
+        while not outputs and time.monotonic() < deadline:
+            scheduler.deferred_responses.stream_released()
+            time.sleep(0.01)
+        self.assertEqual(outputs[0].rids, ["cap_chunked"])
+        self.assertFalse(scheduler.deferred_responses.has_pending())
+
+        def stored(name, like):
+            raw = store.objects[f"store/cap_chunked/g1/{name}"]
+            return torch.frombuffer(bytearray(raw), dtype=like.dtype).view(
+                1, *like.shape
+            )
+
+        torch.testing.assert_close(stored("hidden_states", full_aux), full_aux[None])
+        torch.testing.assert_close(stored("target", full_last), full_last[None])
+
+        meta_info = {}
+        manager = object.__new__(TokenizerManager)
+        state = ReqState(
+            out_list=[],
+            finished=False,
+            event=asyncio.Event(),
+            obj=GenerateReqInput(input_ids=[10, 11, 12, 13, 14]),
+            time_stats=APIServerReqTimeStats(),
+        )
+        manager.update_request_meta_info(
+            meta_info,
+            state,
+            unwrap_from_pickle(outputs[0].customized_info),
+            0,
+            None,
+        )
+        capture_result = _capture_result_for_task(
+            meta_info["spec_capture"],
+            task_id="cap_chunked",
+            expected_sample_id="cap_chunked",
+        )
+        self.assertEqual(
+            capture_result["features"],
+            {
+                "hidden_states": {"shape": [1, 5, 6], "dtype": "bfloat16"},
+                "target": {"shape": [1, 5, 2], "dtype": "bfloat16"},
+                "input_ids": {"shape": [1, 5], "dtype": "int64"},
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
