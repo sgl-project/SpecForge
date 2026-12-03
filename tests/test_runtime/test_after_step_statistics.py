@@ -6,6 +6,7 @@ import contextlib
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -426,7 +427,7 @@ class AfterStepStatisticsTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "defines no apply_statistics"):
             ObjectiveModel(
                 runtime.draft_model,
-                runtime.objective,
+                SimpleNamespace(),  # a protocol without a handler; DFlash's has one
                 registration=runtime.registration,
                 name=runtime.objective_name,
                 loss_configuration=runtime.loss_configuration,

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from ..base import check_options
+from ..configuration import LossDefinition
 from ..diagnostics import (
     accepted_length_tag,
     block_diagnostics,
@@ -11,6 +12,8 @@ from ..diagnostics import (
 )
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
+from ..moe_balance import BalancedObjective
+from ..plan import LossTerm
 from ..predictions import PredictionBatch, block_chunk_size
 from ..projection import LinearProjection
 from ..registry import TrainingRequirements, register_protocol
@@ -36,11 +39,12 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         "teacher_logits",
         "chain_positions",
         "acceptance_chain",
+        "expert_routing",
     ),
     trains=COMMON_MODULES + ("mtp_fusion",),
 )
 @dataclass
-class DFlashObjective:
+class DFlashObjective(BalancedObjective):
     num_anchors: int = 512
     teacher_metrics: bool = False
     metric_top_k: int = 16
@@ -50,6 +54,14 @@ class DFlashObjective:
     logging_options = ("teacher_metrics", "metric_top_k")
     default_loss = TokenLoss(kind="ce")
     default_weighting_options = ("loss_decay_gamma",)
+
+    @property
+    def loss_terms(self):
+        return {
+            "token": LossDefinition(self.default_loss),
+            # The MoE balance term, off by default (ObjectiveModel.balanced_plan).
+            "moe_balance": LossDefinition(TokenLoss("value"), coefficient=0.0),
+        }
 
     @property
     def default_weighting(self):
@@ -81,16 +93,22 @@ class DFlashObjective:
             calc.run()
             report_token_loss(calc)
 
+        plan, term_values, statistics = runtime.balanced_plan(
+            (LossTerm(),), output, blocks.kept_tokens
+        )
         predictions = runtime.block_predictions(
             output,
             blocks,
             batch,
             compute=compute,
             projection=LinearProjection(model.project, model.lm_head),
+            plan=plan,
+            term_values=term_values,
         )
         chunk_size = block_chunk_size(batch)
         return PredictionBatch(
             (predictions,),
+            statistics=statistics,
             diagnostics=block_diagnostics(
                 runtime,
                 predictions,

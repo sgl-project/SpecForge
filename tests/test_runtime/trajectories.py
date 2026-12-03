@@ -157,6 +157,7 @@ class Case:
 # One reference for each additional world size used by a bundled trainer recipe.
 _RECIPE_CASES = (
     ("DFlash2DraftModel", 3),
+    ("DSparkDraftModel", 6),
     ("DFlashDraftModel", 7),
     ("Eagle3DraftModel", 8),
     ("MTPDraftModel", 10),

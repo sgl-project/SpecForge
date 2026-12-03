@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Optional, Protocol
+from typing import Any, Mapping, Optional, Protocol
 
 import torch
 from torch import Tensor, nn
@@ -55,6 +55,21 @@ class SequenceParallelGroups(Protocol):
 
     def reduce_statistics(self, accepted, count, denominator):
         """Sum detached loss statistics over the ranks of one sequence."""
+
+
+class StepStatistics(Protocol):
+    """Per-forward statistics declared as an after-step statistic: a runner sums `observe` over the window and ranks, then `apply` gets the total."""
+
+    statistic: str  # the name the model declares; `settings` is what built them
+
+    @property
+    def settings(self) -> dict[str, object]: ...
+
+    def observe(self, output, *, keep: Tensor) -> Tensor: ...
+
+    def balance(self, output, *, keep: Tensor) -> tuple[Tensor, Tensor]: ...
+
+    def apply(self, values: Mapping[str, Tensor]) -> dict[str, Tensor]: ...
 
 
 def validate_anchor_sampling(name, training, anchor_sampling, anchor_seed):
@@ -111,6 +126,7 @@ class ObjectiveModel(nn.Module):
         anchor_sampling="device",
         anchor_seed=None,
         after_step_statistics=(),
+        statistics: Optional[StepStatistics] = None,
     ):
         super().__init__()
         from .execution_options import LossExecution
@@ -119,6 +135,8 @@ class ObjectiveModel(nn.Module):
         self.execution = execution or LossExecution()
         self.loss_implementations = ExecutionSelection()
         self.draft_model = draft_model
+        # Observed per forward, pooled and applied by whoever trains the model.
+        self.statistics = statistics
         self.objective = objective
         self.registration = registration
         self.objective_name = name
@@ -147,7 +165,11 @@ class ObjectiveModel(nn.Module):
             if registration is not None
             else ()
         )
-        names = (*declared_after_step, *after_step_statistics)
+        names = (
+            *declared_after_step,
+            *after_step_statistics,
+            *(() if statistics is None else (statistics.statistic,)),
+        )
         if len(set(names)) != len(names):
             raise ValueError(f"after_step_statistics declared more than once: {names}")
         if names and not hasattr(objective, "apply_statistics"):
@@ -289,6 +311,26 @@ class ObjectiveModel(nn.Module):
             **options,
         )
 
+    def balanced_plan(self, terms, output, keep):
+        """`terms` plus the moe_balance term while it is on: the plan, the term's supplied value and the after-step statistics; `keep` marks the tokens that count, in the routing's token order."""
+        from .losses import TokenLoss
+        from .plan import LossPlan, LossTerm
+
+        terms, term_values, statistics = tuple(terms), {}, {}
+        if self.statistics is not None:
+            keep = keep.reshape(-1)
+            configured = self.loss_configuration.terms.get("moe_balance")
+            if configured is not None and configured.coefficient:
+                value, counts = self.statistics.balance(output, keep=keep)
+                term = LossTerm(
+                    "moe_balance", 1.0, TokenLoss("value"), reduction="scalar"
+                )
+                terms, term_values = terms + (term,), {len(terms): value}
+            else:  # off: the counts still feed the bias step
+                counts = self.statistics.observe(output, keep=keep)
+            statistics = {self.statistics.statistic: counts}
+        return LossPlan(terms), term_values, statistics
+
     def block_predictions(self, output, blocks, batch, **options):
         """Build deferred predictions for complete algorithm proposal blocks.
 
@@ -391,20 +433,21 @@ class ObjectiveModel(nn.Module):
                 replay.
             prepass: Whether the forward only collects the statistic.
         """
+        arguments = {}
         statistic = (
             self.registration.training.window_statistic if self.registration else None
         )
-        if statistic is None:
-            return {}
-        if prepass:
-            value = torch.zeros((), device=next(self.parameters()).device)
-        elif replay_values:
-            numerator, denominator = replay_values[statistic.argument_name]
-            denominator = denominator.where(denominator > 0, 1)
-            value = (numerator / denominator).detach()
-        else:
-            value = None
-        return {statistic.argument_name: value}
+        if statistic is not None:
+            if prepass:
+                value = torch.zeros((), device=next(self.parameters()).device)
+            elif replay_values:
+                numerator, denominator = replay_values[statistic.argument_name]
+                denominator = denominator.where(denominator > 0, 1)
+                value = (numerator / denominator).detach()
+            else:
+                value = None
+            arguments[statistic.argument_name] = value
+        return arguments
 
     def apply_statistics(self, values):
         """Apply pooled after-step statistics once an optimizer update succeeds.
@@ -488,6 +531,9 @@ class ObjectiveModel(nn.Module):
                 ratios, sums = prepared.diagnostics()
             result.ratios.update(ratios)
             result.sums.update(sums)
+        if self.training and not prepass:
+            # The after-step statistics this forward emits, as declared at build time.
+            result.statistics.update(prepared.statistics)
         if statistic is not None and prepass:
             result.statistics[statistic.argument_name] = torch.stack(
                 result.ratios[statistic.ratio_name]
