@@ -92,6 +92,8 @@ class TopKRouter(Router):
         self.weight = nn.Parameter(
             torch.empty(num_experts, hidden_size, device=device, dtype=dtype)
         )
+        # A standalone router starts initialized; the model re-initializes with its own range.
+        self.reset_draft_parameters(initializer_range=0.02)
 
     def reset_draft_parameters(self, *, initializer_range: float) -> None:
         super().reset_draft_parameters(initializer_range=initializer_range)
