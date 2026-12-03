@@ -61,16 +61,13 @@ class StepStatistics(Protocol):
     """Per-forward statistics declared as an after-step statistic: a runner sums `observe` over the window and ranks, then `apply` gets the total."""
 
     statistic: str  # the name the model declares; `settings` is what built them
-    replay_statistic: (
-        str | None
-    )  # the pooled load's name when the window is replayed for it
 
     @property
     def settings(self) -> dict[str, object]: ...
 
     def observe(self, output, *, keep: Tensor) -> Tensor: ...
 
-    def balance(self, output, *, keep: Tensor, load=None) -> tuple[Tensor, Tensor]: ...
+    def balance(self, output, *, keep: Tensor) -> tuple[Tensor, Tensor]: ...
 
     def apply(self, values: Mapping[str, Tensor]) -> dict[str, Tensor]: ...
 
@@ -181,12 +178,6 @@ class ObjectiveModel(nn.Module):
                 "defines no apply_statistics to receive them"
             )
         self.after_step_statistics = names
-        # What a runner pools over the window before the gradient pass (batch_wise balancing).
-        self.replay_statistics = (
-            ()
-            if statistics is None or statistics.replay_statistic is None
-            else (statistics.replay_statistic,)
-        )
         # The attention backend the run trains with, and the process groups of
         # its sequence-parallel axis when it has one. A protocol that takes
         # either reads it here; both are fixed for the model's lifetime.
@@ -320,8 +311,8 @@ class ObjectiveModel(nn.Module):
             **options,
         )
 
-    def balanced_plan(self, terms, output, keep, context):
-        """`terms` plus the moe_balance term while it is on: the plan, the term's supplied value and the after-step statistics; `keep` marks the tokens that count, in the routing's token order, and `context` may carry the pooled load."""
+    def balanced_plan(self, terms, output, keep):
+        """`terms` plus the moe_balance term while it is on: the plan, the term's supplied value and the after-step statistics; `keep` marks the tokens that count, in the routing's token order."""
         from .losses import TokenLoss
         from .plan import LossPlan, LossTerm
 
@@ -330,8 +321,7 @@ class ObjectiveModel(nn.Module):
             keep = keep.reshape(-1)
             configured = self.loss_configuration.terms.get("moe_balance")
             if configured is not None and configured.coefficient:
-                load = context.get(self.statistics.replay_statistic)  # None: own counts
-                value, counts = self.statistics.balance(output, keep=keep, load=load)
+                value, counts = self.statistics.balance(output, keep=keep)
                 term = LossTerm(
                     "moe_balance", 1.0, TokenLoss("value"), reduction="scalar"
                 )
@@ -457,11 +447,6 @@ class ObjectiveModel(nn.Module):
             else:
                 value = None
             arguments[statistic.argument_name] = value
-        # The model's own replay statistics ride as pooled; None in a prepass and outside a replay.
-        for name in self.replay_statistics:
-            arguments[name] = (
-                replay_values[name] if replay_values and not prepass else None
-            )
         return arguments
 
     def apply_statistics(self, values):
@@ -533,13 +518,6 @@ class ObjectiveModel(nn.Module):
                     f"{self.objective_name} declares the {declared!r} reduction and "
                     f"returned a {prepared.reduction!r} prediction batch"
                 )
-        if prepass and statistic is None:
-            # A model's replay statistic is this forward's counts; the loss projection waits for the replay.
-            counts = prepared.statistics[self.statistics.statistic]
-            zero = counts.new_zeros((), dtype=torch.float32)
-            return ObjectiveResult(
-                zero, zero, statistics={name: counts for name in self.replay_statistics}
-            )
         result = execute_batch(
             prepared,
             None,
@@ -560,13 +538,6 @@ class ObjectiveModel(nn.Module):
             result.statistics[statistic.argument_name] = torch.stack(
                 result.ratios[statistic.ratio_name]
             )
-        if prepass:
-            for (
-                name
-            ) in (
-                self.replay_statistics
-            ):  # batch_wise: this forward's counts, to be pooled
-                result.statistics[name] = prepared.statistics[self.statistics.statistic]
         return result
 
 
