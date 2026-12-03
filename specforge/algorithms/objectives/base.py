@@ -533,6 +533,13 @@ class ObjectiveModel(nn.Module):
                     f"{self.objective_name} declares the {declared!r} reduction and "
                     f"returned a {prepared.reduction!r} prediction batch"
                 )
+        if prepass and statistic is None:
+            # A model's replay statistic is this forward's counts; the loss projection waits for the replay.
+            counts = prepared.statistics[self.statistics.statistic]
+            zero = counts.new_zeros((), dtype=torch.float32)
+            return ObjectiveResult(
+                zero, zero, statistics={name: counts for name in self.replay_statistics}
+            )
         result = execute_batch(
             prepared,
             None,

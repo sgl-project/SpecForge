@@ -3,6 +3,7 @@
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -340,12 +341,16 @@ class MoEBalanceTest(unittest.TestCase):
         own, _, _ = runtime.balanced_plan(
             (LossTerm(),), output, keep, {BALANCE_LOAD: None}
         )
-        # A prepass forward returns the counts under the replay statistic's name, nothing else.
+        # A prepass forward returns the counts under the replay statistic's name, nothing else: no loss projection.
         batch = training_batch(config)
         torch.manual_seed(1)
-        result = runtime(
-            batch, step=0, total_steps=1, prepass=True, **{BALANCE_LOAD: None}
-        )
+        with patch(
+            "specforge.algorithms.objectives.execution.execute_batch",
+            side_effect=AssertionError("the prepass projected the loss"),
+        ):
+            result = runtime(
+                batch, step=0, total_steps=1, prepass=True, **{BALANCE_LOAD: None}
+            )
         self.assertEqual(set(result.statistics), {BALANCE_LOAD})
         self.assertEqual(result.statistics[BALANCE_LOAD].sum().item(), 2 * 4 * K)
         torch.manual_seed(1)
