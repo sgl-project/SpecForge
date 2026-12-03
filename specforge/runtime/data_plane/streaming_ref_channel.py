@@ -79,6 +79,22 @@ def atomic_write_text(path: str, content: str, *, fsync: bool = True) -> None:
         raise
 
 
+def _is_non_negative_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _parse_consumed_state(value: object) -> tuple[int, Optional[int]]:
+    if _is_non_negative_int(value):
+        return value, None
+    if (
+        isinstance(value, dict)
+        and _is_non_negative_int(value.get("count"))
+        and _is_non_negative_int(value.get("bytes"))
+    ):
+        return value["count"], value["bytes"]
+    raise ValueError(f"invalid consumed payload: {value!r}")
+
+
 @dataclass
 class RefPublishTransaction:
     """Track the ownership-transferred prefix of one publication batch.
@@ -326,52 +342,52 @@ class StreamingRefChannel:
         """Read one atomic count/byte snapshot; integer-only inbox counters omit bytes."""
         path = self.path + _CONSUMED_SUFFIX
         max_retries = 3
-        for attempt in range(max_retries + 1):
+        attempt = 0
+        while True:
             try:
                 with open(path, encoding="utf-8") as stream:
                     value = json.load(stream)
-                if isinstance(value, int) and not isinstance(value, bool):
-                    state: tuple[int, Optional[int]] = (value, None)
-                elif (
-                    isinstance(value, dict)
-                    and isinstance(value.get("count"), int)
-                    and not isinstance(value.get("count"), bool)
-                    and isinstance(value.get("bytes"), int)
-                    and not isinstance(value.get("bytes"), bool)
-                ):
-                    state = (value["count"], value["bytes"])
-                else:
-                    raise ValueError(f"invalid consumed payload: {value!r}")
-                self._seen_consumed = True
-                if attempt > 0:
-                    logger.warning(
-                        "ref-channel: consumed_state_remote recovered path=%s "
-                        "retry=%d/%d state=%s",
-                        path,
-                        attempt,
-                        max_retries,
-                        state,
-                    )
-                return state
-            except (OSError, ValueError) as exc:
-                if isinstance(exc, FileNotFoundError):
-                    if not self._seen_consumed:
-                        return 0, None
-                elif isinstance(exc, OSError) and exc.errno != errno.ESTALE:
+                break
+            except FileNotFoundError as exc:
+                if not self._seen_consumed:
+                    return 0, None
+                error: Exception = exc
+                immediate = False
+            except OSError as exc:
+                if exc.errno != errno.ESTALE:
                     raise
-                if attempt == max_retries:
-                    raise
-                logger.warning(
-                    "ref-channel: retrying consumed_state_remote path=%s "
-                    "attempt=%d/%d error=%s",
-                    path,
-                    attempt + 1,
-                    max_retries,
-                    exc,
-                )
-                if not (isinstance(exc, OSError) and exc.errno == errno.ESTALE):
-                    time.sleep(0.02 * (attempt + 1))
-        raise AssertionError("unreachable")
+                error = exc
+                immediate = attempt == 0
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                error = exc
+                immediate = False
+
+            if attempt == max_retries:
+                raise error
+            attempt += 1
+            logger.warning(
+                "ref-channel: retrying consumed_state_remote path=%s "
+                "attempt=%d/%d error=%s",
+                path,
+                attempt,
+                max_retries,
+                error,
+            )
+            if not immediate:
+                time.sleep(0.02 * attempt)
+
+        state = _parse_consumed_state(value)
+        self._seen_consumed = True
+        if attempt > 0:
+            logger.warning(
+                "ref-channel: consumed_state_remote recovered path=%s "
+                "retry=%d/%d state=%s",
+                path,
+                attempt,
+                max_retries,
+                state,
+            )
+        return state
 
     def consumed_remote(self) -> int:
         """How many refs the consumer reports having consumed (cross-process)."""
