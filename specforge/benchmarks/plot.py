@@ -113,7 +113,7 @@ def main():
     ax.invert_yaxis()
     ax.set_xlabel(METRICS[args.metric])
     ax.set_title(title)
-    figure.savefig(args.output)
+    figure.savefig(args.output, bbox_inches="tight")
 
 
 if __name__ == "__main__":

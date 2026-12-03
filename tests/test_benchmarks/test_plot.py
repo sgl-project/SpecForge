@@ -150,6 +150,31 @@ class Eagle3PlotTest(unittest.TestCase):
             metric_rows(data, "other", "accuracy")
 
     @unittest.skipUnless(find_spec("matplotlib"), "plotting requires matplotlib")
+    def test_long_model_path_fits_exported_figure(self):
+        from matplotlib import rc_context
+        from matplotlib.textpath import TextPath
+        from PIL import Image
+
+        model = (
+            "/cache/hub/models--org--"
+            + "long-model-name-" * 7
+            + "/snapshots/"
+            + "a" * 40
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "results.json"
+            path.write_text(json.dumps({**self.result, "model": model}))
+            output = Path(directory) / "plot.png"
+            args = ["plot", str(path), "--dataset", "gsm8k", "--output", str(output)]
+            settings = {"savefig.dpi": 100, "axes.titlesize": 12}
+            with rc_context(settings), patch("sys.argv", args):
+                main()
+                title = TextPath((0, 0), model, size=12)
+                title_width = title.get_extents().width * 100 / 72
+            with Image.open(output) as image:
+                self.assertGreaterEqual(image.width, title_width)
+
+    @unittest.skipUnless(find_spec("matplotlib"), "plotting requires matplotlib")
     def test_render_mixed_reports(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
