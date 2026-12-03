@@ -38,11 +38,16 @@ training:
     num_anchors: 512
     # Expert-bias load balancing: zero-mean sign step per optimizer step.
     bias_update_rate: 0.001
+    # The load the balance loss below measures against: the whole step's over every rank (a prepass per micro-batch).
+    aux_loss_type: batch_wise
   loss:
     terms:
       # This preset has no confidence head: the term stays off.
       confidence:
         coefficient: 0.0
+      # Load-balance loss on the router scores (0 = off).
+      moe_balance:
+        coefficient: 0.005
   weighting:
     kind: exponential
     gamma: 7.0
