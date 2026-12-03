@@ -51,7 +51,9 @@ class TrainingRequirements:
     loss_mask_filter: Callable[[object], bool] | None = None
     supports_sequence_parallel: bool = False
     supports_ring_sequence_parallel: bool = False
-    attention_backends: frozenset[str] = frozenset({"eager", "sdpa", "flex_attention"})
+    attention_backends: frozenset[str] = frozenset(
+        {"eager", "sdpa", "flex_attention", "flex_flash"}
+    )
     window_statistic: WindowStatistic | None = None
     #: Additive statistics returned in ``ObjectiveResult.statistics`` on every
     #: training forward, summed over the window and all data-parallel ranks and
