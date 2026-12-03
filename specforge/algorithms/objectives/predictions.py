@@ -243,5 +243,5 @@ class PredictionBatch:
     set_metrics: Callable | None = None
     # Optional protocol reduction after all chunks of a microbatch are combined.
     finalize: Callable | None = None
-    # This forward's after-step statistics by name (ObjectiveModel.observe_statistics).
+    # This forward's after-step statistics by name (ObjectiveModel.balanced_plan).
     statistics: Mapping[str, Tensor] = field(default_factory=dict)

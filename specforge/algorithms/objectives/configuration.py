@@ -46,7 +46,13 @@ class LossConfiguration:
             term.name or ("token" if term.output == "logits" else term.output)
             for term in plan.terms
         )
-        if len(set(names)) != len(names) or set(names) != set(self.terms):
+        # A configured term may stay out of the plan only while its coefficient is 0.
+        left_out = set(self.terms) - set(names)
+        if (
+            len(set(names)) != len(names)
+            or not set(names) <= set(self.terms)
+            or any(self.terms[name].coefficient for name in left_out)
+        ):
             raise ValueError(
                 f"Algorithm loss terms {names} do not match configured terms {tuple(self.terms)}"
             )
