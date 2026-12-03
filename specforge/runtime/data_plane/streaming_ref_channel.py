@@ -38,6 +38,7 @@ slots in behind the same publish/poll API later.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -139,6 +140,7 @@ class StreamingRefChannel:
         self._read_offset = 0
         self._consumed = 0
         self._consumed_bytes: Optional[int] = None
+        self._seen_consumed = False
         # ``mark_consumed`` is called from both the trainer thread (batch acks)
         # and the prefetch worker (failure settlement), so the increment and
         # the sidecar publish must be one atomic section.
@@ -322,14 +324,54 @@ class StreamingRefChannel:
 
     def consumed_state_remote(self) -> tuple[int, Optional[int]]:
         """Read one atomic count/byte snapshot; integer-only inbox counters omit bytes."""
-        try:
-            with open(self.path + _CONSUMED_SUFFIX) as stream:
-                value = json.load(stream)
-        except (FileNotFoundError, ValueError):
-            return 0, None
-        if isinstance(value, int):
-            return value, None
-        return int(value["count"]), int(value["bytes"])
+        path = self.path + _CONSUMED_SUFFIX
+        max_retries = 3
+        for attempt in range(max_retries + 1):
+            try:
+                with open(path, encoding="utf-8") as stream:
+                    value = json.load(stream)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    state: tuple[int, Optional[int]] = (value, None)
+                elif (
+                    isinstance(value, dict)
+                    and isinstance(value.get("count"), int)
+                    and not isinstance(value.get("count"), bool)
+                    and isinstance(value.get("bytes"), int)
+                    and not isinstance(value.get("bytes"), bool)
+                ):
+                    state = (value["count"], value["bytes"])
+                else:
+                    raise ValueError(f"invalid consumed payload: {value!r}")
+                self._seen_consumed = True
+                if attempt > 0:
+                    logger.warning(
+                        "ref-channel: consumed_state_remote recovered path=%s "
+                        "retry=%d/%d state=%s",
+                        path,
+                        attempt,
+                        max_retries,
+                        state,
+                    )
+                return state
+            except (OSError, ValueError) as exc:
+                if isinstance(exc, FileNotFoundError):
+                    if not self._seen_consumed:
+                        return 0, None
+                elif isinstance(exc, OSError) and exc.errno != errno.ESTALE:
+                    raise
+                if attempt == max_retries:
+                    raise
+                logger.warning(
+                    "ref-channel: retrying consumed_state_remote path=%s "
+                    "attempt=%d/%d error=%s",
+                    path,
+                    attempt + 1,
+                    max_retries,
+                    exc,
+                )
+                if not (isinstance(exc, OSError) and exc.errno == errno.ESTALE):
+                    time.sleep(0.02 * (attempt + 1))
+        raise AssertionError("unreachable")
 
     def consumed_remote(self) -> int:
         """How many refs the consumer reports having consumed (cross-process)."""
@@ -435,8 +477,9 @@ class StreamingRefChannel:
         payload = json.dumps(
             count if num_bytes is None else {"count": count, "bytes": num_bytes}
         )
-        atomic_write_text(self.path + _CONSUMED_SUFFIX, payload, fsync=False)
+        atomic_write_text(self.path + _CONSUMED_SUFFIX, payload, fsync=True)
         self._consumed, self._consumed_bytes = count, num_bytes
+        self._seen_consumed = True
 
     def mark_consumed(self, n: int, *, num_bytes: Optional[int] = None) -> None:
         """Record released refs; source distributors also supply their actual bytes."""

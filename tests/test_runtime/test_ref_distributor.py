@@ -517,7 +517,7 @@ class TestRefDistributor(unittest.TestCase):
                 (1, ["s5", "s7"]),
             ],
         )
-        self.assertEqual(fsync.call_count, 4)
+        self.assertEqual(fsync.call_count, 5)
         self.assertEqual(dist.stats["duplicates"], 1)
         self.assertEqual(_inbox_ids(self.inbox_dir, 0), ["s0", "s2", "s4", "s6"])
         self.assertEqual(_inbox_ids(self.inbox_dir, 1), ["s1", "s3", "s5", "s7"])
