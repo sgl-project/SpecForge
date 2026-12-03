@@ -183,9 +183,10 @@ class DraftConfigNodesTest(unittest.TestCase):
                 draft_config(attention_configs={"full": node})
 
     def test_mhc_residual_fields_are_validated(self):
-        valid = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6)
+        valid = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, pre_from_prev=False)
         self.assertNotIn("single_stream", MHCResidualSpec(**valid).capabilities())
-        for field, value in (("num_streams", 0), ("sinkhorn_iters", 1.5), ("eps", 0.0)):
+        invalid = dict(num_streams=0, sinkhorn_iters=1.5, eps=0.0, pre_from_prev=1)
+        for field, value in invalid.items():
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
                 MHCResidualSpec(**valid | {field: value})
 

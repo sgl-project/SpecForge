@@ -1,4 +1,4 @@
-"""DeepSeek-V4 manifold-constrained hyper-connections (mHC) over residual streams."""
+"""DeepSeek-V4 and V4.1 manifold-constrained hyper-connections (mHC)."""
 
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -89,22 +89,28 @@ class MHCConnection(ResidualConnection):
 
     def forward(self, hidden: Tensor, sublayer: Callable[[Tensor], Tensor]) -> Tensor:
         n = self.config.num_streams
-        if hidden.ndim != 4 or hidden.shape[-2] != n:
+        carried = self.config.pre_from_prev
+        if hidden.ndim != 4 or hidden.shape[-2] != n + carried:
             raise ValueError(
-                f"mHC requires [batch, sequence, {n}, hidden_size] streams"
+                f"mHC requires [batch, sequence, {n + carried}, hidden_size] streams"
             )
-        pre, post, comb = self.coefficients(hidden)
-        stream = _read(hidden, pre)
+        # V4.1: row n is the read the previous connection prepared with its mix.
+        streams = hidden[..., :n, :] if carried else hidden
+        pre, post, comb = self.coefficients(streams)
+        stream = hidden[..., n, :].contiguous() if carried else _read(streams, pre)
         update = sublayer(stream)
         if not isinstance(update, Tensor) or update.shape != stream.shape:
             raise ValueError(
                 "residual sublayer must return a tensor with the read shape"
             )
-        with _float32(hidden):
+        with _float32(streams):
             # comb is indexed [source stream, destination stream].
-            written = torch.einsum("...ji,...jh->...ih", comb, hidden.float())
+            written = torch.einsum("...ji,...jh->...ih", comb, streams.float())
             written = written + post.unsqueeze(-1) * update.float().unsqueeze(-2)
-        return written.to(update.dtype)
+        written = written.to(update.dtype)
+        if not carried:
+            return written
+        return torch.cat((written, _read(written, pre).unsqueeze(-2)), dim=-2)
 
 
 class MHCHead(nn.Module):
@@ -142,7 +148,7 @@ class MHCHead(nn.Module):
 
 
 class MHCResidual(ResidualStreams):
-    """num_streams copies of the input between expand and the head's reduce."""
+    """num_streams copies of the input; V4.1 adds a row carrying the next read."""
 
     def __init__(
         self,
@@ -164,8 +170,12 @@ class MHCResidual(ResidualStreams):
         self.config = config
         self.hidden_size = hidden_size
         self.rms_eps = rms_eps
-        self.head = MHCHead(
-            config, hidden_size=hidden_size, rms_eps=rms_eps, device=device, dtype=dtype
+        # V4.1 collapses with the last connection's mix and has no head.
+        options = dict(hidden_size=hidden_size, rms_eps=rms_eps)
+        self.head = (
+            None
+            if config.pre_from_prev
+            else MHCHead(config, device=device, dtype=dtype, **options)
         )
 
     def build_connection(
@@ -194,9 +204,13 @@ class MHCResidual(ResidualStreams):
     def expand(self, hidden: Tensor) -> Tensor:
         if hidden.ndim != 3 or hidden.shape[-1] != self.hidden_size:
             raise ValueError("mHC expands one [batch, sequence, hidden_size] stream")
-        return hidden.unsqueeze(-2).repeat(1, 1, self.config.num_streams, 1)
+        # Every stream starts as the input, and so does V4.1's first read.
+        rows = self.config.num_streams + self.config.pre_from_prev
+        return hidden.unsqueeze(-2).repeat(1, 1, rows, 1)
 
     def reduce(self, hidden: Tensor) -> Tensor:
+        if self.head is None:
+            return hidden[..., self.config.num_streams, :].contiguous()
         return self.head(hidden)
 
 
