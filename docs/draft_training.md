@@ -278,8 +278,10 @@ global-batch loss of Megatron and torchtitan: the model declares a replay
 statistic, so the step runner runs each window's micro-batches once without
 gradients to collect their counts, pools them, and replays the window with
 the pooled load in the forward, like DSpine's alignment statistic; that extra
-forward is its price. Either way the objective issues no collective, and
-evaluation forwards balance against their own load.
+forward, which for DFlash and DSpark stops at the counts without projecting the
+loss, is its price. Either way the objective issues no collective, and
+evaluation forwards balance against their own load. `aux_loss_type` matters only
+while the term is on; a record from before it existed resumes under the default.
 
 ### Loss execution
 

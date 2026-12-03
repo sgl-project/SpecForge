@@ -59,7 +59,7 @@ class DFlashObjective(BalancedObjective):
     def loss_terms(self):
         return {
             "token": LossDefinition(self.default_loss),
-            # The MoE balance term, off by default (ObjectiveModel.balance_term).
+            # The MoE balance term, off by default (ObjectiveModel.balanced_plan).
             "moe_balance": LossDefinition(TokenLoss("value"), coefficient=0.0),
         }
 
