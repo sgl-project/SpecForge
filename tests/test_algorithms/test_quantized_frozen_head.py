@@ -1,0 +1,350 @@
+"""Tests for opt-in quantized frozen LM-head CE (FP8 and Blackwell NVFP4)."""
+
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+import torch
+import torch.nn.functional as F
+
+from specforge.algorithms.objectives import build_objective_model
+from specforge.algorithms.objectives.execution_options import LossExecution
+from specforge.config.schema import LossConfig
+from specforge.losses._quantized_frozen_head_triton import (
+    _WEIGHT_CACHE,
+    clear_quantized_head_cache,
+    quantized_frozen_head_ce_loss,
+    supports_blackwell_nvfp4_ptx,
+)
+from specforge.modeling import build_draft_model
+from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
+
+
+def _identity_dflash2_config():
+    config, _ = build_runtime("DFlash2DraftModel", dtype=torch.float32)
+    return replace(
+        config,
+        vocab_size=128,
+        draft_vocab_size=128,
+        spec_config=replace(
+            config.spec_config,
+            output_multiplier=1.0,
+            final_logit_softcapping=None,
+        ),
+    )
+
+
+def _build_cuda_dflash2(
+    *, frozen_head=True, precision="none", loss_kind="ce", identity=True
+):
+    base, _ = build_runtime("DFlash2DraftModel", dtype=torch.bfloat16)
+    cfg = replace(
+        base,
+        vocab_size=128,
+        draft_vocab_size=128,
+        spec_config=replace(
+            base.spec_config,
+            output_multiplier=1.0 if identity else 1.5,
+            final_logit_softcapping=None if identity else 2.0,
+        ),
+    )
+    torch.manual_seed(7)
+    model = build_draft_model(cfg, device="cuda", dtype=torch.bfloat16)
+    for name in cfg.target_bindings:
+        model.get_submodule(name).load_target_weight(
+            torch.randn(
+                cfg.vocab_size, cfg.hidden_size, device="cuda", dtype=torch.bfloat16
+            )
+        )
+    model.lm_head.weight.requires_grad_(not frozen_head)
+    batch = {
+        k: (
+            v.to(device="cuda", dtype=torch.bfloat16)
+            if v.is_floating_point()
+            else v.to("cuda")
+        )
+        for k, v in training_batch(cfg).items()
+    }
+    loss_cfg = {
+        "terms": {"token": {"kind": loss_kind}},
+        "execution": {"frozen_head_precision": precision},
+    }
+    runtime = build_objective_model(
+        model,
+        loss=loss_cfg,
+        target_head=model.lm_head if loss_kind != "ce" else None,
+        frozen_modules=[model.lm_head] if frozen_head else (),
+    )
+    return cfg, model, runtime, batch
+
+
+class LossExecutionOptionValidationTest(unittest.TestCase):
+    def test_frozen_head_precision_schema_and_execution_validation(self):
+        self.assertEqual(LossExecution().frozen_head_precision, "none")
+        for mode in ("none", "fp8", "nvfp4_fwd", "nvfp4"):
+            ex = LossExecution(frozen_head_precision=mode)
+            self.assertEqual(ex.frozen_head_precision, mode)
+            parsed = LossConfig.model_validate(
+                {"execution": {"frozen_head_precision": mode}}
+            )
+            self.assertEqual(parsed.execution.frozen_head_precision, mode)
+        with self.assertRaisesRegex(ValueError, "frozen_head_precision"):
+            LossExecution(frozen_head_precision="int4")
+        with self.assertRaisesRegex(ValueError, "fused is false"):
+            LossExecution(fused=False, frozen_head_precision="fp8")
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
+    "FP8 quantized frozen head requires CUDA sm>=8.9",
+)
+class QuantizedFrozenHeadFP8Test(unittest.TestCase):
+    def tearDown(self):
+        clear_quantized_head_cache()
+
+    def test_fp8_loss_and_gradients_match_bf16_reference(self):
+        torch.manual_seed(13)
+        for rows, top_k in ((64, 0), (19, 8), (33, 3)):
+            with self.subTest(rows=rows, top_k=top_k):
+                hidden_size, vocab_size = 128, 256
+                hidden = (
+                    torch.randn(rows, hidden_size, device="cuda", dtype=torch.bfloat16)
+                    * 0.5
+                ).requires_grad_()
+                weight = (
+                    torch.randn(
+                        vocab_size, hidden_size, device="cuda", dtype=torch.bfloat16
+                    )
+                    * 0.1
+                )
+                targets = torch.randint(0, vocab_size, (rows,), device="cuda")
+
+                ce, topv, topi, pred = quantized_frozen_head_ce_loss(
+                    hidden, weight, targets, precision="fp8", top_k=top_k
+                )
+                grad_ce = torch.randn_like(ce) / rows
+                if top_k:
+                    grad_topv = torch.randn_like(topv) / (rows * top_k)
+                    (ce * grad_ce).sum().add((topv * grad_topv).sum()).backward()
+                else:
+                    (ce * grad_ce).sum().backward()
+
+                h_ref = hidden.detach().clone().requires_grad_()
+                logits_ref = F.linear(h_ref, weight).float()
+                ce_ref = F.cross_entropy(logits_ref, targets, reduction="none")
+                if top_k:
+                    # Gather using the same selected top-k indices so near-tied Gaussian
+                    # rank swaps do not conflate discontinuous argmax flips with kernel error.
+                    topv_ref = logits_ref.gather(-1, topi)
+                    (ce_ref * grad_ce).sum().add(
+                        (topv_ref * grad_topv).sum()
+                    ).backward()
+                else:
+                    (ce_ref * grad_ce).sum().backward()
+
+                torch.testing.assert_close(ce, ce_ref, rtol=5e-2, atol=5e-2)
+                cos_dx = F.cosine_similarity(
+                    hidden.grad.float().flatten(), h_ref.grad.float().flatten(), dim=0
+                ).item()
+                self.assertGreater(cos_dx, 0.995)
+                if top_k:
+                    torch.testing.assert_close(topv, topv_ref, rtol=8e-2, atol=8e-2)
+                self.assertGreater(
+                    (pred == logits_ref.argmax(-1)).float().mean().item(), 0.9
+                )
+
+    def test_weight_cache_reuses_and_invalidates_on_inplace_reload(self):
+        clear_quantized_head_cache()
+        torch.manual_seed(19)
+        hidden = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
+        targets = torch.randint(0, 128, (32,), device="cuda")
+
+        ce1, _, _, _ = quantized_frozen_head_ce_loss(
+            hidden, weight, targets, precision="fp8"
+        )
+        first_entry = _WEIGHT_CACHE[id(weight)]
+        ce2, _, _, _ = quantized_frozen_head_ce_loss(
+            hidden, weight, targets, precision="fp8"
+        )
+        self.assertIs(_WEIGHT_CACHE[id(weight)], first_entry)
+        torch.testing.assert_close(ce1, ce2, rtol=0, atol=0)
+
+        # In-place weight reload (as in BoundLMHead.load_target_weight) bumps _version.
+        with torch.no_grad():
+            weight.neg_()
+        ce3, _, _, _ = quantized_frozen_head_ce_loss(
+            hidden, weight, targets, precision="fp8"
+        )
+        self.assertIsNot(_WEIGHT_CACHE[id(weight)], first_entry)
+        self.assertGreater((ce3 - ce1).abs().max().item(), 0.1)
+
+    def test_objective_integration_and_loud_precondition_checks(self):
+        _, model_ref, runtime_ref, batch = _build_cuda_dflash2(precision="none")
+        _, model_fp8, runtime_fp8, batch_fp8 = _build_cuda_dflash2(precision="fp8")
+
+        torch.manual_seed(55)
+        out_ref = runtime_ref(batch, step=0, total_steps=10)
+        out_ref.loss.backward()
+        self.assertNotIn(
+            "quantized_frozen_head_ce", runtime_ref.loss_implementations.names.values()
+        )
+
+        torch.manual_seed(55)
+        out_fp8 = runtime_fp8(batch_fp8, step=0, total_steps=10)
+        out_fp8.loss.backward()
+        self.assertEqual(
+            runtime_fp8.loss_implementations.names["0:0"], "quantized_frozen_head_ce"
+        )
+        torch.testing.assert_close(out_fp8.loss, out_ref.loss, rtol=5e-2, atol=5e-2)
+        for (name, p_ref), (_, p_fp8) in zip(
+            model_ref.named_parameters(), model_fp8.named_parameters(), strict=True
+        ):
+            if (
+                p_ref.requires_grad
+                and p_ref.grad is not None
+                and p_ref.grad.norm() > 1e-3
+            ):
+                cos = F.cosine_similarity(
+                    p_ref.grad.float().flatten(), p_fp8.grad.float().flatten(), dim=0
+                ).item()
+                self.assertGreater(cos, 0.98, msg=f"low grad cosine on {name}: {cos}")
+
+        # Trainable lm_head must fail loudly (no silent BF16 fallback).
+        _, _, rt_train, b_train = _build_cuda_dflash2(
+            frozen_head=False, precision="fp8"
+        )
+        with self.assertRaisesRegex(ValueError, "frozen lm_head"):
+            rt_train(b_train, step=0, total_steps=10)
+
+        # Non-identity logit transform (softcapping) must fail loudly.
+        _, _, rt_soft, b_soft = _build_cuda_dflash2(identity=False, precision="fp8")
+        with self.assertRaisesRegex(ValueError, "identity LinearProjection"):
+            rt_soft(b_soft, step=0, total_steps=10)
+
+        # Non-CE loss (KL) must fail loudly instead of silently falling back.
+        _, _, rt_kl, b_kl = _build_cuda_dflash2(loss_kind="kl", precision="fp8")
+        with self.assertRaisesRegex(ValueError, "hard-label CE"):
+            rt_kl(b_kl, step=0, total_steps=10)
+
+        # NVFP4 with hidden_size=32 (not divisible by 64) must fail loudly.
+        _, _, rt_nv4, b_nv4 = _build_cuda_dflash2(precision="nvfp4")
+        with self.assertRaisesRegex(ValueError, "divisible by 64"):
+            rt_nv4(b_nv4, step=0, total_steps=10)
+
+        # NVFP4 with valid alignment but missing flashinfer must fail loudly.
+        with patch.dict("sys.modules", {"flashinfer": None}):
+            h64 = torch.randn(16, 64, device="cuda", dtype=torch.bfloat16)
+            w64 = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
+            t64 = torch.randint(0, 128, (16,), device="cuda")
+            with self.assertRaisesRegex(ImportError, "flashinfer"):
+                quantized_frozen_head_ce_loss(h64, w64, t64, precision="nvfp4")
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and supports_blackwell_nvfp4_ptx(torch.device("cuda")),
+    "Blackwell NVFP4 PTX kernel tests require CUDA sm>=10.0",
+)
+class BlackwellNVFP4KernelsTest(unittest.TestCase):
+    def test_ptx_and_pure_triton_nvfp4_quant_and_swizzle_match_bit_for_bit(self):
+        import triton
+
+        from specforge.losses._quantized_frozen_head_triton import (
+            _ce_grad_nvfp4_kernel,
+            _next_power_of_2,
+            _swizzle_sf_128x4_kernel,
+            _topk_requant_nvfp4_kernel,
+        )
+
+        torch.manual_seed(71)
+        rows, vocab_size, top_k = 135, 512, 5
+        rows_pad = ((rows + 127) // 128) * 128
+        k_tiles = vocab_size // 64
+        logits = torch.randn(rows, vocab_size, device="cuda", dtype=torch.bfloat16)
+        targets = torch.randint(0, vocab_size, (rows,), device="cuda")
+        lse = torch.logsumexp(logits.float(), dim=-1)
+        grad_ce = torch.randn(rows, device="cuda", dtype=torch.float32) * 0.05
+        topi = torch.topk(logits.float(), top_k, dim=-1).indices.contiguous()
+        grad_topv = torch.randn(rows, top_k, device="cuda", dtype=torch.float32) * 0.02
+        amax = (grad_ce.abs().max() + grad_topv.abs().max()).clamp(min=1e-12)
+        gs = ((448.0 * 6.0) / amax).float()
+
+        outputs = {}
+        for use_ptx in (False, True):
+            out_fp4 = torch.zeros(
+                (rows_pad, vocab_size // 2), device="cuda", dtype=torch.uint8
+            )
+            out_sf_raw = torch.zeros(
+                (rows_pad, vocab_size // 16), device="cuda", dtype=torch.uint8
+            )
+            out_sf = torch.empty(
+                (rows_pad, vocab_size // 16), device="cuda", dtype=torch.uint8
+            )
+            _ce_grad_nvfp4_kernel[(rows, triton.cdiv(vocab_size // 16, 32 * 8))](
+                logits,
+                out_fp4,
+                out_sf_raw,
+                targets,
+                lse,
+                grad_ce,
+                gs,
+                vocab_size,
+                n_sub=32,
+                iters=8,
+                use_ptx=use_ptx,
+                num_warps=4,
+            )
+            _swizzle_sf_128x4_kernel[(rows_pad // 128, k_tiles)](
+                out_sf_raw, out_sf, vocab_size // 16, k_tiles, num_warps=4
+            )
+            _topk_requant_nvfp4_kernel[(rows,)](
+                logits,
+                out_fp4,
+                out_sf,
+                targets,
+                lse,
+                grad_ce,
+                topi,
+                grad_topv,
+                gs,
+                vocab_size,
+                k_tiles,
+                top_k,
+                block_k=_next_power_of_2(top_k),
+                use_ptx=use_ptx,
+                num_warps=4,
+            )
+            outputs[use_ptx] = (out_fp4, out_sf, out_sf_raw)
+
+        # Verify PTX hardware cvt.rn.satfinite.e2m1x2.f32 matches pure-Triton bit-for-bit.
+        self.assertTrue(torch.equal(outputs[True][0], outputs[False][0]))
+        self.assertTrue(torch.equal(outputs[True][1], outputs[False][1]))
+
+        # Verify 128x4 swizzle layout matches explicit cuDNN layout formula.
+        raw = outputs[True][2].view(rows_pad // 128, 4, 32, k_tiles, 4)
+        expected_swiz = raw.permute(0, 3, 2, 1, 4).reshape(rows_pad, vocab_size // 16)
+        # Re-run swizzle alone (before topk in-place update) to check pure swizzle identity.
+        swiz_only = torch.empty_like(expected_swiz)
+        _swizzle_sf_128x4_kernel[(rows_pad // 128, k_tiles)](
+            outputs[True][2], swiz_only, vocab_size // 16, k_tiles, num_warps=4
+        )
+        self.assertTrue(torch.equal(swiz_only, expected_swiz))
+
+
+class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
+    def test_cpu_request_fails_loudly(self):
+        cfg = _identity_dflash2_config()
+        model = build_draft_model(cfg, dtype=torch.float32)
+        model.lm_head.weight.requires_grad_(False)
+        runtime = build_objective_model(
+            model,
+            loss={"execution": {"frozen_head_precision": "fp8"}},
+            frozen_modules=[model.lm_head],
+        )
+        batch = training_batch(cfg)
+        with self.assertRaisesRegex(ValueError, "CUDA FP16/BF16"):
+            runtime(batch, step=0, total_steps=10)
+
+
+if __name__ == "__main__":
+    unittest.main()
