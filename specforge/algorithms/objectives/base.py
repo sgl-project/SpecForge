@@ -67,6 +67,8 @@ class StepStatistics(Protocol):
 
     def observe(self, output, *, keep: Tensor) -> Tensor: ...
 
+    def balance(self, output, *, keep: Tensor) -> tuple[Tensor, Tensor]: ...
+
     def apply(self, values: Mapping[str, Tensor]) -> dict[str, Tensor]: ...
 
 
@@ -309,15 +311,25 @@ class ObjectiveModel(nn.Module):
             **options,
         )
 
-    def observe_statistics(self, output, keep) -> dict[str, Tensor]:
-        """This forward's after-step statistics by name (none: {}); `keep` marks the tokens that count, in the routing's token order."""
-        if self.statistics is None:
-            return {}
-        return {
-            self.statistics.statistic: self.statistics.observe(
-                output, keep=keep.reshape(-1)
-            )
-        }
+    def balanced_plan(self, terms, output, keep):
+        """`terms` plus the moe_balance term while it is on: the plan, the term's supplied value and the after-step statistics; `keep` marks the tokens that count, in the routing's token order."""
+        from .losses import TokenLoss
+        from .plan import LossPlan, LossTerm
+
+        terms, term_values, statistics = tuple(terms), {}, {}
+        if self.statistics is not None:
+            keep = keep.reshape(-1)
+            configured = self.loss_configuration.terms.get("moe_balance")
+            if configured is not None and configured.coefficient:
+                value, counts = self.statistics.balance(output, keep=keep)
+                term = LossTerm(
+                    "moe_balance", 1.0, TokenLoss("value"), reduction="scalar"
+                )
+                terms, term_values = terms + (term,), {len(terms): value}
+            else:  # off: the counts still feed the bias step
+                counts = self.statistics.observe(output, keep=keep)
+            statistics = {self.statistics.statistic: counts}
+        return LossPlan(terms), term_values, statistics
 
     def block_predictions(self, output, blocks, batch, **options):
         """Build deferred predictions for complete algorithm proposal blocks.
