@@ -1,0 +1,104 @@
+"""MoE load balancing: DeepSeek-V3's aux-loss-free expert-bias update from a step's counts."""
+
+import torch
+from torch import Tensor, nn
+
+from specforge.modeling.draft.layers.mlp import MoEFFN
+
+from .base import check_options
+
+# The options that join a resume contract only while balancing is on.
+BALANCING_OPTIONS = ("bias_update_rate",)
+# The after-step statistic: every MoE layer's tokens per expert, in order, one int64 tensor.
+EXPERT_COUNTS = "moe_expert_counts"
+
+
+def balancing_settings(options: dict) -> dict:
+    """The balancing options with defaults filled in and checked."""
+    settings = {"bias_update_rate": 0.0, **options}
+    check_options(nonnegative={"bias_update_rate": settings["bias_update_rate"]})
+    return settings
+
+
+def count_tokens_per_expert(
+    expert_ids: Tensor, keep: Tensor, num_experts: int
+) -> Tensor:
+    """[T, K] expert ids and a [T] keep mask -> int64 [E] counts over the kept tokens."""
+    kept = keep.to(expert_ids.dtype)[:, None].expand_as(expert_ids).reshape(-1)
+    # scatter_add_, not bincount: bincount reads the index range on the host.
+    return expert_ids.new_zeros(num_experts).scatter_add_(
+        0, expert_ids.reshape(-1), kept
+    )
+
+
+def dispatch_balance(counts: Tensor) -> Tensor:
+    """A dispatch's balance against itself: 1 when uniform, E / K when collapsed."""
+    share = counts.float() / counts.sum().clamp(min=1)
+    return share.numel() * share.square().sum()
+
+
+class BalancedObjective:
+    """What a protocol whose draft may route adds: pooled after-step statistics go to the model's balancer."""
+
+    def apply_statistics(self, model, values):
+        return model.statistics.apply(values)
+
+
+class MoEBalancer:
+    """The objectives' StepStatistics for MoE drafts: a forward's counts per expert; the bias step from a window's."""
+
+    statistic = EXPERT_COUNTS
+
+    def __init__(self, model: nn.Module, *, rate: float):
+        self.rate = rate
+        self.layers = [m for m in model.modules() if isinstance(m, MoEFFN)]
+        if not self.layers:
+            raise ValueError("MoE load balancing needs a draft with MoE layers")
+        if rate and any(layer.gate.expert_bias is None for layer in self.layers):
+            raise ValueError(
+                "bias_update_rate needs router nodes with expert_bias: true"
+            )
+        # Counts stay per layer: the layers' expert counts may differ.
+        self.sizes = [layer.config.num_experts for layer in self.layers]
+
+    @classmethod
+    def from_settings(cls, model: nn.Module, settings: dict) -> "MoEBalancer | None":
+        """A balancer from balancing_settings; None while the bias stays."""
+        if not settings.get("bias_update_rate"):
+            return None
+        return cls(model, rate=settings["bias_update_rate"])
+
+    @property
+    def settings(self) -> dict:
+        """The StepStatistics contract: the options that built this balancer."""
+        return {"bias_update_rate": self.rate}
+
+    def _routings(self, output):
+        routings = output.expert_routing or ()
+        if len(routings) != len(self.layers):
+            raise ValueError(
+                f"expected routing from {len(self.layers)} MoE layers, got {len(routings)}"
+            )
+        return routings
+
+    def observe(self, output, *, keep: Tensor) -> Tensor:
+        """This forward's kept tokens per expert, every layer in order, as one int64 tensor."""
+        routings = self._routings(output)
+        kept = keep.to(routings[0].expert_ids.device)
+        return torch.cat(
+            [
+                count_tokens_per_expert(
+                    routing.expert_ids, kept, layer.config.num_experts
+                )
+                for layer, routing in zip(self.layers, routings)
+            ]
+        )
+
+    def apply(self, values) -> dict[str, Tensor]:
+        """After an optimizer step: the window's pooled counts move each layer's bias; the step's balance."""
+        loads = [load.float() for load in values[self.statistic].split(self.sizes)]
+        if self.rate:
+            for layer, load in zip(self.layers, loads):
+                layer.gate.update_expert_bias(load, rate=self.rate)
+        balance = torch.stack([dispatch_balance(load) for load in loads]).mean()
+        return {"moe/step_balance": balance}

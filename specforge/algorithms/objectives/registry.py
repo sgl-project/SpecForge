@@ -1,7 +1,7 @@
 """Training-only registry; no checkpoint, data-provider or launch registrations."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Optional
 
@@ -13,6 +13,7 @@ from .configuration import (
 )
 from .execution_options import LossExecution
 from .losses import PositionWeighting
+from .moe_balance import BALANCING_OPTIONS, MoEBalancer, balancing_settings
 
 
 @dataclass(frozen=True)
@@ -188,6 +189,8 @@ class ResolvedObjective:
     weighting: PositionWeighting
     execution: LossExecution
     losses: LossConfiguration
+    # The balancing options (defaults filled in) when the registration provides routing.
+    statistics_settings: dict = field(default_factory=dict)
 
     def required_inputs(self, draft_config) -> tuple[str, ...]:
         """Union protocol inputs with any active MTP conditioning inputs."""
@@ -286,6 +289,11 @@ def resolve_objective(
     if architecture not in entry.architectures:
         raise ValueError(f"objective {name!r} does not support {architecture}")
     options = dict(options or {})
+    # Balancing options go with a registration that provides routing, not the protocol.
+    statistics = {}
+    if "expert_routing" in entry.provides:
+        taken = {key: options.pop(key) for key in BALANCING_OPTIONS if key in options}
+        statistics = balancing_settings(taken)
     if training is not None:
         options = _training_options(entry.factory, options, training)
     objective = entry.factory(**options)
@@ -343,6 +351,7 @@ def resolve_objective(
         position_weighting,
         execution,
         loss_configuration,
+        statistics_settings=statistics,
     )
 
 
@@ -516,6 +525,7 @@ def build_objective_model(
         sequence_parallel=sequence_parallel,
         anchor_sampling=anchor_sampling,
         anchor_seed=anchor_seed,
+        statistics=MoEBalancer.from_settings(draft_model, resolved.statistics_settings),
     )
 
 
