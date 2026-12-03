@@ -139,9 +139,6 @@ class Parser(ABC):
         return normalized
 
 
-_harmony_encoding = None
-
-
 class GeneralParser(Parser):
 
     allow_chat_template_fallback = True
@@ -156,7 +153,6 @@ class GeneralParser(Parser):
     ):
         super().__init__(tokenizer, chat_template)
         self.system_prompt = chat_template.system_prompt
-        self.user_message_separator = f"{chat_template.end_of_turn_token}"
         self.assistant_message_separator = f"{chat_template.assistant_header}"
         self.set_assistant_pattern(chat_template)
 
@@ -332,13 +328,7 @@ class GeneralParser(Parser):
 
             for j, sentence in enumerate(conversation):
                 role = sentence["role"]
-                if j == 0:
-                    if role != "user":
-                        warnings.warn(
-                            f"Conversation must start with a 'user' role, but found '{role}'. Conversation truncated."
-                        )
-                        break
-                else:
+                if j > 0:
                     prev_role = conversation[j - 1]["role"]
                     if role == "tool" and prev_role not in ["assistant", "tool"]:
                         warnings.warn(
@@ -407,7 +397,6 @@ class GeneralParser(Parser):
 class HarmonyParser(Parser):
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
         super().__init__(tokenizer, chat_template)
-        self.reasoning_levels = ["low", "medium", "high"]
         self.default_reasoning_level = "low"
 
     def build_single_turn_prompt(
@@ -689,9 +678,7 @@ class MuseParser(ThinkingParser):
         chat_template: ChatTemplate,
     ):
         super().__init__(tokenizer, chat_template)
-        self.standard_keys.update(
-            {"reasoning_content", "name", "tool_call_id", "recipient", "end_turn"}
-        )
+        self.standard_keys.update({"recipient", "end_turn"})
 
     def _sanitize_message(self, message: dict) -> dict:
         # Keep arguments as objects. The Muse Jinja rejects argument strings.
