@@ -19,11 +19,12 @@ __all__ = [
     "HarmonyParser",
     "MuseParser",
     "ThinkingParser",
+    "require_right_truncation",
 ]
 
 
 def require_right_truncation(tokenizer: PreTrainedTokenizer) -> None:
-    side = getattr(tokenizer, "truncation_side", "right")
+    side = tokenizer.truncation_side
     if side != "right":
         raise ValueError(
             f"Training preprocessing requires tokenizer.truncation_side='right', got {side!r}."

@@ -19,7 +19,12 @@ from tokenizers.pre_tokenizers import Split
 from transformers import PreTrainedTokenizerFast
 
 from specforge.data.loss_mask import has_consecutive_supervised_tokens
-from specforge.data.parse import GeneralParser, ThinkingParser
+from specforge.data.parse import (
+    GeneralParser,
+    HarmonyParser,
+    ThinkingParser,
+    require_right_truncation,
+)
 from specforge.data.preprocessing import (
     build_eagle3_dataset,
     preprocess_conversations,
@@ -324,6 +329,8 @@ class PreprocessingTest(unittest.TestCase):
         tokenizer = _offline_hf_tokenizer()
         with tempfile.TemporaryDirectory() as cache_dir:
             self._build(dataset, tokenizer, cache_dir=cache_dir, cache_key="same")
+            with self.assertRaises(AttributeError):
+                self._build(dataset, None, cache_dir=cache_dir, cache_key="same")
             tokenizer.truncation_side = "left"
             for key in ("same", "new"):
                 with (
@@ -333,6 +340,70 @@ class PreprocessingTest(unittest.TestCase):
                     ),
                 ):
                     self._build(dataset, tokenizer, cache_dir=cache_dir, cache_key=key)
+
+    def test_direct_parsers_and_preprocess_reject_non_right_truncation(self):
+        for bad in (None, object()):
+            with self.subTest(bad=bad), self.assertRaises(AttributeError):
+                require_right_truncation(bad)
+
+        left_tok = _offline_hf_tokenizer()
+        left_tok.truncation_side = "left"
+        for label, call in (
+            ("general", lambda: GeneralParser(left_tok, _template())),
+            (
+                "thinking",
+                lambda: ThinkingParser(left_tok, _template(parser_type="thinking")),
+            ),
+            (
+                "harmony",
+                lambda: HarmonyParser(
+                    left_tok, _template(parser_type="openai-harmony")
+                ),
+            ),
+            (
+                "preprocess_conversations",
+                lambda: preprocess_conversations(left_tok, [_PLAIN], _template(), 128),
+            ),
+        ):
+            with (
+                self.subTest(entry=label),
+                self.assertRaisesRegex(
+                    ValueError, "truncation_side='right', got 'left'"
+                ),
+            ):
+                call()
+
+    def test_set_loss_span_truncation_boundary_and_ignore_tokens(self):
+        jinja = "{% for m in messages %}<{{ m['role'] }}>{{ m['content'] }}</eot>{% endfor %}"
+        tok = _offline_hf_tokenizer(jinja)
+        template = ChatTemplate(
+            assistant_header="<assistant>",
+            user_header="<user>",
+            system_prompt=None,
+            end_of_turn_token="</eot>",
+            ignore_token=["[IGN]"],
+        )
+        parser = GeneralParser(tok, template)
+        conversation = [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "ab[IGN]cd[IGN]ef"},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": "gh[IGN]ij"},
+        ]
+        # Rendered prefix (36 chars == 36 tokens):
+        # "<user>q1</eot><assistant>ab[IGN]cd[I"
+        #  0..14         14..25     25..36
+        # Covers: full [IGN] inside window (27..32), [IGN] straddling max_length
+        # (34..39 -> 34..36), and trailing assistant/[IGN] spans past max_length.
+        ids_36, mask_36 = parser.parse(conversation, max_length=36)
+        self.assertEqual(len(ids_36), 36)
+        self.assertEqual(len(mask_36), 36)
+        self.assertEqual(_decode_supervised(tok, ids_36, mask_36), "abcd")
+
+        # Truncating mid-supervised run ("<user>q1</eot><assistant>ab[IGN]c", 33 tokens).
+        ids_33, mask_33 = parser.parse(conversation, max_length=33)
+        self.assertEqual(len(ids_33), 33)
+        self.assertEqual(_decode_supervised(tok, ids_33, mask_33), "abc")
 
     def test_build_eagle3_dataset_partial_cache_args_warn_instead_of_crashing(self):
         ds = Dataset.from_list([{"conversations": _PLAIN}])

@@ -20,6 +20,7 @@ class R1DistillTokenizer:
     pad_token_id = 0
     unk_token_id = 0
     bos_token = "<｜begin▁of▁sentence｜>"
+    truncation_side = "right"
 
     def __init__(self):
         self.rendered = None

@@ -11,6 +11,7 @@ class DummyTokenizer:
     pad_token_id = 0
     unk_token_id = 0
     bos_token = None
+    truncation_side = "right"
 
     def apply_chat_template(
         self,
