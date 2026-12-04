@@ -338,15 +338,15 @@ def validate_optimizer_spec(spec: OptimizerSpec) -> None:
             f"unsupported param_group_policy={spec.param_group_policy!r}; "
             f"expected one of {sorted(_PARAM_GROUP_POLICIES)}"
         )
+    if spec.param_group_policy == "muon_matrix" and spec.kind not in MATRIX_OPTIMIZERS:
+        raise ValueError(
+            "param_group_policy='muon_matrix' requires a matrix optimizer "
+            f"({list(MATRIX_OPTIMIZERS)}), not {spec.kind!r}"
+        )
     if spec.kind == "adamw":
         if spec.extra:
             raise ValueError(
                 f"adamw optimizer accepts no extra options, got {sorted(spec.extra)}"
-            )
-        if spec.param_group_policy == "muon_matrix":
-            raise ValueError(
-                "param_group_policy='muon_matrix' requires a matrix optimizer "
-                f"({list(MATRIX_OPTIMIZERS)}), not 'adamw'"
             )
     elif spec.kind in MATRIX_OPTIMIZERS:
         resolve_matrix_optimizer_config(spec)

@@ -423,7 +423,7 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             )
 
     def test_rejects_fsdp1_and_cpu_offload_and_bad_policies(self):
-        # Schema rejects runtime=fsdp and optimizer_cpu_offload=True for all 3 presets.
+        # Schema rejects runtime=fsdp and optimizer_cpu_offload=True for the matrix presets.
         for kind in ("muon", "moonlight"):
             with self.assertRaisesRegex(ValueError, "fsdp2-only"):
                 TrainingConfig(runtime="fsdp", optimizer=kind)
@@ -465,11 +465,26 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
                     scheduler_spec=SchedulerSpec(kind="constant", total_steps=4),
                 )
 
-        # adamw refuses muon_matrix policy.
+        # adamw and custom non-matrix optimizers refuse muon_matrix policy.
         with self.assertRaisesRegex(ValueError, "muon_matrix"):
             validate_optimizer_spec(
                 OptimizerSpec(kind="adamw", param_group_policy="muon_matrix")
             )
+        from specforge import optimizer as opt_mod
+
+        opt_mod.register_optimizer(
+            "_test_custom_sgd",
+            lambda groups, spec: torch.optim.SGD(groups, lr=spec.lr),
+        )
+        try:
+            with self.assertRaisesRegex(ValueError, "muon_matrix"):
+                validate_optimizer_spec(
+                    OptimizerSpec(
+                        kind="_test_custom_sgd", param_group_policy="muon_matrix"
+                    )
+                )
+        finally:
+            opt_mod._OPTIMIZERS.pop("_test_custom_sgd", None)
 
     def test_only_moonlight_inherits_the_adamw_weight_decay(self):
         def matrix_weight_decay(kind, **extra):
@@ -824,6 +839,30 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
                     self.assertEqual(backend.learning_rate(), lr_metrics["lr_matrix"])
                     _assign_deterministic_grads(model, step)
                     backend.step()
+
+        # Distinct matrix/adamw LRs stay emitted even when a schedule decays both to 0.
+        model_zero = _SyntheticDraftModel()
+        opt_zero_spec = _preset_spec("muon", lr=1e-3, extra={"matrix_lr": 2e-2})
+        sched_zero_spec = SchedulerSpec(
+            kind="linear", total_steps=2, warmup_ratio=0.0, min_lr_ratio=0.0
+        )
+        backend_zero = FSDPTrainingBackend(
+            ParallelConfig(),
+            optimizer_spec=opt_zero_spec,
+            scheduler_spec=sched_zero_spec,
+            max_grad_norm=1.0,
+        )
+        backend_zero.module = model_zero
+        opt_zero = build_optimizer(model_zero, opt_zero_spec)
+        backend_zero.set_optimizer(
+            opt_zero, scheduler=build_lr_scheduler(opt_zero, sched_zero_spec)
+        )
+        for step in range(2):
+            _assign_deterministic_grads(model_zero, step)
+            backend_zero.step()
+        self.assertEqual(
+            backend_zero.learning_rate_metrics(), {"lr_matrix": 0.0, "lr_adamw": 0.0}
+        )
 
         # When matrix_lr == adamw_lr (default moonlight), learning_rate_metrics is empty.
         model_ml = _SyntheticDraftModel()

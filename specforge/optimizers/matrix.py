@@ -732,10 +732,16 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                         id(p), f"aux_group{g_idx}_param{p_idx}"
                     )
 
+        initial_rates = self.group_learning_rates()
+        self._emit_group_lrs = (
+            "lr_matrix" in initial_rates
+            and "lr_adamw" in initial_rates
+            and initial_rates["lr_matrix"] != initial_rates["lr_adamw"]
+        )
         self.restore_kernel_state()
 
     def _param_name(self, param: torch.Tensor) -> str:
-        return self._param_names[id(param)]
+        return self._param_names.get(id(param), "<unnamed>")
 
     def restore_kernel_state(self, *, fused: Optional[bool] = None) -> None:
         """Re-apply device-appropriate aux AdamW ``fused`` flag and scalar devices.
@@ -781,6 +787,12 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             else:
                 rates.setdefault("lr_adamw", float(group["lr"]))
         return rates
+
+    def learning_rate_metrics(self) -> Dict[str, float]:
+        """Return per-group learning rates when matrix and AdamW rates differ."""
+        if not self._emit_group_lrs:
+            return {}
+        return self.group_learning_rates()
 
     def _momentum_update(
         self, group: Dict[str, Any], param: torch.Tensor
