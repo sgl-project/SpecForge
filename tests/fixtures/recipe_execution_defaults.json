@@ -63,6 +63,15 @@
    "loss_checkpoint": true,
    "loss_chunk": 128
   },
+  "offline/colocated/qwen3-4b-eagle4.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 4,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": false,
+   "loss_checkpoint": true,
+   "loss_chunk": 0
+  },
   "offline/colocated/qwen3-8b-dflash.yaml": {
    "attention_backend": "flex_attention",
    "dataloader_workers": 8,
@@ -134,6 +143,15 @@
    "liger": false,
    "loss_checkpoint": true,
    "loss_chunk": 4096
+  },
+  "offline/colocated/qwen3.8-27b-eagle4.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 4,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": false,
+   "loss_checkpoint": true,
+   "loss_chunk": 0
   },
   "offline/disaggregated/qwen2.5-7b-eagle3.yaml": {
    "attention_backend": "flex_attention",
@@ -403,6 +421,15 @@
    "fused_loss": true,
    "liger": false,
    "loss_checkpoint": null,
+   "loss_chunk": 0
+  },
+  "online/disaggregated/external/qwen3-4b-eagle4.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 4,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": false,
+   "loss_checkpoint": true,
    "loss_chunk": 0
   },
   "online/disaggregated/external/qwen3-8b-dflash-1server-dp4.yaml": {

@@ -34,7 +34,8 @@ def model_config(*, normalize=False, norm_output=False, bound=False, target_widt
 
 def install_mapping(model):
     vocabulary = model.vocabulary
-    selected = torch.arange(vocabulary.draft_vocab_size) * 2
+    stride = vocabulary.vocab_size // vocabulary.draft_vocab_size
+    selected = torch.arange(vocabulary.draft_vocab_size) * stride
     mask = torch.zeros(vocabulary.vocab_size, dtype=torch.bool)
     mask[selected] = True
     vocabulary.load_mapping(t2d=mask, d2t=selected - torch.arange(len(selected)))
