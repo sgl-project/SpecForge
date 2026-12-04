@@ -15,7 +15,7 @@ from specforge.config.draft.mlp import (
     MoERouterSpec,
 )
 from specforge.config.draft.norm import RMSNormSpec
-from specforge.config.draft.residual import StandardResidualSpec
+from specforge.config.draft.residual import MHCResidualSpec, StandardResidualSpec
 
 
 def gqa(**overrides):
@@ -53,6 +53,9 @@ def moe(**overrides):
     return MoEFFNSpec(**{**values, **overrides})
 
 
+MHC = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6, pre_from_prev=True)
+
+
 class DraftNodesTest(unittest.TestCase):
     def test_nodes_are_immutable_hashable_values(self):
         nodes = (
@@ -61,6 +64,7 @@ class DraftNodesTest(unittest.TestCase):
             DenseFFNSpec(intermediate_size=256, hidden_act="silu"),
             RMSNormSpec(has_weight=True, eps=1e-6, weight_offset=0),
             StandardResidualSpec(),
+            MHCResidualSpec(**MHC),
             GroupedCausalConvSpec(kernel_size=3, group_size=16),
             LayerSpec(attention="full", mlp="dense"),
         )
@@ -114,6 +118,7 @@ class DraftNodesTest(unittest.TestCase):
             (DenseFFNSpec, {"intermediate_size": 64, "hidden_act": "silu"}),
             (RMSNormSpec, {"eps": 1e-6, "weight_offset": 0}),
             (StandardResidualSpec, {}),
+            (MHCResidualSpec, MHC),
             (GroupedCausalConvSpec, {"kernel_size": 3, "group_size": 8}),
             (LayerSpec, {"attention": "full", "mlp": "dense"}),
         ):

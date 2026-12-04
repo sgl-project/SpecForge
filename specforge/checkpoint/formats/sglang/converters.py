@@ -365,6 +365,10 @@ def dspark(config):
 
 @register_converter("Eagle3DraftModel")
 def eagle3(config):
+    from .eagle4 import eagle4_serving_config, uses_eagle4_serving
+
+    if uses_eagle4_serving(config):
+        return eagle4_serving_config(config)
     require(
         config.target_bindings == ("embed_tokens",),
         "EAGLE3 requires only embed_tokens bound",
@@ -409,6 +413,11 @@ for name in ("DSpineDraftModel", "PEagleDraftModel"):
 
 
 def serving_weights(config, state):
+    if config.architecture == "Eagle3DraftModel":
+        from .eagle4 import eagle4_serving_weights, uses_eagle4_serving
+
+        if uses_eagle4_serving(config):
+            return eagle4_serving_weights(config, state)
     result = {}
     for name, value in state.items():
         for prefix, replacement in (

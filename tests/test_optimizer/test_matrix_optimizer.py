@@ -481,7 +481,7 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
             )
 
     def test_rejects_fsdp1_and_cpu_offload_and_bad_policies(self):
-        # Schema rejects runtime=fsdp and optimizer_cpu_offload=True for all 3 presets.
+        # Schema rejects runtime=fsdp and optimizer_cpu_offload=True for the matrix presets.
         for kind in ("muon", "moonlight", "muonH"):
             with self.assertRaisesRegex(ValueError, "fsdp2-only"):
                 TrainingConfig(runtime="fsdp", optimizer=kind)
@@ -523,11 +523,26 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
                     scheduler_spec=SchedulerSpec(kind="constant", total_steps=4),
                 )
 
-        # adamw refuses muon_matrix policy.
+        # adamw and custom non-matrix optimizers refuse muon_matrix policy.
         with self.assertRaisesRegex(ValueError, "muon_matrix"):
             validate_optimizer_spec(
                 OptimizerSpec(kind="adamw", param_group_policy="muon_matrix")
             )
+        from specforge import optimizer as opt_mod
+
+        opt_mod.register_optimizer(
+            "_test_custom_sgd",
+            lambda groups, spec: torch.optim.SGD(groups, lr=spec.lr),
+        )
+        try:
+            with self.assertRaisesRegex(ValueError, "muon_matrix"):
+                validate_optimizer_spec(
+                    OptimizerSpec(
+                        kind="_test_custom_sgd", param_group_policy="muon_matrix"
+                    )
+                )
+        finally:
+            opt_mod._OPTIMIZERS.pop("_test_custom_sgd", None)
 
     def test_only_moonlight_inherits_the_adamw_weight_decay(self):
         def matrix_weight_decay(kind, **extra):
@@ -710,7 +725,13 @@ class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
                 )
                 self.midlayer.self_attn.kv_b_proj = nn.Linear(8, 16, bias=False)
                 self.midlayer.self_attn.o_proj = nn.Linear(16, 16, bias=False)
+                # Words containing excluded substrings ("bias", "conv") stay in matrix.
+                self.midlayer.self_attn.unbiased_proj = nn.Linear(16, 16, bias=False)
+                self.midlayer.self_attn.convert_proj = nn.Linear(16, 16, bias=False)
                 self.midlayer.mlp = nn.Module()
+                # MoE router (TopKRouter at mlp.gate) stays on aux AdamW; gate_proj stays in matrix.
+                self.midlayer.mlp.gate = nn.Linear(16, 8, bias=False)
+                self.midlayer.mlp.gate_proj = nn.Linear(16, 32, bias=False)
                 # Stacked 3-D MoE experts: must go to aux AdamW and appear in high_dim.
                 self.midlayer.mlp.experts_w1 = nn.Parameter(torch.randn(4, 32, 16))
                 # Degenerate [1, N] and [N, 1] 2-D weights inside decoder block -> aux AdamW.
@@ -730,8 +751,12 @@ class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
             "midlayer.self_attn.kv_a_proj_with_mqa.weight": "matrix",
             "midlayer.self_attn.kv_b_proj.weight": "matrix",
             "midlayer.self_attn.o_proj.weight": "matrix",
+            "midlayer.self_attn.unbiased_proj.weight": "matrix",
+            "midlayer.self_attn.convert_proj.weight": "matrix",
             "midlayer.self_attn.q_a_layernorm.weight": "adamw_no_decay",
             "midlayer.self_attn.q_a_layernorm.bias": "adamw_no_decay",
+            "midlayer.mlp.gate.weight": "adamw_decay",
+            "midlayer.mlp.gate_proj.weight": "matrix",
             "midlayer.mlp.experts_w1": "adamw_decay",
             "midlayer.mlp.router_1xn.weight": "adamw_decay",
             "midlayer.mlp.router_nx1.weight": "adamw_decay",
@@ -848,17 +873,23 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
                                 )
 
     def test_muonh_hyperball_invariants_modes_and_zero_init_guard(self):
-        # 1. Zero-initialized matrix fails loudly with parameter name.
-        torch.manual_seed(0)
-        bad_model = _SyntheticDraftModel()
-        with torch.no_grad():
-            bad_model.backbone.layers[0].self_attn.v_proj.weight.zero_()
-        opt_bad = build_optimizer(bad_model, _preset_spec("muonH"))
-        _assign_deterministic_grads(bad_model, 0)
-        with self.assertRaisesRegex(
-            ValueError, r"backbone\.layers\.0\.self_attn\.v_proj\.weight"
-        ):
-            opt_bad.step()
+        # 1. Zero-initialized matrix fails loudly with parameter name under both
+        # init_norm and shape-based radius modes.
+        for mode in ("init_norm", "unit"):
+            with self.subTest(zero_init_mode=mode):
+                torch.manual_seed(0)
+                bad_model = _SyntheticDraftModel()
+                with torch.no_grad():
+                    bad_model.backbone.layers[0].self_attn.v_proj.weight.zero_()
+                opt_bad = build_optimizer(
+                    bad_model,
+                    _preset_spec("muonH", extra={"sphere_radius_mode": mode}),
+                )
+                _assign_deterministic_grads(bad_model, 0)
+                with self.assertRaisesRegex(
+                    ValueError, r"backbone\.layers\.0\.self_attn\.v_proj\.weight"
+                ):
+                    opt_bad.step()
 
         # 2. All sphere_radius_mode variants maintain exact FP32 target radius R.
         for mode in (
@@ -913,6 +944,117 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
                             ),
                             f"step {step} {name}: norm={actual_norm} != R={expected_r}",
                         )
+
+    def test_muonh_matches_independent_hyperball_formula(self):
+        """Compare muonH against a standalone implementation of the Hyperball update."""
+        ns_eps = 1e-7
+        momentum = 0.95
+        matrix_lr = 0.02
+        adamw_lr = 3e-3
+        a, b, c = (3.4445, -4.7750, 2.0315)
+
+        def _ref_ns_fp32(mat: torch.Tensor) -> torch.Tensor:
+            x = mat.float()
+            transposed = x.size(0) > x.size(1)
+            if transposed:
+                x = x.T
+            x = x / x.norm().clamp(min=ns_eps)
+            for _ in range(5):
+                gram = x @ x.T
+                x = a * x + (b * gram + c * (gram @ gram)) @ x
+            return x.T if transposed else x
+
+        for mode in ("init_norm", "unit", "sqrt_fan_out"):
+            for nesterov in (True, False):
+                with self.subTest(sphere_radius_mode=mode, nesterov=nesterov):
+                    torch.manual_seed(17)
+                    model_ours = _SyntheticDraftModel()
+                    model_ref = copy.deepcopy(model_ours)
+                    spec = OptimizerSpec(
+                        kind="muonH",
+                        lr=adamw_lr,
+                        weight_decay=0.02,
+                        param_group_policy="muon_matrix",
+                        extra={
+                            "matrix_lr": matrix_lr,
+                            "momentum": momentum,
+                            "nesterov": nesterov,
+                            "ns_steps": 5,
+                            "ns_dtype": "float32",
+                            "ns_eps": ns_eps,
+                            "sphere_radius_mode": mode,
+                        },
+                    )
+                    opt_ours = build_optimizer(model_ours, spec)
+
+                    group_map = classify_muon_parameters(
+                        model_ref.named_parameters()
+                    ).as_group_map()
+                    ref_matrix = [
+                        p
+                        for n, p in model_ref.named_parameters()
+                        if p.requires_grad and group_map[n] == "matrix"
+                    ]
+                    ref_decay = [
+                        p
+                        for n, p in model_ref.named_parameters()
+                        if p.requires_grad and group_map[n] == "adamw_decay"
+                    ]
+                    ref_no_decay = [
+                        p
+                        for n, p in model_ref.named_parameters()
+                        if p.requires_grad and group_map[n] == "adamw_no_decay"
+                    ]
+                    opt_ref_adamw = torch.optim.AdamW(
+                        [
+                            {"params": ref_decay, "weight_decay": 0.02},
+                            {"params": ref_no_decay, "weight_decay": 0.0},
+                        ],
+                        lr=adamw_lr,
+                    )
+                    ref_buffers: Dict[int, torch.Tensor] = {}
+                    ref_radii: Dict[int, torch.Tensor] = {}
+
+                    for step in range(4):
+                        _assign_deterministic_grads(model_ours, step)
+                        _assign_deterministic_grads(model_ref, step)
+                        opt_ours.step()
+                        with torch.no_grad():
+                            for p in ref_matrix:
+                                if id(p) not in ref_radii:
+                                    w0_norm = p.float().square().sum().sqrt()
+                                    if mode == "init_norm":
+                                        r = w0_norm
+                                    elif mode == "unit":
+                                        r = torch.tensor(1.0, dtype=torch.float32)
+                                        p.mul_(r / w0_norm)
+                                    else:
+                                        r = torch.tensor(
+                                            math.sqrt(p.shape[0]), dtype=torch.float32
+                                        )
+                                        p.mul_(r / w0_norm)
+                                    ref_radii[id(p)] = r
+                                r = ref_radii[id(p)]
+                                buf = ref_buffers.setdefault(id(p), torch.zeros_like(p))
+                                buf.lerp_(p.grad, 1.0 - momentum)
+                                upd = p.grad.lerp(buf, momentum) if nesterov else buf
+                                ortho = _ref_ns_fp32(upd)
+                                unit_dir = ortho / (ortho.norm() + ns_eps)
+                                cand = p - matrix_lr * r * unit_dir
+                                p.copy_(cand * (r / (cand.norm() + ns_eps)))
+                        opt_ref_adamw.step()
+                        opt_ours.zero_grad(set_to_none=True)
+                        opt_ref_adamw.zero_grad(set_to_none=True)
+
+                        for (name, p_ours), (_, p_ref) in zip(
+                            model_ours.named_parameters(),
+                            model_ref.named_parameters(),
+                        ):
+                            self.assertTrue(
+                                torch.allclose(p_ours, p_ref, atol=1e-6, rtol=1e-6),
+                                f"step {step} {name}: max_diff="
+                                f"{(p_ours - p_ref).abs().max().item()}",
+                            )
 
     def test_ns_dtype_bf16_vs_fp32_error_band_and_tiny_lr_fp32_writeback(self):
         torch.manual_seed(9)
@@ -980,6 +1122,30 @@ class MatrixOptimizerNumericsAndOracleTest(unittest.TestCase):
                     self.assertEqual(backend.learning_rate(), lr_metrics["lr_matrix"])
                     _assign_deterministic_grads(model, step)
                     backend.step()
+
+        # Distinct matrix/adamw LRs stay emitted even when a schedule decays both to 0.
+        model_zero = _SyntheticDraftModel()
+        opt_zero_spec = _preset_spec("muon", lr=1e-3, extra={"matrix_lr": 2e-2})
+        sched_zero_spec = SchedulerSpec(
+            kind="linear", total_steps=2, warmup_ratio=0.0, min_lr_ratio=0.0
+        )
+        backend_zero = FSDPTrainingBackend(
+            ParallelConfig(),
+            optimizer_spec=opt_zero_spec,
+            scheduler_spec=sched_zero_spec,
+            max_grad_norm=1.0,
+        )
+        backend_zero.module = model_zero
+        opt_zero = build_optimizer(model_zero, opt_zero_spec)
+        backend_zero.set_optimizer(
+            opt_zero, scheduler=build_lr_scheduler(opt_zero, sched_zero_spec)
+        )
+        for step in range(2):
+            _assign_deterministic_grads(model_zero, step)
+            backend_zero.step()
+        self.assertEqual(
+            backend_zero.learning_rate_metrics(), {"lr_matrix": 0.0, "lr_adamw": 0.0}
+        )
 
         # When matrix_lr == adamw_lr (default moonlight), learning_rate_metrics is empty.
         model_ml = _SyntheticDraftModel()

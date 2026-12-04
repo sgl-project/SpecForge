@@ -131,6 +131,11 @@ class ComponentCodecTest(unittest.TestCase):
         self.assertEqual(
             encode_component("attention", decode_component("attention", mha)), mha
         )
+        mhc = {"type": "mhc", "num_streams": 4, "sinkhorn_iters": 20, "eps": 1e-6}
+        mhc |= {"rms_eps": 1e-6, "pre_from_prev": True}
+        self.assertEqual(
+            encode_component("residual", decode_component("residual", mhc)), mhc
+        )
 
     def test_moe_mlp_round_trips_with_its_nested_nodes(self):
         gated = {"intermediate_size": 48, "hidden_act": "silu", "gated": True}

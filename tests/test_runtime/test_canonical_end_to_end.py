@@ -10,6 +10,7 @@ import io
 import json
 import os
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -24,6 +25,7 @@ from specforge.application import build_application_run
 from specforge.cli import main
 from specforge.config import load_config
 from specforge.config.draft.codec import encode_config
+from specforge.config.draft.residual import MHCResidualSpec
 from specforge.distributed import Topology, destroy_distributed
 from specforge.loading import load_draft
 from specforge.training.checkpoint import CheckpointManager
@@ -89,8 +91,13 @@ def drafts():
 
 
 def lifecycle_runs():
-    """Every architecture under each runtime."""
-    return [(draft, runtime) for draft in drafts() for runtime in RUNTIMES]
+    """Every architecture under each runtime, then each mHC variant under one."""
+    mhc = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6)
+    v4, v41 = (MHCResidualSpec(**mhc, pre_from_prev=flag) for flag in (False, True))
+    return [(draft, runtime) for draft in drafts() for runtime in RUNTIMES] + [
+        (replace(dspark_config(bound=True), residual_config=v4), "fsdp2"),
+        (replace(dflash2_config(bound=True), residual_config=v41), "fsdp"),
+    ]
 
 
 def write_features(features, draft, records):
@@ -369,6 +376,7 @@ class CanonicalLifecycleTest(unittest.TestCase):
                 if (
                     draft.architecture in SGLANG_SERVED
                     and draft.spec_config.mtp_conditioning is None
+                    and draft.residual_config.type == "standard"
                 ):
                     self.assertEqual(export(root, *convert), 0)
                     weights = load_file(root / "serving" / "model.safetensors")

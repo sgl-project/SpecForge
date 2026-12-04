@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import unittest
+import unittest.mock
 
 import yaml
 
@@ -276,6 +277,30 @@ assert not any(x in sys.modules for x in ('torch', 'transformers', 'pydantic', '
                 },
                 target_config=None,
             )
+
+    def test_absent_spec_defaults_are_scoped_to_declaring_architecture(self):
+        from specforge.config.draft.architecture.base import ArchitectureSpec
+        from specforge.config.draft.codec import fill_absent_spec_defaults
+        from specforge.config.draft.registry import _SPECS, register_spec
+
+        @dataclasses.dataclass(frozen=True, kw_only=True)
+        class StrictFusionSpec(ArchitectureSpec):
+            attention_fusion: bool
+
+            @property
+            def protocol(self):
+                return None
+
+            def validate_target(self, target):
+                pass
+
+        with unittest.mock.patch.dict(_SPECS):
+            register_spec("StrictFusionDraftModel", StrictFusionSpec, lambda _: None)
+            payload = {
+                "architectures": ["StrictFusionDraftModel"],
+                "spec_config": {},
+            }
+            self.assertEqual(fill_absent_spec_defaults(payload), payload)
 
 
 if __name__ == "__main__":
