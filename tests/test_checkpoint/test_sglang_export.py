@@ -29,6 +29,7 @@ from specforge.cli import main
 from specforge.config.draft.logits import NoLogitTransformSpec
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.config.draft.registry import _SCHEMAS, register_component_schema
+from specforge.config.draft.residual import MHCResidualSpec
 from specforge.config.draft.rope import LinearRoPESpec
 from specforge.export.model import export_draft
 from specforge.export.to_sglang import export_to_sglang
@@ -138,6 +139,16 @@ class SGLangExportTest(unittest.TestCase):
             replace(base, target_bindings=(), target_logit_transform=None),
             replace(base, attention_configs={"full": replace(a, qk_norm=False)}),
             replace(base, attention_configs={"full": replace(a, output_gate=True)}),
+            replace(
+                base,
+                residual_config=MHCResidualSpec(
+                    num_streams=4,
+                    sinkhorn_iters=20,
+                    eps=1e-6,
+                    rms_eps=1e-6,
+                    pre_from_prev=False,
+                ),
+            ),
         ]:
             with (
                 self.subTest(config=config),
