@@ -633,6 +633,10 @@ def _bitwise_checksum(
     """
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if tensor.dtype != torch.float32:
+        raise ValueError(
+            f"_bitwise_checksum requires a float32 tensor, got {tensor.dtype}"
+        )
     bits = tensor.detach().contiguous().view(torch.int32).reshape(-1)
     total = torch.zeros((), dtype=torch.int64, device=tensor.device)
     weighted = torch.zeros((), dtype=torch.int64, device=tensor.device)

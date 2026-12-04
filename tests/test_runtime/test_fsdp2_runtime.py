@@ -39,6 +39,7 @@ from specforge.training.contracts import (
     PrecisionSpec,
     SchedulerSpec,
     StepContext,
+    TrainingRuntime,
 )
 from specforge.training.frame import run_window
 from specforge.training.program import program_spec
@@ -679,6 +680,8 @@ class ReplicaCheckTest(unittest.TestCase):
         self.assertTrue(torch.equal(torch.stack(_bitwise_checksum(weights)), same))
         for word, other in zip(_bitwise_checksum(weights), _bitwise_checksum(nudged)):
             self.assertNotEqual(word.item(), other.item())
+        with self.assertRaisesRegex(ValueError, "float32"):
+            _bitwise_checksum(weights.to(torch.bfloat16))
 
     def test_chunked_checksum_matches_full_tensor_and_handles_empty(self):
         torch.manual_seed(1)
@@ -720,6 +723,20 @@ class ReplicaCheckTest(unittest.TestCase):
                         precision=_FSDP2_BF16,
                         replica_check_interval=bad_interval,
                     )
+                with self.assertRaisesRegex(ValueError, "replica_check_interval"):
+                    TrainingRuntime.resolve(
+                        "fsdp2",
+                        model_dtype=torch.bfloat16,
+                        sharding_strategy="NO_SHARD",
+                        replica_check_interval=bad_interval,
+                    )
+        with self.assertRaisesRegex(ValueError, "replica_check_interval"):
+            TrainingRuntime.resolve(
+                "fsdp",
+                model_dtype=torch.bfloat16,
+                sharding_strategy="NO_SHARD",
+                replica_check_interval=1,
+            )
         base = {
             "model": {"target_model_path": "target"},
             "data": {"hidden_states_path": "features"},
