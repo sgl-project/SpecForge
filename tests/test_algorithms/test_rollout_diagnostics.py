@@ -225,7 +225,7 @@ class RolloutDiagnosticsTest(unittest.TestCase):
             for name, entry in objective_registrations().items()
             if entry.training.evaluation_diagnostics
         }
-        self.assertEqual(measured, {"eagle3"})
+        self.assertEqual(measured, {"eagle3", "eagle4_candidates"})
 
 
 if __name__ == "__main__":

@@ -62,5 +62,6 @@ spec_config:
   retrieval_head:
     rank: 128
     num_candidates: 128
+    learned: false
 target_bindings:
 - embed_tokens

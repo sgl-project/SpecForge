@@ -228,13 +228,9 @@ def fill_absent_spec_defaults(payload: Mapping) -> dict:
         schema = architecture_spec(architectures[0]).schema
     except ValueError:
         return values
-    missing = {
-        name: default
-        for name, default in schema.absent_field_defaults().items()
-        if name not in spec
-    }
-    if missing:
-        values["spec_config"] = {**spec, **missing}
+    filled = schema.fill_absent_fields(spec)
+    if filled != spec:
+        values["spec_config"] = filled
     return values
 
 
