@@ -29,6 +29,10 @@ class DFlashSpec(ArchitectureSpec):
         if self.mtp is not None:
             self.mtp.validate_target(target)
 
+    @classmethod
+    def absent_field_defaults(cls) -> Mapping[str, object]:
+        return {"mtp": None}
+
     @property
     def mtp_conditioning(self) -> MTPConditioningSpec | None:
         return self.mtp

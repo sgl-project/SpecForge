@@ -269,20 +269,10 @@ class FSDPTrainingBackend(TrainingBackend):
         return None
 
     def learning_rate_metrics(self) -> Dict[str, float]:
-        group_lrs = getattr(self.optimizer, "group_learning_rates", None)
-        if not callable(group_lrs):
+        lr_metrics = getattr(self.optimizer, "learning_rate_metrics", None)
+        if not callable(lr_metrics):
             return {}
-        rates = group_lrs()
-        if (
-            "lr_matrix" in rates
-            and "lr_adamw" in rates
-            and float(rates["lr_matrix"]) != float(rates["lr_adamw"])
-        ):
-            return {
-                "lr_matrix": float(rates["lr_matrix"]),
-                "lr_adamw": float(rates["lr_adamw"]),
-            }
-        return {}
+        return {name: float(value) for name, value in lr_metrics().items()}
 
     @property
     def optimizer_state_is_replicated(self) -> bool:

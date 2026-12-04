@@ -95,12 +95,16 @@ class EagleDecoderStage(nn.Module):
         hidden_size: int,
         norm: NormSpec,
         norm_before_residual: bool,
+        attention_fusion: bool = False,
+        post_mlp_norm: bool = False,
         device=None,
         dtype=None,
     ):
         super().__init__()
         positive_int("hidden_size", hidden_size)
         boolean("norm_before_residual", norm_before_residual)
+        boolean("attention_fusion", attention_fusion)
+        boolean("post_mlp_norm", post_mlp_norm)
         if not isinstance(attention, nn.Module) or not isinstance(mlp, nn.Module):
             raise TypeError("attention and mlp must be constructed modules")
         self.hidden_size = hidden_size
@@ -108,9 +112,22 @@ class EagleDecoderStage(nn.Module):
         self.self_attn = attention
         self.mlp = mlp
         options = dict(hidden_size=hidden_size, device=device, dtype=dtype)
+        self.eh_proj = (
+            nn.Linear(
+                2 * hidden_size, hidden_size, bias=False, device=device, dtype=dtype
+            )
+            if attention_fusion
+            else None
+        )
+        self.pre_attention_layernorm = (
+            build_component("norm", norm, **options) if attention_fusion else None
+        )
         self.input_layernorm = build_component("norm", norm, **options)
         self.hidden_norm = build_component("norm", norm, **options)
         self.post_attention_layernorm = build_component("norm", norm, **options)
+        self.post_mlp_layernorm = (
+            build_component("norm", norm, **options) if post_mlp_norm else None
+        )
 
     def forward(
         self,
@@ -145,16 +162,12 @@ class EagleDecoderStage(nn.Module):
                 "EAGLE fuses features into queries, not a target KV context"
             )
         embeds, features = hidden.split(self.hidden_size, dim=-1)
-        residual = features
-        embeds = self.input_layernorm(embeds)
-        features = self.hidden_norm(features)
-        if self.norm_before_residual:
-            residual = features
+        attention_input, residual = self.prepare_fusion(embeds, features)
         kv_options = dict(kv_prefix=kv_prefix, output_kv=True) if output_kv else {}
         if kv_prefix is not None and not output_kv:
             raise ValueError("a K/V prefix requires output_kv=True")
         update = self.self_attn(
-            torch.cat((embeds, features), dim=-1),
+            attention_input,
             attention=inputs.attention,
             position_embeddings=inputs.position_embeddings,
             **kv_options,
@@ -171,3 +184,12 @@ class EagleDecoderStage(nn.Module):
             raise ValueError("mlp output must preserve the residual shape")
         hidden = hidden + update
         return EagleStageOutput(hidden, current_kv) if output_kv else hidden
+
+    def prepare_fusion(self, embeds, features):
+        residual = features
+        normed = self.hidden_norm(features)
+        fused = torch.cat((self.input_layernorm(embeds), normed), dim=-1)
+        if self.eh_proj is not None:
+            residual = self.eh_proj(fused)
+            return self.pre_attention_layernorm(residual), residual
+        return fused, normed if self.norm_before_residual else residual
