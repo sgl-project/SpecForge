@@ -57,9 +57,9 @@ class MHCConnection(ResidualConnection):
         self.fn = nn.Parameter(torch.empty((n + 2) * n, n * hidden_size, **options))
         self.scale = nn.Parameter(torch.empty(3, **options))
         self.base = nn.Parameter(torch.empty((n + 2) * n, **options))
-        self.reset_draft_parameters()
+        self._reset()
 
-    def reset_draft_parameters(self):
+    def _reset(self) -> None:
         # Training defaults: unit-variance scores, small scale, near-identity mixing.
         n = self.config.num_streams
         init.normal_(self.fn, mean=0.0, std=self.fn.shape[1] ** -0.5)
@@ -68,6 +68,9 @@ class MHCConnection(ResidualConnection):
         if not getattr(self.base, "_is_hf_initialized", False):
             init.zeros_(self.base)
             init.constant_(self.base[2 * n :].view(n, n).diagonal(), 4.0)
+
+    def reset_draft_parameters(self, *, initializer_range: float) -> None:
+        self._reset()
 
     def coefficients(self, streams: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         """Float32 read weights, write weights and the Sinkhorn-normalized mixer."""
@@ -133,12 +136,15 @@ class MHCHead(nn.Module):
         self.fn = nn.Parameter(torch.empty(n, n * hidden_size, **options))
         self.scale = nn.Parameter(torch.empty(1, **options))
         self.base = nn.Parameter(torch.empty(n, **options))
-        self.reset_draft_parameters()
+        self._reset()
 
-    def reset_draft_parameters(self):
+    def _reset(self) -> None:
         init.normal_(self.fn, mean=0.0, std=self.fn.shape[1] ** -0.5)
         init.constant_(self.scale, 0.01)
         init.zeros_(self.base)
+
+    def reset_draft_parameters(self, *, initializer_range: float) -> None:
+        self._reset()
 
     def forward(self, streams: Tensor) -> Tensor:
         with _float32(streams):

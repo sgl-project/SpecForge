@@ -21,10 +21,13 @@ class _ZeroLinear(nn.Linear):
     HF ``from_pretrained`` partial loads both behave identically.
     """
 
-    def reset_draft_parameters(self) -> None:
+    def _reset(self) -> None:
         init.zeros_(self.weight)
         if self.bias is not None:
             init.zeros_(self.bias)
+
+    def reset_draft_parameters(self, *, initializer_range: float) -> None:
+        self._reset()
 
 
 class NormalizedTokenFeatureFusion(nn.Module):
@@ -62,7 +65,7 @@ class NormalizedTokenFeatureFusion(nn.Module):
             dtype=dtype,
         )
         if residual:
-            self.fc.reset_draft_parameters()
+            self.fc._reset()
 
     def forward(self, embeddings: Tensor, features: Tensor) -> Tensor:
         if embeddings.ndim != 3 or embeddings.shape[-1] != self.hidden_size:
@@ -113,7 +116,7 @@ class LowRankMTPResidualConditioner(nn.Module):
             feature_size, rank, bias=False, device=device, dtype=dtype
         )
         self.up = _ZeroLinear(rank, hidden_size, bias=False, device=device, dtype=dtype)
-        self.up.reset_draft_parameters()
+        self.up._reset()
 
     def forward(self, embeddings: Tensor, features: Tensor) -> Tensor:
         if embeddings.ndim != 3 or embeddings.shape[-1] != self.hidden_size:
