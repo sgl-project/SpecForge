@@ -108,7 +108,7 @@ def resolved_defaults(cfg, draft):
 class RecipeExecutionDefaultsTest(unittest.TestCase):
     def test_every_recipe_is_recorded(self):
         recipes = sorted(
-            str(path.relative_to(RECIPES)) for path in RECIPES.rglob("*.yaml")
+            path.relative_to(RECIPES).as_posix() for path in RECIPES.rglob("*.yaml")
         )
         self.assertEqual(recipes, sorted(EXPECTED))
 

@@ -20,6 +20,8 @@ class ResidualConnection(nn.Module, ABC):
 
 
 class ResidualStreams(nn.Module, ABC):
+    """Residual layout; its builders take hidden_size, device and dtype."""
+
     @abstractmethod
     def expand(self, hidden: Tensor) -> Tensor:
         """Enter the residual layout consumed by decoder layers."""
