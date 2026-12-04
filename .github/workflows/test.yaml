@@ -85,16 +85,15 @@ jobs:
           if [ ! -d "$CI_VENV_ROOT/sf" ]; then
             uv venv --relocatable "$CI_VENV_ROOT/sf" -p 3.11
           fi
-          source "$CI_VENV_ROOT/sf/bin/activate"
-          uv pip install wheel setuptools setuptools-rust setuptools-scm psutil packaging ninja
-          uv pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cu130
-          uv pip install -v . --no-build-isolation --prerelease=allow \
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" wheel setuptools setuptools-rust setuptools-scm psutil packaging ninja
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cu130
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" -v . --no-build-isolation --prerelease=allow \
             "sglang @ git+https://github.com/sgl-project/sglang.git@${SGLANG_COMMIT}#subdirectory=python"
-          uv pip install --no-deps plugins/sglang-spec-capture
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" --no-deps plugins/sglang-spec-capture
           # The live server-capture gate needs the Mooncake client AND the
           # mooncake_master console script; the isolated venv cannot see the
           # container's site-packages. cu130 image -> the cuda13 wheel.
-          uv pip install mooncake-transfer-engine-cuda13
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" mooncake-transfer-engine-cuda13
 
       - name: Install pinned plugin capture environment
         if: env.CI_ENV_HIT != '1'
@@ -116,7 +115,8 @@ jobs:
         timeout-minutes: 30
         shell: bash
         run: |
-          source "$CI_VENV_ROOT/sf/bin/activate"
+          export VIRTUAL_ENV="$CI_VENV_ROOT/sf"
+          export PATH="$VIRTUAL_ENV/bin:$PATH"
           bash .github/workflows/scripts/ensure_flash_attention.sh
 
       - name: Save dependency cache
