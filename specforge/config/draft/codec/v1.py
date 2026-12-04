@@ -207,15 +207,12 @@ def encode_config(config: DraftConfig) -> dict:
     return payload
 
 
-def fill_absent_mtp(payload: Mapping) -> dict:
-    """Mark a payload written before ``spec_config.mtp`` existed as unconditioned.
+def fill_absent_spec_defaults(payload: Mapping) -> dict:
+    """Fill omitted optional spec_config fields declared by the architecture schema.
 
-    An architecture with an ``mtp`` field whose ``spec_config`` omits it gets
-    ``mtp: null``; any other payload (including unregistered architectures) is
-    returned unchanged so downstream ``decode_config`` produces the
-    authoritative schema/extension error. YAML parsing and canonical
-    checkpoint/resume loading call this explicitly; ``decode_config`` stays
-    strict.
+    Any other payload (including unregistered architectures) is returned
+    unchanged so downstream decode_config produces the authoritative
+    schema/extension error. decode_config itself stays strict.
     """
     values = dict(payload)
     architectures = values.get("architectures")
@@ -225,16 +222,25 @@ def fill_absent_mtp(payload: Mapping) -> dict:
         or len(architectures) != 1
         or type(architectures[0]) is not str
         or not isinstance(spec, Mapping)
-        or "mtp" in spec
     ):
         return values
     try:
         schema = architecture_spec(architectures[0]).schema
     except ValueError:
         return values
-    if "mtp" in {field.name for field in fields(schema)}:
-        values["spec_config"] = {**spec, "mtp": None}
+    missing = {
+        name: default
+        for name, default in schema.absent_field_defaults().items()
+        if name not in spec
+    }
+    if missing:
+        values["spec_config"] = {**spec, **missing}
     return values
+
+
+def fill_absent_mtp(payload: Mapping) -> dict:
+    """Backward-compatible alias for fill_absent_spec_defaults."""
+    return fill_absent_spec_defaults(payload)
 
 
 def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConfig:
@@ -272,7 +278,7 @@ def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConf
     values.setdefault("model_type", MODEL_TYPE)
     values.setdefault("conv_configs", {})
     # YAML omission means no external MTP conditioning; canonical decode stays strict.
-    values = fill_absent_mtp(values)
+    values = fill_absent_spec_defaults(values)
     # YAML omission means inherit the explicitly supplied model-level RoPE.
     # Canonical decoding remains strict and requires the resolved choice.
     if isinstance(values.get("attention_configs"), Mapping):
