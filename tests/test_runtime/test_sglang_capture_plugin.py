@@ -81,11 +81,13 @@ def _logits_output(num_rows, *, aux_width=6, hidden=2, last=True, indices=None):
 class FakeSink:
     def __init__(self):
         self.submissions = []
+        self.ready_events = []
         self.discard_sample = mock.Mock()
 
     def submit_samples(self, samples, *, ready_event=None):
         future = Future()
         self.submissions.append((samples, future))
+        self.ready_events.append(ready_event)
         return future
 
 
@@ -677,259 +679,205 @@ class TestChunkedPrefill(unittest.TestCase):
         if device is not None:
             device.copy_to_host(_host_copy).consume(batch, [])
 
-    def test_assembles_multi_chunk_prefill_including_mtp_hidden(self):
+    @staticmethod
+    def _logits(aux, last, mtp=None):
+        return SimpleNamespace(
+            hidden_states=aux,
+            last_hidden_states=last,
+            mtp_hidden_states=mtp,
+            hidden_states_token_indices=None,
+        )
+
+    def test_assembles_interleaved_chunked_and_single_shot_prefills(self):
         runtime = _runtime()
-        spec = _spec("s", features=("aux", "last_hidden"))
-        spec["features"]["mtp_hidden"] = "mtp_hidden_states"
-        full_aux = torch.arange(10 * 6, dtype=torch.float32).view(10, 6)
-        full_last = torch.arange(10 * 2, dtype=torch.float32).view(10, 2) * -1.0
-        full_mtp = torch.arange(10 * 4, dtype=torch.float32).view(10, 4) * 0.5
-        req = _req("r", 10, spec, finished=False)
+        spec_c = _spec("c")
+        spec_c["features"]["mtp_hidden"] = "mtp_hidden_states"
+        req_c = _req("c", 6, spec_c, finished=False)
+        c_aux, c_last, c_mtp = torch.randn(6, 6), torch.randn(6, 2), torch.randn(6, 4)
 
-        for start, length, is_last in ((0, 4, False), (4, 4, False), (8, 2, True)):
-            req.finished = lambda done=is_last: done
-            logits = SimpleNamespace(
-                hidden_states=full_aux[start : start + length].clone(),
-                last_hidden_states=full_last[start : start + length].clone(),
-                mtp_hidden_states=full_mtp[start : start + length].clone(),
-                hidden_states_token_indices=None,
-            )
-            self._run_step(runtime, [req], [length], [start], logits)
-            if not is_last:
-                self.assertEqual(runtime.sink.submissions, [])
-                self.assertEqual(runtime.results, {})
-                self.assertIn("r", runtime._partials)
-
-        self.assertNotIn("r", runtime._partials)
-        self.assertEqual(len(runtime.sink.submissions), 1)
-        samples, future = runtime.sink.submissions[0]
-        self.assertEqual(len(samples), 1)
-        sub_spec, aux, last, mtp = samples[0]
-        self.assertEqual(sub_spec["sample_id"], "s")
-        torch.testing.assert_close(aux, full_aux)
-        torch.testing.assert_close(last, full_last)
-        torch.testing.assert_close(mtp, full_mtp)
-        runtime.defer_response.assert_called_once()
-        completion = runtime.defer_response.call_args.args[1]
-        future.set_result([{"sample_id": "s", "ok": True}])
-        completion.result()
-        self.assertEqual(runtime.results["r"], {"sample_id": "s", "ok": True})
-
-    def test_mixed_batch_with_unchunked_and_multiple_chunked_requests(self):
-        runtime = _runtime()
-        req_c = _req("c", 6, _spec("c"), finished=False)
-        c_aux = torch.randn(6, 6)
-        c_last = torch.randn(6, 2)
         self._run_step(
             runtime,
             [req_c],
             [4],
             [0],
-            SimpleNamespace(
-                hidden_states=c_aux[:4],
-                last_hidden_states=c_last[:4],
-                hidden_states_token_indices=None,
-            ),
+            self._logits(c_aux[:4].clone(), c_last[:4].clone(), c_mtp[:4].clone()),
         )
         self.assertEqual(runtime.sink.submissions, [])
 
         req_plain = _req("plain", 2, finished=True)
-        req_a = _req("a", 3, _spec("a"), finished=True)
-        req_b = _req("b", 5, _spec("b"), finished=False)
+        req_single = _req("single", 3, _spec("single"), finished=True)
+        req_aux = _req("aux", 5, _spec("aux", features=("aux",)), finished=False)
         req_c.finished = lambda: True
 
-        a_aux, a_last = torch.randn(3, 6), torch.randn(3, 2)
+        s_aux, s_last = torch.randn(3, 6), torch.randn(3, 2)
         b_aux, b_last = torch.randn(5, 6), torch.randn(5, 2)
-        batch_aux = torch.cat([torch.zeros(2, 6), a_aux, b_aux[:3], c_aux[4:]], dim=0)
-        batch_last = torch.cat(
-            [torch.zeros(2, 2), a_last, b_last[:3], c_last[4:]], dim=0
-        )
         self._run_step(
             runtime,
-            [req_plain, req_a, req_b, req_c],
+            [req_plain, req_single, req_aux, req_c],
             [2, 3, 3, 2],
             [0, 0, 0, 4],
-            SimpleNamespace(
-                hidden_states=batch_aux,
-                last_hidden_states=batch_last,
-                hidden_states_token_indices=None,
+            self._logits(
+                torch.cat([torch.zeros(2, 6), s_aux, b_aux[:3], c_aux[4:]], dim=0),
+                torch.cat([torch.zeros(2, 2), s_last, b_last[:3], c_last[4:]], dim=0),
+                torch.cat([torch.zeros(8, 4), c_mtp[4:]], dim=0),
             ),
         )
-        self.assertEqual(len(runtime.sink.submissions), 1)
         samples, _ = runtime.sink.submissions[0]
-        self.assertEqual([s[0]["sample_id"] for s in samples], ["a", "c"])
-        torch.testing.assert_close(samples[0][1], a_aux)
-        torch.testing.assert_close(samples[0][2], a_last)
+        self.assertEqual([s[0]["sample_id"] for s in samples], ["single", "c"])
+        torch.testing.assert_close(samples[0][1], s_aux)
+        torch.testing.assert_close(samples[0][2], s_last)
         torch.testing.assert_close(samples[1][1], c_aux)
         torch.testing.assert_close(samples[1][2], c_last)
-        self.assertIn("b", runtime._partials)
-        self.assertNotIn("c", runtime._partials)
+        torch.testing.assert_close(samples[1][3], c_mtp)
+        # Only requested artifacts allocate buffers in _PartialCapture.
+        self.assertIsNone(runtime._partials["aux"].last_hidden)
+        self.assertIsNone(runtime._partials["aux"].mtp_hidden)
 
-        req_b.finished = lambda: True
+        req_aux.finished = lambda: True
         self._run_step(
-            runtime,
-            [req_b],
-            [2],
-            [3],
-            SimpleNamespace(
-                hidden_states=b_aux[3:],
-                last_hidden_states=b_last[3:],
-                hidden_states_token_indices=None,
+            runtime, [req_aux], [2], [3], self._logits(b_aux[3:], b_last[3:])
+        )
+        aux_samples, _ = runtime.sink.submissions[1]
+        torch.testing.assert_close(aux_samples[0][1], b_aux)
+        self.assertIsNone(aux_samples[0][2])
+        self.assertEqual(runtime._partials, {})
+
+    def test_invalid_chunk_sequences_report_errors_and_clear_partials(self):
+        cases = (
+            (
+                "prefix_cache",
+                8,
+                [(2, 3, False, True), (5, 3, True, True)],
+                "prefix cache",
+            ),
+            (
+                "discontinuity",
+                10,
+                [(0, 4, False, True), (6, 4, True, True)],
+                "discontinuity",
+            ),
+            (
+                "early_missing",
+                8,
+                [(0, 4, False, False), (4, 4, True, True)],
+                "last_hidden",
+            ),
+            ("premature_finish", 8, [(0, 4, True, True)], "finished after 4 of 8"),
+            (
+                "unfinished_final",
+                8,
+                [(0, 4, False, True), (4, 4, False, True)],
+                "max_new_tokens=0",
+            ),
+            ("overflow", 4, [(2, 3, False, True)], "exceeds 4 prompt tokens"),
+            (
+                "negative_prefix",
+                4,
+                [(-1, 4, True, True)],
+                "invalid prefill chunk range",
             ),
         )
-        self.assertEqual(len(runtime.sink.submissions), 2)
-        b_samples, _ = runtime.sink.submissions[1]
-        torch.testing.assert_close(b_samples[0][1], b_aux)
-        torch.testing.assert_close(b_samples[0][2], b_last)
-        self.assertEqual(runtime._partials, {})
+        for name, prompt_len, steps, match in cases:
+            with self.subTest(case=name):
+                runtime = _runtime()
+                req = _req(name, prompt_len, _spec(name), finished=False)
+                for idx, (prefix, length, finished, has_last) in enumerate(steps):
+                    req.finished = lambda done=finished: done
+                    self._run_step(
+                        runtime,
+                        [req],
+                        [length],
+                        [prefix],
+                        _logits_output(length, last=has_last),
+                    )
+                    if idx < len(steps) - 1:
+                        self.assertNotIn(name, runtime.results)
+                self.assertIn(match, runtime.results[name]["error"])
+                self.assertEqual(runtime.sink.submissions, [])
+                self.assertEqual(runtime._partials, {})
 
-    def test_prefix_cache_hit_without_prior_chunk_is_error(self):
         runtime = _runtime()
-        req = _req("cached", 4, _spec("c"), finished=True)
-        self._run_step(runtime, [req], [2], [2], _logits_output(2))
-        self.assertIn("prefix cache", runtime.results["cached"]["error"])
-        self.assertEqual(runtime.sink.submissions, [])
+        bad_json = _req("bad_json", 4, finished=True)
+        bad_json.sampling_params.custom_params = {"spec_capture": "{bad"}
+        self._run_step(runtime, [bad_json], [2], [2], _logits_output(2))
+        self.assertIn("invalid spec_capture", runtime.results["bad_json"]["error"])
         self.assertEqual(runtime._partials, {})
 
-        req2 = _req("cached2", 8, _spec("c2"), finished=False)
-        self._run_step(runtime, [req2], [3], [2], _logits_output(3))
-        self.assertNotIn("cached2", runtime.results)
-        req2.finished = lambda: True
-        self._run_step(runtime, [req2], [3], [5], _logits_output(3))
-        self.assertIn("prefix cache", runtime.results["cached2"]["error"])
-        self.assertEqual(runtime.sink.submissions, [])
-        self.assertEqual(runtime._partials, {})
+    def test_retraction_restart_and_abort_cleanup(self):
+        import gc
 
-    def test_chunk_discontinuity_reports_error_and_releases_buffer(self):
-        runtime = _runtime()
-        req = _req("gap", 10, _spec("g"), finished=False)
-        self._run_step(runtime, [req], [4], [0], _logits_output(4))
-        self.assertIsNotNone(runtime._partials["gap"].aux)
-        req.finished = lambda: True
-        self._run_step(runtime, [req], [4], [6], _logits_output(4))
-        self.assertIn("discontinuity", runtime.results["gap"]["error"])
-        self.assertEqual(runtime.sink.submissions, [])
-        self.assertEqual(runtime._partials, {})
+        class FINISH_ABORT:
+            pass
 
-    def test_early_chunk_error_propagates_to_final_chunk(self):
-        runtime = _runtime()
-        req = _req("bad", 8, _spec("b"), finished=False)
-        self._run_step(runtime, [req], [4], [0], _logits_output(4, last=False))
-        self.assertEqual(runtime.results, {})
-        self.assertIsNone(runtime._partials["bad"].aux)
-        req.finished = lambda: True
-        self._run_step(runtime, [req], [4], [4], _logits_output(4, last=True))
-        self.assertIn("last_hidden", runtime.results["bad"]["error"])
-        self.assertEqual(runtime.sink.submissions, [])
-        self.assertEqual(runtime._partials, {})
+        class _WeakNamespace(SimpleNamespace):
+            pass
 
-    def test_premature_finish_and_unfinished_final_chunk_report_errors(self):
-        runtime = _runtime()
-        early = _req("early", 8, _spec("e"), finished=True)
-        self._run_step(runtime, [early], [4], [0], _logits_output(4))
-        self.assertIn("finished after 4 of 8", runtime.results["early"]["error"])
-        self.assertEqual(runtime._partials, {})
-
-        decode = _req("decode", 8, _spec("d"), finished=False)
-        self._run_step(runtime, [decode], [4], [0], _logits_output(4))
-        self._run_step(runtime, [decode], [4], [4], _logits_output(4))
-        self.assertIn("max_new_tokens=0", runtime.results["decode"]["error"])
-        self.assertEqual(runtime.sink.submissions, [])
-        self.assertEqual(runtime._partials, {})
-
-    def test_retracted_request_restarting_from_zero_replaces_stale_partial(self):
+        # Retraction restart from prefix_len=0 replaces stale partial.
         runtime = _runtime()
         req = _req("retract", 6, _spec("r"), finished=False)
         self._run_step(runtime, [req], [3], [0], _logits_output(3))
-        fresh_aux = torch.ones(6, 6) * 7.0
-        fresh_last = torch.ones(6, 2) * -3.0
+        fresh_aux, fresh_last = torch.ones(6, 6) * 7.0, torch.ones(6, 2) * -3.0
         self._run_step(
-            runtime,
-            [req],
-            [3],
-            [0],
-            SimpleNamespace(
-                hidden_states=fresh_aux[:3],
-                last_hidden_states=fresh_last[:3],
-                hidden_states_token_indices=None,
-            ),
+            runtime, [req], [3], [0], self._logits(fresh_aux[:3], fresh_last[:3])
         )
         req.finished = lambda: True
         self._run_step(
-            runtime,
-            [req],
-            [3],
-            [3],
-            SimpleNamespace(
-                hidden_states=fresh_aux[3:],
-                last_hidden_states=fresh_last[3:],
-                hidden_states_token_indices=None,
-            ),
+            runtime, [req], [3], [3], self._logits(fresh_aux[3:], fresh_last[3:])
         )
-        samples, _ = runtime.sink.submissions[0]
-        torch.testing.assert_close(samples[0][1], fresh_aux)
-        torch.testing.assert_close(samples[0][2], fresh_last)
+        torch.testing.assert_close(runtime.sink.submissions[0][0][0][1], fresh_aux)
 
-    def test_aborted_request_gc_releases_partial_buffers(self):
-        import gc
-
-        class WeakReq:
-            def __init__(self, rid, prompt_len, spec):
-                self.rid = rid
-                self.origin_input_ids = list(range(prompt_len))
-                self.sampling_params = SimpleNamespace(
-                    custom_params={"spec_capture": json.dumps(spec)}
-                )
-                self.multimodal_inputs = None
-
-            def finished(self):
-                return False
-
+        # Overlap mid-chunk FINISH_ABORT clears _partials without leaking runtime.results.
         runtime = _runtime()
-        req = WeakReq("aborted", 8, _spec("a"))
-        self._run_step(runtime, [req], [4], [0], _logits_output(4))
-        self.assertIn("aborted", runtime._partials)
-        buf_ref = weakref.ref(runtime._partials["aborted"].aux)
-        del req
+        mid = _req("mid_abort", 8, _spec("m"), finished=False)
+        self._run_step(runtime, [mid], [4], [0], _logits_output(4))
+        mid.finished_reason = FINISH_ABORT()
+        mid.finished = lambda: True
+        self._run_step(runtime, [mid], [4], [4], _logits_output(4))
+        self.assertEqual(runtime._partials, {})
+        self.assertEqual(runtime.results, {})
+        self.assertEqual(runtime.sink.submissions, [])
+
+        # Request GC'd between chunks releases partial buffers via weakref.finalize.
+        dropped = _WeakNamespace(
+            **vars(_req("gc_abort", 8, _spec("g"), finished=False))
+        )
+        self._run_step(runtime, [dropped], [4], [0], _logits_output(4))
+        buf_ref = weakref.ref(runtime._partials["gc_abort"].aux)
+        del dropped
         gc.collect()
-        self.assertNotIn("aborted", runtime._partials)
+        self.assertNotIn("gc_abort", runtime._partials)
         self.assertIsNone(buf_ref())
 
-    def test_allocates_only_requested_artifacts(self):
-        runtime = _runtime()
-        spec = _spec("aux_only", features=("aux",))
-        req = _req("r", 8, spec, finished=False)
-        self._run_step(runtime, [req], [4], [0], _logits_output(4, last=True))
-        partial = runtime._partials["r"]
-        self.assertIsNotNone(partial.aux)
-        self.assertIsNone(partial.last_hidden)
-        self.assertIsNone(partial.mtp_hidden)
-
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for gpu_put test")
-    def test_gpu_put_chunked_prefill_assembles_on_device(self):
+    def test_gpu_put_chunked_prefill_assembles_across_streams(self):
         runtime = _runtime(gpu_put=True)
         req = _req("gpu_r", 6, _spec("g"), finished=False)
-        full_aux = torch.randn(6, 6, device="cuda")
-        full_last = torch.randn(6, 2, device="cuda")
+        full_aux, full_last = torch.randn(6, 6, device="cuda"), torch.randn(
+            6, 2, device="cuda"
+        )
+        forward_stream, schedule_stream = torch.cuda.Stream(), torch.cuda.Stream()
 
         for start, length, is_last in ((0, 4, False), (4, 2, True)):
             req.finished = lambda done=is_last: done
             batch = SimpleNamespace(reqs=[req])
-            logits = SimpleNamespace(
-                hidden_states=full_aux[start : start + length].clone(),
-                last_hidden_states=full_last[start : start + length].clone(),
-                hidden_states_token_indices=None,
-            )
-            device = runtime.observer.after_forward(
-                batch, _forward_batch([length], [start]), logits, can_run_graph=False
-            )
-            device.copy_to_host(_host_copy).consume(batch, [])
+            with torch.cuda.stream(forward_stream):
+                logits = self._logits(
+                    full_aux[start : start + length].clone(),
+                    full_last[start : start + length].clone(),
+                )
+                device = runtime.observer.after_forward(
+                    batch,
+                    _forward_batch([length], [start]),
+                    logits,
+                    can_run_graph=False,
+                )
+                host = device.copy_to_host(_host_copy)
+            with torch.cuda.stream(schedule_stream):
+                host.consume(batch, [])
 
-        torch.cuda.synchronize()
-        self.assertEqual(len(runtime.sink.submissions), 1)
+        runtime.sink.ready_events[0].synchronize()
         samples, _ = runtime.sink.submissions[0]
-        self.assertTrue(samples[0][1].is_cuda)
-        self.assertTrue(samples[0][2].is_cuda)
+        self.assertTrue(samples[0][1].is_cuda and samples[0][2].is_cuda)
         torch.testing.assert_close(samples[0][1], full_aux)
         torch.testing.assert_close(samples[0][2], full_last)
 
