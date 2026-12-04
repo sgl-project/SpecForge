@@ -6,7 +6,6 @@ import math
 from typing import TYPE_CHECKING, Callable, Dict, Tuple
 from warnings import warn
 
-from torch.optim.lr_scheduler import CosineAnnealingLR as _CosineAnnealingLR
 from torch.optim.lr_scheduler import LRScheduler as _LRScheduler
 
 if TYPE_CHECKING:
@@ -14,11 +13,8 @@ if TYPE_CHECKING:
 
 
 def warmup_steps_from_ratio(ratio: float, total_steps: int) -> int:
-    """Keep a positive warmup ratio only when a full optimizer step exists."""
-    steps = int(ratio * total_steps)
-    if ratio > 0.0 and steps == 0 and total_steps > 1:
-        return 1
-    return steps
+    """Return the number of complete optimizer steps in a warmup period."""
+    return int(ratio * total_steps)
 
 
 class _TwoStageScheduler(_LRScheduler):
@@ -97,7 +93,7 @@ class _WarmupScheduler(_TwoStageScheduler):
             if not self.finished:
                 self.after_scheduler.base_lrs = self.base_lrs
                 self.finished = True
-            return self.after_scheduler.get_lr()
+            return list(self.after_scheduler.get_last_lr())
 
         return [(self.last_epoch + 1) / self.warmup_epochs * lr for lr in self.base_lrs]
 
@@ -114,25 +110,22 @@ class _WarmupScheduler(_TwoStageScheduler):
             return super().step(epoch)
 
 
-def _cosine_multiplier(step: int, total_steps: int, warmup_steps: int) -> float:
-    """Linear warmup, then a cosine curve clamped to [0, 1]."""
-    if warmup_steps > 0 and step < warmup_steps:
-        return (step + 1) / warmup_steps
-    decay_steps = max(1, total_steps - warmup_steps)
+def _cosine_decay(step: int, total_steps: int, warmup_steps: int) -> float:
+    """Cosine decay multiplier in [0, 1], clamped past total_steps."""
+    decay_steps = total_steps - warmup_steps
     progress = min(1.0, max(0.0, (step - warmup_steps) / decay_steps))
     return 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
-class CosineAnnealingWarmupLR(_WarmupScheduler):
-    """Cosine annealing learning rate scheduler with learning rate warmup. A linear warmup schedule will be applied.
+class CosineAnnealingWarmupLR(_LRScheduler):
+    """Cosine annealing learning rate scheduler with linear warmup.
 
     Args:
         optimizer (:class:`torch.optim.Optimizer`): Wrapped optimizer.
         total_steps (int): Number of total training steps.
         warmup_steps (int, optional): Number of warmup steps, defaults to 0.
-        eta_min (int, optional): Minimum learning rate, defaults to 0.
-        last_epoch (int, optional): The index of last epoch, defaults to -1. When last_epoch=-1,
-            the schedule is started from the beginning or When last_epoch=-1, sets initial lr as lr.
+        eta_min (float, optional): Minimum learning rate, defaults to 0.
+        last_epoch (int, optional): The index of last epoch, defaults to -1.
     """
 
     def __init__(
@@ -143,44 +136,47 @@ class CosineAnnealingWarmupLR(_WarmupScheduler):
         eta_min: float = 0.0,
         last_epoch: int = -1,
     ):
-        self.total_steps = total_steps
-        self.eta_min = eta_min
+        if total_steps <= 0:
+            raise ValueError(f"total_steps must be positive, got {total_steps}")
         if not 0 <= warmup_steps < total_steps:
             raise ValueError(
                 "warmup_steps must be in [0, total_steps), got "
                 f"{warmup_steps} for total_steps={total_steps}"
             )
-        base_scheduler = _CosineAnnealingLR(
-            optimizer,
-            total_steps - warmup_steps,
-            eta_min=eta_min,
-            last_epoch=last_epoch,
-        )
-        super().__init__(optimizer, warmup_steps, base_scheduler, last_epoch=last_epoch)
+        self.total_steps = int(total_steps)
+        self.warmup_steps = int(warmup_steps)
+        self.eta_min = float(eta_min)
+        super().__init__(optimizer, last_epoch=last_epoch)
 
     def get_lr(self):
-        if self.last_epoch >= self.warmup_epochs:
-            if not self.finished:
-                self.after_scheduler.base_lrs = self.base_lrs
-                self.finished = True
-            multiplier = _cosine_multiplier(
-                self.last_epoch, self.total_steps, self.warmup_epochs
-            )
-            return [
-                self.eta_min + (base_lr - self.eta_min) * multiplier
-                for base_lr in self.base_lrs
-            ]
-        return super().get_lr()
+        if self.warmup_steps > 0 and self.last_epoch < self.warmup_steps:
+            scale = (self.last_epoch + 1) / self.warmup_steps
+            return [base_lr * scale for base_lr in self.base_lrs]
+        decay = _cosine_decay(self.last_epoch, self.total_steps, self.warmup_steps)
+        return [
+            self.eta_min + (base_lr - self.eta_min) * decay
+            for base_lr in self.base_lrs
+        ]
 
-    def step(self, epoch=None):
-        # Entirely local timeline: never delegate a second step into this
-        # wrapper's nested scheduler, including its initialization.
-        return _LRScheduler.step(self, epoch)
+    def state_dict(self):
+        return {
+            "last_epoch": self.last_epoch,
+            "base_lrs": list(self.base_lrs),
+            "_last_lr": list(self._last_lr),
+            "total_steps": self.total_steps,
+            "warmup_steps": self.warmup_steps,
+            "eta_min": self.eta_min,
+        }
 
     def load_state_dict(self, state_dict):
-        super().load_state_dict(state_dict)
-        # Older wrapper snapshots retain the floor on the nested scheduler.
-        self.eta_min = getattr(self.after_scheduler, "eta_min", self.eta_min)
+        self.last_epoch = int(state_dict["last_epoch"])
+        self.base_lrs = list(state_dict["base_lrs"])
+        self._last_lr = list(state_dict["_last_lr"])
+        self.total_steps = int(state_dict["total_steps"])
+        self.warmup_steps = int(state_dict["warmup_steps"])
+        self.eta_min = float(state_dict["eta_min"])
+        for param_group, lr in zip(self.optimizer.param_groups, self._last_lr):
+            param_group["lr"] = lr
 
 
 class _FlatLR(_LRScheduler):
@@ -270,8 +266,10 @@ def validate_scheduler_spec(
 
 def _cosine_factor(step: int, spec: SchedulerSpec) -> float:
     warmup = warmup_steps_from_ratio(spec.warmup_ratio, spec.total_steps)
-    multiplier = _cosine_multiplier(step, spec.total_steps, warmup)
-    return spec.min_lr_ratio + (1.0 - spec.min_lr_ratio) * multiplier
+    if warmup > 0 and step < warmup:
+        return (step + 1) / warmup
+    decay = _cosine_decay(step, spec.total_steps, warmup)
+    return spec.min_lr_ratio + (1.0 - spec.min_lr_ratio) * decay
 
 
 def _linear_factor(step: int, spec: SchedulerSpec) -> float:
@@ -279,7 +277,7 @@ def _linear_factor(step: int, spec: SchedulerSpec) -> float:
     warmup = warmup_steps_from_ratio(spec.warmup_ratio, total)
     if warmup > 0 and step < warmup:
         return (step + 1) / warmup
-    decay_steps = max(1, total - warmup)
+    decay_steps = total - warmup
     progress = min(1.0, max(0.0, (step - warmup) / decay_steps))
     return spec.min_lr_ratio + (1.0 - spec.min_lr_ratio) * (1.0 - progress)
 
