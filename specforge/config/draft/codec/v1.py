@@ -10,6 +10,7 @@ from dataclasses import fields, is_dataclass
 from .._validation import positive_int
 from ..model import DraftConfig
 from ..registry import architecture_spec
+from ..residual import MHCResidualSpec
 from ._schema import _construct
 from .components import decode_component, decode_layer, encode_component, encode_layer
 from .nodes import decode_node, encode_node
@@ -282,6 +283,10 @@ def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConf
             )
             for name, node in values["attention_configs"].items()
         }
+    # YAML omission means DeepSeek-V4.1's mHC read; canonical decode stays strict.
+    residual = values.get("residual_config")
+    if isinstance(residual, Mapping) and residual.get("type") == MHCResidualSpec.type:
+        values["residual_config"] = {"pre_from_prev": True, **residual}
     if "draft_vocab_size" not in values and "vocab_size" in values:
         values["draft_vocab_size"] = values["vocab_size"]
     values.setdefault("initializer_range", 0.02)

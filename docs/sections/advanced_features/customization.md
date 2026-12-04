@@ -105,12 +105,13 @@ residual_config:
   num_streams: 4
   sinkhorn_iters: 20
   eps: 1.0e-06          # read floor and Sinkhorn epsilon
-  pre_from_prev: false  # false: DeepSeek-V4; true: DeepSeek-V4.1
+  pre_from_prev: true   # DeepSeek-V4.1, the default when omitted; false: DeepSeek-V4
 ```
 
-With `pre_from_prev: false` each sublayer reads with the mix of its own input and a
-learned head collapses the streams; with `true` it reads with the mix the previous
-sublayer computed, and the last mix collapses them. DFlash, DFlash2, DSpark and Domino
+With `pre_from_prev: true`, which a YAML file may omit, each sublayer reads with the
+mix the previous sublayer computed and the last mix collapses the streams; with `false`
+it reads with the mix of its own input and a learned head collapses them. Saved
+configurations always record the value. DFlash, DFlash2, DSpark and Domino
 accept `mhc`; DSpine, EAGLE3, P-EAGLE and MTP need a single stream and reject it
 during validation. The coefficient parameters are stored in the draft dtype and
 computed in FP32, and the mix input's RMS uses the `eps` of `norm_config`.
