@@ -33,6 +33,8 @@ def hard_label_prefix_counts(
     covered: torch.Tensor,
     selector_hit: Optional[torch.Tensor],
     supervised: torch.Tensor,
+    *,
+    prefix_pad: int = 1,
 ) -> PrefixCounts:
     """Count reached and accepted slots, stopping at the first miss or mask.
 
@@ -49,7 +51,7 @@ def hard_label_prefix_counts(
     oracle_reached, oracle_accepted = _prefix_events(covered, supervised)
 
     def count(events):
-        return F.pad(events.float().sum(dim=(0, 1)), (1, 0))
+        return F.pad(events.float().sum(dim=(0, 1)), (prefix_pad, 0))
 
     return PrefixCounts(
         reached=torch.stack(

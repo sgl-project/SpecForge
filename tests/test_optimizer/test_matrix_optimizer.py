@@ -51,7 +51,7 @@ _FSDP2_BF16 = PrecisionSpec.resolve(runtime="fsdp2", model_dtype=torch.bfloat16)
 
 
 # ---------------------------------------------------------------------------
-# Golden parameter partition manifests for all 9 canonical draft architectures
+# Golden parameter partition manifests for every canonical draft
 # ---------------------------------------------------------------------------
 
 
@@ -94,9 +94,16 @@ def _merge(*dicts: Dict[str, str]) -> Dict[str, str]:
     return merged
 
 
-# Every canonical draft architecture must have an explicit golden partition.
-# Adding a parameter or a new canonical architecture fails the test until its
-# matrix vs auxiliary AdamW placement is explicitly reviewed and recorded here.
+def _golden_key(draft) -> str:
+    """The architecture, suffixed when MTP conditioning adds parameters to it."""
+    if draft.spec_config.mtp_conditioning is not None:
+        return f"{draft.architecture}+mtp"
+    return draft.architecture
+
+
+# Every canonical draft must have an explicit golden partition. Adding a
+# parameter, an architecture or a variant with its own parameters fails the test
+# until its matrix vs auxiliary AdamW placement is reviewed and recorded here.
 GOLDEN_CANONICAL_PARTITIONS: Dict[str, Dict[str, str]] = {
     "DFlashDraftModel": _merge(
         _decoder_layer_entries(0),
@@ -164,13 +171,16 @@ GOLDEN_CANONICAL_PARTITIONS: Dict[str, Dict[str, str]] = {
             "injection.predecessor_gate.weight": "adamw_decay",
         },
     ),
-    "DMTPDraftModel": _merge(
+    "DFlash2DraftModel+mtp": _merge(
         _decoder_layer_entries(0),
         _decoder_layer_entries(1),
         {
             "backbone.final_norm.weight": "adamw_no_decay",
             "fusion.fc.weight": "adamw_decay",
             "fusion.hidden_norm.weight": "adamw_no_decay",
+            "candidate_selector.predecessor_codebook": "adamw_decay",
+            "candidate_selector.successor_codebook": "adamw_decay",
+            "candidate_selector.hidden_projection.weight": "adamw_decay",
             "mtp_fusion.pre_fc_norm_embedding.weight": "adamw_no_decay",
             "mtp_fusion.pre_fc_norm_hidden.weight": "adamw_no_decay",
             "mtp_fusion.fc.weight": "adamw_decay",
@@ -218,7 +228,7 @@ GOLDEN_CANONICAL_HIGH_DIM: Dict[str, Tuple[str, ...]] = {
     "DSparkDraftModel": (),
     "DominoDraftModel": (),
     "DSpineDraftModel": (),
-    "DMTPDraftModel": (),
+    "DFlash2DraftModel+mtp": (),
     "MTPDraftModel": (),
     "Eagle3DraftModel": (),
     "PEagleDraftModel": ("mask_hidden",),
@@ -509,18 +519,19 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
 class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
     maxDiff = None
 
-    def test_all_nine_canonical_draft_architectures_match_golden_manifests(self):
+    def test_every_canonical_draft_matches_its_golden_manifest(self):
         all_drafts = drafts()
         self.assertEqual(
-            set(GOLDEN_CANONICAL_PARTITIONS),
-            {d.architecture for d in all_drafts},
-            "Every canonical draft architecture must have a golden muon_matrix manifest",
+            sorted(GOLDEN_CANONICAL_PARTITIONS),
+            sorted(_golden_key(d) for d in all_drafts),
+            "Every canonical draft must have its own golden muon_matrix manifest",
         )
         with tempfile.TemporaryDirectory() as tmp:
             target = target_directory(Path(tmp))
             tw = TargetWeights(str(target))
             for draft in all_drafts:
-                with self.subTest(architecture=draft.architecture):
+                key = _golden_key(draft)
+                with self.subTest(draft=key):
                     model = initialize_draft(
                         target=tw,
                         draft=draft,
@@ -531,11 +542,11 @@ class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
                     manifest = classify_muon_parameters(model.named_parameters())
                     self.assertEqual(
                         manifest.as_group_map(),
-                        GOLDEN_CANONICAL_PARTITIONS[draft.architecture],
+                        GOLDEN_CANONICAL_PARTITIONS[key],
                     )
                     self.assertEqual(
                         tuple(name for name, _ in manifest.high_dim),
-                        GOLDEN_CANONICAL_HIGH_DIM[draft.architecture],
+                        GOLDEN_CANONICAL_HIGH_DIM[key],
                     )
                     # No canonical hidden matrix is past the aspect-ratio bound.
                     self.assertEqual(manifest.skewed, ())

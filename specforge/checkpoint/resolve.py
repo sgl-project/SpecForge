@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from specforge.config.draft import DraftConfig
+from specforge.config.draft.codec import fill_absent_mtp
 from specforge.config.draft.codec.target import validate_target
 from specforge.modeling.draft.hf_config import _METADATA, SpecForgeDraftConfig
 
@@ -15,7 +16,7 @@ from .draft_dir import read_artifact_metadata
 from .tensors import TensorStore
 
 _ADAPTERS = {}
-# The package reads the canonical format only; this script lives outside it.
+# The package reads the canonical format only; the converter lives outside it.
 _LEGACY_CONVERTER = "scripts/convert_legacy_checkpoint.py"
 
 
@@ -168,7 +169,7 @@ class DraftCheckpoint:
 
 
 def _canonical(payload, store, target):
-    shell = SpecForgeDraftConfig.from_dict(payload)
+    shell = SpecForgeDraftConfig.from_dict(fill_absent_mtp(payload))
     if target is not None:
         validate_target(shell.draft, target)
     metadata = {k: v for k, v in payload.items() if k in _METADATA}

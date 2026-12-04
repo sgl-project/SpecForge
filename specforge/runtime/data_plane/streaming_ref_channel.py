@@ -38,6 +38,7 @@ slots in behind the same publish/poll API later.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -76,6 +77,22 @@ def atomic_write_text(path: str, content: str, *, fsync: bool = True) -> None:
         with suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+def _is_non_negative_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _parse_consumed_state(value: object) -> tuple[int, Optional[int]]:
+    if _is_non_negative_int(value):
+        return value, None
+    if (
+        isinstance(value, dict)
+        and _is_non_negative_int(value.get("count"))
+        and _is_non_negative_int(value.get("bytes"))
+    ):
+        return value["count"], value["bytes"]
+    raise ValueError(f"invalid consumed payload: {value!r}")
 
 
 @dataclass
@@ -139,6 +156,7 @@ class StreamingRefChannel:
         self._read_offset = 0
         self._consumed = 0
         self._consumed_bytes: Optional[int] = None
+        self._seen_consumed = False
         # ``mark_consumed`` is called from both the trainer thread (batch acks)
         # and the prefetch worker (failure settlement), so the increment and
         # the sidecar publish must be one atomic section.
@@ -322,14 +340,54 @@ class StreamingRefChannel:
 
     def consumed_state_remote(self) -> tuple[int, Optional[int]]:
         """Read one atomic count/byte snapshot; integer-only inbox counters omit bytes."""
-        try:
-            with open(self.path + _CONSUMED_SUFFIX) as stream:
-                value = json.load(stream)
-        except (FileNotFoundError, ValueError):
-            return 0, None
-        if isinstance(value, int):
-            return value, None
-        return int(value["count"]), int(value["bytes"])
+        path = self.path + _CONSUMED_SUFFIX
+        max_retries = 3
+        attempt = 0
+        while True:
+            try:
+                with open(path, encoding="utf-8") as stream:
+                    value = json.load(stream)
+                break
+            except FileNotFoundError as exc:
+                if not self._seen_consumed:
+                    return 0, None
+                error: Exception = exc
+                immediate = False
+            except OSError as exc:
+                if exc.errno != errno.ESTALE:
+                    raise
+                error = exc
+                immediate = attempt == 0
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                error = exc
+                immediate = False
+
+            if attempt == max_retries:
+                raise error
+            attempt += 1
+            logger.warning(
+                "ref-channel: retrying consumed_state_remote path=%s "
+                "attempt=%d/%d error=%s",
+                path,
+                attempt,
+                max_retries,
+                error,
+            )
+            if not immediate:
+                time.sleep(0.02 * attempt)
+
+        state = _parse_consumed_state(value)
+        self._seen_consumed = True
+        if attempt > 0:
+            logger.warning(
+                "ref-channel: consumed_state_remote recovered path=%s "
+                "retry=%d/%d state=%s",
+                path,
+                attempt,
+                max_retries,
+                state,
+            )
+        return state
 
     def consumed_remote(self) -> int:
         """How many refs the consumer reports having consumed (cross-process)."""
@@ -435,8 +493,9 @@ class StreamingRefChannel:
         payload = json.dumps(
             count if num_bytes is None else {"count": count, "bytes": num_bytes}
         )
-        atomic_write_text(self.path + _CONSUMED_SUFFIX, payload, fsync=False)
+        atomic_write_text(self.path + _CONSUMED_SUFFIX, payload, fsync=True)
         self._consumed, self._consumed_bytes = count, num_bytes
+        self._seen_consumed = True
 
     def mark_consumed(self, n: int, *, num_bytes: Optional[int] = None) -> None:
         """Record released refs; source distributors also supply their actual bytes."""

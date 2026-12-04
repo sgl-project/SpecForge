@@ -5,13 +5,13 @@ from dataclasses import dataclass
 
 import torch
 
-from specforge.losses.position_weights import DPACE_LOSS_TYPES, dpace_weights
+from specforge.losses.position_weights import dpace_weights
 
 from .base import ObjectiveResult
 from .computation import LossComputation
 from .execution_options import LossExecution
 from .implementations.registry import ExecutionRequest, ExecutionSelection, TermInputs
-from .losses import LossContext
+from .losses import LossContext, PositionWeighting
 from .reductions import PlanResult, combine_results
 
 
@@ -171,7 +171,9 @@ def evaluate_predictions(
     """
     p = predictions
     selection = selection or ExecutionSelection()
-    projected = projected or prepare_supervision(p, loss, weighting, execution)
+    projected = projected or prepare_supervision(
+        p, loss, weighting if weights is None else PositionWeighting(), execution
+    )
     losses = selected_losses(p, loss)
     default_weights = (
         weighting(projected.mask.float(), p.positions) if weights is None else weights
@@ -291,14 +293,10 @@ class ChainStatistics:
 
 
 @torch.no_grad()
-def chain_statistics(projected):
+def chain_statistics(projected, weighting):
     """Return detached chain masks/probabilities from resolved logits and labels."""
-    probability = (
-        projected.output["logits"]
-        .float()
-        .softmax(-1)
-        .gather(-1, projected.labels[..., None])
-        .squeeze(-1)
+    probability = weighting.chain_probability(
+        projected.output["logits"], projected.labels, projected.teacher
     )
     return ChainStatistics(projected.mask, probability)
 
@@ -310,7 +308,7 @@ def chain_weights(predictions, projected, weighting):
     Args:
         predictions: Aligned prediction sets with chain, sequence and position IDs.
         projected: Matching Projected objects or detached ChainStatistics.
-        weighting: D-PACE weighting configuration.
+        weighting: Complete-chain weighting configuration.
 
     Returns:
         One pair of flattened (weights, denominator contributions) per set.
@@ -320,7 +318,11 @@ def chain_weights(predictions, projected, weighting):
         ValueError: Chain positions repeat or a chain spans multiple sequences.
     """
     statistics = [
-        value if isinstance(value, ChainStatistics) else chain_statistics(value)
+        (
+            value
+            if isinstance(value, ChainStatistics)
+            else chain_statistics(value, weighting)
+        )
         for value in projected
     ]
     if not any(p.mask.numel() for p in predictions):
@@ -359,7 +361,7 @@ def chain_weights(predictions, projected, weighting):
         dense_probability,
         dense_supervised,
         alpha=weighting.alpha,
-        mode=weighting.kind,
+        mode=weighting.chain_spec.credit_mode,
     )
     valid = dense_mask.any(-1)
     _, sequence_index = chain_sequence.unique(return_inverse=True)
@@ -457,7 +459,7 @@ def evaluate_chunks(
     if (
         execution.trim
         and not reduced
-        and weighting.kind not in DPACE_LOSS_TYPES
+        and not weighting.is_chain
         and not whole_set
         and predictions.chunk_safe
         and predictions.projection.chunk_safe
@@ -576,7 +578,7 @@ def execute_batch(
 
     Returns:
         ObjectiveResult containing the trainer loss numerator/denominator and
-        metric counts. D-PACE weights are prepared over complete chains.
+        metric counts. Acceptance weights are prepared over complete chains.
 
     Raises:
         ValueError: The batch is empty, its reduction is unknown, or independent
@@ -586,14 +588,15 @@ def execute_batch(
     chunk_size = (
         batch.chunk_size if execution.chunk_size is None else execution.chunk_size
     )
-    if weighting.kind in DPACE_LOSS_TYPES:
+    if weighting.is_chain:
+        method = weighting.chain_name
         predictions = list(batch.predictions)
         requested_split = any(0 < chunk_size < p.hidden.shape[0] for p in predictions)
         if not predictions:
             raise ValueError("protocol must produce at least one prediction set")
         if any(not p.plan.shared_reduction for p in predictions):
             raise ValueError(
-                "D-PACE currently requires shared loss masks and weighting"
+                f"{method} currently requires shared loss masks and weighting"
             )
         if any(
             not p.projection.chunk_safe or not p.projection.recompute_safe
@@ -601,7 +604,7 @@ def execute_batch(
         ):
             if chunk_size and execution.chunk_size is not None:
                 warnings.warn(
-                    "D-PACE loss chunking is disabled: the projection cannot "
+                    f"{method} loss chunking is disabled: the projection cannot "
                     "be safely chunked and replayed.",
                     RuntimeWarning,
                     stacklevel=2,
@@ -610,7 +613,7 @@ def execute_batch(
         if not chunk_size:
             if requested_split and execution.checkpoint:
                 warnings.warn(
-                    "Loss checkpointing is disabled for unchunked D-PACE: "
+                    f"Loss checkpointing is disabled for unchunked {method}: "
                     "chain weighting uses materialized predictions.",
                     RuntimeWarning,
                     stacklevel=2,
@@ -650,7 +653,8 @@ def execute_batch(
                         chain_statistics(
                             project_predictions(
                                 prediction.select(part), loss, weighting, execution
-                            )
+                            ),
+                            weighting,
                         )
                         for part in prediction_slices(prediction, chunk_size)
                     ]
@@ -692,7 +696,7 @@ def execute_batch(
         raise ValueError("protocol must produce at least one prediction set")
     if batch.finalize is not None:
         return batch.finalize(combine_results(results))
-    if batch.reduction == "sum_means" and weighting.kind not in DPACE_LOSS_TYPES:
+    if batch.reduction == "sum_means" and not weighting.is_chain:
         # Prediction sets can have distinct plans; only their metrics are additive.
         ratios = {}
         for item in results:

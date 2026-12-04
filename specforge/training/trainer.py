@@ -392,6 +392,13 @@ class Trainer:
                     "checkpoint uses an old canonical_loss record; convert it with "
                     "scripts/convert_canonical_checkpoint.py before resuming"
                 )
+            saved_draft = state.get("canonical_draft_config")
+            if isinstance(saved_draft, dict):
+                from specforge.config.draft.codec import fill_absent_mtp
+
+                upgraded_draft = fill_absent_mtp(saved_draft)
+                if upgraded_draft != saved_draft:
+                    state = {**state, "canonical_draft_config": upgraded_draft}
             for key, current in resume_contract.items():
                 if key == "canonical_loss_implementations":
                     saved = state.get(key)

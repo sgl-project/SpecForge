@@ -91,12 +91,13 @@ def dflash_greedy_diagnostics(
     target_ids: torch.Tensor,
     weight_mask: torch.Tensor,
     position_den: torch.Tensor,
+    prediction_start: int = 1,
 ) -> _DFlashGreedyDiagnostics:
     """Reduce per-block acceptance chains; walk the selector path if any."""
 
     batch_size, num_blocks, block_size, hidden_size = hidden.shape
     zero = position_den.new_zeros(())
-    if block_size <= 1:
+    if block_size <= prediction_start:
         return _DFlashGreedyDiagnostics(
             selected_ids=None,
             correct_num=position_den.new_zeros(position_den.shape),
@@ -106,16 +107,16 @@ def dflash_greedy_diagnostics(
             expected_accepted_length_num=zero.clone(),
         )
 
-    # A block accepts its anchor, then only its leading run of supervised
+    # A block accepts its known prefix, then only its leading run of supervised
     # slots: covered (oracle), hit by the greedy path (realized), or, for
     # the smooth D-PACE surrogate, weighted by the gold-token probability.
-    supervised = weight_mask[:, :, 1:] > 0.5
+    supervised = weight_mask[:, :, prediction_start:] > 0.5
     block_valid = supervised.any(dim=-1).float()
     oracle_accepted_length_num = _expected_accepted_length_num(
-        unary.target_is_candidate[:, :, 1:], supervised, block_valid
+        unary.target_is_candidate[:, :, prediction_start:], supervised, block_valid
     )
     expected_accepted_length_num = _expected_accepted_length_num(
-        unary.hard_label_probability[:, :, 1:], supervised, block_valid
+        unary.hard_label_probability[:, :, prediction_start:], supervised, block_valid
     )
     if candidate_selector is None:
         return _DFlashGreedyDiagnostics(
@@ -127,31 +128,34 @@ def dflash_greedy_diagnostics(
             expected_accepted_length_num=expected_accepted_length_num,
         )
 
+    draft_slots = block_size - prediction_start
     greedy_ids = candidate_selector.greedy_path(
-        candidate_ids=unary.candidate_ids[:, :, 1:].reshape(
+        candidate_ids=unary.candidate_ids[:, :, prediction_start:].reshape(
             batch_size * num_blocks,
-            block_size - 1,
+            draft_slots,
             candidate_selector.top_k,
         ),
-        unary_logits=unary.topk_logits[:, :, 1:].reshape(
+        unary_logits=unary.topk_logits[:, :, prediction_start:].reshape(
             batch_size * num_blocks,
-            block_size - 1,
+            draft_slots,
             candidate_selector.top_k,
         ),
-        hidden_states=hidden[:, :, 1:].reshape(
+        hidden_states=hidden[:, :, prediction_start:].reshape(
             batch_size * num_blocks,
-            block_size - 1,
+            draft_slots,
             hidden_size,
         ),
-        anchor_token_ids=target_ids[:, :, 0].reshape(-1),
-    ).reshape(batch_size, num_blocks, block_size - 1)
-    greedy_hit = greedy_ids == target_ids[:, :, 1:]
+        anchor_token_ids=target_ids[:, :, prediction_start - 1].reshape(-1),
+    ).reshape(batch_size, num_blocks, draft_slots)
+    greedy_hit = greedy_ids == target_ids[:, :, prediction_start:]
     return _DFlashGreedyDiagnostics(
         selected_ids=greedy_ids,
         correct_num=torch.cat(
             (
-                position_den.new_zeros(1),
-                (greedy_hit.float() * weight_mask[:, :, 1:]).sum(dim=(0, 1)),
+                position_den.new_zeros(prediction_start),
+                (greedy_hit.float() * weight_mask[:, :, prediction_start:]).sum(
+                    dim=(0, 1)
+                ),
             )
         ),
         block_den=block_valid.sum(),
@@ -171,6 +175,7 @@ def dflash_teacher_terms(
     aligned_target_hidden: Optional[torch.Tensor],
     weight_mask: torch.Tensor,
     position_den: torch.Tensor,
+    prediction_start: int = 1,
 ) -> _DFlashTeacherTerms:
     """Compare unary and greedy predictions with the frozen target head."""
 
@@ -187,20 +192,20 @@ def dflash_teacher_terms(
 
     selector_greedy_agreement_num = position_den.new_zeros(position_den.shape)
     expected_accepted_length_num = position_den.new_zeros(())
-    if block_size > 1:
+    if block_size > prediction_start:
         if greedy_ids is not None:
             selector_greedy_agreement_num = torch.cat(
                 (
-                    position_den.new_zeros(1),
+                    position_den.new_zeros(prediction_start),
                     (
-                        (greedy_ids == teacher_ids[:, :, 1:]).float()
-                        * weight_mask[:, :, 1:]
+                        (greedy_ids == teacher_ids[:, :, prediction_start:]).float()
+                        * weight_mask[:, :, prediction_start:]
                     ).sum(dim=(0, 1)),
                 )
             )
-        supervised = weight_mask[:, :, 1:] > 0.5
+        supervised = weight_mask[:, :, prediction_start:] > 0.5
         expected_accepted_length_num = _expected_accepted_length_num(
-            expected_acceptance[:, :, 1:],
+            expected_acceptance[:, :, prediction_start:],
             supervised,
             supervised.any(dim=-1).float(),
         )
@@ -230,6 +235,7 @@ def reduce_dflash_metric_terms(
     position_den: torch.Tensor,
     block_index: Optional[torch.Tensor],
     total_blocks: int,
+    prediction_start: int = 1,
 ) -> DFlashMetricTerms:
     """Reduce per-token diagnostics into the flat chunk-reducer contract."""
 
@@ -257,14 +263,18 @@ def reduce_dflash_metric_terms(
             dim=(0, 1)
         )
     prefix = hard_label_prefix_counts(
-        unary_hit=unary.predicted_ids[:, :, 1:] == target_ids[:, :, 1:],
-        covered=unary.target_is_candidate[:, :, 1:],
+        unary_hit=(
+            unary.predicted_ids[:, :, prediction_start:]
+            == target_ids[:, :, prediction_start:]
+        ),
+        covered=unary.target_is_candidate[:, :, prediction_start:],
         selector_hit=(
             None
             if greedy.selected_ids is None
-            else greedy.selected_ids == target_ids[:, :, 1:]
+            else greedy.selected_ids == target_ids[:, :, prediction_start:]
         ),
-        supervised=weight_mask[:, :, 1:] > 0.5,
+        supervised=weight_mask[:, :, prediction_start:] > 0.5,
+        prefix_pad=prediction_start,
     )
     return DFlashMetricTerms(
         hard_label_probability_num=(unary.hard_label_probability * weight_mask).sum(
@@ -302,16 +312,16 @@ def reduce_dflash_metric_terms(
         selector_prefix_unary_correct_num=prefix.selector_unary_correct,
         prefix_eligible_num=prefix.eligible,
         unary_block_accepted=_scatter_accepted_prefix(
-            unary.predicted_ids[..., 1:],
-            target_ids[..., 1:],
-            weight_mask[..., 1:] > 0.5,
+            unary.predicted_ids[..., prediction_start:],
+            target_ids[..., prediction_start:],
+            weight_mask[..., prediction_start:] > 0.5,
             block_index,
             total_blocks,
         ),
         selector_block_accepted=_scatter_accepted_prefix(
             greedy.selected_ids,
-            target_ids[..., 1:],
-            weight_mask[..., 1:] > 0.5,
+            target_ids[..., prediction_start:],
+            weight_mask[..., prediction_start:] > 0.5,
             block_index,
             total_blocks,
         ),

@@ -82,6 +82,7 @@
         3
       ]
     },
+    "mtp": null,
     "selector_rank": 8,
     "selector_top_k": 4,
     "output_multiplier": 1.0,

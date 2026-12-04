@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .block import BlockProtocol
+from .mtp_conditioning import MTPConditioningSpec
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -13,6 +14,11 @@ class ArchitectureSpec(ABC):
     @abstractmethod
     def protocol(self) -> BlockProtocol | None:
         """Return the fixed block protocol, or None for a step-based architecture."""
+
+    @property
+    def mtp_conditioning(self) -> MTPConditioningSpec | None:
+        """Return active native-MTP T1 conditioning, or None when disabled."""
+        return None
 
     def attention_input_width(self, hidden_size: int, layer_index: int) -> int:
         """Width consumed by attention at this layer, after architecture fusion."""
