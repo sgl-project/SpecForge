@@ -344,6 +344,8 @@ def distillation_loss(compute):
 
 
 for _name, _compute in {
+    "renyi_half": fused_loss.renyi_half_loss,
+    "neg_log_overlap": fused_loss.neg_log_overlap_loss,
     "kl": fused_loss.kl_div_loss,
     "reverse_kl": fused_loss.reverse_kl_div_loss,
     "js": fused_loss.js_div_loss,
@@ -604,24 +606,72 @@ class TokenLoss:
         return result if isinstance(result, LossOutput) else LossOutput(result)
 
 
+@torch.no_grad()
+def _hard_token_probability(logits, labels, teacher):
+    return logits.float().softmax(-1).gather(-1, labels[..., None]).squeeze(-1)
+
+
+@torch.no_grad()
+def _overlap_probability(logits, labels, teacher):
+    return torch.minimum(logits.float().softmax(-1), teacher.float().softmax(-1)).sum(
+        -1
+    )
+
+
+@dataclass(frozen=True)
+class ChainWeightingSpec:
+    display_name: str
+    default_alpha: float
+    credit_mode: str
+    probability: Callable
+    extra_requires: frozenset[str] = frozenset()
+
+
+_CHAIN_SPECS = {
+    **{
+        kind: ChainWeightingSpec("D-PACE", 0.5, kind, _hard_token_probability)
+        for kind in DPACE_LOSS_TYPES
+    },
+    "dpal": ChainWeightingSpec(
+        "D-PAL",
+        0.3,
+        "dpace",
+        _overlap_probability,
+        extra_requires=frozenset({"teacher_logits"}),
+    ),
+}
+
+
 @dataclass(frozen=True)
 class PositionWeighting:
-    @property
-    def requires(self):
-        if self.kind == "uniform":
-            return frozenset()
-        flags = {"chain_positions"}
-        if self.kind in DPACE_LOSS_TYPES:
-            flags |= {"logits", "labels", "acceptance_chain"}
-        return frozenset(flags)
-
     kind: str = "uniform"
     gamma: float | None = None
     factor: float | None = None
     alpha: float | None = None
 
+    @property
+    def chain_spec(self) -> ChainWeightingSpec | None:
+        return _CHAIN_SPECS.get(self.kind)
+
+    @property
+    def is_chain(self) -> bool:
+        return self.kind in _CHAIN_SPECS
+
+    @property
+    def requires(self):
+        if self.kind == "uniform":
+            return frozenset()
+        flags = {"chain_positions"}
+        spec = self.chain_spec
+        if spec is not None:
+            flags |= {"logits", "labels", "acceptance_chain"} | spec.extra_requires
+        return frozenset(flags)
+
     def __post_init__(self):
-        if self.kind not in {"uniform", "exponential", "geometric"} | DPACE_LOSS_TYPES:
+        if (
+            self.kind
+            not in {"uniform", "exponential", "geometric"} | _CHAIN_SPECS.keys()
+        ):
             raise ValueError(f"unknown position weighting: {self.kind!r}")
         check_options(
             positive={"gamma": self.gamma},
@@ -633,15 +683,28 @@ class PositionWeighting:
         if (self.kind == "geometric") != (self.factor is not None):
             raise ValueError("factor is required only for geometric weighting")
 
-        if self.kind in DPACE_LOSS_TYPES:
+        spec = self.chain_spec
+        if spec is not None:
             if self.alpha is None:
-                object.__setattr__(self, "alpha", 0.5)
+                object.__setattr__(self, "alpha", spec.default_alpha)
         elif self.alpha is not None:
-            raise ValueError("alpha is only valid for D-PACE")
+            raise ValueError(
+                "alpha is only valid for chain weightings (D-PACE / D-PAL)"
+            )
+
+    @property
+    def chain_name(self) -> str:
+        return self.chain_spec.display_name
+
+    def chain_probability(self, logits, labels, teacher):
+        """Return per-slot acceptance for the configured chain weighting."""
+        return self.chain_spec.probability(logits, labels, teacher)
 
     def __call__(self, weights, positions):
-        if self.kind in DPACE_LOSS_TYPES:
-            raise ValueError("D-PACE requires complete chains in the batch executor")
+        if self.is_chain:
+            raise ValueError(
+                "Chain weighting requires complete chains in the batch executor"
+            )
         if self.kind == "uniform":
             return weights
         if self.kind == "geometric":

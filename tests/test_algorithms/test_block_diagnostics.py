@@ -241,11 +241,10 @@ class BlockDiagnosticsTest(unittest.TestCase):
                     self.assertEqual(count.sum().item(), 0.0, name)
 
     def test_zero_unit_prediction_diagnostics(self):
-        for architecture, weighting, label_offset, prefix, plan, measure_fn, slots in (
+        for architecture, weighting, prefix, plan, measure_fn, slots in (
             (
                 "DSparkDraftModel",
                 {"kind": "dpace"},
-                1,
                 True,
                 LossPlan((LossTerm(), LossTerm("confidence"))),
                 dspark_measure,
@@ -254,7 +253,6 @@ class BlockDiagnosticsTest(unittest.TestCase):
             (
                 "DominoDraftModel",
                 None,
-                0,
                 False,
                 LossPlan(
                     (
@@ -276,7 +274,6 @@ class BlockDiagnosticsTest(unittest.TestCase):
                     config,
                     batch,
                     num_anchors=4,
-                    label_offset=label_offset,
                     prefix=prefix,
                 )
                 output = runtime.draft_model(
