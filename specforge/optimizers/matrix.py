@@ -891,15 +891,15 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                     )
 
         if missing_indices:
+            device = _local_tensor(params[missing_indices[0]]).device
+            local_sqs = [
+                _local_tensor(params[idx]).float().square().sum().to(device)
+                for idx in missing_indices
+            ]
+            init_norms = torch.stack(local_sqs).sqrt()
             if sphere_radius_mode == "init_norm":
-                device = _local_tensor(params[missing_indices[0]]).device
-                local_sqs = [
-                    _local_tensor(params[idx]).float().square().sum().to(device)
-                    for idx in missing_indices
-                ]
-                radii_vec = torch.stack(local_sqs).sqrt()
+                radii_vec = init_norms
             else:
-                device = _local_tensor(params[missing_indices[0]]).device
                 radii_vec = torch.tensor(
                     [
                         _target_radius_from_shape(
@@ -913,26 +913,39 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                 )
 
             # One host check on step 0 initialization only: never silently freeze
-            # a zero-initialized parameter under muonH.
-            valid_mask = (radii_vec > 0.0) & torch.isfinite(radii_vec)
+            # or teleport a zero-initialized parameter under muonH.
+            valid_mask = (
+                (init_norms > 0.0)
+                & torch.isfinite(init_norms)
+                & (radii_vec > 0.0)
+                & torch.isfinite(radii_vec)
+            )
             if not bool(valid_mask.all().item()):
                 bad_pos = (~valid_mask).nonzero(as_tuple=False).reshape(-1).tolist()
                 bad_details = [
                     f"{self._param_name(params[missing_indices[pos]])!r} "
-                    f"(R={float(radii_vec[pos].item()):.6g})"
+                    f"(||W0||={float(init_norms[pos].item()):.6g}, "
+                    f"R={float(radii_vec[pos].item()):.6g})"
                     for pos in bad_pos
                 ]
                 raise ValueError(
-                    "muonH requires strictly positive finite initial sphere radius; "
-                    f"invalid parameters: {', '.join(bad_details)}"
+                    "muonH requires strictly positive finite initial norm and sphere "
+                    f"radius; invalid parameters: {', '.join(bad_details)}"
                 )
 
             for pos, idx in enumerate(missing_indices):
                 p = params[idx]
-                local_dev = _local_tensor(p).device
-                self.state[p]["sphere_radius"] = (
-                    radii_vec[pos].to(device=local_dev, dtype=torch.float32).clone()
-                )
+                p_local = _local_tensor(p)
+                radius = radii_vec[pos].to(device=p_local.device, dtype=torch.float32)
+                if sphere_radius_mode != "init_norm":
+                    init_norm = init_norms[pos].to(
+                        device=p_local.device, dtype=torch.float32
+                    )
+                    # Project onto the target sphere before the first update so
+                    # step 0 takes a step of relative size lr rather than
+                    # lr * R / ||W0||.
+                    p_local.mul_(radius / init_norm)
+                self.state[p]["sphere_radius"] = radius.clone()
 
         return [self.state[p]["sphere_radius"] for p in params]
 
