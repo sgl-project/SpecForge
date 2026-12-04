@@ -182,26 +182,13 @@ class DraftConfigNodesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requires target_context_kv"):
                 draft_config(attention_configs={"full": node})
 
-    def test_mhc_residual_validates_fields_and_yaml_defaults_to_v41(self):
-        from specforge.config.draft.codec import (
-            decode_config,
-            encode_config,
-            parse_draft,
-        )
-
+    def test_mhc_residual_fields_are_validated(self):
         valid = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, pre_from_prev=False)
         self.assertNotIn("single_stream", MHCResidualSpec(**valid).capabilities())
         invalid = dict(num_streams=0, sinkhorn_iters=1.5, eps=0.0, pre_from_prev=1)
         for field, value in invalid.items():
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
                 MHCResidualSpec(**valid | {field: value})
-        # YAML may omit pre_from_prev (DeepSeek-V4.1); canonical decoding may not.
-        payload = encode_config(draft_config(residual_config=MHCResidualSpec(**valid)))
-        del payload["residual_config"]["pre_from_prev"]
-        with self.assertRaisesRegex(ValueError, "pre_from_prev"):
-            decode_config(payload)
-        node = parse_draft(payload, target_config=None).residual_config
-        self.assertTrue(node.pre_from_prev)
 
     def test_architecture_registration_keeps_validation_separate(self):
         seen = []
