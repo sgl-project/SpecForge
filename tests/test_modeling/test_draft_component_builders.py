@@ -180,6 +180,10 @@ class ComponentBuilderTest(unittest.TestCase):
                     connections[0](
                         residual.expand(hidden), lambda stream: stream[:, :1]
                     )
+                with self.assertRaisesRegex(ValueError, "rms norm_config"):
+                    build_component(
+                        "residual", node, hidden_size=8, norm=TestNormSpec()
+                    )
                 # Build dtype for parameters; float32 coefficients under autocast.
                 half = dict(hidden_size=8, dtype=torch.bfloat16)
                 residual = build_component("residual", node, norm=norm, **half)

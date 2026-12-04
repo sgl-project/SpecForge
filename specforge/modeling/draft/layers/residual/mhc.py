@@ -10,7 +10,7 @@ from torch.nn import functional as F
 from transformers import initialization as init
 
 from specforge.config.draft._validation import positive_int
-from specforge.config.draft.norm import NormSpec
+from specforge.config.draft.norm import NormSpec, RMSNormSpec
 from specforge.config.draft.residual import MHCResidualSpec
 
 from ..registry import register_component_builder
@@ -44,13 +44,13 @@ class MHCConnection(ResidualConnection):
         config: MHCResidualSpec,
         *,
         hidden_size: int,
-        rms_eps: float,
+        norm: RMSNormSpec,
         device=None,
         dtype=None,
     ):
         super().__init__()
         self.config = config
-        self.rms_eps = rms_eps
+        self.norm_config = norm
         n = config.num_streams
         options = dict(device=device, dtype=dtype)
         # Rows of fn and base: n read weights, n write weights, the n x n mixer.
@@ -76,7 +76,7 @@ class MHCConnection(ResidualConnection):
         """Float32 read weights, write weights and the Sinkhorn-normalized mixer."""
         n, eps = self.config.num_streams, self.config.eps
         with _float32(streams):
-            scores = _scores(streams, self.fn, self.rms_eps)
+            scores = _scores(streams, self.fn, self.norm_config.eps)
             scale, base = self.scale.float(), self.base.float()
             pre = torch.sigmoid(scores[..., :n] * scale[0] + base[:n]) + eps
             post = 2 * torch.sigmoid(
@@ -113,6 +113,7 @@ class MHCConnection(ResidualConnection):
         written = written.to(update.dtype)
         if not carried:
             return written
+        # The carried read goes stale if anything rewrites the streams in between.
         return torch.cat((written, _read(written, pre).unsqueeze(-2)), dim=-2)
 
 
@@ -124,13 +125,13 @@ class MHCHead(nn.Module):
         config: MHCResidualSpec,
         *,
         hidden_size: int,
-        rms_eps: float,
+        norm: RMSNormSpec,
         device=None,
         dtype=None,
     ):
         super().__init__()
         self.config = config
-        self.rms_eps = rms_eps
+        self.norm_config = norm
         n = config.num_streams
         options = dict(device=device, dtype=dtype)
         self.fn = nn.Parameter(torch.empty(n, n * hidden_size, **options))
@@ -148,7 +149,7 @@ class MHCHead(nn.Module):
 
     def forward(self, streams: Tensor) -> Tensor:
         with _float32(streams):
-            scores = _scores(streams, self.fn, self.rms_eps)
+            scores = _scores(streams, self.fn, self.norm_config.eps)
             pre = torch.sigmoid(scores * self.scale.float() + self.base.float())
         return _read(streams, pre + self.config.eps)
 
@@ -170,14 +171,13 @@ class MHCResidual(ResidualStreams):
             raise TypeError("MHCResidual requires MHCResidualSpec")
         positive_int("hidden_size", hidden_size)
         # The mix input's RMS uses the model norm's eps, as DeepSeek-V4 does.
-        rms_eps = getattr(norm, "eps", None)
-        if not isinstance(norm, NormSpec) or rms_eps is None:
-            raise ValueError("mHC requires a model norm node with eps")
+        if type(norm) is not RMSNormSpec:
+            raise ValueError("mHC requires an rms norm_config")
         self.config = config
         self.hidden_size = hidden_size
-        self.rms_eps = rms_eps
+        self.norm_config = norm
         # V4.1 collapses with the last connection's mix and has no head.
-        options = dict(hidden_size=hidden_size, rms_eps=rms_eps)
+        options = dict(hidden_size=hidden_size, norm=norm)
         self.head = (
             None
             if config.pre_from_prev
@@ -202,7 +202,7 @@ class MHCResidual(ResidualStreams):
         return MHCConnection(
             self.config,
             hidden_size=hidden_size,
-            rms_eps=self.rms_eps,
+            norm=self.norm_config,
             device=device,
             dtype=dtype,
         )
