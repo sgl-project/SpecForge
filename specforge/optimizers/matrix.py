@@ -10,18 +10,19 @@
 
 All three presets share a single :class:`torch.optim.Optimizer` subclass
 (:class:`HybridMatrixOptimizer`) with matrix and auxiliary AdamW parameter
-groups and strict FP32/BF16 numerical stratification. It runs on a single
-device and under ``NO_SHARD`` replicated FSDP2; a matrix whose rows FSDP2
-splits across ranks is refused:
+groups, strict FP32/BF16 numerical stratification, and full support for
+single-device, ``NO_SHARD`` replicated, and ``Shard(0)`` sharded FSDP2
+(``SHARD_GRAD_OP`` / ``FULL_SHARD``) layouts:
 
 * ``muon``: Keller Jordan's Muon (``adjust_lr_fn="original"``), bitwise-aligned
-  with :class:`torch.optim.Muon`. ``matrix_lr`` is required and
-  ``matrix_weight_decay`` is 0 unless set.
+  with :class:`torch.optim.Muon` on single rank and across sharded FSDP2 ranks.
+  ``matrix_lr`` is required and ``matrix_weight_decay`` is 0 unless set.
 * ``moonlight``: Moonshot's RMS-matched scaling (``adjust_lr_fn="match_rms_adamw"``),
   defaulting ``matrix_lr`` and ``matrix_weight_decay`` to the AdamW values.
 * ``muonH``: MuonH, Muon with the Hyperball Frobenius-sphere pullback
   (``adjust_lr_fn="hyperball"``), persisting each matrix's target radius ``R``
-  in ``state[param]["sphere_radius"]``.
+  in ``state[param]["sphere_radius"]`` and performing sharded sphere pullback
+  with a single packed FP32 vector ``all_reduce`` (zero weight gathers).
 """
 
 from __future__ import annotations
@@ -29,7 +30,18 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from functools import partial
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import torch
 import torch.distributed as dist
@@ -610,7 +622,7 @@ def muon_matrix_param_groups(
 
 
 # ---------------------------------------------------------------------------
-# Mathematical primitives
+# Mathematical primitives and sharded scheduling helpers
 # ---------------------------------------------------------------------------
 
 
@@ -659,6 +671,38 @@ def adjust_matrix_lr(lr: float, adjust_lr_fn: str, param_shape: Sequence[int]) -
     return float(lr) * ratio
 
 
+def shard0_row_counts(global_rows: int, shard_world_size: int) -> List[int]:
+    """Return each shard rank's row count under FSDP2 ``Shard(0)`` splitting."""
+    if shard_world_size <= 0:
+        raise ValueError(f"shard_world_size must be positive, got {shard_world_size}")
+    chunk = (global_rows + shard_world_size - 1) // shard_world_size
+    return [
+        max(0, min(chunk, global_rows - rank * chunk))
+        for rank in range(shard_world_size)
+    ]
+
+
+def lpt_assign_owners(
+    shapes: Sequence[Tuple[int, int]], shard_world_size: int
+) -> List[int]:
+    """Assign each 2-D matrix to one owner rank via deterministic LPT scheduling.
+
+    Newton-Schulz compute scales with ``m * n * min(m, n)``. Every rank computes
+    the same assignment table from global parameter shapes with no communication.
+    """
+    if shard_world_size <= 0:
+        raise ValueError(f"shard_world_size must be positive, got {shard_world_size}")
+    costs = [int(m) * int(n) * min(int(m), int(n)) for m, n in shapes]
+    order = sorted(range(len(shapes)), key=lambda idx: (-costs[idx], idx))
+    loads = [0] * shard_world_size
+    owners = [0] * len(shapes)
+    for idx in order:
+        owner = min(range(shard_world_size), key=lambda r: (loads[r], r))
+        owners[idx] = owner
+        loads[owner] += costs[idx]
+    return owners
+
+
 def _target_radius_from_shape(mode: str, shape: Tuple[int, int]) -> float:
     rows, cols = int(shape[0]), int(shape[1])
     if mode == "sqrt_fan_out":
@@ -672,29 +716,59 @@ def _target_radius_from_shape(mode: str, shape: Tuple[int, int]) -> float:
     raise ValueError(f"unsupported shape-based sphere_radius_mode={mode!r}")
 
 
-def _reject_sharded_placement(param: torch.Tensor, name: str) -> None:
-    """Refuse a matrix whose rows FSDP2 splits across ranks.
+@dataclass(frozen=True)
+class _MatrixPlacement:
+    """Resolved distributed placement for one matrix parameter."""
 
-    Newton-Schulz needs the whole matrix, and under ``SHARD_GRAD_OP`` or
-    ``FULL_SHARD`` on more than one rank no rank holds it.
-    """
+    shard_group: Any
+    shard_world_size: int
+    shard_rank: int
+
+
+def _inspect_matrix_placement(param: torch.Tensor) -> _MatrixPlacement:
+    """Inspect a matrix parameter's FSDP2 DTensor mesh and placements."""
     from torch.distributed.tensor import DTensor, Replicate, Shard
 
     if not isinstance(param, DTensor):
-        return
+        return _MatrixPlacement(shard_group=None, shard_world_size=1, shard_rank=0)
+
     mesh = param.device_mesh
+    active_shards: List[Tuple[int, Shard]] = []
     for dim_idx, placement in enumerate(param.placements):
-        if isinstance(placement, Shard):
-            if mesh.size(dim_idx) > 1:
-                raise ValueError(
-                    f"matrix parameter {name!r} is sharded across "
-                    f"{mesh.size(dim_idx)} ranks; matrix optimizers need a single "
-                    "device or training.fsdp_sharding=NO_SHARD"
-                )
-        elif not isinstance(placement, Replicate):
+        size = mesh.size(dim_idx)
+        if type(placement) is Shard:
+            if size > 1:
+                active_shards.append((dim_idx, placement))
+        elif type(placement) is not Replicate:
             raise ValueError(
                 f"HybridMatrixOptimizer does not support DTensor placement {placement!r}"
             )
+
+    if len(active_shards) > 1:
+        raise ValueError(
+            "HybridMatrixOptimizer supports at most one active Shard(0) mesh "
+            f"dimension; got placements={param.placements} on mesh {mesh.shape}"
+        )
+
+    shard_group = None
+    shard_world_size = 1
+    shard_rank = 0
+    if active_shards:
+        shard_dim_idx, shard_placement = active_shards[0]
+        if shard_placement.dim != 0:
+            raise ValueError(
+                "HybridMatrixOptimizer requires Shard(0) for sharded matrix "
+                f"parameters; got {shard_placement!r}"
+            )
+        shard_group = mesh.get_group(shard_dim_idx)
+        shard_world_size = mesh.size(shard_dim_idx)
+        shard_rank = mesh.get_local_rank(shard_dim_idx)
+
+    return _MatrixPlacement(
+        shard_group=shard_group,
+        shard_world_size=shard_world_size,
+        shard_rank=shard_rank,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -765,7 +839,9 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         }
         super().__init__(cleaned_groups, defaults)
 
-        # Validate matrix parameter shapes and muonH zero weight decay.
+        # Validate parameter dtypes, matrix shapes, sharded local layouts, and
+        # muonH zero weight decay at construction so bad layouts fail before
+        # any step or collective.
         for g_idx, group in enumerate(self.param_groups):
             if group["is_matrix"]:
                 if (
@@ -794,12 +870,39 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                         raise ValueError(
                             f"matrix parameter {self._param_name(p)!r} cannot be complex"
                         )
-                    _reject_sharded_placement(p, self._param_name(p))
+                    p_local = _local_tensor(p)
+                    if p_local.dtype != torch.float32:
+                        raise ValueError(
+                            f"HybridMatrixOptimizer requires FP32 master parameter for "
+                            f"{self._param_name(p)!r}, got {p_local.dtype}"
+                        )
+                    placement = _inspect_matrix_placement(p)
+                    if placement.shard_world_size > 1:
+                        counts = shard0_row_counts(
+                            int(p.shape[0]), placement.shard_world_size
+                        )
+                        expected_local = (
+                            counts[placement.shard_rank],
+                            int(p.shape[1]),
+                        )
+                        local_shape = tuple(p_local.shape)
+                        if local_shape != expected_local:
+                            raise ValueError(
+                                f"parameter {self._param_name(p)!r} local shard shape "
+                                f"{local_shape} does not match expected Shard(0) "
+                                f"shape {expected_local}"
+                            )
             else:
                 for p_idx, p in enumerate(group["params"]):
                     self._param_names.setdefault(
                         id(p), f"aux_group{g_idx}_param{p_idx}"
                     )
+                    p_local = _local_tensor(p)
+                    if p_local.dtype != torch.float32:
+                        raise ValueError(
+                            f"HybridMatrixOptimizer requires FP32 master parameter for "
+                            f"{self._param_name(p)!r}, got {p_local.dtype}"
+                        )
 
         initial_rates = self.group_learning_rates()
         self._emit_group_lrs = (
@@ -875,6 +978,8 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         params: Sequence[torch.Tensor],
         *,
         sphere_radius_mode: str,
+        shard_group: Any,
+        shard_world_size: int,
     ) -> List[torch.Tensor]:
         """Return FP32 0-D ``sphere_radius`` tensors, initializing any missing ones."""
         missing_indices: List[int] = []
@@ -896,7 +1001,10 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                 _local_tensor(params[idx]).float().square().sum().to(device)
                 for idx in missing_indices
             ]
-            init_norms = torch.stack(local_sqs).sqrt()
+            sq_vec = torch.stack(local_sqs)
+            if shard_world_size > 1:
+                dist.all_reduce(sq_vec, op=dist.ReduceOp.SUM, group=shard_group)
+            init_norms = sq_vec.sqrt()
             if sphere_radius_mode == "init_norm":
                 radii_vec = init_norms
             else:
@@ -1009,7 +1117,10 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             lr = float(group["lr"])
             ns_eps = float(group["ns_eps"])
             radii = self._ensure_sphere_radii(
-                params, sphere_radius_mode=str(group["sphere_radius_mode"])
+                params,
+                sphere_radius_mode=str(group["sphere_radius_mode"]),
+                shard_group=None,
+                shard_world_size=1,
             )
             for p, radius in zip(params, radii):
                 direction = self._unit_direction(group, self._momentum_update(group, p))
@@ -1021,6 +1132,179 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
             update = self._momentum_update(group, p)
             self._apply_orthogonal_update(group, p, self._orthogonalize(group, update))
 
+    @staticmethod
+    def _directions_from_owner_ranks(
+        updates: Sequence[torch.Tensor],
+        *,
+        shapes: Sequence[Tuple[int, int]],
+        row_counts: Sequence[Sequence[int]],
+        placement: _MatrixPlacement,
+        whole_matrix_direction: Callable[[torch.Tensor], torch.Tensor],
+        direction_dtype: torch.dtype,
+    ) -> List[torch.Tensor]:
+        """Have owner ranks turn whole update matrices into directions.
+
+        Every matrix has one owner rank. A first ``all_to_all_single`` sends each
+        rank's update rows to the owners; an owner concatenates the rows of a
+        matrix in rank order and applies ``whole_matrix_direction``; a second
+        ``all_to_all_single`` returns to each rank its rows of the result.
+        ``updates`` and the returned list hold this rank's rows, in ``shapes``
+        order.
+        """
+        world_size = placement.shard_world_size
+        rank = placement.shard_rank
+        device = updates[0].device
+
+        owned_by: List[List[int]] = [[] for _ in range(world_size)]
+        for idx, owner in enumerate(lpt_assign_owners(shapes, world_size)):
+            owned_by[owner].append(idx)
+        my_owned = owned_by[rank]
+
+        def numel_on(idx: int, shard_rank: int) -> int:
+            return row_counts[idx][shard_rank] * shapes[idx][1]
+
+        # This rank's rows of every matrix, grouped by the matrix's owner.
+        to_owner_splits = [
+            sum(numel_on(idx, rank) for idx in owned_by[dest])
+            for dest in range(world_size)
+        ]
+        to_owners = torch.cat(
+            [
+                updates[idx].reshape(-1)
+                for dest in range(world_size)
+                for idx in owned_by[dest]
+            ]
+        )
+        from_rank_splits = [
+            sum(numel_on(idx, src) for idx in my_owned) for src in range(world_size)
+        ]
+        from_ranks = torch.empty(
+            sum(from_rank_splits), dtype=to_owners.dtype, device=device
+        )
+        dist.all_to_all_single(
+            from_ranks,
+            to_owners,
+            output_split_sizes=from_rank_splits,
+            input_split_sizes=to_owner_splits,
+            group=placement.shard_group,
+        )
+
+        # The matrices this rank owns, whole: rows arrive rank by rank.
+        rows_of: Dict[int, List[torch.Tensor]] = {idx: [] for idx in my_owned}
+        cursor = 0
+        for src in range(world_size):
+            for idx in my_owned:
+                count = numel_on(idx, src)
+                rows_of[idx].append(
+                    from_ranks[cursor : cursor + count].view(
+                        row_counts[idx][src], shapes[idx][1]
+                    )
+                )
+                cursor += count
+        owned_directions = {
+            idx: whole_matrix_direction(torch.cat(rows_of[idx], dim=0))
+            for idx in my_owned
+        }
+
+        # Each rank's rows of every direction this rank owns.
+        to_rank_chunks: List[torch.Tensor] = []
+        to_rank_splits: List[int] = []
+        for dest in range(world_size):
+            count = 0
+            for idx in my_owned:
+                start = sum(row_counts[idx][:dest])
+                rows = owned_directions[idx][start : start + row_counts[idx][dest]]
+                to_rank_chunks.append(rows.reshape(-1))
+                count += rows.numel()
+            to_rank_splits.append(count)
+        to_ranks = (
+            torch.cat(to_rank_chunks)
+            if to_rank_chunks
+            else torch.empty(0, dtype=direction_dtype, device=device)
+        )
+        from_owners = torch.empty(
+            sum(to_owner_splits), dtype=direction_dtype, device=device
+        )
+        dist.all_to_all_single(
+            from_owners,
+            to_ranks,
+            output_split_sizes=to_owner_splits,
+            input_split_sizes=to_rank_splits,
+            group=placement.shard_group,
+        )
+
+        directions: List[torch.Tensor] = [from_owners] * len(shapes)
+        cursor = 0
+        for src in range(world_size):
+            for idx in owned_by[src]:
+                count = numel_on(idx, rank)
+                directions[idx] = from_owners[cursor : cursor + count].view(
+                    row_counts[idx][rank], shapes[idx][1]
+                )
+                cursor += count
+        return directions
+
+    def _step_sharded_matrices(
+        self,
+        group: Dict[str, Any],
+        params: Sequence[torch.Tensor],
+        placement: _MatrixPlacement,
+    ) -> None:
+        """Update the ``Shard(0)`` matrices of one shard group.
+
+        No rank holds such a matrix whole, so owner ranks orthogonalize
+        (:meth:`_directions_from_owner_ranks`); momentum and the weight write
+        stay on each rank's own rows.
+        """
+        ns_dtype = _NS_DTYPE_BY_NAME[group["ns_dtype"]]
+        is_hyperball = group["adjust_lr_fn"] == "hyperball"
+        radii: List[torch.Tensor] = []
+        if is_hyperball:
+            radii = self._ensure_sphere_radii(
+                params,
+                sphere_radius_mode=str(group["sphere_radius_mode"]),
+                shard_group=placement.shard_group,
+                shard_world_size=placement.shard_world_size,
+            )
+
+        shapes = [(int(p.shape[0]), int(p.shape[1])) for p in params]
+        row_counts = [
+            shard0_row_counts(rows, placement.shard_world_size) for rows, _ in shapes
+        ]
+        updates = [
+            self._momentum_update(group, p).to(ns_dtype).contiguous() for p in params
+        ]
+
+        directions = self._directions_from_owner_ranks(
+            updates,
+            shapes=shapes,
+            row_counts=row_counts,
+            placement=placement,
+            whole_matrix_direction=partial(
+                self._unit_direction if is_hyperball else self._orthogonalize, group
+            ),
+            direction_dtype=torch.float32 if is_hyperball else ns_dtype,
+        )
+
+        if not is_hyperball:
+            for p, direction in zip(params, directions):
+                self._apply_orthogonal_update(group, p, direction)
+            return
+
+        # The pullback needs each candidate's whole Frobenius norm: one packed
+        # FP32 all_reduce of the per-rank squared sums, no weight gather.
+        lr = float(group["lr"])
+        ns_eps = float(group["ns_eps"])
+        candidate_sqs: List[torch.Tensor] = []
+        for p, direction, radius in zip(params, directions, radii):
+            p_local = _local_tensor(p)
+            p_local.add_(direction * (-lr * radius))
+            candidate_sqs.append(p_local.square().sum())
+        sq_vec = torch.stack(candidate_sqs)
+        dist.all_reduce(sq_vec, op=dist.ReduceOp.SUM, group=placement.shard_group)
+        for p, radius, norm in zip(params, radii, sq_vec.sqrt()):
+            _local_tensor(p).mul_(radius / (norm + ns_eps))
+
     def _step_matrix_group(self, group: Dict[str, Any]) -> None:
         params_with_grad: List[torch.Tensor] = []
         for p in group["params"]:
@@ -1031,8 +1315,23 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
                     "HybridMatrixOptimizer does not support sparse gradients"
                 )
             params_with_grad.append(p)
-        if params_with_grad:
-            self._step_whole_matrices(group, params_with_grad)
+        if not params_with_grad:
+            return
+
+        whole: List[torch.Tensor] = []
+        sharded: Dict[int, Tuple[_MatrixPlacement, List[torch.Tensor]]] = {}
+        for p in params_with_grad:
+            placement = _inspect_matrix_placement(p)
+            if placement.shard_world_size > 1:
+                sharded.setdefault(id(placement.shard_group), (placement, []))[
+                    1
+                ].append(p)
+            else:
+                whole.append(p)
+        if whole:
+            self._step_whole_matrices(group, whole)
+        for placement, bucket in sharded.values():
+            self._step_sharded_matrices(group, bucket, placement)
 
     def _step_aux_adamw_group(self, group: Dict[str, Any]) -> None:
         lr = float(group["lr"])
