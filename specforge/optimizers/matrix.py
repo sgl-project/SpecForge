@@ -736,10 +736,10 @@ def _inspect_matrix_placement(param: torch.Tensor) -> _MatrixPlacement:
     active_shards: List[Tuple[int, Shard]] = []
     for dim_idx, placement in enumerate(param.placements):
         size = mesh.size(dim_idx)
-        if isinstance(placement, Shard):
+        if type(placement) is Shard:
             if size > 1:
                 active_shards.append((dim_idx, placement))
-        elif not isinstance(placement, Replicate):
+        elif type(placement) is not Replicate:
             raise ValueError(
                 f"HybridMatrixOptimizer does not support DTensor placement {placement!r}"
             )
