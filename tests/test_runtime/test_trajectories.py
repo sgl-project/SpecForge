@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from specforge.lr_scheduler import CosineAnnealingWarmupLR
+from specforge.lr_scheduler import CosineAnnealingWarmupLR, warmup_steps_from_ratio
 from specforge.training.checkpoint import STATE_FILE
 from tests.test_runtime.test_canonical_end_to_end import (
     LEARNING_RATE,
@@ -195,11 +195,26 @@ class TrajectoryTest(unittest.TestCase):
         self.assertTrue(twins)
 
     def test_runs_warm_up(self):
-        """A schedule without its warmup would otherwise record the same rates."""
+        """Warmup is followed by cosine decay starting from its epoch zero."""
         for case in self.cases:
             with self.subTest(case=case.name):
-                rates = [update["applied_lr"][0][0] for update in self.first[case.name]]
-                self.assertLess(rates[0], max(rates))
+                actual = [
+                    update["applied_lr"][0][0] for update in self.first[case.name]
+                ]
+                warmup = warmup_steps_from_ratio(WARMUP_RATIO, case.updates)
+                decay_steps = case.updates - warmup
+                expected = [
+                    LEARNING_RATE
+                    * (
+                        (step + 1) / warmup
+                        if step < warmup
+                        else 0.5
+                        * (1 + math.cos(math.pi * (step - warmup) / decay_steps))
+                    )
+                    for step in range(case.updates)
+                ]
+                for actual_lr, expected_lr in zip(actual, expected, strict=True):
+                    self.assertAlmostEqual(actual_lr, expected_lr)
 
     def test_every_replica_holds_the_saved_state(self):
         """DDP saves rank 0's state; every rank's process holds the same bits."""

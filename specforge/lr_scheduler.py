@@ -14,15 +14,24 @@ if TYPE_CHECKING:
 
 
 def warmup_steps_from_ratio(ratio: float, total_steps: int) -> int:
-    """Return the number of complete optimizer steps in a warmup period."""
-    return int(ratio * total_steps)
+    """Keep a positive warmup ratio only when a full optimizer step exists."""
+    steps = int(ratio * total_steps)
+    if ratio > 0.0 and steps == 0 and total_steps > 1:
+        return 1
+    return steps
 
 
 class _TwoStageScheduler(_LRScheduler):
     def __init__(self, optimizer, after_scheduler: _LRScheduler, last_epoch=-1):
         self.after_scheduler = after_scheduler
         self.finished = False
-        super().__init__(optimizer, last_epoch)
+        # The enclosing LRScheduler also takes a step during construction.
+        # Let that be the outer, not an additional child's, zero step.
+        self._initializing = True
+        try:
+            super().__init__(optimizer, last_epoch)
+        finally:
+            self._initializing = False
 
     def state_dict(self):
         state_dict = {
@@ -93,15 +102,25 @@ class _WarmupScheduler(_TwoStageScheduler):
         return [(self.last_epoch + 1) / self.warmup_epochs * lr for lr in self.base_lrs]
 
     def step(self, epoch=None):
-        if self.finished:
+        if self._initializing:
+            return super().step(epoch)
+        if self.finished or self.warmup_epochs == 0:
             if epoch is None:
                 self.after_scheduler.step(None)
-                self._last_lr = self.after_scheduler.get_last_lr()
             else:
                 self.after_scheduler.step(epoch - self.warmup_epochs)
-                self._last_lr = self.after_scheduler.get_last_lr()
+            self._last_lr = self.after_scheduler.get_last_lr()
         else:
             return super().step(epoch)
+
+
+def _cosine_multiplier(step: int, total_steps: int, warmup_steps: int) -> float:
+    """Linear warmup, then a cosine curve clamped to [0, 1]."""
+    if warmup_steps > 0 and step < warmup_steps:
+        return (step + 1) / warmup_steps
+    decay_steps = max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, (step - warmup_steps) / decay_steps))
+    return 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 class CosineAnnealingWarmupLR(_WarmupScheduler):
@@ -124,6 +143,13 @@ class CosineAnnealingWarmupLR(_WarmupScheduler):
         eta_min: float = 0.0,
         last_epoch: int = -1,
     ):
+        self.total_steps = total_steps
+        self.eta_min = eta_min
+        if not 0 <= warmup_steps < total_steps:
+            raise ValueError(
+                "warmup_steps must be in [0, total_steps), got "
+                f"{warmup_steps} for total_steps={total_steps}"
+            )
         base_scheduler = _CosineAnnealingLR(
             optimizer,
             total_steps - warmup_steps,
@@ -131,6 +157,30 @@ class CosineAnnealingWarmupLR(_WarmupScheduler):
             last_epoch=last_epoch,
         )
         super().__init__(optimizer, warmup_steps, base_scheduler, last_epoch=last_epoch)
+
+    def get_lr(self):
+        if self.last_epoch >= self.warmup_epochs:
+            if not self.finished:
+                self.after_scheduler.base_lrs = self.base_lrs
+                self.finished = True
+            multiplier = _cosine_multiplier(
+                self.last_epoch, self.total_steps, self.warmup_epochs
+            )
+            return [
+                self.eta_min + (base_lr - self.eta_min) * multiplier
+                for base_lr in self.base_lrs
+            ]
+        return super().get_lr()
+
+    def step(self, epoch=None):
+        # Entirely local timeline: never delegate a second step into this
+        # wrapper's nested scheduler, including its initialization.
+        return _LRScheduler.step(self, epoch)
+
+    def load_state_dict(self, state_dict):
+        super().load_state_dict(state_dict)
+        # Older wrapper snapshots retain the floor on the nested scheduler.
+        self.eta_min = getattr(self.after_scheduler, "eta_min", self.eta_min)
 
 
 class _FlatLR(_LRScheduler):
@@ -208,26 +258,20 @@ def validate_scheduler_spec(
     if require_total_steps or total is not None:
         if total is None or total <= 0:
             raise ValueError(f"total_steps must be positive, got {total}")
-        if not (spec.kind == "cosine" and spec.min_lr_ratio == 0.0):
-            warmup = warmup_steps_from_ratio(spec.warmup_ratio, total)
-            if not 0 <= warmup < total:
-                raise ValueError(
-                    "warmup_steps must be in [0, total_steps), got "
-                    f"{warmup} for total_steps={total}"
-                )
+        warmup = warmup_steps_from_ratio(spec.warmup_ratio, total)
+        if not 0 <= warmup < total:
+            raise ValueError(
+                "warmup_steps must be in [0, total_steps), got "
+                f"{warmup} for total_steps={total}"
+            )
     if spec.kind == "wsd":
         _validate_wsd_options(spec, total_steps=total)
 
 
 def _cosine_factor(step: int, spec: SchedulerSpec) -> float:
-    total = spec.total_steps
-    warmup = warmup_steps_from_ratio(spec.warmup_ratio, total)
-    if warmup > 0 and step < warmup:
-        return (step + 1) / warmup
-    decay_steps = max(1, total - warmup)
-    progress = min(1.0, max(0.0, (step - warmup) / decay_steps))
-    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-    return spec.min_lr_ratio + (1.0 - spec.min_lr_ratio) * cosine
+    warmup = warmup_steps_from_ratio(spec.warmup_ratio, spec.total_steps)
+    multiplier = _cosine_multiplier(step, spec.total_steps, warmup)
+    return spec.min_lr_ratio + (1.0 - spec.min_lr_ratio) * multiplier
 
 
 def _linear_factor(step: int, spec: SchedulerSpec) -> float:
