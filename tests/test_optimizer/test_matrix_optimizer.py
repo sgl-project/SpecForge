@@ -512,7 +512,7 @@ class MatrixOptimizerValidationTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 2. All 9 Canonical Draft Architecture Golden Partition Manifests
+# 2. Golden Partition Manifests for Every Canonical Draft
 # ---------------------------------------------------------------------------
 
 
@@ -1050,6 +1050,8 @@ class CanonicalEndToEndMatrixOptimizerTest(unittest.TestCase):
             d.architecture: d
             for d in drafts()
             if d.architecture in ("DFlash2DraftModel", "Eagle3DraftModel")
+            # The MTP-conditioned draft shares DFlash2's architecture name.
+            and d.spec_config.mtp_conditioning is None
         }
         cases = (
             (
