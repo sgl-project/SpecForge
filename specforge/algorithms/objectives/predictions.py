@@ -1,5 +1,6 @@
 """Deferred prediction heads and aligned targets, independent of loss execution."""
 
+import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 
@@ -207,6 +208,36 @@ def block_chunk_size(batch):
 
 
 @dataclass(frozen=True)
+class AuxLoss:
+    """Pre-computed scalar loss term carried on a PredictionBatch.
+
+    Attributes:
+        value: Scalar tensor retaining gradients to the draft model.
+        coefficient: Finite non-negative multiplier bound from LossConfiguration.
+    """
+
+    value: Tensor
+    coefficient: float = 1.0
+
+    def __post_init__(self):
+        if self.value.ndim != 0:
+            raise ValueError(
+                "aux loss value must be a scalar tensor, "
+                f"got shape {tuple(self.value.shape)}"
+            )
+        if (
+            isinstance(self.coefficient, bool)
+            or not isinstance(self.coefficient, (int, float))
+            or not math.isfinite(self.coefficient)
+            or self.coefficient < 0
+        ):
+            raise ValueError(
+                "aux loss coefficient must be a finite non-negative number, "
+                f"got {self.coefficient!r}"
+            )
+
+
+@dataclass(frozen=True)
 class PredictionBatch:
     """Protocol output consumed by the shared executor.
 
@@ -228,5 +259,7 @@ class PredictionBatch:
     set_metrics: Callable | None = None
     # Optional protocol reduction after all chunks of a microbatch are combined.
     finalize: Callable | None = None
-    # This forward's after-step statistics by name (ObjectiveModel.observe_statistics).
+    #: Pre-computed forward-level scalar losses folded after chunk reduction.
+    aux_losses: Mapping[str, AuxLoss] = field(default_factory=dict)
+    # This forward's after-step statistics by name (ObjectiveModel.collect_balancing).
     statistics: Mapping[str, Tensor] = field(default_factory=dict)

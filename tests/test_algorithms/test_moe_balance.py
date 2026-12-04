@@ -1,21 +1,35 @@
 """MoE load balancing: a forward's counts per expert as an after-step statistic, and the expert-bias update."""
 
 import unittest
+import warnings
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 from torch import nn
+from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
 
-from specforge.algorithms.objectives import build_objective_model
+from specforge.algorithms.objectives import (
+    AuxLoss,
+    LossDefinition,
+    LossPlan,
+    LossTerm,
+    PredictionBatch,
+    build_objective_model,
+)
+from specforge.algorithms.objectives.execution import execute_batch
+from specforge.algorithms.objectives.losses import TokenLoss
 from specforge.algorithms.objectives.moe_balance import (
     EXPERT_COUNTS,
     MoEBalancer,
     count_tokens_per_expert,
     dispatch_balance,
+    moe_balance_loss,
 )
 from specforge.algorithms.objectives.registry import resolve_objective
 from specforge.modeling import build_draft_model
+from specforge.modeling.draft.layers.inputs import ExpertRouting
 from specforge.modeling.draft.layers.mlp import MoEFFN
 from specforge.training.program import program_spec
 from tests.test_algorithms.test_objectives import configurations, training_batch
@@ -222,6 +236,346 @@ class MoEBalanceTest(unittest.TestCase):
             metrics["moe/step_balance"],
             torch.stack([dispatch_balance(c) for c in loads]).mean(),
         )
+
+    def test_moe_balance_loss_matches_reference(self):
+        torch.manual_seed(0)
+        num_experts, top_k = 4, 2
+        keep_cases = (
+            torch.ones(6, dtype=torch.bool),
+            torch.tensor([True, False, True, True, False, True]),
+        )
+        # Softmax matches Mixtral's load_balancing_loss_func in value and logit grad.
+        for keep in keep_cases:
+            logits = tuple(
+                torch.randn(6, num_experts, requires_grad=True) for _ in range(2)
+            )
+            routings = tuple(
+                ExpertRouting(
+                    s.topk(top_k, dim=-1).indices,
+                    s,
+                )
+                for s in (g.softmax(dim=-1) for g in logits)
+            )
+            counts = tuple(
+                count_tokens_per_expert(r.expert_ids, keep, num_experts)
+                for r in routings
+            )
+            actual = moe_balance_loss(
+                SimpleNamespace(expert_routing=routings), keep, counts
+            )
+            actual_grads = torch.autograd.grad(actual, logits)
+            expected = torch.stack(
+                [
+                    load_balancing_loss_func(
+                        (layer_logits,),
+                        num_experts=num_experts,
+                        top_k=top_k,
+                        attention_mask=keep[None].long(),
+                    )
+                    / top_k
+                    for layer_logits in logits
+                ]
+            ).mean()
+            expected_grads = torch.autograd.grad(expected, logits)
+            torch.testing.assert_close(actual, expected)
+            for got, want in zip(actual_grads, expected_grads):
+                torch.testing.assert_close(got, want)
+
+        # Sigmoid requires L1-normalizing router scores per token (DeepSeek-V3).
+        keep = keep_cases[1]
+        logits = tuple(
+            torch.randn(6, num_experts, requires_grad=True) for _ in range(2)
+        )
+        routings = tuple(
+            ExpertRouting(s.topk(top_k, dim=-1).indices, s)
+            for s in (torch.sigmoid(g) for g in logits)
+        )
+        counts = tuple(
+            count_tokens_per_expert(r.expert_ids, keep, num_experts) for r in routings
+        )
+        actual = moe_balance_loss(
+            SimpleNamespace(expert_routing=routings), keep, counts
+        )
+        actual_grads = torch.autograd.grad(actual, logits)
+        per_layer = []
+        for g, r in zip(logits, routings):
+            s = torch.sigmoid(g)
+            s_prime = s / s.sum(dim=-1, keepdim=True)
+            P = s_prime[keep].mean(dim=0)
+            one_hot = torch.nn.functional.one_hot(r.expert_ids[keep], num_experts)
+            f = one_hot.float().sum(dim=(0, 1)) / (keep.sum() * top_k)
+            per_layer.append(num_experts * (f * P).sum())
+        expected = torch.stack(per_layer).mean()
+        expected_grads = torch.autograd.grad(expected, logits)
+        torch.testing.assert_close(actual, expected)
+        for got, want in zip(actual_grads, expected_grads):
+            torch.testing.assert_close(got, want)
+
+        # Uniform routing equals 1; empty keep returns 0 with zero finite grad.
+        uniform_ids = torch.tensor([[0, 1], [2, 3], [0, 2], [1, 3]])
+        uniform_scores = torch.full((4, 4), 0.25)
+        uniform_counts = (count_tokens_per_expert(uniform_ids, torch.ones(4), 4),)
+        torch.testing.assert_close(
+            moe_balance_loss(
+                SimpleNamespace(
+                    expert_routing=(ExpertRouting(uniform_ids, uniform_scores),)
+                ),
+                torch.ones(4, dtype=torch.bool),
+                uniform_counts,
+            ),
+            torch.tensor(1.0),
+        )
+        empty_logits = torch.randn(4, 4, requires_grad=True)
+        empty_scores = empty_logits.softmax(dim=-1)
+        empty_routing = ExpertRouting(
+            empty_scores.topk(2, dim=-1).indices, empty_scores
+        )
+        empty_keep = torch.zeros(4, dtype=torch.bool)
+        empty_loss = moe_balance_loss(
+            SimpleNamespace(expert_routing=(empty_routing,)),
+            empty_keep,
+            (count_tokens_per_expert(empty_routing.expert_ids, empty_keep, 4),),
+        )
+        self.assertEqual(empty_loss.item(), 0.0)
+        (empty_grad,) = torch.autograd.grad(empty_loss, (empty_logits,))
+        torch.testing.assert_close(empty_grad, torch.zeros_like(empty_logits))
+        with self.assertRaisesRegex(ValueError, "at least one MoE layer"):
+            moe_balance_loss(SimpleNamespace(expert_routing=()), empty_keep, ())
+        with self.assertRaisesRegex(ValueError, "keep mask shape"):
+            moe_balance_loss(
+                SimpleNamespace(expert_routing=(empty_routing,)),
+                torch.ones(2, dtype=torch.bool),
+                (torch.zeros(4, dtype=torch.long),),
+            )
+
+    def test_aux_balance_term_folds_into_dflash_and_dspark(self):
+        coef = 0.05
+        node = moe_spec(experts=expert_spec(16), router=router_spec(expert_bias=True))
+        configs = [c for c in configurations() if c.architecture in BALANCED]
+        for config in configs:
+            with self.subTest(architecture=config.architecture):
+                moe_config = replace(
+                    config,
+                    mlp_configs={"moe": node},
+                    layer_configs={
+                        name: replace(layer, mlp="moe")
+                        for name, layer in config.layer_configs.items()
+                    },
+                )
+                torch.manual_seed(7)
+                model = build_draft_model(moe_config)
+                head = nn.Linear(32, config.vocab_size, bias=False)
+                batch = training_batch(config)
+                plain = build_objective_model(
+                    model, options={"num_anchors": 2}, target_head=head
+                )
+                balanced = build_objective_model(
+                    model,
+                    options={"num_anchors": 2},
+                    target_head=head,
+                    loss={
+                        "terms": {"moe_balance": {"coefficient": coef}},
+                        "execution": {"chunk_size": 1},
+                    },
+                )
+                torch.manual_seed(3)
+                base_result = plain(batch, step=0, total_steps=4)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    torch.manual_seed(3)
+                    result = balanced(batch, step=0, total_steps=4)
+                self.assertFalse(
+                    any("chunking is disabled" in str(w.message) for w in caught)
+                )
+                aux_num, aux_den = result.ratios["moe_balance"]
+                self.assertEqual(aux_den.item(), 1.0)
+                self.assertGreater(aux_num.item(), 0.0)
+                torch.testing.assert_close(
+                    result.loss, base_result.loss + coef * aux_num
+                )
+                self.assertIn(EXPERT_COUNTS, result.statistics)
+                if config.architecture == "DSparkDraftModel":
+                    self.assertEqual(len(result.terms), 3)
+                    torch.testing.assert_close(
+                        sum(c * n / d for c, n, d in result.terms),
+                        result.loss,
+                        rtol=0,
+                        atol=0,
+                    )
+                    # Direct execute_batch callers get the exact same folded result.
+                    torch.manual_seed(3)
+                    prepared = balanced.objective(balanced, batch)
+                    direct = execute_batch(
+                        prepared, None, balanced.weighting, training=True
+                    )
+                    torch.testing.assert_close(direct.loss, result.loss)
+                    self.assertEqual(len(direct.terms), 3)
+                    torch.testing.assert_close(direct.ratios["moe_balance"][0], aux_num)
+                else:
+                    # D-PACE chain weighting still composes cleanly with aux losses.
+                    dpace_plain = build_objective_model(
+                        model,
+                        options={"num_anchors": 2},
+                        target_head=head,
+                        weighting={"kind": "dpace"},
+                    )
+                    dpace_bal = build_objective_model(
+                        model,
+                        options={"num_anchors": 2},
+                        target_head=head,
+                        weighting={"kind": "dpace"},
+                        loss={"terms": {"moe_balance": {"coefficient": coef}}},
+                    )
+                    torch.manual_seed(3)
+                    dp_base = dpace_plain(batch, step=0, total_steps=4)
+                    torch.manual_seed(3)
+                    dp_res = dpace_bal(batch, step=0, total_steps=4)
+                    torch.testing.assert_close(
+                        dp_res.loss,
+                        dp_base.loss + coef * dp_res.ratios["moe_balance"][0],
+                    )
+                # Eval keeps aux loss & ratio without emitting after-step statistics.
+                balanced.eval()
+                plain.eval()
+                with torch.no_grad():
+                    torch.manual_seed(3)
+                    eval_base = plain(batch, step=0, total_steps=4)
+                    torch.manual_seed(3)
+                    eval_res = balanced(batch, step=0, total_steps=4)
+                self.assertEqual(eval_res.statistics, {})
+                self.assertEqual(eval_res.terms, ())
+                torch.testing.assert_close(
+                    eval_res.loss,
+                    eval_base.loss + coef * eval_res.ratios["moe_balance"][0],
+                )
+                balanced.train()
+                result.loss.backward()
+                moe_layers = [m for m in model.modules() if isinstance(m, MoEFFN)]
+                self.assertTrue(moe_layers)
+                for layer in moe_layers:
+                    self.assertIsNotNone(layer.gate.weight.grad)
+
+        # Aux-only works without expert_bias and keeps balancer settings empty.
+        no_bias_cfg = moe_model_config(expert_bias=False)
+        no_bias_model = build_draft_model(no_bias_cfg)
+        aux_only = build_objective_model(
+            no_bias_model,
+            options={"num_anchors": 2},
+            target_head=nn.Linear(32, no_bias_cfg.vocab_size, bias=False),
+            loss={"terms": {"moe_balance": {"coefficient": coef}}},
+        )
+        self.assertEqual(aux_only.statistics.settings, {})
+        out = aux_only(training_batch(no_bias_cfg), step=0, total_steps=2)
+        out.loss.backward()
+        metrics = aux_only.apply_statistics(out.statistics)
+        self.assertEqual(set(metrics), {"moe/step_balance"})
+
+        # Dense draft rejects moe_balance > 0; frozen router allows aux-only.
+        with self.assertRaisesRegex(ValueError, "MoE layers"):
+            build_objective_model(
+                build_draft_model(dense_config()),
+                options={"num_anchors": 2},
+                loss={"terms": {"moe_balance": {"coefficient": coef}}},
+            )
+        frozen_router_model = build_draft_model(moe_model_config(expert_bias=False))
+        frozen_aux = build_objective_model(
+            frozen_router_model,
+            options={"num_anchors": 2},
+            target_head=nn.Linear(32, no_bias_cfg.vocab_size, bias=False),
+            frozen=("backbone.layers.1.mlp.gate",),
+            loss={"terms": {"moe_balance": {"coefficient": coef}}},
+        )
+        frozen_aux(training_batch(no_bias_cfg), step=0, total_steps=2).loss.backward()
+        (moe_layer,) = [
+            m for m in frozen_router_model.modules() if isinstance(m, MoEFFN)
+        ]
+        self.assertIsNone(moe_layer.gate.weight.grad)
+        self.assertIsNotNone(
+            frozen_router_model.backbone.layers[0].mlp.up_proj.weight.grad
+        )
+
+    def test_aux_loss_configuration_and_boundary_contracts(self):
+        # Optional default-off term stays out of to_dict(); zeroed default-on stays in.
+        default_dspark = resolve_objective("DSparkDraftModel")
+        self.assertNotIn("moe_balance", default_dspark.losses.to_dict()["terms"])
+        zero_both = resolve_objective(
+            "DSparkDraftModel",
+            loss={
+                "terms": {
+                    "confidence": {"coefficient": 0.0},
+                    "moe_balance": {"coefficient": 0.0},
+                }
+            },
+        )
+        self.assertEqual(
+            set(zero_both.losses.to_dict()["terms"]), {"token", "confidence"}
+        )
+        active = resolve_objective(
+            "DSparkDraftModel",
+            loss={"terms": {"moe_balance": {"coefficient": 0.02}}},
+        )
+        self.assertEqual(
+            active.losses.to_dict()["terms"]["moe_balance"],
+            {"kind": "value", "options": {}, "coefficient": 0.02},
+        )
+        self.assertEqual(active.losses.aux_coefficients, {"moe_balance": 0.02})
+        # in_plan=False requires value input_kind and stays out of LossPlan.bind().
+        with self.assertRaisesRegex(ValueError, "input_kind='value'"):
+            LossDefinition(TokenLoss("ce"), in_plan=False)
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            resolve_objective(
+                "DSparkDraftModel", loss={"terms": {"moe_balance": {"kind": "ce"}}}
+            )
+        active.losses.bind(LossPlan((LossTerm(), LossTerm("confidence"))))
+        with self.assertRaisesRegex(ValueError, "do not match configured terms"):
+            active.losses.bind(
+                LossPlan((LossTerm(), LossTerm("confidence"), LossTerm("moe_balance")))
+            )
+        # AuxLoss validates scalar shape and finite non-negative coefficient.
+        with self.assertRaisesRegex(ValueError, "scalar"):
+            AuxLoss(torch.zeros(2), 0.1)
+        for bad in (-0.1, float("nan"), float("inf"), True):
+            with self.subTest(coefficient=bad), self.assertRaises(ValueError):
+                AuxLoss(torch.zeros(()), bad)
+
+        # ObjectiveModel.forward enforces exact aux_losses agreement with configuration.
+        config = moe_model_config()
+        model = build_draft_model(config)
+        head = nn.Linear(32, config.vocab_size, bias=False)
+        batch = training_batch(config)
+        runtime = build_objective_model(
+            model,
+            options={"num_anchors": 2},
+            target_head=head,
+            loss={"terms": {"moe_balance": {"coefficient": 0.05}}},
+        )
+        real_prepared = runtime.objective(runtime, batch)
+        for bad_aux in (
+            {},
+            {"moe_balance": AuxLoss(torch.tensor(1.0), 0.99)},
+            {
+                "moe_balance": AuxLoss(torch.tensor(1.0), 0.05),
+                "extra": AuxLoss(torch.tensor(1.0), 0.1),
+            },
+        ):
+            with mock.patch.object(
+                runtime,
+                "objective",
+                return_value=replace(real_prepared, aux_losses=bad_aux),
+            ):
+                with self.assertRaisesRegex(ValueError, "aux_losses"):
+                    runtime(batch, step=0, total_steps=2)
+        with self.assertRaisesRegex(ValueError, "collides"):
+            execute_batch(
+                PredictionBatch(
+                    real_prepared.predictions,
+                    reduction=real_prepared.reduction,
+                    aux_losses={"acc": AuxLoss(torch.tensor(1.0), 0.1)},
+                ),
+                None,
+                runtime.weighting,
+                training=True,
+            )
 
 
 if __name__ == "__main__":

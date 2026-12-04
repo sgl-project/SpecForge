@@ -46,15 +46,21 @@ class CountingRunner(DataParallelRunner):
         return result
 
 
-def balanced_runtime(seed=0):
+def balanced_runtime(seed=0, *, coefficient=0.0):
     """A DSpark MoE draft with bias balancing on, the same on every rank for `seed`."""
     torch.manual_seed(seed)
     config = moe_model_config()
     model = build_draft_model(config)
+    loss = (
+        {"terms": {"moe_balance": {"coefficient": coefficient}}}
+        if coefficient
+        else None
+    )
     runtime = build_objective_model(
         model,
         options={"num_anchors": 2, "bias_update_rate": RATE},
         target_head=nn.Linear(32, config.vocab_size, bias=False),
+        loss=loss,
     )
     (layer,) = [m for m in model.modules() if isinstance(m, MoEFFN)]
     return config, runtime, layer.gate
@@ -100,11 +106,13 @@ class MoEBalancingRunnerTest(unittest.TestCase):
         self.assertEqual(len(runner.counts), 4)
 
 
-def _balanced_worker(rank, world, workdir, mode):
+def _balanced_worker(rank, world, workdir, mode, coefficient=0.0):
     sharding = "NO_SHARD" if mode == "ddp" else "SHARD_GRAD_OP"
     runtime_name = "fsdp2" if mode == "fsdp2" else "fsdp"
     backend_cls = FSDP2TrainingBackend if mode == "fsdp2" else FSDPTrainingBackend
-    config, runtime, router = balanced_runtime()  # the same weights on every rank
+    config, runtime, router = balanced_runtime(
+        coefficient=coefficient
+    )  # the same weights on every rank
     backend = backend_cls(
         ParallelConfig(
             world_size=world,
@@ -137,6 +145,7 @@ def _balanced_worker(rank, world, workdir, mode):
         "pooled": pooled.tolist(),
         "bias": router.expert_bias.detach().cpu().tolist(),
         "step_balance": materialized["moe/step_balance"],
+        "moe_balance": materialized.get("moe_balance"),
         "ckpt_bias": ckpt_bias,
     }
 
@@ -166,6 +175,26 @@ class MoEBalancingTwoRankTest(unittest.TestCase):
                         dispatch_balance(pooled).item(),
                         places=5,
                     )
+
+    def test_two_ranks_agree_on_the_balance_term_and_bias(self):
+        for mode in ("ddp", "fsdp1", "fsdp2"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory(
+                    prefix=f"moe_balance_aux_{mode}_"
+                ) as workdir:
+                    reports = spawn_gloo(_balanced_worker, mode, 0.05, workdir=workdir)
+                first, second = reports
+                self.assertEqual(first["pooled"], second["pooled"])
+                self.assertEqual(first["bias"], second["bias"])
+                self.assertIsNotNone(first["moe_balance"])
+                self.assertGreater(first["moe_balance"], 0.0)
+                self.assertAlmostEqual(
+                    first["moe_balance"], second["moe_balance"], places=6
+                )
+                torch.testing.assert_close(
+                    torch.tensor(first["bias"]),
+                    sign_step(torch.tensor(first["pooled"])),
+                )
 
 
 if __name__ == "__main__":

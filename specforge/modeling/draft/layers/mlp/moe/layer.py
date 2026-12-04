@@ -58,7 +58,7 @@ class MoEFFN(nn.Module):
         self, hidden: Tensor, *, return_routing: bool = False
     ) -> Tensor | MoEOutput:
         x = hidden.reshape(-1, hidden.shape[-1])
-        _, indices, weights = self.gate(x)
+        scores, indices, weights = self.gate(x)
         out = self.experts(x, indices, weights)
         if self.shared_expert is not None:
             shared = self.shared_expert(x)
@@ -68,7 +68,7 @@ class MoEFFN(nn.Module):
         # routed sum is fp32; cast back once after adding shared expert
         update = out.to(hidden.dtype).view(hidden.shape)
         if return_routing:
-            return MoEOutput(update=update, routing=ExpertRouting(indices))
+            return MoEOutput(update=update, routing=ExpertRouting(indices, scores))
         return update
 
 
