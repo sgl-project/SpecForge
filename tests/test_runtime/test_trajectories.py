@@ -60,7 +60,9 @@ def _across_runtimes(updates):
 def _scheduled_states(case):
     optimizer = torch.optim.SGD([torch.zeros(())], lr=LEARNING_RATE)
     scheduler = CosineAnnealingWarmupLR(
-        optimizer, case.updates, warmup_steps=warmup_steps_from_ratio(WARMUP_RATIO, case.updates)
+        optimizer,
+        case.updates,
+        warmup_steps=warmup_steps_from_ratio(WARMUP_RATIO, case.updates),
     )
     for _ in range(case.updates):
         optimizer.step()

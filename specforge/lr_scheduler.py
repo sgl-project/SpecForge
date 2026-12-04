@@ -154,8 +154,7 @@ class CosineAnnealingWarmupLR(_LRScheduler):
             return [base_lr * scale for base_lr in self.base_lrs]
         decay = _cosine_decay(self.last_epoch, self.total_steps, self.warmup_steps)
         return [
-            self.eta_min + (base_lr - self.eta_min) * decay
-            for base_lr in self.base_lrs
+            self.eta_min + (base_lr - self.eta_min) * decay for base_lr in self.base_lrs
         ]
 
     def state_dict(self):
