@@ -21,6 +21,13 @@ import torch.distributed as dist
 from torch import nn
 
 from specforge.lr_scheduler import build_lr_scheduler
+from specforge.optimizers.matrix import (
+    MATRIX_OPTIMIZERS,
+    HybridMatrixOptimizer,
+    build_matrix_optimizer,
+    muon_matrix_param_groups,
+    resolve_matrix_optimizer_config,
+)
 from specforge.training.contracts import OptimizerSpec, SchedulerSpec
 from specforge.utils import print_on_rank0
 
@@ -133,6 +140,9 @@ def restore_optimizer_kernel_state(
     fused checkpoint would break CPU masters). Fused AdamW requires step
     counters on the parameter's device; unfused keeps them on CPU.
     """
+    if isinstance(optimizer, HybridMatrixOptimizer):
+        optimizer.restore_kernel_state(fused=fused)
+        return
     if not isinstance(optimizer, torch.optim.AdamW):
         return
     if fused is None:
@@ -210,6 +220,7 @@ def _no_decay_1d_param_groups(
 
 _PARAM_GROUP_POLICIES: Dict[str, Callable[..., List[Dict[str, Any]]]] = {
     "default": _default_param_groups,
+    "muon_matrix": muon_matrix_param_groups,
     "no_decay_1d": _no_decay_1d_param_groups,
 }
 
@@ -249,7 +260,12 @@ def build_param_groups(
     ``param_ndims`` maps ``id(param)`` to the parameter's pre-sharding rank
     when a wrapper such as FSDP1 has flattened shards to 1-D.
     """
-    policy = _PARAM_GROUP_POLICIES.get(spec.param_group_policy)
+    policy_name = (
+        "muon_matrix"
+        if spec.kind in MATRIX_OPTIMIZERS and spec.param_group_policy == "default"
+        else spec.param_group_policy
+    )
+    policy = _PARAM_GROUP_POLICIES.get(policy_name)
     if policy is None:
         raise ValueError(
             f"unsupported param_group_policy={spec.param_group_policy!r}; "
@@ -287,6 +303,8 @@ _OPTIMIZERS: Dict[
     str, Callable[[List[Dict[str, Any]], OptimizerSpec], torch.optim.Optimizer]
 ] = {
     "adamw": _build_adamw,
+    "moonlight": build_matrix_optimizer,
+    "muon": build_matrix_optimizer,
 }
 
 
@@ -320,10 +338,18 @@ def validate_optimizer_spec(spec: OptimizerSpec) -> None:
             f"unsupported param_group_policy={spec.param_group_policy!r}; "
             f"expected one of {sorted(_PARAM_GROUP_POLICIES)}"
         )
-    if spec.kind == "adamw" and spec.extra:
+    if spec.param_group_policy == "muon_matrix" and spec.kind not in MATRIX_OPTIMIZERS:
         raise ValueError(
-            f"adamw optimizer accepts no extra options, got {sorted(spec.extra)}"
+            "param_group_policy='muon_matrix' requires a matrix optimizer "
+            f"({list(MATRIX_OPTIMIZERS)}), not {spec.kind!r}"
         )
+    if spec.kind == "adamw":
+        if spec.extra:
+            raise ValueError(
+                f"adamw optimizer accepts no extra options, got {sorted(spec.extra)}"
+            )
+    elif spec.kind in MATRIX_OPTIMIZERS:
+        resolve_matrix_optimizer_config(spec)
 
 
 def optimizer_resume_metadata(
@@ -476,6 +502,11 @@ class BF16Optimizer:
         )
         self._optimizer_spec = opt_spec
         self._scheduler_spec = sched_spec
+        if opt_spec.kind in MATRIX_OPTIMIZERS:
+            raise ValueError(
+                f"optimizer={opt_spec.kind!r} is fsdp2-only and is not supported by "
+                "BF16Optimizer / training.runtime='fsdp'"
+            )
         self.model = model
         named_trainable = [
             (name, p) for name, p in model.named_parameters() if p.requires_grad

@@ -1169,6 +1169,18 @@ class TrainingConfig(StrictConfigModel):
                 "training.sp_ulysses_size/sp_ring_size require "
                 "training.attention_backend=usp"
             )
+        if self.optimizer in ("muon", "moonlight"):
+            if self.runtime_name != "fsdp2":
+                raise ValueError(
+                    f"training.optimizer={self.optimizer!r} is fsdp2-only and "
+                    "requires training.runtime='fsdp2'"
+                )
+            if self.optimizer_cpu_offload:
+                raise ValueError(
+                    f"training.optimizer={self.optimizer!r} does not support "
+                    "training.optimizer_cpu_offload=True; Newton-Schulz "
+                    "orthogonalization requires parameters on the training device"
+                )
         if self.runtime_name == "fsdp2" and self.optimizer_cpu_offload:
             raise ValueError(
                 "training.runtime=fsdp2 keeps the fp32 masters in the "
