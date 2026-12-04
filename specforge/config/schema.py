@@ -1091,6 +1091,11 @@ class TrainingConfig(StrictConfigModel):
     #: gradient buffers across micro-batches and gives FSDP1 parity.
     gradient_dtype: Optional[Literal["bfloat16", "float16", "float32"]] = None
     ddp_bucket_cap_mb: Optional[float] = Field(default=None, gt=0)
+    #: ``fsdp2`` with ``NO_SHARD`` only: every that many optimizer steps, stop
+    #: the run when the ranks' copies of a trainable parameter differ. ``NO_SHARD``
+    #: never resynchronizes the copies, so they stay equal only while every rank
+    #: computes bit-identical updates. 0 never checks.
+    replica_check_interval: int = Field(default=0, ge=0)
     optimizer: str = Field(default="adamw", min_length=1)
     optimizer_options: dict = Field(default_factory=dict)
     param_group_policy: str = Field(default="default", min_length=1)
@@ -1186,6 +1191,14 @@ class TrainingConfig(StrictConfigModel):
                 "training.runtime=fsdp2 keeps the fp32 masters in the "
                 "parameters; training.optimizer_cpu_offload has no copy to "
                 "move to the host. Set training.runtime=fsdp to keep the offload."
+            )
+        if self.replica_check_interval and not (
+            self.runtime_name == "fsdp2" and self.fsdp_sharding == "NO_SHARD"
+        ):
+            raise ValueError(
+                "training.replica_check_interval compares the copies that "
+                "training.runtime=fsdp2 keeps on every rank under "
+                "training.fsdp_sharding=NO_SHARD; this run keeps none to compare"
             )
         return self
 

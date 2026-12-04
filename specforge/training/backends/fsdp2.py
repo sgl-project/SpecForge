@@ -78,17 +78,40 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
         scheduler_spec: Optional[SchedulerSpec] = None,
         max_grad_norm: Optional[float] = None,
         precision: PrecisionSpec,
+        replica_check_interval: int = 0,
     ) -> None:
         """
+        Args:
+            replica_check_interval: ``NO_SHARD`` only. Every that many optimizer
+                steps, raise on every rank when the ranks' copies of a trainable
+                parameter differ; 0 never checks.
+
         Raises:
-            ValueError: An unknown sharding strategy, or a precision this runtime
-                does not hold: fp32 parameters as masters, fp32 or compute-dtype
-                gradients and fp32 floating buffers.
+            ValueError: An unknown sharding strategy, a precision this runtime
+                does not hold (fp32 parameters as masters, fp32 or compute-dtype
+                gradients and fp32 floating buffers), a negative or non-integer
+                ``replica_check_interval``, or a replica check under a strategy
+                that keeps one copy of each parameter.
         """
         if parallel.sharding_strategy not in _RESHARD_AFTER_FORWARD:
             raise ValueError(
                 f"unknown sharding strategy {parallel.sharding_strategy!r}; "
                 f"expected one of {sorted(_RESHARD_AFTER_FORWARD)}"
+            )
+        if (
+            isinstance(replica_check_interval, bool)
+            or not isinstance(replica_check_interval, int)
+            or replica_check_interval < 0
+        ):
+            raise ValueError(
+                "replica_check_interval must be an int >= 0, "
+                f"got {replica_check_interval!r}"
+            )
+        if replica_check_interval and parallel.sharding_strategy != "NO_SHARD":
+            raise ValueError(
+                "replica_check_interval compares the copies NO_SHARD keeps on "
+                f"every rank; {parallel.sharding_strategy} keeps one copy of each "
+                "parameter"
             )
         super().__init__(
             parallel,
@@ -103,6 +126,9 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
         self._artifact_dtypes: Dict[str, torch.dtype] = {}
         self._owned_groups: Tuple[Any, ...] = ()
         self._reference_layout: Optional[dict] = None
+        self._replica_check_interval = replica_check_interval
+        self._replica_group: Any = None
+        self._optimizer_steps = 0
 
     def _validate_precision(self, precision: PrecisionSpec) -> None:
         if not (
@@ -225,7 +251,8 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
             fully_shard(module, reshard_after_forward=reshard, **common_options)
         fully_shard(model, reshard_after_forward=False, **common_options)
         if self.parallel_config.sharding_strategy == "NO_SHARD":
-            _broadcast_replicas(model, mesh.get_group("replicate"))
+            self._replica_group = mesh.get_group("replicate")
+            _broadcast_replicas(model, self._replica_group)
         self.module = model
         self._wrapped = True
         self._wrapper_kind = "fsdp2"
@@ -309,6 +336,49 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
         if grads:
             with torch.no_grad():
                 _foreach_scale_(grads, factor.to(grads[0].device))
+
+    def step(
+        self, *, loss_denominator: Optional[torch.Tensor] = None
+    ) -> Optional[torch.Tensor]:
+        grad_norm = super().step(loss_denominator=loss_denominator)
+        if self._replica_check_interval:
+            self._optimizer_steps += 1
+            if self._optimizer_steps % self._replica_check_interval == 0:
+                self._assert_replicas_identical()
+        return grad_norm
+
+    @torch.no_grad()
+    def _assert_replicas_identical(self) -> None:
+        """Raise on every rank when the ranks' copies of a trainable parameter differ.
+
+        ``NO_SHARD`` broadcasts the parameters once and never again, so the
+        copies stay equal only while every rank computes bit-identical updates.
+        Each rank reduces the MIN and the MAX of a checksum per parameter over
+        the replicate group. Every rank runs both collectives before any raises,
+        and all of them see the same result, so they stop together.
+        """
+        if not self._trainable:
+            return
+        checksums = torch.stack(
+            [
+                word
+                for param in self._trainable
+                for word in _bitwise_checksum(local_tensor(param))
+            ]
+        )
+        lowest, highest = checksums.clone(), checksums.clone()
+        dist.all_reduce(lowest, op=dist.ReduceOp.MIN, group=self._replica_group)
+        dist.all_reduce(highest, op=dist.ReduceOp.MAX, group=self._replica_group)
+        differs = (lowest != highest).view(-1, 2).any(dim=1).tolist()
+        if any(differs):
+            names = {id(p): name for name, p in self.module.named_parameters()}
+            drifted = [
+                names[id(param)] for param, bad in zip(self._trainable, differs) if bad
+            ]
+            raise RuntimeError(
+                f"NO_SHARD replicas differ after {self._optimizer_steps} optimizer "
+                f"steps of this run: {drifted}"
+            )
 
     def _optimizer_state_dict(self) -> Any:
         if self.optimizer is None:
@@ -542,6 +612,50 @@ def _local_part(full: torch.Tensor, param) -> torch.Tensor:
             f"{tuple(param.to_local().shape)}"
         )
     return part.contiguous()
+
+
+#: Elements processed per chunk in :func:`_bitwise_checksum`. Four million
+#: elements keep the two live ``int64`` temporaries at ~64 MiB regardless of
+#: parameter size (e.g. a large fp32 embedding or LM head).
+_CHECKSUM_CHUNK_ELEMENTS = 4 * 1024 * 1024
+
+
+def _bitwise_checksum(
+    tensor: torch.Tensor, *, chunk_size: int = _CHECKSUM_CHUNK_ELEMENTS
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Two int64 sums over an fp32 tensor's bit patterns, one position-weighted.
+
+    Each pattern is split into 16-bit halves so that every weighted term stays
+    below ``2**32`` and the sums cannot overflow for up to ``4 * 10**9``
+    elements. Processing elements in chunks bounds temporary ``int64`` memory
+    while producing the exact same sums. A one-ULP change to one element
+    changes both sums.
+    """
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if tensor.dtype != torch.float32:
+        raise ValueError(
+            f"_bitwise_checksum requires a float32 tensor, got {tensor.dtype}"
+        )
+    bits = tensor.detach().contiguous().view(torch.int32).reshape(-1)
+    total = torch.zeros((), dtype=torch.int64, device=tensor.device)
+    weighted = torch.zeros((), dtype=torch.int64, device=tensor.device)
+    for start in range(0, bits.numel(), chunk_size):
+        chunk = bits[start : start + chunk_size]
+        halves = (chunk & 0xFFFF).to(torch.int64)
+        hi = ((chunk >> 16) & 0xFFFF).to(torch.int64)
+        halves.add_(hi, alpha=131)
+        del hi
+        total.add_(halves.sum())
+        positions = torch.arange(
+            start + 1,
+            start + chunk.numel() + 1,
+            dtype=torch.int64,
+            device=tensor.device,
+        )
+        positions.remainder_(251).add_(1)
+        weighted.add_(halves.mul_(positions).sum())
+    return total, weighted
 
 
 def _broadcast_replicas(program: nn.Module, group) -> None:
