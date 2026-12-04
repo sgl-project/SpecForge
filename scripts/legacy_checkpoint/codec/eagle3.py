@@ -32,6 +32,9 @@ def decode_eagle3(payload, *, target_config, capture_layers=None):
             norm_output=(
                 False if payload.get("norm_output") is None else payload["norm_output"]
             ),
+            attention_fusion=False,
+            post_mlp_norm=False,
+            retrieval_head=None,
         ),
         **fields,
     )

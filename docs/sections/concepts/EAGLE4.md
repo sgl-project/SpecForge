@@ -1,0 +1,152 @@
+# EAGLE4
+
+## Overview
+
+In [speculative decoding](./speculative_decoding.md), a lightweight draft
+proposes candidate tokens and the frozen target verifies them.
+[EAGLE3](./EAGLE3.md) reduces drafting cost by restricting the draft head to a
+pruned vocabulary (`draft_vocab_size < vocab_size`) mapped through `t2d`/`d2t`
+tables. For large-vocabulary models, pruning drops tail tokens and introduces
+extra mapping management between capture, training, and serving.
+
+EAGLE4 keeps the same recurrent multi-layer feature-fusion backbone as
+[EAGLE3](./EAGLE3.md), but trains over the **full target vocabulary** and uses
+a two-stage **retrieve-and-rescore head** during inference. In SpecForge,
+EAGLE4 stage 1 is expressed directly on the canonical `Eagle3DraftModel` and
+`eagle3` objective by enabling full vocabulary, built-in forward KL
+distillation, an optional `retrieval_head` export specification, and optional
+fusion/feedback-norm variants.
+
+## How it works?
+
+One draft-and-verify cycle follows the same recurrent rollout as EAGLE3, with
+a two-stage language-model head at inference:
+
+1. **Fuse target features and tokens.** Target hidden states from selected
+   layers are projected into the draft width and combined with token
+   embeddings.
+2. **Run the draft decoder.** Attention reads the valid prefix (and cached
+   rollout depths) under causal and optional sliding-window masking, followed
+   by the configured FFN component (`mlp_configs`).
+3. **Retrieve and rescore candidates.** Instead of evaluating a dense
+   full-vocabulary GEMM on every draft step, a low-rank retrieval head proposes
+   `num_candidates` candidate tokens, and the dense `lm_head` rescores only
+   those candidate rows for exact logits.
+4. **Feed back and verify.** Draft hidden states feed the next rollout depth
+   until the draft budget is reached, and the target verifies the proposal.
+
+### Two-stage retrieve-and-rescore head
+
+Let $W \in \mathbb{R}^{V 	imes H}$ denote the trained full-vocabulary dense
+`lm_head`. During stage-1 serving export, SpecForge computes an FP32 truncated
+SVD $W pprox U_r \Sigma_r V_r^{	op}$ of rank $r$:
+
+$$
+W_{\mathrm{down}} = V_r^{	op} \in \mathbb{R}^{r 	imes H}, \qquad
+W_{\mathrm{up}} = U_r \Sigma_r \in \mathbb{R}^{V 	imes r}.
+$$
+
+At inference, the runtime projects the draft hidden state into $\mathbb{R}^{r}$
+with $W_{\mathrm{down}}$, scores the vocabulary cheaply via $W_{\mathrm{up}}$
+to retrieve the top-`num_candidates` token IDs, and gathers only those rows of
+the preserved dense $W$ to compute exact rescoring logits. Stage-2 training
+can further refine the low-rank retrieval factors while keeping $W$ and the
+backbone frozen.
+
+### Optional fusion and feedback-norm variants
+
+EAGLE4 adds two optional architectural switches on `Eagle3Spec`:
+
+- **Projected attention fusion (`attention_fusion: true`).** Standard EAGLE3
+  concatenates normalized token embeddings and hidden states into a $2H$-wide
+  attention input. With `attention_fusion: true`, a linear projection
+  `eh_proj` ($2H 	o H$) produces the **unnormalized** attention residual, and
+  `pre_attention_layernorm` normalizes only the $H$-wide attention input:
+
+  $$
+  r_t = W_{eh}[\mathrm{Norm}(e_t); \mathrm{Norm}(h_t)], \qquad
+  x_t = \mathrm{Norm}_{\mathrm{pre}}(r_t).
+  $$
+
+- **Decoupled feedback normalization (`post_mlp_norm: true`).** When
+  `norm_output: false`, logit projection applies `final_norm` while the
+  recurrent state passed to the next rollout depth can optionally pass through
+  an independent `post_mlp_layernorm`. `norm_output: true` and
+  `post_mlp_norm: true` are mutually exclusive.
+
+Component choices such as FFN architecture (`dense` or canonical `moe`),
+sliding-window attention, and disabled RoPE (`rope_type: none`) remain
+orthogonal through standard canonical `mlp_configs`, `attention_configs`, and
+`rope_parameters`.
+
+## Training
+
+Stage-1 training uses the canonical `eagle3` objective with full vocabulary
+(`draft_vocab_size == vocab_size`) and built-in forward KL distillation
+(`training.loss.terms.token.kind: kl`):
+
+$$
+\mathcal{L}_{\mathrm{KL}} = \sum_{v=1}^{V} p_{\mathrm{target}}(v)
+\left(\log p_{\mathrm{target}}(v) - \log p_{\mathrm{draft}}(v)
+ight).
+$$
+
+Rollout depths use `ttt_length` and geometric `depth_decay` (default `0.8`),
+identical to [EAGLE3 training](./EAGLE3.md#training). The dense `lm_head` is
+trainable throughout stage 1, and `spec_config.retrieval_head` does not add
+extra training parameters during stage 1. Because the vocabulary is full,
+`DraftVocabulary` uses an identity mapping automatically and no external
+`vocab_mapping_path` is required (including in disaggregated runs).
+
+## Inference and serving export
+
+Declare the retrieval head under `spec_config.retrieval_head`:
+
+```yaml
+spec_config:
+  retrieval_head:
+    rank: 128
+    num_candidates: 128
+```
+
+Export a canonical stage-1 checkpoint to SGLang with:
+
+```bash
+specforge export --checkpoint ./outputs/qwen3-4b-eagle4-offline \
+  --converter sglang --output-dir ./outputs/qwen3-4b-eagle4-serving
+```
+
+When an `Eagle3DraftModel` enables any EAGLE4 serving feature
+(`retrieval_head`, `attention_fusion`, `post_mlp_norm`, sliding-window
+attention, or disabled RoPE), `--converter sglang` emits the
+`LlamaForCausalLMEagle4` configuration and weight layout; ordinary EAGLE3
+drafts continue exporting as `LlamaForCausalLMEagle3`. When `retrieval_head` is
+configured, export writes `efficient_lm_head.weight` ($U_r \Sigma_r$) and
+`efficient_lm_head_down_proj.weight` ($V_r^{	op}$) in the dense head's dtype
+while keeping `lm_head.weight` unchanged. The SVD runs on GPU automatically when CUDA is available (and falls back to
+CPU otherwise). Plain standalone export (without `--converter sglang`) preserves the
+canonical training layout.
+
+## Using EAGLE4 in SpecForge
+
+Start from the checked-in presets and recipes:
+
+- [Qwen3-4B preset](https://github.com/sgl-project/SpecForge/blob/main/specforge/config/draft/presets/qwen3-4b-eagle4.yaml)
+  and [offline recipe](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/offline/colocated/qwen3-4b-eagle4.yaml)
+  / [online external recipe](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/external/qwen3-4b-eagle4.yaml):
+  `attention_fusion: true`, 512-token sliding window, disabled RoPE, and a
+  rank-128 retrieval head.
+- [Qwen3.8-27B preset](https://github.com/sgl-project/SpecForge/blob/main/specforge/config/draft/presets/qwen3.8-27b-eagle4.yaml)
+  and [offline recipe](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml):
+  dense MLP, RoPE, 4,096-token sliding window, and a rank-128 retrieval head.
+
+Run stage-1 training with the shared entry point:
+
+```bash
+specforge train --config examples/configs/offline/colocated/qwen3-4b-eagle4.yaml
+specforge train --config examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml
+```
+
+The [training guide](../basic_usage/training.md) covers configuration,
+parallelism, and metrics. The [export guide](/draft_export.md) documents
+standalone and serving export modes.

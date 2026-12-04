@@ -79,6 +79,12 @@ def build_eagle_backbone(
             EagleDecoderStage(
                 *parts,
                 norm=config.norm_config,
+                attention_fusion=(
+                    spec.attention_fusion if type(spec) is Eagle3Spec else False
+                ),
+                post_mlp_norm=(
+                    spec.post_mlp_norm if type(spec) is Eagle3Spec else False
+                ),
                 norm_before_residual=(
                     spec.norm_before_residual if type(spec) is PEagleSpec else False
                 ),

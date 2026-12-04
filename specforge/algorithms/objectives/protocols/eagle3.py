@@ -163,6 +163,7 @@ class Eagle3Objective:
             if deferred is not None:
                 deferred.append(build)
             yield build()
+            hidden = model.feedback_hidden(hidden)
 
 
 def depth_losses(runtime, results):
