@@ -46,6 +46,7 @@ SGLANG_LAUNCHER_OWNED_FLAGS: Mapping[str, str] = {
     "--speculative-algorithm": "the algorithm's capture contract (plugin backend)",
     "--enable-return-aux-hidden-states": "the algorithm's capture contract",
     "--return-aux-hidden-state-layer-ids": "the algorithm's capture contract",
+    "--enable-return-mtp-hidden-states": "the algorithm's capture contract",
     "--return-hidden-states-mode": "the capture launcher (full prefill capture)",
     "--enable-return-hidden-states": "the capture launcher (full prefill capture)",
     "--host": "the capture launcher (loopback)",
@@ -1130,7 +1131,7 @@ class TrainingConfig(StrictConfigModel):
     #: and different roles.
     role: Literal["auto", "all", "producer", "consumer"] = "all"
     seed: int = 42
-    #: Where block objectives (DFlash, DFlash2, Domino, DSpark, DSpine, DMTP)
+    #: Where block objectives (DFlash, DFlash2, Domino, DSpark, DSpine)
     #: draw their anchors. ``device`` samples in the forward from the global
     #: generator. ``host`` samples before the batch is placed, from ``seed``,
     #: the sample's id and the epoch, so a sample's anchors do not depend on its

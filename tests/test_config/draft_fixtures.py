@@ -71,6 +71,7 @@ def draft_config(**overrides):
                 target_features=TargetFeatureSpec(
                     hidden_size=hidden_size, mask_token_id=63, target_layer_ids=(1, 3)
                 ),
+                mtp=None,
             ),
             "target_bindings": ("embed_tokens", "lm_head"),
             "target_logit_transform": NoLogitTransformSpec(),

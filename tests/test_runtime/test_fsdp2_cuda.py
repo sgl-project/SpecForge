@@ -207,7 +207,11 @@ def _head_dim_16(config):
 def _production_kernels_worker(rank, world, out_dir):
     del world, out_dir
     device = torch.device("cuda", rank)
-    by_arch = {cfg.architecture: cfg for cfg in drafts()}
+    by_arch = {
+        cfg.architecture: cfg
+        for cfg in drafts()
+        if cfg.spec_config.mtp_conditioning is None
+    }
     cases = [
         (
             "dflash2_flex_liger_conv_sgo_fp32",

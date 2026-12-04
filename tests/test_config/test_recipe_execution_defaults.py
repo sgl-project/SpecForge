@@ -23,6 +23,7 @@ from specforge.config import Config
 from specforge.config.draft.codec import parse_draft
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.mlp.dense import DenseFFNSpec
+from specforge.config.draft.mlp.moe import MoEFFNSpec
 from specforge.training.assembly import _dataloader_num_workers
 from specforge.training.canonical import liger_choice
 
@@ -62,11 +63,14 @@ def resolved_defaults(cfg, draft):
     if chunk is None:
         chunk, per_row = protocol_chunk(draft.architecture)
         chunk *= cfg.training.batch_size if per_row else 1
-    activations = {
-        node.hidden_act
-        for node in draft.mlp_configs.values()
-        if isinstance(node, DenseFFNSpec)
-    }
+    # What Liger's SwiGLU replaces: dense FFNs and gated shared experts.
+    activations = set()
+    for node in draft.mlp_configs.values():
+        if isinstance(node, DenseFFNSpec):
+            activations.add(node.hidden_act)
+        elif isinstance(node, MoEFFNSpec) and node.shared_expert is not None:
+            if node.shared_expert.gated:
+                activations.add(node.shared_expert.hidden_act)
     groups = [
         node.group_size
         for node in draft.conv_configs.values()
@@ -82,7 +86,11 @@ def resolved_defaults(cfg, draft):
         "liger": liger_choice(
             cfg.model.use_liger_kernel,
             by_default=requirements.liger_by_default,
-            hidden_act="silu" if activations <= {"silu", "swish"} else "other",
+            hidden_act=(
+                None
+                if not activations
+                else "silu" if activations <= {"silu", "swish"} else "other"
+            ),
             platform="cuda",
         ).enabled,
         # the Triton kernel's rule: a power-of-two group size up to 1024

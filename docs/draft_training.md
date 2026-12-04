@@ -9,12 +9,12 @@ prefixes it trains. A trainable parameter outside that coverage fails constructi
 explicitly frozen parameters and target bindings are excluded.
 
 The default objectives cover EAGLE3, P-EAGLE, DFlash, DFlash2, DSpark, Domino,
-DSpine, MTP and DMTP. They reuse explicit-label CE/L1 loss primitives and functional
+DSpine and MTP. They reuse explicit-label CE/L1 loss primitives and functional
 sampling/mask construction. EAGLE3 runs each TTT depth once over a differentiable
 KV prefix with explicit dense visibility; it does not add algorithm hooks or mutable
 KV caches to the backbone.
 Reference and optimized loss implementations share the same executor.
-MTP/DMTP CE is evaluated in FP32 for stable log-softmax; it need not match the
+MTP CE is evaluated in FP32 for stable log-softmax; it need not match the
 legacy BF16 reduction bitwise.
 
 Loss and position weighting can be selected independently of the architecture:
@@ -29,12 +29,14 @@ result = runtime(batch, step=optimizer_step, total_steps=total_optimizer_steps)
 `loss.terms.<name>.kind` accepts `ce` (the protocol's labels: data tokens for block and
 MTP protocols, the teacher's top-1 within the draft vocabulary for EAGLE3/P-EAGLE),
 `soft_ce`, `kl`, `reverse_kl`,
-`js`, `tv`, `nla`, `lk`, `lk_alpha`, `lk_tv`, `lk_lambda` and `ce_l1`. Distillation needs aligned teacher logits or final states
+`js`, `tv`, `nla`, `renyi_half`, `neg_log_overlap`, `lk`, `lk_alpha`, `lk_tv`, `lk_lambda` and `ce_l1`. Distillation needs aligned teacher logits or final states
 plus a frozen head. Omitting a term preserves its algorithm default. Selector,
 confidence, refinement and alignment supervision remain owned by the algorithm.
 Weighting accepts `uniform`, `exponential` (gamma), `geometric` (factor),
-`dpace`, `dpace-cumulative-confidence-only` or `dpace-continuation-value-only`
-(alpha, default 0.5).
+`dpace`, `dpace-cumulative-confidence-only`, `dpace-continuation-value-only`
+(alpha, default 0.5), or [D-PAL](/concepts/dpal) (`kind: dpal`,
+alpha default 0.3, requiring `acceptance_chain` and `teacher_logits`, validated
+on DFlash).
 Omitting it preserves block loss decay and EAGLE's geometric factor of 0.8.
 An explicit weighting replaces that default; EAGLE does not apply another depth
 factor, and `loss_decay_gamma` or `depth_decay` given with it is rejected, rather than silently ignored. EAGLE/P-EAGLE apply weighting to rollout depth; MTP proposes one token per
@@ -45,8 +47,9 @@ Input batches use **unshifted** `input_ids`, `loss_mask` and teacher features at
 same original sequence positions. Teacher tensors are detached at the boundary.
 Auxiliary features are `hidden_states`; final normalized target states are
 `target_last_hidden_states`, or callers can supply preprojected `target_logits`.
-DMTP additionally requires `mtp_hidden_states` from a frozen MTP provider: state at
-anchor A fuses with token A+1, and the objective supervises A+2 onward. Objectives
+A block draft with `spec_config.mtp` (DMTP conditioning on DFlash, DFlash2, DSpark
+or Domino) additionally requires `mtp_hidden_states` from a frozen MTP provider: state
+at anchor A fuses with token A+1, and the objective supervises A+2 onward. Objectives
 never run the target or frozen MTP themselves. P-EAGLE additionally needs an
 `PEagleSpec.mask_token_id` configuration and currently requires batch size one.
 
@@ -192,9 +195,11 @@ training, and is part of the resume contract.
 Canonical records use the tensor names listed above; EAGLE records using legacy
 `hidden_state` / `aux_hidden_state` names must be regenerated with the canonical
 capture layout or explicitly converted. The generic offline preparation and
-server capture adapters now supply unshifted canonical records. DMTP currently
-accepts offline records with `mtp_hidden_states`; the generic capture service
-cannot produce frozen-MTP features and DMTP streaming fails validation.
+server capture adapters now supply unshifted canonical records. MTP-conditioned (DMTP) drafts support both offline `.ckpt` records and disaggregated server capture
+(online streaming or offline preparation via `scripts/prepare_hidden_states.py`)
+when the SGLang capture server runs with `--enable-return-mtp-hidden-states`
+and `--disable-radix-cache` alongside the capture plugin to produce
+`mtp_hidden_states` and `hidden_states`.
 
 Training supports the attention backends declared by each objective, DDP/FSDP,
 and USP for objectives that declare sequence-parallel support. Frozen target
@@ -227,6 +232,37 @@ activations retain their PyTorch implementation. Its default depends on the
 objective and is described under Loss execution. This option does not change
 parameter names or canonical configuration and is recorded in the training resume
 contract.
+
+MoE drafts run their routed experts with one `F.grouped_mm` call per projection,
+which torch accepts only when `hidden_size` and the expert `intermediate_size`
+are multiples of 8 for bf16/fp16 or 4 for fp32. Startup probes every MoE layer
+and fails with that rule rather than falling back.
+
+A draft's FFN may be a mixture of experts. The `mlp_configs` node `type: moe`
+holds the expert count, top-k, an `experts` sub-node (per-expert
+`intermediate_size`, `hidden_act`, `gated`), an optional `shared_expert` sub-node
+of the same shape (gated as in Qwen and DeepSeek, or Nemotron's non-gated `relu2`
+MLP) with an optional sigmoid `shared_expert_gate`, and a `router` sub-node: `softmax` or
+`sigmoid` scoring, top-k renormalization (rejected with top-1, where it would fix
+every weight at 1 and leave the router no task-loss gradient), `route_scale`, and
+a fp32 `expert_bias` that shifts the choice only. Experts are stored and exported fused (`experts.gate_up_proj`,
+`experts.down_proj`).
+The preset `specforge/config/draft/presets/qwen3-8b-moe-dspark.yaml` with its
+recipe trains a DSpark draft whose every FFN is a MoE of 8 experts with top-1
+routing.
+
+Load balancing is DeepSeek-V3's aux-loss-free bias update. The DFlash and DSpark
+objectives take `bias_update_rate` in `training.objective_options` (`0`, the
+default, keeps the bias fixed; the recipe uses `0.001`). Every training forward
+counts the tokens of kept blocks each MoE layer routed to each expert and returns
+them as the after-step statistic `moe_expert_counts`; the step runner sums the
+counts over the optimizer window and the ranks and, once the update is applied,
+moves every router's `expert_bias` by that rate toward the under-loaded experts
+with a zero-mean sign step. The bias shifts which experts are chosen, not their
+weights, and the objective issues no collective of its own. `moe/step_balance`
+reports the dispatch's balance: 1 when uniform, E / K when the same K experts
+take every token. While balancing is on, `bias_update_rate` is part of the
+resume contract.
 
 ### Loss execution
 
@@ -262,7 +298,7 @@ CE/L1 components. Omitted terms retain algorithm defaults.
 
 | Algorithm | Terms |
 | --- | --- |
-| DFlash, EAGLE3, P-EAGLE, MTP, DMTP | token |
+| DFlash, EAGLE3, P-EAGLE, MTP | token |
 | DSpark | token, confidence |
 | DFlash2 | token, selector |
 | DSpine | token, refinement, alignment |
@@ -397,7 +433,10 @@ is selected. The selected path is logged during setup and recorded for resume.
 `model.use_liger_kernel` follows the same three settings. Unset enables Liger
 RMSNorm/SwiGLU on a CUDA/ROCm trainer for the objectives that declare it as
 their default (DFlash and DFlash2) when the draft's FFNs use `silu`/`swish`;
-`true` enables it for any objective and fails where it cannot run.
+`true` enables it for any objective and fails where it cannot run. Liger's
+SwiGLU never covers a MoE draft's routed experts, only dense FFNs and gated
+shared experts; on a draft without those, such as the bundled MoE preset
+(`shared_expert: null`), `use_liger_kernel` means Liger RMSNorm only.
 
 The block objectives (DFlash, DFlash2, Domino, DSpark, DSpine) project and
 checkpoint 128 blocks per batch row at a time unless

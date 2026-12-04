@@ -10,7 +10,6 @@ from .architecture import (
     ArchitectureSpec,
     DFlash2Spec,
     DFlashSpec,
-    DMTPSpec,
     DominoSpec,
     DSparkSpec,
     DSpineSpec,
@@ -28,7 +27,7 @@ from .conv import ConvSpec, GroupedCausalConvSpec
 from .conv.constraints import validate_grouped_causal
 from .layer import KIND_BY_REFERENCE_FIELD
 from .logits import MuPLogitTransformSpec, NoLogitTransformSpec, TargetLogitSpec
-from .mlp import DenseFFNSpec, FFNSpec
+from .mlp import DenseFFNSpec, FFNSpec, MoEFFNSpec
 from .norm import NormSpec, RMSNormSpec
 from .residual import ResidualSpec, StandardResidualSpec
 from .rope import (
@@ -227,6 +226,7 @@ for _kind, _schema in (
     ("attention", MHASpec),
     ("attention", MLASpec),
     ("mlp", DenseFFNSpec),
+    ("mlp", MoEFFNSpec),
     ("norm", RMSNormSpec),
     ("residual", StandardResidualSpec),
     ("rope", DefaultRoPESpec),
@@ -253,4 +253,3 @@ register_spec("DominoDraftModel", DominoSpec, validate_target_context)
 register_spec("Eagle3DraftModel", Eagle3Spec, validate_eagle3)
 register_spec("PEagleDraftModel", PEagleSpec, validate_peagle)
 register_spec("MTPDraftModel", MTPSpec, validate_mtp)
-register_spec("DMTPDraftModel", DMTPSpec, validate_target_context)

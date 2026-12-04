@@ -181,7 +181,7 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                     mock.patch("specforge.training.model_loading.resolve_draft_config"),
                     mock.patch(
                         "specforge.training.disaggregated._producer_capture_metadata",
-                        return_value=([1, 2], 8, 32, 32),
+                        return_value=([1, 2], 8, 32, 32, None),
                     ),
                     mock.patch(
                         "specforge.inference.adapters.server_capture."
@@ -250,7 +250,7 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                     mock.patch("specforge.training.model_loading.resolve_draft_config"),
                     mock.patch(
                         "specforge.training.disaggregated._producer_capture_metadata",
-                        return_value=([1, 2], 8, 32, 32),
+                        return_value=([1, 2], 8, 32, 32, None),
                     ),
                     mock.patch(
                         "specforge.inference.adapters.server_capture."

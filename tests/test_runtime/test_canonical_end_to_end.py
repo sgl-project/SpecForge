@@ -81,7 +81,7 @@ def drafts():
         dspark_config(bound=True),
         domino_config(bound=True),
         dspine_config(),
-        dmtp_config(bound=True),
+        dmtp_config(bound=True, mtp_hidden_size=32),
         mtp_config(),
         eagle_config(bound=True, target_width=32),
         peagle_config(target_width=32),
@@ -366,7 +366,10 @@ class CanonicalLifecycleTest(unittest.TestCase):
                 model = load_draft(root / "hf", target=root / "target")
                 assert_same_state(self, model.state_dict(), saved)
                 convert = ("serving", "--converter", "sglang")
-                if draft.architecture in SGLANG_SERVED:
+                if (
+                    draft.architecture in SGLANG_SERVED
+                    and draft.spec_config.mtp_conditioning is None
+                ):
                     self.assertEqual(export(root, *convert), 0)
                     weights = load_file(root / "serving" / "model.safetensors")
                     assert_same_tensors(self, weights, saved)
@@ -442,8 +445,6 @@ class BundledRecipeTest(unittest.TestCase):
                 colocated = deployment["mode"] == "local_colocated"
                 self.assertEqual(plan["role"], "all" if colocated else "both")
                 families.update(draft["architectures"])
-        # DSpine and DMTP ship no recipe; every other architecture must stay planned.
+        # DSpine ships no recipe; every other architecture must stay planned.
         expected = {draft.architecture for draft in drafts()}
-        self.assertLessEqual(
-            expected - {"DSpineDraftModel", "DMTPDraftModel"}, families
-        )
+        self.assertLessEqual(expected - {"DSpineDraftModel"}, families)
