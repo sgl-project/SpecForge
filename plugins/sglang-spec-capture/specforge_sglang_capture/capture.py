@@ -392,13 +392,10 @@ class CaptureHostOutput:
         return tensor[item.start : item.start + item.length]
 
     def _attach_finalizer(self, req, rid: str, partial: _PartialCapture) -> None:
-        try:
-            partial.finalizer = weakref.finalize(
-                req, self.runtime._drop_partial, rid, partial
-            )
-        except TypeError:
-            # Test stand-ins (e.g. SimpleNamespace) are not weak-referenceable.
-            pass
+        # the only cleanup when the request is aborted between two chunks
+        partial.finalizer = weakref.finalize(
+            req, self.runtime._drop_partial, rid, partial
+        )
 
     def _fail_partial(
         self,

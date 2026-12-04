@@ -48,9 +48,13 @@ def _spec(sample_id, features=("aux", "last_hidden")):
     }
 
 
+class _Req(SimpleNamespace):
+    """Weak-referenceable like SGLang's ``Req``; a bare SimpleNamespace is not."""
+
+
 def _req(rid, prompt_len, spec=None, *, finished=True):
     custom_params = None if spec is None else {"spec_capture": json.dumps(spec)}
-    return SimpleNamespace(
+    return _Req(
         rid=rid,
         origin_input_ids=list(range(prompt_len)),
         sampling_params=SimpleNamespace(custom_params=custom_params),
@@ -809,9 +813,6 @@ class TestChunkedPrefill(unittest.TestCase):
         class FINISH_ABORT:
             pass
 
-        class _WeakNamespace(SimpleNamespace):
-            pass
-
         # Retraction restart from prefix_len=0 replaces stale partial.
         runtime = _runtime()
         req = _req("retract", 6, _spec("r"), finished=False)
@@ -838,9 +839,7 @@ class TestChunkedPrefill(unittest.TestCase):
         self.assertEqual(runtime.sink.submissions, [])
 
         # Request GC'd between chunks releases partial buffers via weakref.finalize.
-        dropped = _WeakNamespace(
-            **vars(_req("gc_abort", 8, _spec("g"), finished=False))
-        )
+        dropped = _req("gc_abort", 8, _spec("g"), finished=False)
         self._run_step(runtime, [dropped], [4], [0], _logits_output(4))
         buf_ref = weakref.ref(runtime._partials["gc_abort"].aux)
         del dropped
