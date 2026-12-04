@@ -72,9 +72,9 @@ _COMMON_EXTRA_KEYS = frozenset(
     }
 )
 
-# Path tokens that always stay on auxiliary AdamW even if a parameter is 2-D
-# inside a decoder block (e.g. zero-initialized conv kernel_projection, norms,
-# embeddings, output heads, and recurrent heads).
+# Path segments that always stay on auxiliary AdamW even if a parameter is 2-D
+# inside a decoder block (e.g. zero-initialized conv kernel_projection, MoE
+# routers, norms, embeddings, output heads, and recurrent heads).
 _EXCLUDED_EXACT_SEGMENTS = frozenset(
     {
         "attention_conv",
@@ -83,26 +83,26 @@ _EXCLUDED_EXACT_SEGMENTS = frozenset(
         "confidence_head",
         "embed_proj",
         "embed_tokens",
-        "fc",
+        "gate",
         "gru_head",
         "hidden_projection",
         "kernel_projection",
         "lm_head",
         "markov_head",
         "mlp_conv",
-        "output",
         "prefix_gru",
         "score",
     }
 )
 
-_EXCLUDED_SUBSTRING_TOKENS = (
-    "bias",
-    "codebook",
-    "conv",
-    "embed",
-    "gru",
-    "norm",
+_EXCLUDED_PATH_TOKENS = frozenset(
+    {
+        "bias",
+        "codebook",
+        "conv",
+        "gru",
+        "norm",
+    }
 )
 
 _WRAPPER_SEGMENTS = frozenset({"_fsdp_wrapped_module", "module"})
@@ -349,27 +349,18 @@ def _is_excluded_matrix_path(parts: Sequence[str]) -> bool:
         lower = part.lower()
         if lower in _EXCLUDED_EXACT_SEGMENTS or lower.startswith("markov_"):
             return True
-        if any(token in lower for token in _EXCLUDED_SUBSTRING_TOKENS):
-            return True
+        for token in lower.split("_"):
+            if token in _EXCLUDED_PATH_TOKENS:
+                return True
+            if token.endswith("norm") or token.startswith("embed"):
+                return True
+            if token.startswith("conv") and token[4:5].isdigit():
+                return True
     return False
 
 
 def _is_skewed(shape: Sequence[int]) -> bool:
     return max(shape) > MAX_MATRIX_ASPECT_RATIO * min(shape)
-
-
-def is_muon_matrix_param(
-    name: str,
-    param: torch.Tensor,
-    *,
-    ndim: Optional[int] = None,
-) -> bool:
-    """Return True iff ``(name, param)`` belongs in the matrix optimizer group.
-
-    That is a hidden matrix (:func:`_is_hidden_matrix`) whose longer side is at
-    most ``MAX_MATRIX_ASPECT_RATIO`` times its shorter one.
-    """
-    return _is_hidden_matrix(name, param, ndim=ndim) and not _is_skewed(param.shape)
 
 
 def _is_hidden_matrix(
@@ -384,11 +375,11 @@ def _is_hidden_matrix(
     1. It is trainable (``requires_grad=True``), logically 2-D, and non-degenerate
        (``min(param.shape) > 1``).
     2. Its leaf attribute name is ``weight`` (excludes biases, GRU packed weights,
-       codebooks, conv base kernels, and learned masks).
+       codebooks, conv base kernels, mHC ``fn`` projections, and learned masks).
     3. It lives inside a decoder block (``layers.<i>.`` or ``midlayer.``).
     4. No component of its path matches the exclusion list (embeddings, LM head,
-       conv/kernel projections, fusion ``fc``, Markov/confidence/GRU heads, norms,
-       biases, classifiers, scores, outputs).
+       conv/kernel projections, MoE routers, Markov/confidence/GRU heads, norms,
+       biases, classifiers, scores).
     """
     if not param.requires_grad:
         return False

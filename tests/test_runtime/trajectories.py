@@ -390,6 +390,19 @@ class _Replica:
         return {"applied_lr": self.applied_lr, "updates": self.updates}
 
 
+def _train_single_rank_on_device(device_id, runs, around_training):
+    """Run single-rank cases pinned to one physical CUDA device."""
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(device_id)
+    _train_rank(0, 1, runs, around_training)
+
+
+def _visible_cuda_devices():
+    env = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if env is not None:
+        return [d.strip() for d in env.split(",") if d.strip()]
+    return [str(i) for i in range(torch.cuda.device_count())]
+
+
 def _train_rank(rank, world_size, runs, around_training):
     """Run every case on one rank, as a worker ``torchrun`` started would."""
     from specforge.cli import main
@@ -576,12 +589,37 @@ def record(selected, *, around_training=None):
                     f"training.log_interval={case.log_interval}",
                 ]
                 runs.append((str(config), overrides, str(output), rank_overrides))
-            multiprocessing.spawn(
-                _train_rank,
-                args=(world_size, runs, around_training),
-                nprocs=world_size,
-                join=True,
+            cuda_devices = (
+                _visible_cuda_devices()
+                if world_size == 1 and get_device_type() == "cuda"
+                else []
             )
+            if world_size == 1 and len(cuda_devices) >= 2 and len(runs) >= 2:
+                workers = min(len(cuda_devices), len(runs))
+                ctx = multiprocessing.get_context("spawn")
+                procs = [
+                    ctx.Process(
+                        target=_train_single_rank_on_device,
+                        args=(cuda_devices[slot], runs[slot::workers], around_training),
+                    )
+                    for slot in range(workers)
+                ]
+                for proc in procs:
+                    proc.start()
+                for proc in procs:
+                    proc.join()
+                failed = [p.exitcode for p in procs if p.exitcode != 0]
+                if failed:
+                    raise RuntimeError(
+                        f"single-rank trajectory worker exited with {failed}"
+                    )
+            else:
+                multiprocessing.spawn(
+                    _train_rank,
+                    args=(world_size, runs, around_training),
+                    nprocs=world_size,
+                    join=True,
+                )
             for case, (_, _, output, _) in zip(group, runs):
                 recording[case.name] = _read_case(Path(output), case)
     return recording

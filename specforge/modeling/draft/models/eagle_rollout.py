@@ -85,8 +85,7 @@ class EagleCachedStep:
             self.values,
         )
         attention, node = stage.self_attn, stage.self_attn.config
-        normed_features = stage.hidden_norm(features)
-        hidden = torch.cat((stage.input_layernorm(embeds), normed_features), -1)
+        hidden, residual = stage.prepare_fusion(embeds, features)
         batch, length = hidden.shape[:2]
         query, gate = attention.project_query(hidden)
         key = (
@@ -165,7 +164,6 @@ class EagleCachedStep:
             )
             output, active = result.output, result.active_queries
         output = attention.project_output(output, gate, active)
-        residual = normed_features if stage.norm_before_residual else features
         hidden = residual + output
         hidden = hidden + stage.mlp(stage.post_attention_layernorm(hidden))
         return hidden, key, value
