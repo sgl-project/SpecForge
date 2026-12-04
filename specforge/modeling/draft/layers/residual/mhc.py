@@ -99,7 +99,7 @@ class MHCConnection(ResidualConnection):
         pre, post, comb = self.coefficients(streams)
         stream = hidden[..., n, :].contiguous() if carried else _read(streams, pre)
         update = sublayer(stream)
-        if not isinstance(update, Tensor) or update.shape != stream.shape:
+        if update.shape != stream.shape:
             raise ValueError(
                 "residual sublayer must return a tensor with the read shape"
             )
@@ -181,10 +181,6 @@ class MHCResidual(ResidualStreams):
     ) -> ResidualConnection:
         if hidden_size != self.hidden_size:
             raise ValueError("connections share the residual's hidden_size")
-        if type(layer_index) is not int or layer_index < 0:
-            raise ValueError("layer_index must be a nonnegative integer")
-        if sublayer not in {"attention", "mlp"}:
-            raise ValueError("sublayer must be attention or mlp")
         return MHCConnection(
             self.config, hidden_size=hidden_size, device=device, dtype=dtype
         )

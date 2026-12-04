@@ -29,6 +29,7 @@ from tests.test_config.test_draft_mtp_spec import mtp_config
 from tests.test_config.test_draft_peagle_spec import peagle_config
 from tests.test_modeling.test_draft_gqa import layout_for
 from tests.test_modeling.test_draft_mla import mla_node
+from tests.test_modeling.test_draft_moe_ffn import qwen_spec
 
 
 def mixed_config(*, convolution=False, latent_rope=None):
@@ -193,6 +194,52 @@ class DecoderAssemblyTest(unittest.TestCase):
 
     def test_cpu_mixed_stack_outputs_and_checkpoint_gradients(self):
         self._assert_checkpoint_parity("cpu")
+
+    def test_mhc_with_moe_ffn_returns_routing_and_gradients(self):
+        base = draft_config()
+        moe_base = replace(
+            base,
+            mlp_configs={"moe": qwen_spec()},
+            layer_configs={"moe": LayerSpec(attention="full", mlp="moe")},
+            layer_types=("moe", "moe"),
+        )
+        for residual in residual_nodes()[1:]:
+            with self.subTest(residual=residual):
+                torch.manual_seed(0)
+                model = build_decoder_backbone(
+                    replace(moe_base, residual_config=residual), backend="eager"
+                )
+                hidden = torch.randn(2, 8, 32, requires_grad=True)
+                context = torch.randn(2, 3, 32, requires_grad=True)
+                layout = layout_for(hidden, context_length=3)
+                entries = [
+                    LayerInputs(
+                        attention_layout=layout,
+                        position_ids=layout.key_positions,
+                        target_context=context,
+                    )
+                    for _ in moe_base.layer_types
+                ]
+                output, routing = model(hidden, entries, return_routing=True)
+                self.assertEqual(output.shape, hidden.shape)
+                self.assertTrue(torch.isfinite(output).all())
+                self.assertEqual(len(routing), len(moe_base.layer_types))
+                output.sum().backward()
+                self.assertIsNotNone(hidden.grad)
+                self.assertTrue(torch.isfinite(hidden.grad).all())
+                mhc_modules = [
+                    model.residual,
+                    *(
+                        conn
+                        for layer in model.layers
+                        for conn in (layer.attention_connection, layer.mlp_connection)
+                    ),
+                ]
+                for module in mhc_modules:
+                    for parameter in module.parameters():
+                        self.assertIsNotNone(parameter.grad)
+                        self.assertTrue(torch.isfinite(parameter.grad).all())
+                        self.assertGreater(parameter.grad.abs().sum().item(), 0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_cuda_mixed_stack_outputs_and_checkpoint_gradients(self):

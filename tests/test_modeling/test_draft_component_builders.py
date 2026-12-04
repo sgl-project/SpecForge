@@ -144,6 +144,24 @@ class ComponentBuilderTest(unittest.TestCase):
                 self.assertIsNot(connections[0], connections[1])
                 self.assertEqual(residual.head is None, carried)
                 modules = [*connections, *([] if carried else [residual.head])]
+                n = node.num_streams
+
+                def expected_base(module):
+                    base = torch.zeros_like(module.base)
+                    if base.numel() == (n + 2) * n:
+                        base[2 * n :].view(n, n).fill_diagonal_(4.0)
+                    return base
+
+                for module in modules:
+                    torch.testing.assert_close(
+                        module.scale,
+                        torch.full_like(module.scale, 0.01),
+                        rtol=0,
+                        atol=0,
+                    )
+                    torch.testing.assert_close(
+                        module.base, expected_base(module), rtol=0, atol=0
+                    )
                 # Move off the fresh values so every term counts.
                 with torch.no_grad():
                     for module in modules:
@@ -186,15 +204,32 @@ class ComponentBuilderTest(unittest.TestCase):
                 with torch.autocast("cpu", dtype=torch.bfloat16):
                     written = connections[0](residual.expand(hidden), sublayers[0])
                 self.assertEqual(written.dtype, torch.float32)
-                # A loaded tensor survives a reset; the others are initialized.
-                for loaded in ("fn", "scale", "base"):
-                    with torch.no_grad():
-                        for name, parameter in connections[0].named_parameters():
-                            parameter.fill_(7)
-                            parameter._is_hf_initialized = name == loaded
-                    connections[0].reset_draft_parameters(initializer_range=0.02)
-                    for name, parameter in connections[0].named_parameters():
-                        self.assertEqual(bool((parameter == 7).all()), name == loaded)
+                # A loaded tensor survives a reset; the others restore defaults.
+                targets = (connections[0], *([] if carried else [residual.head]))
+                for module in targets:
+                    for loaded in ("fn", "scale", "base"):
+                        with torch.no_grad():
+                            for name, parameter in module.named_parameters():
+                                parameter.fill_(7)
+                                parameter._is_hf_initialized = name == loaded
+                        module.reset_draft_parameters(initializer_range=0.02)
+                        for name, parameter in module.named_parameters():
+                            if name == loaded:
+                                self.assertTrue(bool((parameter == 7).all()))
+                            elif name == "scale":
+                                torch.testing.assert_close(
+                                    parameter,
+                                    torch.full_like(parameter, 0.01),
+                                    rtol=0,
+                                    atol=0,
+                                )
+                            elif name == "base":
+                                torch.testing.assert_close(
+                                    parameter, expected_base(module), rtol=0, atol=0
+                                )
+                            else:
+                                self.assertFalse(bool((parameter == 7).all()))
+                                self.assertTrue(torch.isfinite(parameter).all())
                 # Build dtype for parameters; float32 coefficients under autocast.
                 half = dict(hidden_size=8, dtype=torch.bfloat16)
                 residual = build_component("residual", node, **half)
@@ -212,6 +247,13 @@ class ComponentBuilderTest(unittest.TestCase):
                 torch.testing.assert_close(
                     coefficients, connection.coefficients(streams), rtol=0, atol=0
                 )
+                if not carried:
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        reduced = residual.reduce(streams)
+                    self.assertEqual(reduced.dtype, torch.bfloat16)
+                    torch.testing.assert_close(
+                        reduced, residual.reduce(streams), rtol=0, atol=0
+                    )
 
     def test_external_schema_and_builder_can_register_without_shared_edits(self):
         register_component_builder("norm", TestNormSpec, TestNorm)

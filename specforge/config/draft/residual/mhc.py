@@ -21,6 +21,8 @@ class MHCResidualSpec(ResidualSpec):
 
     def __post_init__(self):
         positive_int("num_streams", self.num_streams)
+        if self.num_streams < 2:
+            raise ValueError("num_streams must be at least 2")
         positive_int("sinkhorn_iters", self.sinkhorn_iters)
         positive_number("eps", self.eps)
         positive_number("rms_eps", self.rms_eps)

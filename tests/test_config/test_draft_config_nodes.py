@@ -190,9 +190,19 @@ class DraftConfigNodesTest(unittest.TestCase):
         valid = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6)
         node = MHCResidualSpec(**valid, pre_from_prev=True)
         self.assertNotIn("single_stream", node.capabilities())
-        invalid = dict(num_streams=0, sinkhorn_iters=1.5, eps=0.0, rms_eps=-1.0)
-        for field, value in (invalid | {"pre_from_prev": 1}).items():
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+        invalid = (
+            ("num_streams", 0),
+            ("num_streams", 1),
+            ("sinkhorn_iters", 1.5),
+            ("eps", 0.0),
+            ("rms_eps", -1.0),
+            ("pre_from_prev", 1),
+        )
+        for field, value in invalid:
+            with (
+                self.subTest(field=field, value=value),
+                self.assertRaisesRegex(ValueError, field),
+            ):
                 dataclasses.replace(node, **{field: value})
         # Architectures that touch the stream between layers need a single one.
         for base in (dspine_config(), eagle_config(), peagle_config(), mtp_config()):
