@@ -47,13 +47,14 @@ def decode_dflash(payload, *, target_config):
         spec = DFlash2Spec(
             block=block,
             target_features=features,
+            mtp=None,
             selector_rank=method.get("selector_rank"),
             selector_top_k=method.get("selector_top_k"),
             output_multiplier=method.get("output_multiplier", 1.0),
             final_logit_softcapping=method.get("final_logit_softcapping"),
         )
     else:
-        spec = DFlashSpec(block=block, target_features=features)
+        spec = DFlashSpec(block=block, target_features=features, mtp=None)
     fields["conv_configs"] = convs
     if convs:
         fields["layer_configs"] = {

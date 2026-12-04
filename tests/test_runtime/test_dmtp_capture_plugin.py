@@ -1,0 +1,204 @@
+"""Tests for native mtp_hidden capture in the standalone SGLang capture plugin."""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from tests.test_runtime.test_sglang_capture_plugin import (
+    _forward_batch,
+    _host_copy,
+    _logits_output,
+    _req,
+    _runtime,
+    _spec,
+)
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2] / "plugins/sglang-spec-capture")
+)
+from specforge_sglang_capture.sink import SpecCaptureSink
+
+
+class _BufferStore:
+    """Minimal in-memory Mooncake store stand-in with zero specforge dependency."""
+
+    def __init__(self):
+        self.values = {}
+
+    def register_buffer(self, ptr, size):
+        return 0
+
+    def unregister_buffer(self, ptr):
+        return 0
+
+    def batch_put_from(self, keys, pointers, sizes, config):
+        for key, ptr, size in zip(keys, pointers, sizes):
+            self.values[key] = ctypes.string_at(ptr, size)
+        return [0] * len(keys)
+
+
+class DMTPCapturePluginTest(unittest.TestCase):
+    def test_sink_publishes_mtp_feature(self):
+        sink = SpecCaptureSink([1])
+        self.addCleanup(sink._executor.shutdown)
+        store = _BufferStore()
+        spec = _spec("s")
+        spec["features"] = {"mtp_hidden": "mtp_hidden_states"}
+        hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        with patch.object(sink, "_connect", return_value=store):
+            result = sink.put_samples([(spec, None, None, hidden)])[0]
+        self.assertEqual(result["features"]["mtp_hidden_states"]["shape"], [1, 3, 4])
+        self.assertEqual(next(iter(store.values.values())), hidden.numpy().tobytes())
+
+    def test_mixed_requests_keep_native_mtp_rows_and_copy_ownership(self):
+        runtime = _runtime()
+        spec = _spec("dmtp")
+        spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        batch = SimpleNamespace(reqs=[_req("normal", 2), _req("dmtp", 3, spec)])
+        logits = _logits_output(5)
+        mtp_tensor = (logits.last_hidden_states + 100).clone()
+        logits.mtp_hidden_states = mtp_tensor
+        expected = mtp_tensor[2:].clone()
+        output = runtime.observer.after_forward(
+            batch, _forward_batch([2, 3]), logits, can_run_graph=True
+        )
+        logits.last_hidden_states.zero_()
+        logits.mtp_hidden_states.zero_()
+        output.copy_to_host(_host_copy).consume(batch, [])
+        samples, _ = runtime.sink.submissions[0]
+        torch.testing.assert_close(samples[0][3], expected)
+
+    def test_full_capture_batch_under_cuda_graph_copies_mtp_hidden(self):
+        runtime = _runtime()
+        spec = _spec("dmtp")
+        spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        batch = SimpleNamespace(reqs=[_req("dmtp", 3, spec)])
+        logits = _logits_output(3)
+        mtp_tensor = (logits.last_hidden_states + 50).clone()
+        logits.mtp_hidden_states = mtp_tensor
+        expected = mtp_tensor.clone()
+        output = runtime.observer.after_forward(
+            batch, _forward_batch([3]), logits, can_run_graph=True
+        )
+        logits.hidden_states.zero_()
+        logits.last_hidden_states.zero_()
+        logits.mtp_hidden_states.zero_()
+        output.copy_to_host(_host_copy).consume(batch, [])
+        samples, _ = runtime.sink.submissions[0]
+        torch.testing.assert_close(samples[0][3], expected)
+
+    def test_non_mtp_request_ignores_server_mtp_hidden(self):
+        runtime = _runtime()
+        spec = _spec("dflash")
+        batch = SimpleNamespace(reqs=[_req("dflash", 3, spec)])
+        logits = _logits_output(3)
+        logits.mtp_hidden_states = torch.ones(3, 2)
+        output = runtime.observer.after_forward(
+            batch, _forward_batch([3]), logits, can_run_graph=False
+        )
+        self.assertIsNone(output.mtp_hidden)
+        output.copy_to_host(_host_copy).consume(batch, [])
+        samples, _ = runtime.sink.submissions[0]
+        self.assertIsNone(samples[0][3])
+
+    def test_missing_mtp_hidden_reports_actionable_error(self):
+        runtime = _runtime()
+        spec = _spec("dmtp")
+        spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        batch = SimpleNamespace(reqs=[_req("dmtp", 3, spec)])
+        output = runtime.observer.after_forward(
+            batch, _forward_batch([3]), _logits_output(3), can_run_graph=False
+        )
+        output.copy_to_host(_host_copy).consume(batch, [])
+        err = str(runtime.results["dmtp"])
+        self.assertIn("mtp_hidden", err)
+        self.assertIn("--enable-return-mtp-hidden-states", err)
+        self.assertEqual(runtime.sink.submissions, [])
+
+    def test_mtp_row_count_mismatch_fails_request(self):
+        runtime = _runtime()
+        spec = _spec("dmtp")
+        spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        batch = SimpleNamespace(reqs=[_req("dmtp", 3, spec)])
+        logits = _logits_output(3)
+        logits.mtp_hidden_states = torch.zeros(2, 2)
+        output = runtime.observer.after_forward(
+            batch, _forward_batch([3]), logits, can_run_graph=False
+        )
+        output.copy_to_host(_host_copy).consume(batch, [])
+        self.assertIn("2 hidden-state rows for 3 tokens", str(runtime.results["dmtp"]))
+        self.assertEqual(runtime.sink.submissions, [])
+
+    def test_install_reads_sglang_feature_flag_and_advertises_server_info(self):
+        import specforge_sglang_capture as plugin
+        from specforge_sglang_capture import capture as plugin_capture
+
+        class _Mode:
+            NULL = "null"
+
+        def _fake_sglang_modules(attn_tp_rank, *, mtp_enabled):
+            disagg_mod = types.ModuleType("sglang.srt.disaggregation.mode")
+            disagg_mod.DisaggregationMode = _Mode
+            rt_mod = types.ModuleType("sglang.srt.runtime_context")
+            rt_mod.get_exec = lambda: SimpleNamespace(
+                features=SimpleNamespace(
+                    aux_hidden_state_capture="dflash",
+                    return_hidden_states_mode="full",
+                    return_aux_hidden_state_layer_ids=[1],
+                    enable_return_mtp_hidden_states=mtp_enabled,
+                )
+            )
+            rt_mod.get_parallel = lambda: SimpleNamespace(attn_tp_rank=attn_tp_rank)
+            rt_mod.get_schedule = lambda: SimpleNamespace(chunked_prefill_size=-1)
+            return {
+                "sglang": types.ModuleType("sglang"),
+                "sglang.srt": types.ModuleType("sglang.srt"),
+                "sglang.srt.disaggregation": types.ModuleType(
+                    "sglang.srt.disaggregation"
+                ),
+                "sglang.srt.disaggregation.mode": disagg_mod,
+                "sglang.srt.runtime_context": rt_mod,
+            }
+
+        class _Runner:
+            forward_observer = None
+
+        def _scheduler():
+            return SimpleNamespace(
+                disaggregation_mode=_Mode.NULL,
+                server_args=SimpleNamespace(),
+                tp_worker=SimpleNamespace(model_runner=_Runner()),
+                defer_response=lambda *a, **k: None,
+                output_streamer=SimpleNamespace(spec_capture_results=None),
+            )
+
+        for rank in (0, 1):
+            with patch.dict(sys.modules, _fake_sglang_modules(rank, mtp_enabled=True)):
+                sched = _scheduler()
+                rt = plugin_capture.install(sched)
+                self.addCleanup(rt.sink._executor.shutdown)
+                self.assertTrue(rt.mtp_hidden_enabled)
+                state = SimpleNamespace(internal_state={})
+                plugin._capture_internal_state(state, sched)
+                self.assertIs(state.internal_state["spec_capture_mtp_hidden"], True)
+
+        with patch.dict(sys.modules, _fake_sglang_modules(0, mtp_enabled=False)):
+            plain_sched = _scheduler()
+            plain_rt = plugin_capture.install(plain_sched)
+            self.addCleanup(plain_rt.sink._executor.shutdown)
+            self.assertFalse(plain_rt.mtp_hidden_enabled)
+            state = SimpleNamespace(internal_state={})
+            plugin._capture_internal_state(state, plain_sched)
+            self.assertNotIn("spec_capture_mtp_hidden", state.internal_state)
+
+
+if __name__ == "__main__":
+    unittest.main()

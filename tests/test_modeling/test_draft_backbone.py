@@ -9,7 +9,11 @@ from torch import nn
 
 from specforge.config.draft.residual import StandardResidualSpec
 from specforge.modeling.draft.backbone import DraftBackbone, LayerInputs
-from specforge.modeling.draft.layers.inputs import LayerOutput
+from specforge.modeling.draft.layers.inputs import (
+    ExpertRouting,
+    LayerOutput,
+    MoELayerOutput,
+)
 from specforge.modeling.draft.layers.residual import ResidualStreams, StandardResidual
 
 
@@ -116,6 +120,31 @@ class BackboneTest(unittest.TestCase):
             if reference_grads is not None:
                 torch.testing.assert_close(grads, reference_grads, rtol=0, atol=0)
             reference_grads = grads
+
+    def test_return_routing_collects_each_moe_layer_in_order(self):
+        class RoutedLayer(TestLayer):
+            def forward(self, hidden, inputs):
+                hidden = super().forward(hidden, inputs)
+                ids = torch.full(hidden.shape[:-1] + (2,), self.proj.in_features)
+                return MoELayerOutput(hidden, ExpertRouting(ids.reshape(-1, 2)))
+
+        dense, hidden, inputs = make_backbone(), torch.randn(1, 3, 4), make_inputs()
+        output, routing = dense(hidden, inputs, return_routing=True)
+        torch.testing.assert_close(output, dense(hidden, inputs), rtol=0, atol=0)
+        self.assertEqual(routing, ())
+        mixed = make_backbone()
+        mixed.layers = nn.ModuleList([TestLayer(), RoutedLayer()])
+        output, routing = mixed(hidden, inputs, return_routing=True)
+        torch.testing.assert_close(output, mixed(hidden, inputs), rtol=0, atol=0)
+        (layer_routing,) = routing
+        self.assertEqual(tuple(layer_routing.expert_ids.shape), (3, 2))
+        seen = []
+        hook = mixed.register_forward_pre_hook(lambda _, args: seen.append(args[0]))
+        try:
+            mixed(hidden, inputs, return_routing=True)
+        finally:
+            hook.remove()
+        self.assertIs(seen[0], hidden)
 
     def test_model_owned_injection_keeps_intermediate_gradients(self):
         backbone = make_backbone()

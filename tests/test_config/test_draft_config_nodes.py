@@ -142,6 +142,7 @@ class DraftConfigNodesTest(unittest.TestCase):
             selector_top_k=4,
             output_multiplier=1.0,
             final_logit_softcapping=None,
+            mtp=None,
         )
         without_conv = dataclasses.replace(
             base, architecture="DFlash2DraftModel", spec_config=spec
