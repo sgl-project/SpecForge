@@ -36,6 +36,7 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         "teacher_logits",
         "chain_positions",
         "acceptance_chain",
+        "expert_routing",
     ),
     trains=COMMON_MODULES + ("mtp_fusion",),
 )
@@ -91,6 +92,7 @@ class DFlashObjective:
         chunk_size = block_chunk_size(batch)
         return PredictionBatch(
             (predictions,),
+            statistics=runtime.observe_statistics(output, blocks.kept_tokens),
             diagnostics=block_diagnostics(
                 runtime,
                 predictions,

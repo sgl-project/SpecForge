@@ -11,6 +11,7 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 )
 
 from specforge.config.draft.mlp import MoEExpertSpec, MoEFFNSpec, MoERouterSpec
+from specforge.modeling.draft.layers.inputs import MoEOutput
 from specforge.modeling.draft.layers.kernels import configure_kernels, liger_hidden_act
 from specforge.modeling.draft.layers.mlp import MoEFFN
 from specforge.modeling.draft.layers.mlp.moe import (
@@ -191,6 +192,13 @@ class MoEFFNTest(unittest.TestCase):
         self.assertEqual(router.weight.dtype, torch.bfloat16)
         self.assertEqual(router.expert_bias.dtype, torch.float32)
         router.validate_draft_state()
+        # One DeepSeek-V3 step: under-used experts move up, the delta is zero-mean.
+        before = router.expert_bias.clone()
+        router.update_expert_bias(torch.tensor([10.0, 0.0, 0.0, 0.0]), rate=0.01)
+        delta = router.expert_bias - before
+        torch.testing.assert_close(delta, torch.tensor([-0.015, 0.005, 0.005, 0.005]))
+        router.update_expert_bias(torch.tensor([10.0, 0.0, 0.0, 0.0]), rate=0.0)
+        torch.testing.assert_close(router.expert_bias, before + delta)
         router.expert_bias = None
         with self.assertRaisesRegex(ValueError, "disagrees"):
             router.validate_draft_state()
@@ -200,8 +208,18 @@ class MoEFFNTest(unittest.TestCase):
         plain.validate_export_state(dict(plain.state_dict()))
         self.assertEqual(sorted(plain.state_dict()), ["weight"])
 
+    def test_return_routing_opt_in_contract(self):
+        module = MoEFFN(qwen_spec(), hidden_size=H)
+        x = torch.randn(2, 3, H)
+        plain = module(x)
+        self.assertIsInstance(plain, torch.Tensor)
+        routed = module(x, return_routing=True)
+        self.assertIsInstance(routed, MoEOutput)
+        torch.testing.assert_close(routed.update, plain, rtol=0, atol=0)
+        self.assertEqual(tuple(routed.routing.expert_ids.shape), (6, 2))
+
     def test_empty_input_runs_forward_and_backward(self):
-        """Zero tokens: a [0, H] update and zero gradients on every weight."""
+        """Zero tokens: a [0, H] update, [0, K] routing when requested, and zero gradients."""
         cases = [("cpu", torch.float32)]
         if CUDA:
             cases += [("cuda", torch.float32), ("cuda", torch.bfloat16)]
@@ -209,9 +227,11 @@ class MoEFFNTest(unittest.TestCase):
             with self.subTest(device=device, dtype=dtype):
                 module = MoEFFN(qwen_spec(), hidden_size=H, device=device, dtype=dtype)
                 x = torch.empty(0, H, device=device, dtype=dtype, requires_grad=True)
-                output = module(x)
-                self.assertEqual(tuple(output.shape), (0, H))
-                output.sum().backward()
+                self.assertEqual(tuple(module(x).shape), (0, H))
+                output = module(x, return_routing=True)
+                self.assertEqual(tuple(output.update.shape), (0, H))
+                self.assertEqual(tuple(output.routing.expert_ids.shape), (0, 2))
+                output.update.sum().backward()
                 self.assertEqual(tuple(x.grad.shape), (0, H))
                 for name, parameter in module.named_parameters():
                     self.assertIsNotNone(parameter.grad, name)

@@ -250,6 +250,22 @@ class CanonicalEagle3Test(unittest.TestCase):
         self.assertIs(full.embed_tokens.weight, full.lm_head.weight)
         self.assertTrue(full.vocabulary.ready)
 
+    def test_moe_layer_forward_and_backward(self):
+        from tests.test_modeling.test_draft_moe_ffn import expert_spec, moe_spec
+
+        base = model_config()
+        moe = moe_spec(experts=expert_spec(16))
+        config = replace(base, mlp_configs={name: moe for name in base.mlp_configs})
+        model = build_draft_model(config)
+        install_mapping(model)
+        ids, features, entries = model_inputs(config)
+        output = model(ids, features, entries)
+        output.logits.sum().backward()
+        self.assertIsNotNone(features.grad)
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                self.assertIsNotNone(param.grad, name)
+
 
 if __name__ == "__main__":
     unittest.main()
