@@ -13,7 +13,11 @@ from specforge.algorithms.metrics.dflash import (
 )
 from specforge.algorithms.metrics.dflash_terms import DFlashMetricTerms
 from specforge.algorithms.metrics.report import format_block_metrics
-from specforge.losses.position_weights import DPACE_LOSS_TYPES
+
+
+def accepted_length_tag(protocol) -> str:
+    """Accepted-length metric tag: walks that start after an external T1 say so."""
+    return "t1_conditioned_" if protocol.num_external_candidates else ""
 
 
 def block_diagnostics(
@@ -27,6 +31,9 @@ def block_diagnostics(
     top_k=16,
     selector=None,
     selector_alpha=None,
+    length_tag="",
+    walk_step=1,
+    prediction_start=1,
 ):
     """Build a deferred report; no projection occurs when diagnostics are disabled.
 
@@ -45,6 +52,9 @@ def block_diagnostics(
         selector=selector,
         selector_alpha=selector_alpha,
         teacher_metrics=teacher_metrics,
+        length_tag=length_tag,
+        walk_step=walk_step,
+        prediction_start=prediction_start,
     )
 
 
@@ -70,20 +80,21 @@ def diagnostic_slices(runtime, predictions, chunk_size):
 
 
 def diagnostic_weights(runtime, predictions, slices):
-    """Reuse objective weighting, including complete-chain D-PACE statistics."""
+    """Reuse objective weighting, including complete-chain acceptance statistics."""
     from .execution import ChainStatistics, chain_weights
 
     if not slices:
         return predictions.mask.float()
     weighting = predictions.plan.terms[0].weighting or runtime.weighting
-    if weighting.kind in DPACE_LOSS_TYPES:
+    if weighting.is_chain:
         probabilities = []
         for part in slices:
             p = predictions.select(part)
             logits = p.project()["logits"].float()
-            probabilities.append(
-                logits.softmax(-1).gather(-1, p.labels[..., None]).squeeze(-1)
+            teacher = (
+                p.teacher.logits() if "teacher_logits" in weighting.requires else None
             )
+            probabilities.append(weighting.chain_probability(logits, p.labels, teacher))
         statistics = ChainStatistics(predictions.mask, torch.cat(probabilities))
         return chain_weights([predictions], [statistics], weighting)[0][0].view_as(
             predictions.mask
@@ -102,6 +113,9 @@ def collect_block_metrics(
     selector,
     selector_alpha=None,
     teacher_metrics=True,
+    length_tag="",
+    walk_step=1,
+    prediction_start=1,
 ):
     """Project bounded chunks and return additive ratios/counts without changing loss."""
     units, size = predictions.mask.shape
@@ -136,6 +150,7 @@ def collect_block_metrics(
             target_ids=labels,
             weight_mask=mask,
             position_den=position_den,
+            prediction_start=prediction_start,
         )
         teacher_logits = (
             p.teacher.logits().unsqueeze(0)
@@ -149,6 +164,7 @@ def collect_block_metrics(
             aligned_target_hidden=teacher_logits,
             weight_mask=mask,
             position_den=position_den,
+            prediction_start=prediction_start,
         )
         chunk = reduce_dflash_metric_terms(
             unary=unary,
@@ -161,6 +177,7 @@ def collect_block_metrics(
             position_den=position_den,
             block_index=torch.arange(part.start, part.stop, device=hidden.device)[None],
             total_blocks=units,
+            prediction_start=prediction_start,
         )
         terms = (
             chunk
@@ -199,6 +216,9 @@ def collect_block_metrics(
         has_teacher=teacher_metrics and predictions.teacher is not None,
         selector_alpha=selector_alpha,
         kl_weight=kl_weight,
+        length_tag=length_tag,
+        step_offset=walk_step,
+        prediction_start=prediction_start,
     )
 
 
@@ -210,7 +230,16 @@ def diagnostic_requirements(objective):
 
 
 def prediction_diagnostics(
-    runtime, predictions, blocks, measure, *, enabled, chunk_size, slots=slice(None)
+    runtime,
+    predictions,
+    blocks,
+    measure,
+    *,
+    enabled,
+    chunk_size,
+    slots=slice(None),
+    step_offset=1,
+    length_tag="",
 ):
     """Defer algorithm metrics over whole prediction blocks until a logging step."""
     if not enabled:
@@ -223,12 +252,22 @@ def prediction_diagnostics(
         measure,
         chunk_size=chunk_size,
         slots=slots,
+        step_offset=step_offset,
+        length_tag=length_tag,
     )
 
 
 @torch.no_grad()
 def collect_prediction_metrics(
-    runtime, predictions, blocks, measure, *, chunk_size, slots
+    runtime,
+    predictions,
+    blocks,
+    measure,
+    *,
+    chunk_size,
+    slots,
+    step_offset=1,
+    length_tag="",
 ):
     """Merge additive chunk reports before computing walks across sampled anchors.
 
@@ -263,8 +302,13 @@ def collect_prediction_metrics(
             )
     valid = (predictions.mask[..., slots] > 0).any(-1).view_as(blocks.anchors)
     for name, chunks in prefixes.items():
-        ratios[f"{name}/walk_accepted_length"] = compute_walk_accepted_length_terms(
-            torch.cat(chunks).view_as(blocks.anchors), blocks.anchors, valid
+        ratios[f"{name}/{length_tag}walk_accepted_length"] = (
+            compute_walk_accepted_length_terms(
+                torch.cat(chunks).view_as(blocks.anchors),
+                blocks.anchors,
+                valid,
+                step_offset=step_offset,
+            )
         )
     return ratios, {}
 

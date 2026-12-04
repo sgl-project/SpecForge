@@ -32,7 +32,6 @@ class LossExecutionTest(unittest.TestCase):
             "Eagle3DraftModel",
             "PEagleDraftModel",
             "MTPDraftModel",
-            "DMTPDraftModel",
         ):
             options = (
                 {"num_anchors": 3}
@@ -185,6 +184,8 @@ class LossExecutionTest(unittest.TestCase):
                 "js",
                 "tv",
                 "nla",
+                "renyi_half",
+                "neg_log_overlap",
                 "lk",
                 "lk_lambda",
             ):

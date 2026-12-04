@@ -397,6 +397,67 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                     checkpoint_extra={"canonical_loss": {"terms": {}}},
                 )
 
+    def test_resume_fills_absent_mtp_on_pre_mtp_draft_config(self):
+        from specforge.config.draft.codec import encode_config
+        from tests.test_config.draft_fixtures import draft_config
+
+        current = encode_config(draft_config())
+        pre_mtp = {
+            **current,
+            "spec_config": {
+                key: value
+                for key, value in current["spec_config"].items()
+                if key != "mtp"
+            },
+        }
+        with tempfile.TemporaryDirectory() as workdir:
+            features = _write_feature_files(os.path.join(workdir, "features"), n=4)
+            out = os.path.join(workdir, "out")
+            trainer, _, _ = self._make_trainer(
+                out,
+                feat_dir=features,
+                max_steps=1,
+                checkpoint_extra={"canonical_draft_config": current},
+            )
+            trainer.fit()
+            checkpoint = os.path.realpath(os.path.join(out, "rz-latest"))
+            state_path = os.path.join(checkpoint, "training_state.pt")
+            state = torch.load(state_path, weights_only=False)
+            state["canonical_draft_config"] = pre_mtp
+            torch.save(state, state_path)
+
+            resumed, _, _ = self._make_trainer(
+                out,
+                feat_dir=features,
+                max_steps=2,
+                resume_from=checkpoint,
+                checkpoint_extra={"canonical_draft_config": current},
+            )
+            resumed.fit()
+
+            # A pre-MTP checkpoint still cannot resume into an MTP-conditioned run.
+            mtp_enabled = {
+                **current,
+                "spec_config": {
+                    **current["spec_config"],
+                    "mtp": {
+                        "hidden_size": 32,
+                        "conditioning": "replace",
+                        "residual_rank": None,
+                        "residual_eps": None,
+                        "drop_anchor": True,
+                    },
+                },
+            }
+            with self.assertRaisesRegex(ValueError, "canonical_draft_config"):
+                self._make_trainer(
+                    out,
+                    feat_dir=features,
+                    max_steps=2,
+                    resume_from=checkpoint,
+                    checkpoint_extra={"canonical_draft_config": mtp_enabled},
+                )
+
     def test_unset_fused_follows_the_checkpoint(self):
         """A run that leaves fused unset continues with what its checkpoint recorded."""
         import types

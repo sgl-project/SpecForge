@@ -84,6 +84,7 @@ def decode_dspark(payload, *, target_config):
         spec_config=DSparkSpec(
             block=DraftOnlyBlockSpec(block_size=block_size),
             target_features=features,
+            mtp=None,
             markov=markov,
             confidence=ConfidenceHeadSpec(with_markov=with_markov) if enabled else None,
         ),

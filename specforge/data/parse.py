@@ -19,7 +19,18 @@ __all__ = [
     "HarmonyParser",
     "MuseParser",
     "ThinkingParser",
+    "require_right_truncation",
 ]
+
+
+def require_right_truncation(tokenizer: PreTrainedTokenizer) -> None:
+    side = getattr(tokenizer, "truncation_side", None)
+    if side is None:
+        side = "right"
+    if side != "right":
+        raise ValueError(
+            f"Training preprocessing requires tokenizer.truncation_side='right', got {side!r}."
+        )
 
 
 class Parser(ABC):
@@ -31,6 +42,7 @@ class Parser(ABC):
         tokenizer: PreTrainedTokenizer,
         chat_template: ChatTemplate,
     ):
+        require_right_truncation(tokenizer)
         self.tokenizer = tokenizer
         self.chat_template = chat_template
         self.standard_keys = {"role", "content", "tool_calls"}
@@ -129,9 +141,6 @@ class Parser(ABC):
         return normalized
 
 
-_harmony_encoding = None
-
-
 class GeneralParser(Parser):
 
     allow_chat_template_fallback = True
@@ -146,7 +155,6 @@ class GeneralParser(Parser):
     ):
         super().__init__(tokenizer, chat_template)
         self.system_prompt = chat_template.system_prompt
-        self.user_message_separator = f"{chat_template.end_of_turn_token}"
         self.assistant_message_separator = f"{chat_template.assistant_header}"
         self.set_assistant_pattern(chat_template)
 
@@ -322,13 +330,7 @@ class GeneralParser(Parser):
 
             for j, sentence in enumerate(conversation):
                 role = sentence["role"]
-                if j == 0:
-                    if role != "user":
-                        warnings.warn(
-                            f"Conversation must start with a 'user' role, but found '{role}'. Conversation truncated."
-                        )
-                        break
-                else:
+                if j > 0:
                     prev_role = conversation[j - 1]["role"]
                     if role == "tool" and prev_role not in ["assistant", "tool"]:
                         warnings.warn(
@@ -360,82 +362,36 @@ class GeneralParser(Parser):
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.tokenizer.unk_token_id
 
-        # get input_ids
-        encoding = self.tokenizer(
-            conversation,
-            max_length=max_length,
-            truncation=True,
-            return_tensors="pt",
-            add_special_tokens=False,
+        encode_kwargs = dict(
+            max_length=max_length, truncation=True, add_special_tokens=False
         )
-        input_ids = encoding.input_ids[0]
+        input_ids = self.tokenizer(
+            conversation, return_tensors="pt", **encode_kwargs
+        ).input_ids[0]
         loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
 
+        def set_loss_span(start_char, end_char, value):
+            start = len(
+                self.tokenizer.encode(conversation[:start_char], **encode_kwargs)
+            )
+            if start < len(input_ids):
+                end = len(
+                    self.tokenizer.encode(conversation[:end_char], **encode_kwargs)
+                )
+                loss_mask[start:end] = value
+
         matches = list(re.finditer(self.assistant_pattern, conversation, re.DOTALL))
-        matches = self._select_matches(matches, conversation, train_only_last_turn)
+        for match in self._select_matches(matches, conversation, train_only_last_turn):
+            set_loss_span(match.start(1), match.end(1), 1)
 
-        for match in matches:
-            content_start_char = match.start(1)
-            content_end_char = match.end(1)
-
-            # --- Core Alternative Operation: Calculate Token Index Based on Prefix String Length ---
-            # Encode the text "assistant start", the length of which is the position of the starting token.
-            prefix_ids = self.tokenizer.encode(
-                conversation[:content_start_char],
-                add_special_tokens=False,
-                truncation=True,
-                max_length=max_length,
-            )
-            # Encodes the text "assistant end", the length of which is the position of the end token.
-            full_ids = self.tokenizer.encode(
-                conversation[:content_end_char],
-                add_special_tokens=False,
-                truncation=True,
-                max_length=max_length,
-            )
-
-            start_token_idx = len(prefix_ids)
-            end_token_idx = len(full_ids)
-
-            # Handling out-of-bounds errors caused by truncation
-            actual_start = min(start_token_idx, len(input_ids))
-            actual_end = min(end_token_idx, len(input_ids))
-
-            if actual_start < actual_end:
-                loss_mask[actual_start:actual_end] = 1
-
-        # Zero out loss_mask for ignore_tokens
-        ignore_tokens = self.chat_template.ignore_token
-        if ignore_tokens:
-            for token_str in ignore_tokens:
-                start = 0
-                while True:
-                    idx = conversation.find(token_str, start)
-                    if idx == -1:
-                        break
-                    ignore_start_char = idx
-                    ignore_end_char = idx + len(token_str)
-
-                    prefix_ids = self.tokenizer.encode(
-                        conversation[:ignore_start_char],
-                        add_special_tokens=False,
-                        truncation=True,
-                        max_length=max_length,
-                    )
-                    full_ids = self.tokenizer.encode(
-                        conversation[:ignore_end_char],
-                        add_special_tokens=False,
-                        truncation=True,
-                        max_length=max_length,
-                    )
-
-                    start_token_idx = min(len(prefix_ids), len(input_ids))
-                    end_token_idx = min(len(full_ids), len(input_ids))
-
-                    if start_token_idx < end_token_idx:
-                        loss_mask[start_token_idx:end_token_idx] = 0
-
-                    start = ignore_end_char
+        for token in self.chat_template.ignore_token or []:
+            start = 0
+            while True:
+                idx = conversation.find(token, start)
+                if idx == -1:
+                    break
+                start = idx + len(token)
+                set_loss_span(idx, start, 0)
 
         return input_ids, loss_mask
 
@@ -443,7 +399,6 @@ class GeneralParser(Parser):
 class HarmonyParser(Parser):
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
         super().__init__(tokenizer, chat_template)
-        self.reasoning_levels = ["low", "medium", "high"]
         self.default_reasoning_level = "low"
 
     def build_single_turn_prompt(
@@ -725,9 +680,7 @@ class MuseParser(ThinkingParser):
         chat_template: ChatTemplate,
     ):
         super().__init__(tokenizer, chat_template)
-        self.standard_keys.update(
-            {"reasoning_content", "name", "tool_call_id", "recipient", "end_turn"}
-        )
+        self.standard_keys.update({"recipient", "end_turn"})
 
     def _sanitize_message(self, message: dict) -> dict:
         # Keep arguments as objects. The Muse Jinja rejects argument strings.
