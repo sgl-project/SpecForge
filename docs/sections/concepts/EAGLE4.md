@@ -37,13 +37,13 @@ a two-stage language-model head at inference:
 
 ### Two-stage retrieve-and-rescore head
 
-Let $W \in \mathbb{R}^{V 	imes H}$ denote the trained full-vocabulary dense
+Let $W \in \mathbb{R}^{V \times H}$ denote the trained full-vocabulary dense
 `lm_head`. During stage-1 serving export, SpecForge computes an FP32 truncated
-SVD $W pprox U_r \Sigma_r V_r^{	op}$ of rank $r$:
+SVD $W \approx U_r \Sigma_r V_r^{\top}$ of rank $r$:
 
 $$
-W_{\mathrm{down}} = V_r^{	op} \in \mathbb{R}^{r 	imes H}, \qquad
-W_{\mathrm{up}} = U_r \Sigma_r \in \mathbb{R}^{V 	imes r}.
+W_{\mathrm{down}} = V_r^{\top} \in \mathbb{R}^{r \times H}, \qquad
+W_{\mathrm{up}} = U_r \Sigma_r \in \mathbb{R}^{V \times r}.
 $$
 
 At inference, the runtime projects the draft hidden state into $\mathbb{R}^{r}$
@@ -60,7 +60,7 @@ EAGLE4 adds two optional architectural switches on `Eagle3Spec`:
 - **Projected attention fusion (`attention_fusion: true`).** Standard EAGLE3
   concatenates normalized token embeddings and hidden states into a $2H$-wide
   attention input. With `attention_fusion: true`, a linear projection
-  `eh_proj` ($2H 	o H$) produces the **unnormalized** attention residual, and
+  `eh_proj` ($2H \to H$) produces the **unnormalized** attention residual, and
   `pre_attention_layernorm` normalizes only the $H$-wide attention input:
 
   $$
@@ -87,8 +87,7 @@ Stage-1 training uses the canonical `eagle3` objective with full vocabulary
 
 $$
 \mathcal{L}_{\mathrm{KL}} = \sum_{v=1}^{V} p_{\mathrm{target}}(v)
-\left(\log p_{\mathrm{target}}(v) - \log p_{\mathrm{draft}}(v)
-ight).
+\left(\log p_{\mathrm{target}}(v) - \log p_{\mathrm{draft}}(v)\right).
 $$
 
 Rollout depths use `ttt_length` and geometric `depth_decay` (default `0.8`),
@@ -122,7 +121,7 @@ attention, or disabled RoPE), `--converter sglang` emits the
 `LlamaForCausalLMEagle4` configuration and weight layout; ordinary EAGLE3
 drafts continue exporting as `LlamaForCausalLMEagle3`. When `retrieval_head` is
 configured, export writes `efficient_lm_head.weight` ($U_r \Sigma_r$) and
-`efficient_lm_head_down_proj.weight` ($V_r^{	op}$) in the dense head's dtype
+`efficient_lm_head_down_proj.weight` ($V_r^{\top}$) in the dense head's dtype
 while keeping `lm_head.weight` unchanged. The SVD runs on GPU automatically when CUDA is available (and falls back to
 CPU otherwise). Plain standalone export (without `--converter sglang`) preserves the
 canonical training layout.
