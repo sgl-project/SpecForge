@@ -305,6 +305,7 @@ _OPTIMIZERS: Dict[
     "adamw": _build_adamw,
     "moonlight": build_matrix_optimizer,
     "muon": build_matrix_optimizer,
+    "muonH": build_matrix_optimizer,
 }
 
 
