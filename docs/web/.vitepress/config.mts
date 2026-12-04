@@ -137,6 +137,7 @@ export default defineConfig({
           items: [
             { text: 'Speculative Decoding', link: '/concepts/speculative_decoding' },
             { text: 'EAGLE3', link: '/concepts/EAGLE3' },
+            { text: 'EAGLE4', link: '/concepts/EAGLE4' },
             { text: 'DFlash2', link: '/concepts/DFlash2' },
             { text: 'D-PAL', link: '/concepts/dpal' },
             { text: 'DMTP', link: '/concepts/DMTP' },
