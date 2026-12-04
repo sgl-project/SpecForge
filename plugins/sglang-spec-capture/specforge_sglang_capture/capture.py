@@ -24,8 +24,10 @@ Per scheduler process, on the attention-TP writer rank:
 2. ``CaptureDeviceOutput.copy_to_host`` copies them to pinned host memory with
    the generation result, or keeps device tensors for device publication (RDMA,
    or the NVLink arena under ``MOONCAKE_PROTOCOL=nvlink``).
-3. ``CaptureHostOutput.consume`` publishes each finished request's rows and
-   passes its completion to ``Scheduler.defer_response``.
+3. ``CaptureHostOutput.consume`` publishes single-forward prefills directly and
+   assembles contiguous chunked-prefill slices per request until the full prompt
+   is captured, then passes each finished request's completion to
+   ``Scheduler.defer_response``.
 4. SGLang holds the request until ``CaptureCompletion`` is ready, then reads
    its result on the scheduler thread before streaming. The streamer subclass
    returns the result in ``meta_info["spec_capture"]``.
@@ -39,6 +41,7 @@ import dataclasses
 import json
 import logging
 import os
+import weakref
 from collections import deque
 from concurrent.futures import Future
 from concurrent.futures import wait as wait_futures
@@ -64,6 +67,16 @@ SPEC_CAPTURE_KEY = "spec_capture"
 MAX_PENDING_BATCHES_ENV = "SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES"
 
 _UNPARSED = object()
+_ARTIFACT_ATTRS = (
+    ("aux", ARTIFACT_AUX),
+    ("last_hidden", ARTIFACT_LAST_HIDDEN),
+    ("mtp_hidden", ARTIFACT_MTP_HIDDEN),
+)
+
+
+def _is_aborted(req) -> bool:
+    reason = getattr(req, "finished_reason", None)
+    return reason is not None and type(reason).__name__ == "FINISH_ABORT"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -75,6 +88,35 @@ class CaptureItem:
     start: int
     length: int
     error: Optional[str] = None
+    prefix_len: int = 0
+    prompt_len: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.prompt_len is None:
+            object.__setattr__(self, "prompt_len", self.length)
+
+
+@dataclasses.dataclass
+class _PartialCapture:
+    """In-flight chunked-prefill buffers assembled across extend forwards."""
+
+    written: int = 0
+    aux: Optional[torch.Tensor] = None
+    last_hidden: Optional[torch.Tensor] = None
+    mtp_hidden: Optional[torch.Tensor] = None
+    error: Optional[str] = None
+    finalizer: Optional[weakref.finalize] = None
+
+    def clear_buffers(self) -> None:
+        self.aux = None
+        self.last_hidden = None
+        self.mtp_hidden = None
+
+    def close(self) -> None:
+        self.clear_buffers()
+        if self.finalizer is not None:
+            self.finalizer.detach()
+            self.finalizer = None
 
 
 def request_spec(req) -> Optional[Dict[str, Any]]:
@@ -108,8 +150,10 @@ def collect_capture_items(
 ) -> Tuple[List[CaptureItem], int]:
     """Locate capture requests' rows; return the items and the total row count.
 
-    A capture must cover the whole prompt in this forward: a cached prefix or a
-    chunked prefill would leave rows out.
+    A capture may complete in one full prefill or across multiple contiguous
+    chunks starting at prefix_len == 0. Prefix-cache hits (a chunk with
+    prefix_len > 0 that has no prior accumulated prefix) and chunk
+    discontinuities are rejected when chunks are consumed in forward order.
     """
     items: List[CaptureItem] = []
     offset = 0
@@ -118,17 +162,27 @@ def collect_capture_items(
         if spec is not None:
             error = spec.get("_parse_error")
             prompt_len = len(req.origin_input_ids)
-            if error is None and prefix_len:
+            if error is None and (prefix_len < 0 or length <= 0):
                 error = (
-                    f"{prefix_len} prompt tokens were served from the prefix "
-                    "cache; spec capture needs a full prefill"
+                    f"invalid prefill chunk range: prefix_len={prefix_len}, "
+                    f"length={length} for {prompt_len} prompt tokens"
                 )
-            elif error is None and length != prompt_len:
+            elif error is None and prefix_len + length > prompt_len:
                 error = (
-                    f"the prefill covered {length} of {prompt_len} prompt tokens; "
-                    "launch the server with --chunked-prefill-size -1"
+                    f"prefill chunk [{prefix_len}:{prefix_len + length}] exceeds "
+                    f"{prompt_len} prompt tokens"
                 )
-            items.append(CaptureItem(req.rid, spec, offset, length, error))
+            items.append(
+                CaptureItem(
+                    req.rid,
+                    spec,
+                    offset,
+                    length,
+                    error,
+                    prefix_len=prefix_len,
+                    prompt_len=prompt_len,
+                )
+            )
         offset += length
     return items, offset
 
@@ -284,8 +338,43 @@ class CaptureDeviceOutput:
         )
 
 
+class _ChunkCopier:
+    """Copy chunk slices into assembly buffers with CUDA stream ordering."""
+
+    def __init__(self, ready_event: Optional[torch.cuda.Event]) -> None:
+        self._ready_event = ready_event
+        self._waited: set = set()
+        self._copied: set = set()
+
+    def copy(self, dst: torch.Tensor, start: int, end: int, src: torch.Tensor) -> None:
+        if not src.is_cuda:
+            dst[start:end].copy_(src)
+            return
+        stream = torch.cuda.current_stream(src.device)
+        if self._ready_event is not None and src.device not in self._waited:
+            stream.wait_event(self._ready_event)
+            self._waited.add(src.device)
+        dst[start:end].copy_(src)
+        # src was allocated on SGLang's forward_stream; keep storage alive until copy completes.
+        src.record_stream(stream)
+        self._copied.add(src.device)
+
+    def ready_event(self) -> Optional[torch.cuda.Event]:
+        if not self._copied:
+            return self._ready_event
+        if len(self._copied) != 1:
+            raise RuntimeError(
+                "capture batch spanned multiple CUDA devices: "
+                f"{sorted(map(str, self._copied))}"
+            )
+        (device,) = self._copied
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(device))
+        return event
+
+
 class CaptureHostOutput:
-    """HostAuxiliaryOutput: publish finished capture requests, then hold them."""
+    """HostAuxiliaryOutput: assemble chunked prefills, publish finished captures."""
 
     def __init__(
         self, runtime, items, aux, last_hidden, mtp_hidden=None, *, ready_event=None
@@ -302,35 +391,172 @@ class CaptureHostOutput:
             return None
         return tensor[item.start : item.start + item.length]
 
+    def _attach_finalizer(self, req, rid: str, partial: _PartialCapture) -> None:
+        # the only cleanup when the request is aborted between two chunks
+        partial.finalizer = weakref.finalize(
+            req, self.runtime._drop_partial, rid, partial
+        )
+
+    def _fail_partial(
+        self,
+        req,
+        rid: str,
+        partial: Optional[_PartialCapture],
+        error: str,
+        *,
+        is_final: bool,
+    ) -> Tuple[Optional[Sample], Optional[str]]:
+        if is_final:
+            self.runtime._clear_partial(rid)
+            return None, error
+        # Middle chunks are not streamed by SGLang; hold the error until the final chunk.
+        if partial is None:
+            partial = _PartialCapture(error=error)
+            self._attach_finalizer(req, rid, partial)
+            self.runtime._partials[rid] = partial
+        else:
+            partial.clear_buffers()
+            partial.error = error
+        return None, None
+
+    def _consume_chunk(
+        self, req, item: CaptureItem, copier: _ChunkCopier
+    ) -> Tuple[Optional[Sample], Optional[str]]:
+        """Accumulate one chunk of a multi-chunk prefill.
+
+        Returns ``(sample, error)``: ``(None, None)`` while waiting for more
+        chunks, ``(sample, None)`` once the full prompt is assembled and
+        finished, or ``(None, error)`` when ready to report a failure.
+        """
+        rid, prompt_len = item.rid, item.prompt_len
+        end = item.prefix_len + item.length
+        is_final = end >= prompt_len or req.finished()
+
+        if item.prefix_len == 0:
+            self.runtime._clear_partial(rid)
+            partial = None
+        else:
+            partial = self.runtime._partials.get(rid)
+
+        error = (partial.error if partial is not None else None) or item.error
+        if error is None and item.prefix_len > 0 and partial is None:
+            error = (
+                f"{item.prefix_len} prompt tokens were served from the prefix "
+                "cache; spec capture needs a full prefill"
+            )
+        elif (
+            error is None and partial is not None and item.prefix_len != partial.written
+        ):
+            error = (
+                f"chunked prefill discontinuity: got prefix_len={item.prefix_len}, "
+                f"expected {partial.written} of {prompt_len} prompt tokens"
+            )
+        elif error is None and req.finished() and end < prompt_len:
+            error = (
+                f"the prefill finished after {end} of {prompt_len} prompt "
+                "tokens; spec capture needs a full prefill"
+            )
+        if error is not None:
+            return self._fail_partial(req, rid, partial, error, is_final=is_final)
+
+        if partial is None:
+            partial = _PartialCapture()
+            self._attach_finalizer(req, rid, partial)
+            self.runtime._partials[rid] = partial
+
+        features = item.spec.get("features") or {}
+        for attr, artifact in _ARTIFACT_ATTRS:
+            if features.get(artifact) is None:
+                continue
+            chunk = self._rows(getattr(self, attr), item)
+            if chunk is None:
+                err = f"missing {artifact!r} tensor on chunk [{item.prefix_len}:{end}]"
+                return self._fail_partial(req, rid, partial, err, is_final=is_final)
+            buf = getattr(partial, attr)
+            if buf is None:
+                buf = torch.empty(
+                    (prompt_len, *chunk.shape[1:]),
+                    dtype=chunk.dtype,
+                    device=chunk.device,
+                )
+                setattr(partial, attr, buf)
+            elif (
+                tuple(buf.shape[1:]) != tuple(chunk.shape[1:])
+                or buf.dtype != chunk.dtype
+            ):
+                err = (
+                    f"chunked prefill shape/dtype mismatch for {artifact!r}: "
+                    f"expected {tuple(buf.shape[1:])}/{buf.dtype}, "
+                    f"got {tuple(chunk.shape[1:])}/{chunk.dtype}"
+                )
+                return self._fail_partial(req, rid, partial, err, is_final=is_final)
+            copier.copy(buf, item.prefix_len, end, chunk)
+
+        partial.written = end
+        if end < prompt_len:
+            return None, None
+
+        self.runtime._partials.pop(rid, None)
+        if not req.finished():
+            partial.close()
+            return None, (
+                "spec capture requests must finish at prefill (max_new_tokens=0)"
+            )
+        sample: Sample = (
+            item.spec,
+            partial.aux,
+            partial.last_hidden,
+            partial.mtp_hidden,
+        )
+        partial.close()
+        return sample, None
+
     def consume(self, batch, commits) -> None:
         reqs = {req.rid: req for req in batch.reqs}
         samples: List[Sample] = []
         held = []
+        copier = _ChunkCopier(self.ready_event)
         for item in self.items:
             req = reqs.get(item.rid)
             if req is None:
                 continue
-            error = item.error
-            if error is None and not req.finished():
-                error = (
-                    "spec capture requests must finish at prefill (max_new_tokens=0)"
-                )
-            if error is not None:
-                # Not held: the error result streams with this batch.
-                self.runtime.results[req.rid] = error_result(item.spec, error)
+            if _is_aborted(req):
+                # Mid-chunk aborts are retired outside stream_output; never leave results behind.
+                self.runtime._clear_partial(item.rid)
                 continue
-            samples.append(
-                (
-                    item.spec,
-                    self._rows(self.aux, item),
-                    self._rows(self.last_hidden, item),
-                    self._rows(self.mtp_hidden, item),
+            if item.prefix_len == 0 and item.length == item.prompt_len:
+                self.runtime._clear_partial(item.rid)
+                error = item.error
+                if error is None and not req.finished():
+                    error = (
+                        "spec capture requests must finish at prefill "
+                        "(max_new_tokens=0)"
+                    )
+                if error is not None:
+                    # Not held: the error result streams with this batch.
+                    self.runtime.results[req.rid] = error_result(item.spec, error)
+                    continue
+                samples.append(
+                    (
+                        item.spec,
+                        self._rows(self.aux, item),
+                        self._rows(self.last_hidden, item),
+                        self._rows(self.mtp_hidden, item),
+                    )
                 )
-            )
-            held.append(req)
+                held.append(req)
+                continue
+
+            sample, error = self._consume_chunk(req, item, copier)
+            if error is not None:
+                self.runtime.results[req.rid] = error_result(item.spec, error)
+            elif sample is not None:
+                samples.append(sample)
+                held.append(req)
+
         if not samples:
             return
-        future = self.runtime.pending.submit(samples, ready_event=self.ready_event)
+        future = self.runtime.pending.submit(samples, ready_event=copier.ready_event())
         for index, (req, sample) in enumerate(zip(held, samples, strict=True)):
             spec = sample[0]
             self.runtime.defer_response(
@@ -463,9 +689,21 @@ class CaptureRuntime:
         self.defer_response = defer_response
         # rid -> result dict, read by the streamer when the request streams.
         self.results: Dict[str, Dict[str, Any]] = {}
+        # rid -> in-flight chunked-prefill buffers; cleaned up on finish or GC.
+        self._partials: Dict[str, _PartialCapture] = {}
         self.pending = PendingCaptures(self, max_pending_batches)
         self.mtp_hidden_enabled = False
         self.observer = CaptureObserver(self)
+
+    def _clear_partial(self, rid: str) -> None:
+        stale = self._partials.pop(rid, None)
+        if stale is not None:
+            stale.close()
+
+    def _drop_partial(self, rid: str, expected: _PartialCapture) -> None:
+        if self._partials.get(rid) is expected:
+            self._partials.pop(rid, None)
+        expected.close()
 
 
 def install(scheduler) -> CaptureRuntime:
@@ -498,11 +736,7 @@ def install(scheduler) -> CaptureRuntime:
             "SPECFORGE_SPEC_CAPTURE needs --return-hidden-states-mode full so every "
             "prefill captures all hidden-state rows"
         )
-    if get_schedule().chunked_prefill_size != -1:
-        raise RuntimeError(
-            "SPECFORGE_SPEC_CAPTURE needs --chunked-prefill-size -1 so each prompt "
-            "is captured by one forward"
-        )
+    chunked_prefill_size = get_schedule().chunked_prefill_size
     nvlink = nvlink_enabled()
     if nvlink:
         # The sink allocates the arena on the first capture; reject a missing
@@ -525,8 +759,22 @@ def install(scheduler) -> CaptureRuntime:
     scheduler.output_streamer.spec_capture_results = runtime.results
     scheduler._specforge_capture_runtime = runtime
     logger.info(
-        "SpecForge spec capture enabled (%s publication, writer=%s)",
+        "SpecForge spec capture enabled (%s publication, writer=%s, chunked_prefill_size=%s)",
         "nvlink" if nvlink else "device" if runtime.gpu_put else "host",
         runtime.is_writer,
+        chunked_prefill_size,
     )
+    if (
+        chunked_prefill_size is not None
+        and chunked_prefill_size > 0
+        and runtime.gpu_put
+    ):
+        logger.warning(
+            "SpecForge spec capture is using %s publication with chunked prefill "
+            "(chunked_prefill_size=%s); assembled prompt tensors stay in GPU HBM "
+            "across chunks (set SGLANG_SPEC_CAPTURE_GPU_PUT=0 on RDMA to stage "
+            "in host RAM)",
+            "nvlink" if nvlink else "device",
+            chunked_prefill_size,
+        )
     return runtime
