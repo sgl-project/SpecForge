@@ -282,7 +282,13 @@ class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
                 )
                 self.midlayer.self_attn.kv_b_proj = nn.Linear(8, 16, bias=False)
                 self.midlayer.self_attn.o_proj = nn.Linear(16, 16, bias=False)
+                # Words containing excluded substrings ("bias", "conv") stay in matrix.
+                self.midlayer.self_attn.unbiased_proj = nn.Linear(16, 16, bias=False)
+                self.midlayer.self_attn.convert_proj = nn.Linear(16, 16, bias=False)
                 self.midlayer.mlp = nn.Module()
+                # MoE router (TopKRouter at mlp.gate) stays on aux AdamW; gate_proj stays in matrix.
+                self.midlayer.mlp.gate = nn.Linear(16, 8, bias=False)
+                self.midlayer.mlp.gate_proj = nn.Linear(16, 32, bias=False)
                 # Stacked 3-D MoE experts: must go to aux AdamW and appear in high_dim.
                 self.midlayer.mlp.experts_w1 = nn.Parameter(torch.randn(4, 32, 16))
                 # Degenerate [1, N] and [N, 1] 2-D weights inside decoder block -> aux AdamW.
@@ -302,8 +308,12 @@ class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
             "midlayer.self_attn.kv_a_proj_with_mqa.weight": "matrix",
             "midlayer.self_attn.kv_b_proj.weight": "matrix",
             "midlayer.self_attn.o_proj.weight": "matrix",
+            "midlayer.self_attn.unbiased_proj.weight": "matrix",
+            "midlayer.self_attn.convert_proj.weight": "matrix",
             "midlayer.self_attn.q_a_layernorm.weight": "adamw_no_decay",
             "midlayer.self_attn.q_a_layernorm.bias": "adamw_no_decay",
+            "midlayer.mlp.gate.weight": "adamw_decay",
+            "midlayer.mlp.gate_proj.weight": "matrix",
             "midlayer.mlp.experts_w1": "adamw_decay",
             "midlayer.mlp.router_1xn.weight": "adamw_decay",
             "midlayer.mlp.router_nx1.weight": "adamw_decay",
