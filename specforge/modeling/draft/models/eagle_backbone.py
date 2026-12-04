@@ -58,7 +58,7 @@ def build_eagle_backbone(
         for node, rope in zip(attentions, ropes)
     ]
     options = dict(hidden_size=config.hidden_size, device=device, dtype=dtype)
-    residual = build_component("residual", config.residual_config)
+    residual = build_component("residual", config.residual_config, **options)
     layers = []
     for index, (definition, attention, rope) in enumerate(
         zip(definitions, attentions, ropes)
