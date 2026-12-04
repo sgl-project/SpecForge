@@ -355,7 +355,13 @@ class MutationTest(unittest.TestCase):
         if len(cls.cases) != len(declaration_cases()):
             # The cases need two ranks; a host with one accelerator has one.
             raise unittest.SkipTest("this host cannot place two training ranks")
-        cls.reference = record(cls.cases)
+        from tests.test_runtime.test_trajectories import TrajectoryTest
+
+        prior = getattr(TrajectoryTest, "first", None)
+        if prior and all(case.name in prior for case in cls.cases):
+            cls.reference = {case.name: prior[case.name] for case in cls.cases}
+        else:
+            cls.reference = record(cls.cases)
         cls.mutated = {
             name: record(cls.cases, around_training=mutation)
             for name, mutation in MUTATIONS.items()

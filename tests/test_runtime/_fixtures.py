@@ -162,6 +162,21 @@ def train_window(runner, batches, ctx=None):
     return run_window(runner, iter(batches), ctx)
 
 
+def _available_port(preferred: str) -> str:
+    """Return ``preferred`` if free on loopback, otherwise an ephemeral free port."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", int(preferred)))
+            return str(preferred)
+        except OSError:
+            pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return str(sock.getsockname()[1])
+
+
 def build_single_rank_distributed(port="29561"):
     """Make this process a one-rank job once and return its topology.
 
@@ -180,7 +195,8 @@ def build_single_rank_distributed(port="29561"):
     os.environ.setdefault("WORLD_SIZE", "1")
     os.environ.setdefault("LOCAL_RANK", "0")
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", port)
+    if "MASTER_PORT" not in os.environ:
+        os.environ["MASTER_PORT"] = _available_port(port)
     torch.cuda.set_device(0)
     return init_distributed(timeout=10, tp_size=1)
 
