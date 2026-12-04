@@ -92,7 +92,7 @@ def drafts():
 
 def lifecycle_runs():
     """Every architecture under each runtime, then each mHC variant under one."""
-    mhc = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6)
+    mhc = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6)
     v4, v41 = (MHCResidualSpec(**mhc, pre_from_prev=flag) for flag in (False, True))
     return [(draft, runtime) for draft in drafts() for runtime in RUNTIMES] + [
         (replace(dspark_config(bound=True), residual_config=v4), "fsdp2"),

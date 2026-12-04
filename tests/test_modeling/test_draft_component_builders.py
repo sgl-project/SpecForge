@@ -42,6 +42,9 @@ class TestNorm(nn.Module):
         return hidden * self.weight
 
 
+MHC = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6)
+
+
 def mhc_reference(streams, module, *, rms_eps=1e-6, eps=1e-6, iters=20):
     """mHC coefficients on [tokens, streams, hidden], after SGLang's torch reference."""
     tokens, n, _ = streams.shape
@@ -128,13 +131,10 @@ class ComponentBuilderTest(unittest.TestCase):
         )
 
     def test_mhc_residual_matches_the_reference_and_trains_its_coefficients(self):
-        norm = RMSNormSpec(has_weight=True, eps=1e-6, weight_offset=0)
         for carried in (False, True):  # DeepSeek-V4, then V4.1
             with self.subTest(pre_from_prev=carried):
-                node = MHCResidualSpec(
-                    num_streams=4, sinkhorn_iters=20, eps=1e-6, pre_from_prev=carried
-                )
-                residual = build_component("residual", node, hidden_size=8, norm=norm)
+                node = MHCResidualSpec(**MHC, pre_from_prev=carried)
+                residual = build_component("residual", node, hidden_size=8)
                 connections = [
                     residual.build_connection(
                         hidden_size=8, layer_index=0, sublayer=name
@@ -180,13 +180,24 @@ class ComponentBuilderTest(unittest.TestCase):
                     connections[0](
                         residual.expand(hidden), lambda stream: stream[:, :1]
                     )
-                with self.assertRaisesRegex(ValueError, "rms norm_config"):
-                    build_component(
-                        "residual", node, hidden_size=8, norm=TestNormSpec()
-                    )
+                with self.assertRaisesRegex(ValueError, "mHC reduces"):
+                    residual.reduce(hidden)
+                # The streams keep their dtype when a sublayer returns another.
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    written = connections[0](residual.expand(hidden), sublayers[0])
+                self.assertEqual(written.dtype, torch.float32)
+                # A loaded tensor survives a reset; the others are initialized.
+                for loaded in ("fn", "scale", "base"):
+                    with torch.no_grad():
+                        for name, parameter in connections[0].named_parameters():
+                            parameter.fill_(7)
+                            parameter._is_hf_initialized = name == loaded
+                    connections[0].reset_draft_parameters(initializer_range=0.02)
+                    for name, parameter in connections[0].named_parameters():
+                        self.assertEqual(bool((parameter == 7).all()), name == loaded)
                 # Build dtype for parameters; float32 coefficients under autocast.
                 half = dict(hidden_size=8, dtype=torch.bfloat16)
-                residual = build_component("residual", node, norm=norm, **half)
+                residual = build_component("residual", node, **half)
                 connection = residual.build_connection(
                     layer_index=0, sublayer="mlp", **half
                 )
@@ -254,7 +265,7 @@ class ComponentBuilderTest(unittest.TestCase):
             ("mlp", DenseFFNSpec, {"hidden_size", "device", "dtype"}),
             ("mlp", MoEFFNSpec, {"hidden_size", "device", "dtype"}),
             *(
-                ("residual", node, {"hidden_size", "norm", "device", "dtype"})
+                ("residual", node, {"hidden_size", "device", "dtype"})
                 for node in (StandardResidualSpec, MHCResidualSpec)
             ),
             ("logits", NoLogitTransformSpec, set()),

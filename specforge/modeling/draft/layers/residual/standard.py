@@ -6,7 +6,6 @@ from typing import Literal
 from torch import Tensor
 
 from specforge.config.draft._validation import positive_int
-from specforge.config.draft.norm import NormSpec
 from specforge.config.draft.residual import StandardResidualSpec
 
 from ..registry import register_component_builder
@@ -33,7 +32,6 @@ class StandardResidual(ResidualStreams):
         config: StandardResidualSpec,
         *,
         hidden_size: int | None = None,
-        norm: NormSpec | None = None,
         device=None,
         dtype=None,
     ):

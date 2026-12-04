@@ -16,10 +16,12 @@ class MHCResidualSpec(ResidualSpec):
     num_streams: int
     sinkhorn_iters: int
     eps: float  # read floor and Sinkhorn epsilon
+    rms_eps: float  # epsilon of the mix input's RMS
     pre_from_prev: bool  # read with the mix the previous sublayer computed
 
     def __post_init__(self):
         positive_int("num_streams", self.num_streams)
         positive_int("sinkhorn_iters", self.sinkhorn_iters)
         positive_number("eps", self.eps)
+        positive_number("rms_eps", self.rms_eps)
         boolean("pre_from_prev", self.pre_from_prev)

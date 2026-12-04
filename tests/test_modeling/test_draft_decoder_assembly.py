@@ -74,7 +74,7 @@ def mixed_config(*, convolution=False, latent_rope=None):
 
 
 def residual_nodes():
-    mhc = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6)
+    mhc = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6)
     return (
         StandardResidualSpec(),
         MHCResidualSpec(**mhc, pre_from_prev=False),

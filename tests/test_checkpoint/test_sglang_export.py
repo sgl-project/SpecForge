@@ -142,7 +142,11 @@ class SGLangExportTest(unittest.TestCase):
             replace(
                 base,
                 residual_config=MHCResidualSpec(
-                    num_streams=4, sinkhorn_iters=20, eps=1e-6, pre_from_prev=False
+                    num_streams=4,
+                    sinkhorn_iters=20,
+                    eps=1e-6,
+                    rms_eps=1e-6,
+                    pre_from_prev=False,
                 ),
             ),
         ]:

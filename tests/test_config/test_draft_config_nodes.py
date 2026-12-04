@@ -17,6 +17,10 @@ from specforge.config.draft.registry import register_component_schema, register_
 from specforge.config.draft.residual import MHCResidualSpec
 from specforge.config.draft.rope import DefaultRoPESpec
 from tests.test_config.draft_fixtures import draft_config
+from tests.test_config.test_draft_dspine_spec import dspine_config
+from tests.test_config.test_draft_eagle3_spec import eagle_config
+from tests.test_config.test_draft_mtp_spec import mtp_config
+from tests.test_config.test_draft_peagle_spec import peagle_config
 
 
 class DraftConfigNodesTest(unittest.TestCase):
@@ -182,13 +186,21 @@ class DraftConfigNodesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requires target_context_kv"):
                 draft_config(attention_configs={"full": node})
 
-    def test_mhc_residual_fields_are_validated(self):
-        valid = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, pre_from_prev=False)
-        self.assertNotIn("single_stream", MHCResidualSpec(**valid).capabilities())
-        invalid = dict(num_streams=0, sinkhorn_iters=1.5, eps=0.0, pre_from_prev=1)
-        for field, value in invalid.items():
+    def test_mhc_residual_validates_fields_and_needs_multi_stream_support(self):
+        valid = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6)
+        node = MHCResidualSpec(**valid, pre_from_prev=True)
+        self.assertNotIn("single_stream", node.capabilities())
+        invalid = dict(num_streams=0, sinkhorn_iters=1.5, eps=0.0, rms_eps=-1.0)
+        for field, value in (invalid | {"pre_from_prev": 1}).items():
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
-                MHCResidualSpec(**valid | {field: value})
+                dataclasses.replace(node, **{field: value})
+        # Architectures that touch the stream between layers need a single one.
+        for base in (dspine_config(), eagle_config(), peagle_config(), mtp_config()):
+            with (
+                self.subTest(architecture=base.architecture),
+                self.assertRaisesRegex(ValueError, "single_stream"),
+            ):
+                dataclasses.replace(base, residual_config=node)
 
     def test_architecture_registration_keeps_validation_separate(self):
         seen = []
