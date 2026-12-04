@@ -251,6 +251,19 @@ The preset `specforge/config/draft/presets/qwen3-8b-moe-dspark.yaml` with its
 recipe trains a DSpark draft whose every FFN is a MoE of 8 experts with top-1
 routing.
 
+Load balancing is DeepSeek-V3's aux-loss-free bias update. The DFlash and DSpark
+objectives take `bias_update_rate` in `training.objective_options` (`0`, the
+default, keeps the bias fixed; the recipe uses `0.001`). Every training forward
+counts the tokens of kept blocks each MoE layer routed to each expert and returns
+them as the after-step statistic `moe_expert_counts`; the step runner sums the
+counts over the optimizer window and the ranks and, once the update is applied,
+moves every router's `expert_bias` by that rate toward the under-loaded experts
+with a zero-mean sign step. The bias shifts which experts are chosen, not their
+weights, and the objective issues no collective of its own. `moe/step_balance`
+reports the dispatch's balance: 1 when uniform, E / K when the same K experts
+take every token. While balancing is on, `bias_update_rate` is part of the
+resume contract.
+
 ### Loss execution
 
 The preferred configuration names mathematical terms and uses one shared fusion

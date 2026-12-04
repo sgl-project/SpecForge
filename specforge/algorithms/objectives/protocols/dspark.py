@@ -36,6 +36,7 @@ from .dflash import COMMON_MODULES
         "teacher_logits",
         "chain_positions",
         "acceptance_chain",
+        "expert_routing",
     ),
     trains=COMMON_MODULES + ("mtp_fusion", "markov_head", "confidence_head"),
 )
@@ -127,6 +128,7 @@ class DSparkObjective:
         chunk_size = block_chunk_size(batch)
         return PredictionBatch(
             (predictions,),
+            statistics=runtime.observe_statistics(output, blocks.kept_tokens),
             reduction="global_microbatch",
             diagnostics=prediction_diagnostics(
                 runtime,

@@ -7,7 +7,7 @@ from torch import Tensor
 from transformers.utils import ModelOutput
 
 from ..hf_config import SpecForgeDraftConfig
-from ..layers.inputs import LayerInputs
+from ..layers.inputs import ExpertRouting, LayerInputs
 from ..pretrained import DraftPreTrainedModel
 from .assembly import build_target_context_modules
 from .context import prepare_context_inputs
@@ -19,6 +19,7 @@ from .token_feature_fusion import apply_mtp_conditioning, build_mtp_conditioner
 class DFlashOutput(ModelOutput):
     hidden_states: Tensor | None = None
     logits: Tensor | None = None
+    expert_routing: tuple[ExpertRouting, ...] | None = None
 
 
 @register_draft_model
@@ -84,8 +85,11 @@ class DFlashDraftModel(DraftPreTrainedModel):
             layer_inputs,
             num_layers=self.backbone.num_layers,
         )
-        hidden = self.backbone(embeddings, prepared)
+        hidden, expert_routing = self.backbone(
+            embeddings, prepared, return_routing=True
+        )
         return DFlashOutput(
             hidden_states=hidden,
             logits=self.compute_logits(hidden) if output_logits else None,
+            expert_routing=expert_routing,
         )
