@@ -1,7 +1,7 @@
 """Shared eager and chunked loss execution over deferred predictions."""
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -563,7 +563,14 @@ def evaluate_chunks(
 
 
 def execute_batch(
-    batch, loss, weighting, *, training, execution=LossExecution(), selection=None
+    batch,
+    loss,
+    weighting,
+    *,
+    training,
+    execution=LossExecution(),
+    selection=None,
+    sequence_parallel=None,
 ):
     """Execute a protocol's prediction batch under its reduction contract.
 
@@ -715,6 +722,30 @@ def execute_batch(
         )
     result = combine_results(results)
     if batch.reduction == "global_microbatch":
+        if (
+            not training
+            and sequence_parallel is not None
+            and sequence_parallel.size > 1
+        ):
+            # Eval has no runner term-pooling step; pool each term's (numerator,
+            # denominator) across SP ranks so every rank reports the full-sequence loss.
+            pooled = sequence_parallel.all_reduce_sum(
+                torch.stack(
+                    [
+                        value.detach().to(torch.float64)
+                        for term in result.terms
+                        for value in (term.numerator, term.denominator)
+                    ]
+                )
+            )
+            terms = tuple(
+                ObjectiveResult(
+                    pooled[2 * i].to(term.numerator.dtype),
+                    pooled[2 * i + 1].to(term.denominator.dtype),
+                )
+                for i, term in enumerate(result.terms)
+            )
+            result = replace(result, terms=terms)
         return result.objective_result(normalize=True, with_terms=training)
     if batch.reduction not in ("tokens", "sum_means"):
         raise ValueError(f"unknown protocol reduction: {batch.reduction!r}")

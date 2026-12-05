@@ -28,6 +28,15 @@ def _group_rank(group: Any) -> int:
     return 0
 
 
+def all_reduce_sum(tensor: torch.Tensor, *, group: Any) -> torch.Tensor:
+    """Sum a detached tensor across one SP group."""
+    if _group_size(group) <= 1:
+        return tensor
+    result = tensor.detach().clone()
+    dist.all_reduce(result, op=dist.ReduceOp.SUM, group=group)
+    return result
+
+
 def reduce_statistics(accepted, count, denominator, *, group):
     """Sum detached statistics over one sequence, leaving DP samples independent."""
     values = torch.stack(
@@ -215,6 +224,10 @@ class SequenceParallel:
     def ring_rank(self) -> int:
         """This process's rank within ``ring_group``."""
         return _group_rank(self.ring_group)
+
+    def all_reduce_sum(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Sum a detached tensor across ``sequence_group``."""
+        return all_reduce_sum(tensor, group=self.sequence_group)
 
     def reduce_statistics(self, accepted, count, denominator):
         """Sum detached loss statistics over the ranks of one sequence."""

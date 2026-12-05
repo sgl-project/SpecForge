@@ -59,6 +59,9 @@ class SequenceParallelGroups(Protocol):
     def rank(self) -> int:
         """This rank's position in ``sequence_group``."""
 
+    def all_reduce_sum(self, tensor: Tensor) -> Tensor:
+        """Sum a detached tensor over the ranks of one sequence."""
+
     def reduce_statistics(self, accepted, count, denominator):
         """Sum detached loss statistics over the ranks of one sequence."""
 
@@ -355,6 +358,11 @@ class ObjectiveModel(nn.Module):
         acceptance_slots = torch.zeros_like(slot_ids, dtype=torch.bool)
         for position in protocol.candidate_positions:
             acceptance_slots |= slot_ids == position
+        sp_active = (
+            self.sequence_parallel is not None and self.sequence_parallel.size > 1
+        )
+        if sp_active and "reduce_statistics" not in options:
+            options["reduce_statistics"] = self.sequence_parallel.reduce_statistics
         return self.predictions(
             output.hidden_states,
             batch,
@@ -364,9 +372,7 @@ class ObjectiveModel(nn.Module):
             unit_size=slots,
             positions=slot_ids - protocol.prediction_positions[0],
             acceptance_slots=acceptance_slots,
-            sharded_teacher=(
-                self.sequence_parallel is not None and self.sequence_parallel.size > 1
-            ),
+            sharded_teacher=sp_active,
             **options,
         )
 
@@ -394,9 +400,6 @@ class ObjectiveModel(nn.Module):
             if sp_active:
                 device = next(self.parameters()).device
                 local_loss = tensors["loss_mask"].to(device)
-                full_loss = self.sequence_parallel.all_gather_sequence(
-                    local_loss, dim=1
-                ).cpu()
                 local_attn = (
                     tensors.get(
                         "attention_mask",
@@ -405,11 +408,14 @@ class ObjectiveModel(nn.Module):
                     .bool()
                     .to(device)
                 )
-                full_attn = self.sequence_parallel.all_gather_sequence(
-                    local_attn, dim=1
+                packed = torch.stack((local_loss > 0.5, local_attn), dim=-1)
+                gathered = self.sequence_parallel.all_gather_sequence(
+                    packed, dim=1
                 ).cpu()
+                full_loss = gathered[..., 0].to(tensors["loss_mask"].dtype)
+                full_attn = gathered[..., 1]
                 anchor_tensors = {
-                    "input_ids": torch.empty(full_loss.shape, dtype=torch.long),
+                    "input_ids": torch.zeros(full_loss.shape, dtype=torch.long),
                     "loss_mask": full_loss,
                     "attention_mask": full_attn,
                 }
@@ -571,6 +577,7 @@ class ObjectiveModel(nn.Module):
             training=self.draft_model.training,
             execution=self.execution,
             selection=self.loss_implementations,
+            sequence_parallel=self.sequence_parallel,
         )
         if prepared.diagnostics is not None:
             with torch.no_grad():

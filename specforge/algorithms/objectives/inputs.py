@@ -234,8 +234,10 @@ def prepare_blocks(
         sp_rank = sequence_parallel.rank
         local_chunk = local_ids.shape[1]
         ids = sequence_parallel.all_gather_sequence(local_ids, dim=1)
-        supervised = sequence_parallel.all_gather_sequence(local_supervised, dim=1)
-        padding = sequence_parallel.all_gather_sequence(local_padding, dim=1)
+        packed = sequence_parallel.all_gather_sequence(
+            torch.stack((local_supervised, local_padding), dim=-1), dim=1
+        )
+        supervised, padding = packed[..., 0], packed[..., 1]
     else:
         ids = local_ids
         supervised = local_supervised
