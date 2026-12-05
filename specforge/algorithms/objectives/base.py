@@ -530,6 +530,11 @@ class ObjectiveModel(nn.Module):
         if prepared.diagnostics is not None:
             with torch.no_grad():
                 ratios, sums = prepared.diagnostics()
+            overlap = set(prepared.aux_losses) & set(ratios)
+            if overlap:
+                raise ValueError(
+                    f"diagnostic ratios collide with aux losses: {sorted(overlap)}"
+                )
             result.ratios.update(ratios)
             result.sums.update(sums)
         if self.training and not prepass:

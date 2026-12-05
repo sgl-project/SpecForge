@@ -213,7 +213,7 @@ class AuxLoss:
 
     Attributes:
         value: Scalar tensor retaining gradients to the draft model.
-        coefficient: Finite non-negative multiplier bound from LossConfiguration.
+        coefficient: Finite positive multiplier bound from LossConfiguration.
     """
 
     value: Tensor
@@ -229,10 +229,10 @@ class AuxLoss:
             isinstance(self.coefficient, bool)
             or not isinstance(self.coefficient, (int, float))
             or not math.isfinite(self.coefficient)
-            or self.coefficient < 0
+            or self.coefficient <= 0
         ):
             raise ValueError(
-                "aux loss coefficient must be a finite non-negative number, "
+                "aux loss coefficient must be a finite positive number, "
                 f"got {self.coefficient!r}"
             )
 

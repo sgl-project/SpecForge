@@ -567,23 +567,18 @@ def _apply_aux_losses(result, aux_losses):
     if not aux_losses:
         return result
     for name, term in aux_losses.items():
-        if not term.coefficient:
-            continue
-        if name in result.ratios:
+        if name == "loss" or name in result.ratios:
             raise ValueError(f"aux loss {name!r} collides with an existing ratio")
         value = term.value
-        if value.ndim != 0:
-            raise ValueError(f"aux loss {name!r} must be a scalar tensor")
-        ones = torch.ones((), device=value.device, dtype=torch.float32)
-        result.ratios[name] = (value.detach(), ones)
         if result.terms:
+            ones = torch.ones((), device=value.device, dtype=torch.float32)
+            result.ratios[name] = (value.detach(), ones)
             result.numerator = result.numerator + term.coefficient * value
             result.terms = result.terms + ((term.coefficient, value, ones),)
         else:
-            result.numerator = (
-                result.numerator
-                + term.coefficient * value * result.denominator.detach()
-            )
+            denom = result.denominator.detach()
+            result.ratios[name] = (value.detach() * denom, denom)
+            result.numerator = result.numerator + term.coefficient * value * denom
     return result
 
 

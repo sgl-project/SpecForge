@@ -3,7 +3,6 @@
 import unittest
 import warnings
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -260,9 +259,7 @@ class MoEBalanceTest(unittest.TestCase):
                 count_tokens_per_expert(r.expert_ids, keep, num_experts)
                 for r in routings
             )
-            actual = moe_balance_loss(
-                SimpleNamespace(expert_routing=routings), keep, counts
-            )
+            actual = moe_balance_loss(routings, keep, counts)
             actual_grads = torch.autograd.grad(actual, logits)
             expected = torch.stack(
                 [
@@ -293,9 +290,7 @@ class MoEBalanceTest(unittest.TestCase):
         counts = tuple(
             count_tokens_per_expert(r.expert_ids, keep, num_experts) for r in routings
         )
-        actual = moe_balance_loss(
-            SimpleNamespace(expert_routing=routings), keep, counts
-        )
+        actual = moe_balance_loss(routings, keep, counts)
         actual_grads = torch.autograd.grad(actual, logits)
         per_layer = []
         for g, r in zip(logits, routings):
@@ -317,9 +312,7 @@ class MoEBalanceTest(unittest.TestCase):
         uniform_counts = (count_tokens_per_expert(uniform_ids, torch.ones(4), 4),)
         torch.testing.assert_close(
             moe_balance_loss(
-                SimpleNamespace(
-                    expert_routing=(ExpertRouting(uniform_ids, uniform_scores),)
-                ),
+                (ExpertRouting(uniform_ids, uniform_scores),),
                 torch.ones(4, dtype=torch.bool),
                 uniform_counts,
             ),
@@ -332,7 +325,7 @@ class MoEBalanceTest(unittest.TestCase):
         )
         empty_keep = torch.zeros(4, dtype=torch.bool)
         empty_loss = moe_balance_loss(
-            SimpleNamespace(expert_routing=(empty_routing,)),
+            (empty_routing,),
             empty_keep,
             (count_tokens_per_expert(empty_routing.expert_ids, empty_keep, 4),),
         )
@@ -340,10 +333,10 @@ class MoEBalanceTest(unittest.TestCase):
         (empty_grad,) = torch.autograd.grad(empty_loss, (empty_logits,))
         torch.testing.assert_close(empty_grad, torch.zeros_like(empty_logits))
         with self.assertRaisesRegex(ValueError, "at least one MoE layer"):
-            moe_balance_loss(SimpleNamespace(expert_routing=()), empty_keep, ())
+            moe_balance_loss((), empty_keep, ())
         with self.assertRaisesRegex(ValueError, "keep mask shape"):
             moe_balance_loss(
-                SimpleNamespace(expert_routing=(empty_routing,)),
+                (empty_routing,),
                 torch.ones(2, dtype=torch.bool),
                 (torch.zeros(4, dtype=torch.long),),
             )
@@ -388,10 +381,16 @@ class MoEBalanceTest(unittest.TestCase):
                     any("chunking is disabled" in str(w.message) for w in caught)
                 )
                 aux_num, aux_den = result.ratios["moe_balance"]
-                self.assertEqual(aux_den.item(), 1.0)
-                self.assertGreater(aux_num.item(), 0.0)
+                expected_den = (
+                    torch.ones(())
+                    if config.architecture == "DSparkDraftModel"
+                    else result.denominator.detach()
+                )
+                torch.testing.assert_close(aux_den, expected_den)
+                aux_val = aux_num / aux_den
+                self.assertGreater(aux_val.item(), 0.0)
                 torch.testing.assert_close(
-                    result.loss, base_result.loss + coef * aux_num
+                    result.loss, base_result.loss + coef * aux_val
                 )
                 self.assertIn(EXPERT_COUNTS, result.statistics)
                 if config.architecture == "DSparkDraftModel":
@@ -430,9 +429,11 @@ class MoEBalanceTest(unittest.TestCase):
                     dp_base = dpace_plain(batch, step=0, total_steps=4)
                     torch.manual_seed(3)
                     dp_res = dpace_bal(batch, step=0, total_steps=4)
+                    dp_num, dp_den = dp_res.ratios["moe_balance"]
+                    torch.testing.assert_close(dp_den, dp_res.denominator.detach())
                     torch.testing.assert_close(
                         dp_res.loss,
-                        dp_base.loss + coef * dp_res.ratios["moe_balance"][0],
+                        dp_base.loss + coef * (dp_num / dp_den),
                     )
                 # Eval keeps aux loss & ratio without emitting after-step statistics.
                 balanced.eval()
@@ -444,9 +445,11 @@ class MoEBalanceTest(unittest.TestCase):
                     eval_res = balanced(batch, step=0, total_steps=4)
                 self.assertEqual(eval_res.statistics, {})
                 self.assertEqual(eval_res.terms, ())
+                eval_num, eval_den = eval_res.ratios["moe_balance"]
+                torch.testing.assert_close(eval_den, eval_res.denominator.detach())
                 torch.testing.assert_close(
                     eval_res.loss,
-                    eval_base.loss + coef * eval_res.ratios["moe_balance"][0],
+                    eval_base.loss + coef * (eval_num / eval_den),
                 )
                 balanced.train()
                 result.loss.backward()
@@ -531,10 +534,10 @@ class MoEBalanceTest(unittest.TestCase):
             active.losses.bind(
                 LossPlan((LossTerm(), LossTerm("confidence"), LossTerm("moe_balance")))
             )
-        # AuxLoss validates scalar shape and finite non-negative coefficient.
+        # AuxLoss validates scalar shape and finite positive coefficient.
         with self.assertRaisesRegex(ValueError, "scalar"):
             AuxLoss(torch.zeros(2), 0.1)
-        for bad in (-0.1, float("nan"), float("inf"), True):
+        for bad in (0.0, -0.1, float("nan"), float("inf"), True):
             with self.subTest(coefficient=bad), self.assertRaises(ValueError):
                 AuxLoss(torch.zeros(()), bad)
 
@@ -565,17 +568,34 @@ class MoEBalanceTest(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "aux_losses"):
                     runtime(batch, step=0, total_steps=2)
-        with self.assertRaisesRegex(ValueError, "collides"):
-            execute_batch(
-                PredictionBatch(
-                    real_prepared.predictions,
-                    reduction=real_prepared.reduction,
-                    aux_losses={"acc": AuxLoss(torch.tensor(1.0), 0.1)},
+        for colliding in ("acc", "loss"):
+            with (
+                self.subTest(name=colliding),
+                self.assertRaisesRegex(ValueError, "collides"),
+            ):
+                execute_batch(
+                    PredictionBatch(
+                        real_prepared.predictions,
+                        reduction=real_prepared.reduction,
+                        aux_losses={colliding: AuxLoss(torch.tensor(1.0), 0.1)},
+                    ),
+                    None,
+                    runtime.weighting,
+                    training=True,
+                )
+        with mock.patch.object(
+            runtime,
+            "objective",
+            return_value=replace(
+                real_prepared,
+                diagnostics=lambda: (
+                    {"moe_balance": (torch.tensor(0.0), torch.tensor(1.0))},
+                    {},
                 ),
-                None,
-                runtime.weighting,
-                training=True,
-            )
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "collide"):
+                runtime(batch, step=0, total_steps=2)
 
 
 if __name__ == "__main__":

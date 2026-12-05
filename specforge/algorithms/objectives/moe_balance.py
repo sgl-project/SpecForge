@@ -1,9 +1,12 @@
 """MoE load balancing: DeepSeek-V3 aux-loss-free expert-bias updates and auxiliary loss."""
 
+from collections.abc import Sequence
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from specforge.modeling.draft.layers.inputs import ExpertRouting
 from specforge.modeling.draft.layers.mlp import MoEFFN
 
 from .base import check_options
@@ -67,9 +70,10 @@ def dispatch_balance(counts: Tensor) -> Tensor:
     return share.numel() * share.square().sum()
 
 
-def moe_balance_loss(output, keep: Tensor, load) -> Tensor:
+def moe_balance_loss(
+    routings: Sequence[ExpertRouting], keep: Tensor, load: Sequence[Tensor]
+) -> Tensor:
     """DeepSeek-V3 balance loss: E * sum_e share_e * P_e per layer, averaged (1 when balanced)."""
-    routings = output.expert_routing or ()
     if not routings:
         raise ValueError("moe_balance_loss requires at least one MoE layer routing")
     kept = keep.bool().to(routings[0].scores.device)
@@ -126,9 +130,9 @@ class MoEBalancer:
             )
         return routings
 
-    def observe(self, output, *, keep: Tensor) -> Tensor:
-        """Concatenated int64 per-expert token counts for all MoE layers in order."""
-        routings = self._routings(output)
+    def _observe_routings(
+        self, routings: Sequence[ExpertRouting], *, keep: Tensor
+    ) -> Tensor:
         kept = keep.to(routings[0].expert_ids.device)
         return torch.cat(
             [
@@ -139,10 +143,15 @@ class MoEBalancer:
             ]
         )
 
+    def observe(self, output, *, keep: Tensor) -> Tensor:
+        """Concatenated int64 per-expert token counts for all MoE layers in order."""
+        return self._observe_routings(self._routings(output), keep=keep)
+
     def balance(self, output, *, keep: Tensor) -> tuple[Tensor, Tensor]:
         """Compute this forward's balance loss against its own counts and return both."""
-        counts = self.observe(output, keep=keep)
-        return moe_balance_loss(output, keep, counts.split(self.sizes)), counts
+        routings = self._routings(output)
+        counts = self._observe_routings(routings, keep=keep)
+        return moe_balance_loss(routings, keep, counts.split(self.sizes)), counts
 
     def apply(self, values) -> dict[str, Tensor]:
         """Update each MoE layer's expert_bias from pooled step counts."""
