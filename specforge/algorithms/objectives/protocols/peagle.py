@@ -125,15 +125,41 @@ class PEagleObjective:
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,
         )
+        collect = context.get("collect_detailed_metrics", True)
         return PredictionBatch(
             (predictions,),
             reduction="sum_means",
+            set_metrics=(
+                None
+                if runtime.weighting.is_chain
+                else partial(
+                    depth_counts_from_results, depths=self.num_depths, enabled=collect
+                )
+            ),
             diagnostics=(
                 partial(depth_counts, runtime, predictions, self.num_depths)
-                if context.get("collect_detailed_metrics", True)
+                if collect and runtime.weighting.is_chain
                 else None
             ),
         )
+
+
+def depth_counts_from_results(results, depths, *, enabled):
+    """Reuse computed accuracy counts without another teacher/draft projection.
+
+    Keep both count series as ratio-over-one values so micro-batches and ranks
+    average the counts exactly as the deferred diagnostics did.
+    """
+    if not enabled:
+        return {}
+    ratios = {}
+    for result in results:
+        for depth in range(depths):
+            correct, supervised = result.ratios[f"acc_{depth}"]
+            one = supervised.new_ones(())
+            ratios[f"position_{depth}_acc_sum"] = (correct, one)
+            ratios[f"position_{depth}_acc_total"] = (supervised, one)
+    return ratios
 
 
 def depth_counts(runtime, predictions, depths):
