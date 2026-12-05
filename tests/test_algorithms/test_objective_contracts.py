@@ -227,6 +227,24 @@ class ObjectiveContractTest(unittest.TestCase):
                 results[1][1][name], grad, rtol=1e-5, atol=1e-6, msg=name
             )
 
+    def test_deepseek_v41_shaped_draft_trains_through_the_dspark_objective(self):
+        from tests.test_modeling.test_canonical_dspark import deepseek_v41_model_config
+
+        torch.manual_seed(0)
+        config = deepseek_v41_model_config()
+        model = build_draft_model(config)
+        runtime = build_objective_model(
+            model,
+            options={"num_anchors": 2},
+            target_head=nn.Linear(32, config.vocab_size),
+        )
+        result = runtime(training_batch(config), step=0, total_steps=None)
+        self.assertTrue(torch.isfinite(result.loss))
+        result.loss.backward()
+        for name in ("self_attn.sinks", "attention_connection.fn", "mlp.gate.weight"):
+            grad = dict(model.named_parameters())[f"backbone.layers.0.{name}"].grad
+            self.assertGreater(grad.abs().sum().item(), 0, name)
+
     def test_common_loss_and_weighting_keep_selector(self):
         config = dflash2_config()
         runtime = build_objective_model(
