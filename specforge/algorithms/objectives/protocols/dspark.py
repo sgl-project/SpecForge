@@ -54,6 +54,9 @@ class DSparkObjective:
             "confidence": LossDefinition(
                 TokenLoss("bce"), modules=("confidence_head",)
             ),
+            "moe_balance": LossDefinition(
+                TokenLoss("value"), coefficient=0.0, in_plan=False
+            ),
         }
 
     default_weighting_options = ("loss_decay_gamma",)
@@ -129,9 +132,11 @@ class DSparkObjective:
             default_loss=self.default_loss,
         )
         chunk_size = block_chunk_size(batch)
+        aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)
         return PredictionBatch(
             (predictions,),
-            statistics=runtime.observe_statistics(output, blocks.kept_tokens),
+            aux_losses=aux_losses,
+            statistics=statistics,
             reduction="global_microbatch",
             diagnostics=prediction_diagnostics(
                 runtime,

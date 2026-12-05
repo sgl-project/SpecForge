@@ -540,7 +540,11 @@ def build_objective_model(
         sequence_parallel=sequence_parallel,
         anchor_sampling=anchor_sampling,
         anchor_seed=anchor_seed,
-        statistics=MoEBalancer.from_settings(draft_model, resolved.statistics_settings),
+        statistics=MoEBalancer.from_settings(
+            draft_model,
+            resolved.statistics_settings,
+            balance_term="moe_balance" in resolved.losses.aux_coefficients,
+        ),
     )
 
 

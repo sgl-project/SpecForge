@@ -136,6 +136,13 @@ def resolve_run(cfg, *, target_config=None):
         cfg.training.anchor_sampling,
         cfg.training.seed,
     )
+    from specforge.algorithms.objectives.moe_balance import validate_balancing_draft
+
+    validate_balancing_draft(
+        draft,
+        resolved.statistics_settings,
+        balance_term="moe_balance" in resolved.losses.aux_coefficients,
+    )
     from specforge.lr_scheduler import registered_lr_schedulers, validate_scheduler_spec
     from specforge.optimizer import (
         registered_optimizers,

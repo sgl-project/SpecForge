@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from ..base import check_options
+from ..configuration import LossDefinition
 from ..diagnostics import (
     accepted_length_tag,
     block_diagnostics,
@@ -55,6 +56,15 @@ class DFlashObjective:
     default_weighting_options = ("loss_decay_gamma",)
 
     @property
+    def loss_terms(self):
+        return {
+            "token": LossDefinition(self.default_loss),
+            "moe_balance": LossDefinition(
+                TokenLoss("value"), coefficient=0.0, in_plan=False
+            ),
+        }
+
+    @property
     def default_weighting(self):
         return decay_weighting(self.loss_decay_gamma)
 
@@ -93,9 +103,11 @@ class DFlashObjective:
             projection=LinearProjection(model.project, model.lm_head),
         )
         chunk_size = block_chunk_size(batch)
+        aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)
         return PredictionBatch(
             (predictions,),
-            statistics=runtime.observe_statistics(output, blocks.kept_tokens),
+            aux_losses=aux_losses,
+            statistics=statistics,
             diagnostics=block_diagnostics(
                 runtime,
                 predictions,

@@ -1,8 +1,12 @@
-"""MoE load balancing via DeepSeek-V3 aux-loss-free expert-bias updates."""
+"""MoE load balancing: DeepSeek-V3 aux-loss-free expert-bias updates and auxiliary loss."""
+
+from collections.abc import Sequence
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
+from specforge.modeling.draft.layers.inputs import ExpertRouting
 from specforge.modeling.draft.layers.mlp import MoEFFN
 
 from .base import check_options
@@ -20,6 +24,28 @@ def balancing_settings(options: dict) -> dict:
         )
     check_options(nonnegative={"bias_update_rate": settings["bias_update_rate"]})
     return settings
+
+
+def validate_balancing_draft(
+    draft, settings: dict, *, balance_term: bool = False
+) -> None:
+    """Validate MoE balancing settings against a resolved DraftConfig before model build."""
+    rate = settings.get("bias_update_rate", 0.0)
+    if not rate and not balance_term:
+        return
+    from specforge.config.draft.mlp import MoEFFNSpec
+
+    moe_mlps = [
+        draft.mlp_configs[draft.layer_configs[layer_type].mlp]
+        for layer_type in draft.layer_types
+        if isinstance(
+            draft.mlp_configs[draft.layer_configs[layer_type].mlp], MoEFFNSpec
+        )
+    ]
+    if not moe_mlps:
+        raise ValueError("MoE load balancing needs a draft with MoE layers")
+    if rate and any(not mlp.router.expert_bias for mlp in moe_mlps):
+        raise ValueError("bias_update_rate needs router nodes with expert_bias: true")
 
 
 def count_tokens_per_expert(
@@ -44,8 +70,30 @@ def dispatch_balance(counts: Tensor) -> Tensor:
     return share.numel() * share.square().sum()
 
 
+def moe_balance_loss(
+    routings: Sequence[ExpertRouting], keep: Tensor, load: Sequence[Tensor]
+) -> Tensor:
+    """DeepSeek-V3 balance loss: E * sum_e share_e * P_e per layer, averaged (1 when balanced)."""
+    if not routings:
+        raise ValueError("moe_balance_loss requires at least one MoE layer routing")
+    kept = keep.bool().to(routings[0].scores.device)
+    values = []
+    for routing, counts in zip(routings, load, strict=True):
+        if kept.shape != (routing.scores.shape[0],):
+            raise ValueError(
+                f"keep mask shape {tuple(kept.shape)} must match "
+                f"token count ({routing.scores.shape[0]},)"
+            )
+        # L1 normalization is needed for sigmoid scores; no-op for softmax
+        probs = (F.normalize(routing.scores, p=1, dim=-1) * kept[:, None]).sum(dim=0)
+        probs = probs / kept.sum().clamp(min=1)
+        share = counts.float() / counts.sum().clamp(min=1)
+        values.append(probs.numel() * (share * probs).sum())
+    return torch.stack(values).mean()
+
+
 class MoEBalancer:
-    """Tracks per-expert token counts across a step and updates router expert_bias."""
+    """Tracks per-expert token counts, computes balance loss, and updates router expert_bias."""
 
     statistic = EXPERT_COUNTS
 
@@ -63,14 +111,16 @@ class MoEBalancer:
         self.sizes = [layer.config.num_experts for layer in self.layers]
 
     @classmethod
-    def from_settings(cls, model: nn.Module, settings: dict) -> "MoEBalancer | None":
-        if not settings.get("bias_update_rate"):
+    def from_settings(
+        cls, model: nn.Module, settings: dict, *, balance_term: bool = False
+    ) -> "MoEBalancer | None":
+        if not settings.get("bias_update_rate") and not balance_term:
             return None
         return cls(model, rate=settings["bias_update_rate"])
 
     @property
     def settings(self) -> dict:
-        return {"bias_update_rate": self.rate}
+        return {"bias_update_rate": self.rate} if self.rate else {}
 
     def _routings(self, output):
         routings = output.expert_routing or ()
@@ -80,9 +130,9 @@ class MoEBalancer:
             )
         return routings
 
-    def observe(self, output, *, keep: Tensor) -> Tensor:
-        """Concatenated int64 per-expert token counts for all MoE layers in order."""
-        routings = self._routings(output)
+    def _observe_routings(
+        self, routings: Sequence[ExpertRouting], *, keep: Tensor
+    ) -> Tensor:
         kept = keep.to(routings[0].expert_ids.device)
         return torch.cat(
             [
@@ -92,6 +142,16 @@ class MoEBalancer:
                 for layer, routing in zip(self.layers, routings)
             ]
         )
+
+    def observe(self, output, *, keep: Tensor) -> Tensor:
+        """Concatenated int64 per-expert token counts for all MoE layers in order."""
+        return self._observe_routings(self._routings(output), keep=keep)
+
+    def balance(self, output, *, keep: Tensor) -> tuple[Tensor, Tensor]:
+        """Compute this forward's balance loss against its own counts and return both."""
+        routings = self._routings(output)
+        counts = self._observe_routings(routings, keep=keep)
+        return moe_balance_loss(routings, keep, counts.split(self.sizes)), counts
 
     def apply(self, values) -> dict[str, Tensor]:
         """Update each MoE layer's expert_bias from pooled step counts."""

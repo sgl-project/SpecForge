@@ -562,6 +562,26 @@ def evaluate_chunks(
     return result
 
 
+def _apply_aux_losses(result, aux_losses):
+    """Fold batch-level scalar losses into an ObjectiveResult after chunk reduction."""
+    if not aux_losses:
+        return result
+    for name, term in aux_losses.items():
+        if name == "loss" or name in result.ratios:
+            raise ValueError(f"aux loss {name!r} collides with an existing ratio")
+        value = term.value
+        if result.terms:
+            ones = torch.ones((), device=value.device, dtype=torch.float32)
+            result.ratios[name] = (value.detach(), ones)
+            result.numerator = result.numerator + term.coefficient * value
+            result.terms = result.terms + ((term.coefficient, value, ones),)
+        else:
+            denom = result.denominator.detach()
+            result.ratios[name] = (value.detach() * denom, denom)
+            result.numerator = result.numerator + term.coefficient * value * denom
+    return result
+
+
 def execute_batch(
     batch,
     loss,
@@ -702,8 +722,8 @@ def execute_batch(
     if not results:
         raise ValueError("protocol must produce at least one prediction set")
     if batch.finalize is not None:
-        return batch.finalize(combine_results(results))
-    if batch.reduction == "sum_means" and not weighting.is_chain:
+        output = batch.finalize(combine_results(results))
+    elif batch.reduction == "sum_means" and not weighting.is_chain:
         # Prediction sets can have distinct plans; only their metrics are additive.
         ratios = {}
         for item in results:
@@ -715,42 +735,45 @@ def execute_batch(
                 )
         if batch.set_metrics is not None:
             ratios.update(batch.set_metrics(results))
-        return ObjectiveResult(
+        output = ObjectiveResult(
             sum(item.loss for item in results),
             results[0].terms[0].denominator.new_ones(()),
             ratios,
         )
-    result = combine_results(results)
-    if batch.reduction == "global_microbatch":
-        if (
-            not training
-            and sequence_parallel is not None
-            and sequence_parallel.size > 1
-        ):
-            # Eval has no runner term-pooling step; pool each term's (numerator,
-            # denominator) across SP ranks so every rank reports the full-sequence loss.
-            pooled = sequence_parallel.all_reduce_sum(
-                torch.stack(
-                    [
-                        value.detach().to(torch.float64)
-                        for term in result.terms
-                        for value in (term.numerator, term.denominator)
-                    ]
+    else:
+        result = combine_results(results)
+        if batch.reduction == "global_microbatch":
+            if (
+                not training
+                and sequence_parallel is not None
+                and sequence_parallel.size > 1
+            ):
+                # Eval has no runner term-pooling step; pool each term's (numerator,
+                # denominator) across SP ranks so every rank reports the full-sequence loss.
+                pooled = sequence_parallel.all_reduce_sum(
+                    torch.stack(
+                        [
+                            value.detach().to(torch.float64)
+                            for term in result.terms
+                            for value in (term.numerator, term.denominator)
+                        ]
+                    )
                 )
-            )
-            terms = tuple(
-                ObjectiveResult(
-                    pooled[2 * i].to(term.numerator.dtype),
-                    pooled[2 * i + 1].to(term.denominator.dtype),
+                terms = tuple(
+                    ObjectiveResult(
+                        pooled[2 * i].to(term.numerator.dtype),
+                        pooled[2 * i + 1].to(term.denominator.dtype),
+                    )
+                    for i, term in enumerate(result.terms)
                 )
-                for i, term in enumerate(result.terms)
+                result = replace(result, terms=terms)
+            output = result.objective_result(normalize=True, with_terms=training)
+        elif batch.reduction not in ("tokens", "sum_means"):
+            raise ValueError(f"unknown protocol reduction: {batch.reduction!r}")
+        elif not result.shared_reduction:
+            raise ValueError(
+                "Independent term reductions require sum_means or global_microbatch"
             )
-            result = replace(result, terms=terms)
-        return result.objective_result(normalize=True, with_terms=training)
-    if batch.reduction not in ("tokens", "sum_means"):
-        raise ValueError(f"unknown protocol reduction: {batch.reduction!r}")
-    if not result.shared_reduction:
-        raise ValueError(
-            "Independent term reductions require sum_means or global_microbatch"
-        )
-    return result.objective_result()
+        else:
+            output = result.objective_result()
+    return _apply_aux_losses(output, batch.aux_losses)
