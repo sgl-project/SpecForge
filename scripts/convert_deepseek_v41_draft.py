@@ -159,10 +159,8 @@ def draft_values(text) -> dict:
                 "target_layer_ids": list(text["dspark_target_layer_ids"]),
             },
             "markov": {"type": "vanilla", "rank": text["dspark_markov_rank"]},
-            "confidence": {"with_markov": True},
             # The inference code scores the readout before the final norm, without a bias.
-            "confidence_input": "pre_norm",
-            "confidence_bias": False,
+            "confidence": {"with_markov": True, "input": "pre_norm", "bias": False},
         },
         "target_bindings": ["embed_tokens", "lm_head"],
         "target_logit_transform": {"type": "none"},

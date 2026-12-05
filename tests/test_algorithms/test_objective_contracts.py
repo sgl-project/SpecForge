@@ -185,10 +185,8 @@ class ObjectiveContractTest(unittest.TestCase):
 
     def test_dspark_pre_norm_confidence_matches_under_chunked_checkpointing(self):
         base = dspark_config()
-        spec = replace(
-            base.spec_config, confidence_input="pre_norm", confidence_bias=False
-        )
-        config = replace(base, spec_config=spec)
+        head = replace(base.spec_config.confidence, input="pre_norm", bias=False)
+        config = replace(base, spec_config=replace(base.spec_config, confidence=head))
         torch.manual_seed(0)
         batch = training_batch(config)
         results = []

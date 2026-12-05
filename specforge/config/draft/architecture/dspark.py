@@ -28,9 +28,20 @@ class MarkovHeadSpec:
 @dataclass(frozen=True, kw_only=True)
 class ConfidenceHeadSpec:
     with_markov: bool
+    # What the head scores: the backbone output, or its final norm's input (DeepSeek-V4).
+    input: str
+    bias: bool
 
     def __post_init__(self):
         boolean("confidence.with_markov", self.with_markov)
+        if self.input not in ("post_norm", "pre_norm"):
+            raise ValueError("confidence.input must be post_norm or pre_norm")
+        boolean("confidence.bias", self.bias)
+
+    @classmethod
+    def absent_field_defaults(cls) -> Mapping[str, object]:
+        """Fields that artifacts written before they existed do not carry."""
+        return {"input": "post_norm", "bias": True}
 
     def input_width(self, hidden_size: int, markov: MarkovHeadSpec | None) -> int:
         positive_int("hidden_size", hidden_size)
@@ -50,9 +61,6 @@ class DSparkSpec(ArchitectureSpec):
     mtp: MTPConditioningSpec | None
     markov: MarkovHeadSpec | None
     confidence: ConfidenceHeadSpec | None
-    # What the confidence head scores: the backbone output, or its final norm's input (DeepSeek-V4).
-    confidence_input: str
-    confidence_bias: bool
 
     def __post_init__(self):
         if type(self.block) is not DraftOnlyBlockSpec:
@@ -69,15 +77,6 @@ class DSparkSpec(ArchitectureSpec):
                 raise ValueError("confidence must be a ConfidenceHeadSpec or None")
             if self.confidence.with_markov and self.markov is None:
                 raise ValueError("confidence.with_markov requires a Markov head")
-        if self.confidence_input not in ("post_norm", "pre_norm"):
-            raise ValueError("confidence_input must be post_norm or pre_norm")
-        boolean("confidence_bias", self.confidence_bias)
-        if self.confidence is None and (
-            self.confidence_input != "post_norm" or not self.confidence_bias
-        ):
-            raise ValueError(
-                "confidence_input and confidence_bias require a confidence head"
-            )
         _ = self.protocol
 
     def validate_target(self, target: Mapping) -> None:
@@ -87,12 +86,7 @@ class DSparkSpec(ArchitectureSpec):
 
     @classmethod
     def absent_field_defaults(cls) -> Mapping[str, object]:
-        return {
-            "mtp": None,
-            "context_window": None,
-            "confidence_input": "post_norm",
-            "confidence_bias": True,
-        }
+        return {"mtp": None, "context_window": None}
 
     @property
     def mtp_conditioning(self) -> MTPConditioningSpec | None:

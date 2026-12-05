@@ -62,8 +62,8 @@ class DSparkDraftModel(DraftPreTrainedModel):
         self.confidence_head = (
             AcceptRatePredictor(
                 spec.confidence.input_width(draft.hidden_size, spec.markov),
-                bias=spec.confidence_bias,
-                fp32=spec.confidence_input == "pre_norm",
+                bias=spec.confidence.bias,
+                fp32=spec.confidence.input == "pre_norm",
                 device=device,
                 dtype=dtype,
             )
@@ -113,7 +113,8 @@ class DSparkDraftModel(DraftPreTrainedModel):
         hidden, readout, expert_routing = self.backbone(
             embeddings, prepared, return_routing=True, return_readout=True
         )
-        if self.config.draft.spec_config.confidence_input != "pre_norm":
+        confidence = self.config.draft.spec_config.confidence
+        if confidence is None or confidence.input != "pre_norm":
             readout = None
         outputs = dict(
             hidden_states=hidden,
@@ -169,10 +170,10 @@ class DSparkDraftModel(DraftPreTrainedModel):
         confidence = None
         if self.confidence_head is not None:
             features = states
-            if spec.confidence_input == "pre_norm":
+            if spec.confidence.input == "pre_norm":
                 if pre_norm_hidden is None or pre_norm_hidden.shape != hidden.shape:
                     raise ValueError(
-                        "confidence_input=pre_norm requires pre_norm_hidden "
+                        "confidence.input=pre_norm requires pre_norm_hidden "
                         "aligned with hidden states"
                     )
                 features = pre_norm_hidden.reshape(*shape, hidden.shape[-1])

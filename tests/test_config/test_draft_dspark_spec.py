@@ -17,6 +17,11 @@ from specforge.config.draft.codec import decode_config, encode_config, parse_dra
 from tests.test_config.draft_fixtures import draft_config
 
 
+def confidence_spec(with_markov=True, **changes):
+    values = dict(with_markov=with_markov, input="post_norm", bias=True)
+    return ConfidenceHeadSpec(**(values | changes))
+
+
 def dspark_spec(**overrides):
     values = dict(
         block=DraftOnlyBlockSpec(block_size=7),
@@ -24,9 +29,7 @@ def dspark_spec(**overrides):
         target_features=draft_config().spec_config.target_features,
         mtp=None,
         markov=MarkovHeadSpec(type="vanilla", rank=8),
-        confidence=ConfidenceHeadSpec(with_markov=True),
-        confidence_input="post_norm",
-        confidence_bias=True,
+        confidence=confidence_spec(),
     )
     return DSparkSpec(**(values | overrides))
 
@@ -63,7 +66,7 @@ class DSparkSpecTest(unittest.TestCase):
 
     def test_heads_are_explicitly_optional(self):
         for markov in (None, MarkovHeadSpec(type="gated", rank=4)):
-            for confidence in (None, ConfidenceHeadSpec(with_markov=False)):
+            for confidence in (None, confidence_spec(with_markov=False)):
                 spec = dspark_spec(markov=markov, confidence=confidence)
                 node = draft_config(architecture="DSparkDraftModel", spec_config=spec)
                 self.assertEqual(decode_config(encode_config(node)), node)
@@ -72,7 +75,7 @@ class DSparkSpecTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires a Markov head"):
             dspark_spec(markov=None)
         with self.assertRaisesRegex(ValueError, "requires a Markov head"):
-            ConfidenceHeadSpec(with_markov=True).input_width(32, None)
+            confidence_spec().input_width(32, None)
 
     def test_invalid_nodes_fail_without_coercion(self):
         for kind in (None, "unknown", [], True):
@@ -83,7 +86,7 @@ class DSparkSpecTest(unittest.TestCase):
                 MarkovHeadSpec(type="vanilla", rank=rank)
         for value in (1, "true", None):
             with self.assertRaisesRegex(ValueError, "boolean"):
-                ConfidenceHeadSpec(with_markov=value)
+                confidence_spec(with_markov=value)
         for name, value in (
             ("block", AnchoredBlockSpec(block_size=8)),
             ("target_features", {}),
@@ -128,29 +131,24 @@ class DSparkSpecTest(unittest.TestCase):
 
     def test_confidence_input_and_bias_default_to_the_normed_output_with_a_bias(self):
         for changes, message in (
-            ({"confidence_input": "normed"}, "confidence_input"),
-            ({"confidence_bias": 1}, "confidence_bias"),
-            (
-                {"confidence": None, "confidence_input": "pre_norm"},
-                "require a confidence",
-            ),
-            ({"confidence": None, "confidence_bias": False}, "require a confidence"),
+            ({"input": "normed"}, "confidence.input"),
+            ({"bias": 1}, "confidence.bias"),
         ):
             with self.subTest(changes=changes):
                 with self.assertRaisesRegex(ValueError, message):
-                    dspark_spec(**changes)
-        spec = dspark_spec(confidence_input="pre_norm", confidence_bias=False)
+                    confidence_spec(**changes)
+        spec = dspark_spec(confidence=confidence_spec(input="pre_norm", bias=False))
         node = draft_config(architecture="DSparkDraftModel", spec_config=spec)
         payload = encode_config(node)
-        self.assertEqual(decode_config(payload), node)
-        for name in ("confidence_input", "confidence_bias"):
-            payload["spec_config"].pop(name)
-        with self.assertRaisesRegex(ValueError, "confidence_"):
-            decode_config(payload)
-        restored = parse_draft(payload, target_config=None).spec_config
         self.assertEqual(
-            (restored.confidence_input, restored.confidence_bias), ("post_norm", True)
+            payload["spec_config"]["confidence"],
+            {"with_markov": True, "input": "pre_norm", "bias": False},
         )
+        self.assertEqual(decode_config(payload), node)
+        # an artifact written before the two fields existed keeps its head as it was
+        payload["spec_config"]["confidence"] = {"with_markov": True}
+        restored = decode_config(payload).spec_config.confidence
+        self.assertEqual((restored.input, restored.bias), ("post_norm", True))
 
     def test_target_context_constraints_are_shared_without_algorithm_inheritance(self):
         spec = dspark_spec()

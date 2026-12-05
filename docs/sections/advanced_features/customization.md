@@ -122,9 +122,9 @@ The sink needs the attention's log-sum-exp, so this node trains on `eager` or
 
 DSpark has three options for DeepSeek's own drafts, all off unless set:
 `spec_config.context_window` lets every block read only the last that many context
-positions before its anchor, `confidence_input: pre_norm` makes the confidence head
+positions before its anchor, `confidence.input: pre_norm` makes the confidence head
 score the backbone's output before the final norm instead of after it, and
-`confidence_bias: false` drops that head's bias. The SGLang converter targets SGLang's
+`confidence.bias: false` drops that head's bias. The SGLang converter targets SGLang's
 generic DSpark draft, which has none of the three, and refuses a draft that sets them.
 The preset `specforge/config/draft/presets/deepseek-v4.1-flash-dspark.yaml` uses all of
 the above; its [recipe](../../recipes/deepseek-v4.1-flash-dspark-disaggregated.md)

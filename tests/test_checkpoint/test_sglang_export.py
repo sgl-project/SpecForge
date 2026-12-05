@@ -181,10 +181,11 @@ class SGLangExportTest(unittest.TestCase):
             convert_config(dmtp_config(bound=True))
         for config in configurations():
             if config.architecture == "DSparkDraftModel":
+                head = config.spec_config.confidence
                 for changes, message in (
                     ({"context_window": 4}, "context_window"),
-                    ({"confidence_input": "pre_norm"}, "confidence"),
-                    ({"confidence_bias": False}, "confidence"),
+                    ({"confidence": replace(head, input="pre_norm")}, "confidence"),
+                    ({"confidence": replace(head, bias=False)}, "confidence"),
                 ):
                     changed = replace(config.spec_config, **changes)
                     with self.assertRaisesRegex(ValueError, message):

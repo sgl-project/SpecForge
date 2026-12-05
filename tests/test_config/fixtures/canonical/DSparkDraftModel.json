@@ -83,10 +83,10 @@
       "rank": 8
     },
     "confidence": {
-      "with_markov": true
-    },
-    "confidence_input": "post_norm",
-    "confidence_bias": true
+      "with_markov": true,
+      "input": "post_norm",
+      "bias": true
+    }
   },
   "target_bindings": [
     "embed_tokens",

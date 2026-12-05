@@ -88,8 +88,8 @@ spec_config:
     rank: 256
   confidence:
     with_markov: true
-  confidence_input: pre_norm
-  confidence_bias: false
+    input: pre_norm
+    bias: false
 target_bindings:
 - embed_tokens
 - lm_head

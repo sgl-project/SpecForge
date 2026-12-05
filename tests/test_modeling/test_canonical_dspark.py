@@ -42,7 +42,11 @@ def model_config(kind="rnn", *, confidence=True, with_markov=True, bound=False):
             block=DraftOnlyBlockSpec(block_size=4),
             markov=None if kind is None else MarkovHeadSpec(type=kind, rank=4),
             confidence=(
-                ConfidenceHeadSpec(with_markov=with_markov) if confidence else None
+                ConfidenceHeadSpec(
+                    with_markov=with_markov, input="post_norm", bias=True
+                )
+                if confidence
+                else None
             ),
         ),
         **({} if bound else {"target_bindings": (), "target_logit_transform": None}),
@@ -127,8 +131,9 @@ def deepseek_v41_model_config():
         spec_config=replace(
             config.spec_config,
             context_window=2,
-            confidence_input="pre_norm",
-            confidence_bias=False,
+            confidence=replace(
+                config.spec_config.confidence, input="pre_norm", bias=False
+            ),
         ),
     )
 
@@ -162,9 +167,8 @@ class CanonicalDSparkTest(unittest.TestCase):
         args, previous = model_inputs(config)
         default = build_draft_model(config)(*args, predecessor_ids=previous)
         self.assertIsNone(default.pre_norm_hidden_states)
-        spec = replace(
-            config.spec_config, confidence_input="pre_norm", confidence_bias=False
-        )
+        head = replace(config.spec_config.confidence, input="pre_norm", bias=False)
+        spec = replace(config.spec_config, confidence=head)
         model = build_draft_model(replace(config, spec_config=spec))
         self.assertIsNone(model.confidence_head.proj.bias)
         with torch.no_grad():
