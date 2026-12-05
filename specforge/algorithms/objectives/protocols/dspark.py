@@ -23,6 +23,8 @@ from .dflash import COMMON_MODULES
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
+        supports_sequence_parallel=True,
+        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
         capture_method="dspark",
         dataloader_workers=8,
         reduction="microbatch",
@@ -52,6 +54,9 @@ class DSparkObjective:
             "confidence": LossDefinition(
                 TokenLoss("bce"), modules=("confidence_head",)
             ),
+            "moe_balance": LossDefinition(
+                TokenLoss("value"), coefficient=0.0, in_plan=False
+            ),
         }
 
     default_weighting_options = ("loss_decay_gamma",)
@@ -78,6 +83,7 @@ class DSparkObjective:
             num_anchors=self.num_anchors,
             prefix=True,
             context_window=spec.context_window,
+            sequence_parallel=runtime.sequence_parallel,
         )
         output = model(
             blocks.input_ids,
@@ -136,9 +142,11 @@ class DSparkObjective:
             default_loss=self.default_loss,
         )
         chunk_size = block_chunk_size(batch)
+        aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)
         return PredictionBatch(
             (predictions,),
-            statistics=runtime.observe_statistics(output, blocks.kept_tokens),
+            aux_losses=aux_losses,
+            statistics=statistics,
             reduction="global_microbatch",
             diagnostics=prediction_diagnostics(
                 runtime,

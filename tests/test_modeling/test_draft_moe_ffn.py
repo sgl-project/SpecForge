@@ -221,6 +221,8 @@ class MoEFFNTest(unittest.TestCase):
         self.assertIsInstance(routed, MoEOutput)
         torch.testing.assert_close(routed.update, plain, rtol=0, atol=0)
         self.assertEqual(tuple(routed.routing.expert_ids.shape), (6, 2))
+        self.assertEqual(tuple(routed.routing.scores.shape), (6, 4))
+        self.assertEqual(routed.routing.scores.dtype, torch.float32)
 
     def test_empty_input_runs_forward_and_backward(self):
         """Zero tokens: a [0, H] update, [0, K] routing when requested, and zero gradients."""
@@ -235,7 +237,8 @@ class MoEFFNTest(unittest.TestCase):
                 output = module(x, return_routing=True)
                 self.assertEqual(tuple(output.update.shape), (0, H))
                 self.assertEqual(tuple(output.routing.expert_ids.shape), (0, 2))
-                output.update.sum().backward()
+                self.assertEqual(tuple(output.routing.scores.shape), (0, 4))
+                (output.update.sum() + output.routing.scores.sum()).backward()
                 self.assertEqual(tuple(x.grad.shape), (0, H))
                 for name, parameter in module.named_parameters():
                     self.assertIsNotNone(parameter.grad, name)
