@@ -105,6 +105,8 @@ class RolloutDiagnosticsTest(unittest.TestCase):
             execution = runtime.execution
             for options in (
                 dict(chunk_size=5, checkpoint=False),
+                # Exercise actual EAGLE3 chunking (its unit count is B * length).
+                dict(chunk_size=1, checkpoint=False),
                 dict(trim=True),
                 # the teacher projected in vocabulary tiles, never whole
                 dict(teacher_chunk_size=24),
@@ -123,7 +125,11 @@ class RolloutDiagnosticsTest(unittest.TestCase):
                 runtime, tensors = prepared_rollout(case)
                 model = runtime.draft_model
                 sets = ROLLOUT_DEPTHS if case.kind == "eagle3" else 1
-                for detailed, projections in ((False, sets), (True, 2 * sets)):
+                for detailed, projections in (
+                    (False, sets),
+                    # EAGLE3 shares acceptance statistics with its loss execution.
+                    (True, sets if case.kind == "eagle3" else 2 * sets),
+                ):
                     with (
                         patch.object(model, "project", wraps=model.project) as project,
                         patch.object(model, "forward", wraps=model.forward) as forward,
@@ -132,6 +138,49 @@ class RolloutDiagnosticsTest(unittest.TestCase):
                     self.assertEqual(project.call_count, projections)
                     # the diagnostics never run the draft again
                     self.assertEqual(forward.call_count, sets)
+
+    def test_eagle3_inline_acceptance_matches_deferred_diagnostics(self):
+        from specforge.algorithms.objectives.protocols.eagle3 import depth_acceptance
+
+        for case in ROLLOUT_CASES:
+            if case.kind != "eagle3":
+                continue
+            with self.subTest(case=case.name):
+                runtime, tensors = prepared_rollout(case)
+                deferred = []
+                list(runtime.objective.rollout(runtime, tensors, deferred))
+                expected, _ = depth_acceptance(runtime, deferred)
+                actual = run(runtime, tensors).ratios
+                torch.testing.assert_close(
+                    {name: actual[name] for name in expected},
+                    expected,
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+
+    def test_inline_acceptance_runs_only_without_actual_loss_chunking(self):
+        for case in ROLLOUT_CASES:
+            if case.kind != "eagle3":
+                continue
+            with self.subTest(case=case.name):
+                runtime, tensors = prepared_rollout(case)
+                ids = tensors["input_ids"]
+                length = ids.shape[1] - (
+                    runtime.objective.ttt_length
+                    if runtime.attention_backend == "usp"
+                    else 0
+                )
+                units = ids.shape[0] * length
+                for chunk_size, deferred in ((2, True), (units, False)):
+                    runtime.execution = replace(
+                        runtime.execution, chunk_size=chunk_size
+                    )
+                    prepared = runtime.objective(
+                        runtime, tensors, collect_detailed_metrics=True
+                    )
+                    first = next(iter(prepared.predictions))
+                    self.assertEqual(first.compute is None, deferred)
+                    self.assertEqual(prepared.diagnostics is not None, deferred)
 
     def test_depth_losses_do_not_carry_the_depth_weight(self):
         runtime, tensors = prepared_rollout(RolloutCase("eagle3", "eagle3"))
