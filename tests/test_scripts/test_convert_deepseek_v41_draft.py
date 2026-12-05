@@ -11,7 +11,13 @@ import torch
 import yaml
 from safetensors.torch import save_file
 
-from scripts.convert_deepseek_v41_draft import draft_state, draft_values, main
+from scripts.convert_deepseek_v41_draft import (
+    dequantize_fp4,
+    dequantize_fp8,
+    draft_state,
+    draft_values,
+    main,
+)
 from specforge.config.draft.codec import parse_draft
 from specforge.loading import load_draft
 
@@ -265,6 +271,17 @@ class ConvertDeepseekV41DraftTest(unittest.TestCase):
         partial = [n for n in stored if not n.startswith("mtp.1.ffn.experts.3.w2.")]
         with self.assertRaisesRegex(ValueError, "incomplete set of routed experts"):
             draft_state(partial, stored.__getitem__)
+        # a weight that its scale blocks do not tile exactly
+        for dequantize, weight, scale in (
+            (
+                dequantize_fp8,
+                torch.zeros(33, 64).to(torch.float8_e4m3fn),
+                _scales(1, 2),
+            ),
+            (dequantize_fp4, torch.zeros(2, 17, dtype=torch.int8), _scales(2, 1)),
+        ):
+            with self.assertRaisesRegex(ValueError, "does not fit"):
+                dequantize(weight, scale)
 
 
 if __name__ == "__main__":

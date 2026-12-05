@@ -170,7 +170,7 @@ def draft_values(text) -> dict:
 def dequantize_fp8(weight, scale):
     """e4m3 ``[out, in]`` with one e8m0 scale per 32x32 block, as bf16."""
     out, width = weight.shape
-    if tuple(scale.shape) != (out // FP8_BLOCK, width // FP8_BLOCK):
+    if (scale.shape[0] * FP8_BLOCK, scale.shape[1] * FP8_BLOCK) != (out, width):
         raise ValueError(f"FP8 scale {tuple(scale.shape)} does not fit {(out, width)}")
     blocks = weight.float().view(out // FP8_BLOCK, FP8_BLOCK, width // FP8_BLOCK, -1)
     return (blocks * scale.float()[:, None, :, None]).view(out, width).bfloat16()
@@ -179,7 +179,7 @@ def dequantize_fp8(weight, scale):
 def dequantize_fp4(weight, scale):
     """e2m1 code pairs ``[out, in / 2]`` with one e8m0 scale per 32 inputs, as bf16."""
     out, half = weight.shape
-    if tuple(scale.shape) != (out, half * 2 // FP4_GROUP):
+    if (scale.shape[0], scale.shape[1] * FP4_GROUP) != (out, half * 2):
         raise ValueError(f"FP4 scale {tuple(scale.shape)} does not fit {(out, half)}")
     values = _FP4_PAIRS[weight.view(torch.uint8).int()].view(out, -1, FP4_GROUP)
     return (values * scale.float()[:, :, None]).view(out, -1).bfloat16()
