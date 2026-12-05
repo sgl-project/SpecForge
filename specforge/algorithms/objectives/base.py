@@ -295,14 +295,24 @@ class ObjectiveModel(nn.Module):
             **options,
         )
 
-    def observe_statistics(self, output, keep) -> dict[str, Tensor]:
-        """Collect after-step statistics over `keep` tokens during training."""
-        if self.statistics is None or not self.training:
-            return {}
-        return {
-            self.statistics.statistic: self.statistics.observe(
-                output, keep=keep.reshape(-1)
-            )
+    def collect_balancing(
+        self, output, keep
+    ) -> tuple[dict[str, Any], dict[str, Tensor]]:
+        """Compute active MoE aux losses and training after-step statistics."""
+        if self.statistics is None:
+            return {}, {}
+        keep = keep.reshape(-1)
+        coefficient = self.loss_configuration.aux_coefficients.get("moe_balance", 0.0)
+        if coefficient:
+            from .predictions import AuxLoss
+
+            value, counts = self.statistics.balance(output, keep=keep)
+            statistics = {self.statistics.statistic: counts} if self.training else {}
+            return {"moe_balance": AuxLoss(value, coefficient)}, statistics
+        if not self.training:
+            return {}, {}
+        return {}, {
+            self.statistics.statistic: self.statistics.observe(output, keep=keep)
         }
 
     def block_predictions(self, output, blocks, batch, **options):
@@ -501,6 +511,14 @@ class ObjectiveModel(nn.Module):
                     f"{self.objective_name} declares the {declared!r} reduction and "
                     f"returned a {prepared.reduction!r} prediction batch"
                 )
+        expected_aux = self.loss_configuration.aux_coefficients
+        actual_aux = {
+            name: term.coefficient for name, term in prepared.aux_losses.items()
+        }
+        if actual_aux != expected_aux:
+            raise ValueError(
+                f"aux_losses {actual_aux} do not match configured terms {expected_aux}"
+            )
         result = execute_batch(
             prepared,
             None,
@@ -512,6 +530,11 @@ class ObjectiveModel(nn.Module):
         if prepared.diagnostics is not None:
             with torch.no_grad():
                 ratios, sums = prepared.diagnostics()
+            overlap = set(prepared.aux_losses) & set(ratios)
+            if overlap:
+                raise ValueError(
+                    f"diagnostic ratios collide with aux losses: {sorted(overlap)}"
+                )
             result.ratios.update(ratios)
             result.sums.update(sums)
         if self.training and not prepass:
