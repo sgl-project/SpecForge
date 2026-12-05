@@ -562,19 +562,56 @@ def evaluate_chunks(
     return result
 
 
-def _apply_aux_losses(result, aux_losses):
-    """Fold batch-level scalar losses into an ObjectiveResult after chunk reduction."""
+def _apply_aux_losses(
+    result,
+    aux_losses,
+    *,
+    sequence_parallel=None,
+    pooled_eval=False,
+):
+    """Fold batch-level scalar losses into an ObjectiveResult after chunk reduction.
+
+    Under sequence parallelism, each rank's ``term.value`` is its additive share
+    of the sequence's scalar aux loss (summing over ``sequence_group`` to the
+    full-sequence value).
+    """
     if not aux_losses:
         return result
+    sp_active = sequence_parallel is not None and sequence_parallel.size > 1
     for name, term in aux_losses.items():
         if name == "loss" or name in result.ratios:
             raise ValueError(f"aux loss {name!r} collides with an existing ratio")
         value = term.value
         if result.terms:
-            ones = torch.ones((), device=value.device, dtype=torch.float32)
-            result.ratios[name] = (value.detach(), ones)
+            weight = (
+                torch.full(
+                    (),
+                    1.0 / sequence_parallel.size,
+                    device=value.device,
+                    dtype=torch.float32,
+                )
+                if sp_active
+                else torch.ones((), device=value.device, dtype=torch.float32)
+            )
+            result.ratios[name] = (value.detach(), weight)
             result.numerator = result.numerator + term.coefficient * value
-            result.terms = result.terms + ((term.coefficient, value, ones),)
+            result.terms = result.terms + ((term.coefficient, value, weight),)
+        elif sp_active and pooled_eval:
+            # No-grad global_microbatch eval already pooled the primary loss over
+            # sequence_group with denominator 1; pool each aux loss the same way.
+            pooled_value = sequence_parallel.all_reduce_sum(value.detach())
+            denom = result.denominator.detach()
+            result.ratios[name] = (pooled_value * denom, denom)
+            result.numerator = (
+                result.numerator + term.coefficient * pooled_value * denom
+            )
+        elif sp_active:
+            local_denom = result.denominator.detach()
+            global_denom = sequence_parallel.all_reduce_sum(local_denom)
+            result.ratios[name] = (value.detach() * global_denom, local_denom)
+            result.numerator = (
+                result.numerator + term.coefficient * value * global_denom
+            )
         else:
             denom = result.denominator.detach()
             result.ratios[name] = (value.detach() * denom, denom)
@@ -776,4 +813,9 @@ def execute_batch(
             )
         else:
             output = result.objective_result()
-    return _apply_aux_losses(output, batch.aux_losses)
+    return _apply_aux_losses(
+        output,
+        batch.aux_losses,
+        sequence_parallel=sequence_parallel,
+        pooled_eval=(not training and batch.reduction == "global_microbatch"),
+    )

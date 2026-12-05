@@ -340,7 +340,9 @@ class ObjectiveModel(nn.Module):
         if coefficient:
             from .predictions import AuxLoss
 
-            value, counts = self.statistics.balance(output, keep=keep)
+            value, counts = self.statistics.balance(
+                output, keep=keep, sequence_parallel=self.sequence_parallel
+            )
             statistics = {self.statistics.statistic: counts} if self.training else {}
             return {"moe_balance": AuxLoss(value, coefficient)}, statistics
         if not self.training:

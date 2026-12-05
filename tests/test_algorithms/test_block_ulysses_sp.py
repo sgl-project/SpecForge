@@ -68,6 +68,8 @@ ALL_SCENARIOS = (
     "dspark_kv_repeat",
     "dflash_mla",
     "dflash_moe_balancer",
+    "dflash_moe_aux_loss",
+    "dspark_moe_aux_loss",
 )
 
 
@@ -276,6 +278,43 @@ def _scenario_spec(scenario: str, *, world_size: int):
             "num_anchors": 8,
             "bias_update_rate": 0.01,
         }
+    elif scenario == "dflash_moe_aux_loss":
+        base = _scale_heads(dflash_config(), kv_heads=4)
+        moe = moe_spec(experts=expert_spec(64), router=router_spec(expert_bias=True))
+        draft = replace(base, mlp_configs={k: moe for k in base.mlp_configs})
+        seq_len = 128
+        loss_mask = torch.zeros(1, seq_len, dtype=torch.float32)
+        loss_mask[:, 96:] = 1.0
+        objective_kwargs["options"] = {
+            "num_anchors": 5,  # uneven across ranks
+            "bias_update_rate": 0.01,
+        }
+        objective_kwargs["loss"] = {
+            "terms": {"moe_balance": {"coefficient": 0.1}},
+        }
+        check_eval = True
+    elif scenario == "dspark_moe_aux_loss":
+        base = _scale_heads(
+            dspark_config(kind="vanilla", confidence=True, with_markov=True), kv_heads=4
+        )
+        moe = moe_spec(experts=expert_spec(64), router=router_spec(expert_bias=True))
+        draft = replace(base, mlp_configs={k: moe for k in base.mlp_configs})
+        seq_len = 64
+        # 1 valid anchor -> (world_size - 1) empty ranks under global_microbatch + aux loss.
+        loss_mask = torch.zeros(1, seq_len, dtype=torch.float32)
+        loss_mask[:, 10:15] = 1.0
+        extra = {
+            "target_last_hidden_states": torch.randn(1, seq_len, draft.hidden_size)
+        }
+        objective_kwargs["options"] = {
+            "num_anchors": 1,
+            "bias_update_rate": 0.01,
+        }
+        objective_kwargs["loss"] = {
+            "terms": {"moe_balance": {"coefficient": 0.1}},
+        }
+        needs_teacher = True
+        check_eval = True
     else:
         raise ValueError(f"unknown scenario {scenario}")
 
@@ -477,11 +516,11 @@ def _parity_worker(
                     msg=f"[{scenario}] rank {rank} grad mismatch on {name}",
                 )
 
-            # Verify walk_accepted_length and objective/lk_kl_weight match reference.
+            # Verify walk_accepted_length, objective/lk_kl_weight, and moe_balance match reference.
             for key, ref_pair in ref_res.ratios.items():
-                if (
-                    key.endswith("walk_accepted_length")
-                    or key == "objective/lk_kl_weight"
+                if key.endswith("walk_accepted_length") or key in (
+                    "objective/lk_kl_weight",
+                    "moe_balance",
                 ):
                     self_num, self_den = _pool_ratio(
                         usp_res.ratios[key], sp.sequence_group
@@ -502,7 +541,7 @@ def _parity_worker(
                     )
 
             # Verify MoE balancer token counts match full-sequence reference.
-            if scenario == "dflash_moe_balancer":
+            if ref_res.statistics:
                 for stat_name, ref_stat in ref_res.statistics.items():
                     usp_stat = usp_res.statistics[stat_name].detach().clone()
                     dist.all_reduce(
@@ -527,13 +566,14 @@ def _parity_worker(
                     usp_eval = usp_runtime(
                         usp_batch, step=0, total_steps=10, collect_detailed_metrics=True
                     )
-                torch.testing.assert_close(
-                    usp_eval.loss,
-                    ref_eval.loss,
-                    atol=tol,
-                    rtol=tol,
-                    msg=f"[{scenario}] rank {rank} eval local loss mismatch",
-                )
+                if usp_res.terms:
+                    torch.testing.assert_close(
+                        usp_eval.loss,
+                        ref_eval.loss,
+                        atol=tol,
+                        rtol=tol,
+                        msg=f"[{scenario}] rank {rank} eval local loss mismatch",
+                    )
                 eval_num, eval_den = _pool_ratio(
                     (usp_eval.numerator, usp_eval.denominator), sp.sequence_group
                 )
@@ -673,7 +713,9 @@ def _fsdp2_trainer_worker(
                 "objective_options": {"num_anchors": 8},
             },
             output_dir=str(out_dir),
-            run_id=f"dspark-{tag}",
+            # Keep run_id identical across ref and SP so OfflineManifestReader emits
+            # the same sample_ids and host_anchor_inputs draws identical anchors.
+            run_id="dspark-sp-parity",
         )
         resolved = resolve_run(cfg)
         torch.manual_seed(0)

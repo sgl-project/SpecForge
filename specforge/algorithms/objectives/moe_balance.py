@@ -71,12 +71,24 @@ def dispatch_balance(counts: Tensor) -> Tensor:
 
 
 def moe_balance_loss(
-    routings: Sequence[ExpertRouting], keep: Tensor, load: Sequence[Tensor]
+    routings: Sequence[ExpertRouting],
+    keep: Tensor,
+    load: Sequence[Tensor],
+    *,
+    kept_total: Tensor | None = None,
 ) -> Tensor:
-    """DeepSeek-V3 balance loss: E * sum_e share_e * P_e per layer, averaged (1 when balanced)."""
+    """DeepSeek-V3 balance loss: E * sum_e share_e * P_e per layer, averaged (1 when balanced).
+
+    Under sequence parallelism, callers supply global ``load`` counts and
+    ``kept_total`` summed over the sequence group; each rank then returns its
+    additive share of the full-sequence loss.
+    """
     if not routings:
         raise ValueError("moe_balance_loss requires at least one MoE layer routing")
     kept = keep.bool().to(routings[0].scores.device)
+    denominator = (
+        kept.sum() if kept_total is None else kept_total.to(routings[0].scores.device)
+    ).clamp(min=1)
     values = []
     for routing, counts in zip(routings, load, strict=True):
         if kept.shape != (routing.scores.shape[0],):
@@ -86,7 +98,7 @@ def moe_balance_loss(
             )
         # L1 normalization is needed for sigmoid scores; no-op for softmax
         probs = (F.normalize(routing.scores, p=1, dim=-1) * kept[:, None]).sum(dim=0)
-        probs = probs / kept.sum().clamp(min=1)
+        probs = probs / denominator
         share = counts.float() / counts.sum().clamp(min=1)
         values.append(probs.numel() * (share * probs).sum())
     return torch.stack(values).mean()
@@ -147,10 +159,34 @@ class MoEBalancer:
         """Concatenated int64 per-expert token counts for all MoE layers in order."""
         return self._observe_routings(self._routings(output), keep=keep)
 
-    def balance(self, output, *, keep: Tensor) -> tuple[Tensor, Tensor]:
-        """Compute this forward's balance loss against its own counts and return both."""
+    def balance(
+        self, output, *, keep: Tensor, sequence_parallel=None
+    ) -> tuple[Tensor, Tensor]:
+        """Compute this forward's balance loss against its own counts and return both.
+
+        When ``sequence_parallel`` spans multiple ranks, ``counts`` remains this
+        rank's local expert counts (for window-wide reduction) while the balance
+        loss uses sequence-wide counts and kept token totals so summing across
+        the sequence group matches the full-sequence loss and gradients.
+        """
         routings = self._routings(output)
         counts = self._observe_routings(routings, keep=keep)
+        if sequence_parallel is not None and sequence_parallel.size > 1:
+            kept_local = keep.bool().to(counts.device).sum().to(counts.dtype)
+            pooled = sequence_parallel.all_reduce_sum(
+                torch.cat((counts, kept_local.unsqueeze(0)))
+            )
+            global_counts = pooled[:-1]
+            global_kept = pooled[-1]
+            return (
+                moe_balance_loss(
+                    routings,
+                    keep,
+                    global_counts.split(self.sizes),
+                    kept_total=global_kept,
+                ),
+                counts,
+            )
         return moe_balance_loss(routings, keep, counts.split(self.sizes)), counts
 
     def apply(self, values) -> dict[str, Tensor]:
