@@ -56,6 +56,11 @@ class MoEExpertSpec:
             if not self.gated:
                 raise ValueError("act_limit requires a gated expert")
 
+    @classmethod
+    def absent_field_defaults(cls):
+        """Fields that artifacts written before they existed do not carry."""
+        return {"act_limit": None}
+
 
 @dataclass(frozen=True, kw_only=True)
 class MoEFFNSpec(FFNSpec):
