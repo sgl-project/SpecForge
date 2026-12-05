@@ -29,6 +29,10 @@ class ArchitectureSpec(ABC):
         """Optional spec_config fields filled on YAML parse or older artifacts."""
         return {}
 
+    def bound_table_width(self, hidden_size: int) -> int:
+        """Width of bound target tables; a different width adds width adapters."""
+        return hidden_size
+
     @abstractmethod
     def validate_target(self, target: Mapping) -> None:
         """Check this architecture's target-derived fields against the text config."""

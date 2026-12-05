@@ -41,7 +41,8 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         "acceptance_chain",
         "expert_routing",
     ),
-    trains=COMMON_MODULES + ("mtp_fusion",),
+    # width adapters exist only on drafts narrower than the target
+    trains=COMMON_MODULES + ("mtp_fusion", "input_adapter", "output_adapter"),
 )
 @dataclass
 class DFlashObjective:

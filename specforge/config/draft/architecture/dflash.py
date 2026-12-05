@@ -33,6 +33,10 @@ class DFlashSpec(ArchitectureSpec):
     def absent_field_defaults(cls) -> Mapping[str, object]:
         return {"mtp": None}
 
+    def bound_table_width(self, hidden_size: int) -> int:
+        # a narrower draft maps to and from the target's tables through adapters
+        return self.target_features.hidden_size
+
     @property
     def mtp_conditioning(self) -> MTPConditioningSpec | None:
         return self.mtp
