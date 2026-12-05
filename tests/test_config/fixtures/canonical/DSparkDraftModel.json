@@ -84,7 +84,9 @@
     },
     "confidence": {
       "with_markov": true
-    }
+    },
+    "confidence_input": "post_norm",
+    "confidence_bias": true
   },
   "target_bindings": [
     "embed_tokens",

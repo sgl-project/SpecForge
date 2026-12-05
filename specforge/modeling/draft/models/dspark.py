@@ -24,6 +24,8 @@ class DSparkOutput(ModelOutput):
     logits: Tensor | None = None
     confidence_scores: Tensor | None = None
     expert_routing: tuple[ExpertRouting, ...] | None = None
+    # The final norm's input, when the confidence head scores it.
+    pre_norm_hidden_states: Tensor | None = None
 
 
 @register_draft_model
@@ -60,6 +62,8 @@ class DSparkDraftModel(DraftPreTrainedModel):
         self.confidence_head = (
             AcceptRatePredictor(
                 spec.confidence.input_width(draft.hidden_size, spec.markov),
+                bias=spec.confidence_bias,
+                fp32=spec.confidence_input == "pre_norm",
                 device=device,
                 dtype=dtype,
             )
@@ -106,18 +110,29 @@ class DSparkDraftModel(DraftPreTrainedModel):
             slots=protocol.num_model_slots,
             t1_slot=protocol.t1_input_slot,
         )
-        hidden, expert_routing = self.backbone(
-            embeddings, prepared, return_routing=True
+        hidden, readout, expert_routing = self.backbone(
+            embeddings, prepared, return_routing=True, return_readout=True
         )
-        if not output_logits:
-            return DSparkOutput(hidden_states=hidden, expert_routing=expert_routing)
-        return DSparkOutput(
+        if self.config.draft.spec_config.confidence_input != "pre_norm":
+            readout = None
+        outputs = dict(
             hidden_states=hidden,
             expert_routing=expert_routing,
-            **self.project(hidden, predecessor_ids=predecessor_ids),
+            pre_norm_hidden_states=readout,
         )
+        if output_logits:
+            outputs |= self.project(
+                hidden, predecessor_ids=predecessor_ids, pre_norm_hidden=readout
+            )
+        return DSparkOutput(**outputs)
 
-    def project(self, hidden: Tensor, *, predecessor_ids: Tensor | None = None):
+    def project(
+        self,
+        hidden: Tensor,
+        *,
+        predecessor_ids: Tensor | None = None,
+        pre_norm_hidden: Tensor | None = None,
+    ):
         """Project whole blocks so recurrent Markov state never crosses a chunk."""
         slots = self.config.draft.spec_config.protocol.num_model_slots
         if hidden.ndim != 3 or hidden.shape[1] % slots:
@@ -154,9 +169,17 @@ class DSparkDraftModel(DraftPreTrainedModel):
         confidence = None
         if self.confidence_head is not None:
             features = states
+            if spec.confidence_input == "pre_norm":
+                if pre_norm_hidden is None or pre_norm_hidden.shape != hidden.shape:
+                    raise ValueError(
+                        "confidence_input=pre_norm requires pre_norm_hidden "
+                        "aligned with hidden states"
+                    )
+                features = pre_norm_hidden.reshape(*shape, hidden.shape[-1])
+                features = features[..., start:, :]
             if spec.confidence.with_markov:
                 embedded = self.markov_head.get_prev_embeddings(previous)
-                features = torch.cat((states, embedded.to(hidden.dtype)), dim=-1)
+                features = torch.cat((features, embedded.to(hidden.dtype)), dim=-1)
             scores = self.confidence_head(features).float()
             confidence = _after_known_slots(
                 scores.new_zeros(*scores.shape[:-1], start), scores, dim=-1

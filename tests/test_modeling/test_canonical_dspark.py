@@ -100,6 +100,35 @@ class CanonicalDSparkTest(unittest.TestCase):
         )
         self.assertFalse(torch.equal(other.logits[:, :4], output.logits[:, :4]))
 
+    def test_confidence_scores_the_pre_norm_readout_without_a_bias(self):
+        config = model_config()
+        args, previous = model_inputs(config)
+        default = build_draft_model(config)(*args, predecessor_ids=previous)
+        self.assertIsNone(default.pre_norm_hidden_states)
+        spec = replace(
+            config.spec_config, confidence_input="pre_norm", confidence_bias=False
+        )
+        model = build_draft_model(replace(config, spec_config=spec))
+        self.assertIsNone(model.confidence_head.proj.bias)
+        with torch.no_grad():
+            model.confidence_head.proj.weight.normal_()
+        output = model(*args, predecessor_ids=previous)
+        readout = output.pre_norm_hidden_states
+        # The readout is the final norm's input; the head projects it in fp32.
+        torch.testing.assert_close(
+            model.backbone.final_norm(readout), output.hidden_states, rtol=0, atol=0
+        )
+        embedded = model.markov_head.get_prev_embeddings(previous.reshape(2, 2, 4))
+        features = torch.cat((readout.reshape(2, 2, 4, 32), embedded), dim=-1)
+        expected = features.float() @ model.confidence_head.proj.weight.float()[0]
+        torch.testing.assert_close(
+            output.confidence_scores, expected.reshape(2, 8), rtol=0, atol=0
+        )
+        hidden_only = model(*args, output_logits=False)
+        self.assertIsNotNone(hidden_only.pre_norm_hidden_states)
+        with self.assertRaisesRegex(ValueError, "pre_norm_hidden"):
+            model.project(output.hidden_states, predecessor_ids=previous)
+
     def test_binding_checkpoint_and_hf_restore(self):
         config = model_config(bound=True)
         actual = build_draft_model(config)

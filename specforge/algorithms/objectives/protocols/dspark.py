@@ -110,11 +110,19 @@ class DSparkObjective:
             values = calc.evaluate_term(1, confidence, acceptance).values
             calc.add(1, values)
 
+        projection_inputs = {"predecessor_ids": blocks.predecessors}
+        if output.pre_norm_hidden_states is not None:
+            # [batch, blocks, slots, hidden]: chunks keep whole blocks, as the hidden states do.
+            projection_inputs["pre_norm_hidden"] = (
+                output.pre_norm_hidden_states.unflatten(
+                    1, blocks.predecessors.shape[1:]
+                )
+            )
         predictions = runtime.block_predictions(
             output,
             blocks,
             batch,
-            projection_inputs={"predecessor_ids": blocks.predecessors},
+            projection_inputs=projection_inputs,
             compute=compute,
             plan=LossPlan(
                 (

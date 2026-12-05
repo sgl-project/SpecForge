@@ -181,9 +181,14 @@ class SGLangExportTest(unittest.TestCase):
             convert_config(dmtp_config(bound=True))
         for config in configurations():
             if config.architecture == "DSparkDraftModel":
-                windowed = replace(config.spec_config, context_window=4)
-                with self.assertRaisesRegex(ValueError, "context_window"):
-                    convert_config(replace(config, spec_config=windowed))
+                for changes, message in (
+                    ({"context_window": 4}, "context_window"),
+                    ({"confidence_input": "pre_norm"}, "confidence"),
+                    ({"confidence_bias": False}, "confidence"),
+                ):
+                    changed = replace(config.spec_config, **changes)
+                    with self.assertRaisesRegex(ValueError, message):
+                        convert_config(replace(config, spec_config=changed))
 
     def test_qk_norm_serving_boundary(self):
         for config in serving_configs():

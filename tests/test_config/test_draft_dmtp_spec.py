@@ -174,6 +174,8 @@ class MTPConditioningSpecTest(unittest.TestCase):
                     mtp=mtp_spec(drop_anchor=True),
                     markov=MarkovHeadSpec(type="rnn", rank=8),
                     confidence=ConfidenceHeadSpec(with_markov=True),
+                    confidence_input="post_norm",
+                    confidence_bias=True,
                 ),
                 dict(
                     input_offset=1,
@@ -199,6 +201,8 @@ class MTPConditioningSpecTest(unittest.TestCase):
                     mtp=mtp_spec(drop_anchor=False),
                     markov=MarkovHeadSpec(type="rnn", rank=8),
                     confidence=ConfidenceHeadSpec(with_markov=True),
+                    confidence_input="post_norm",
+                    confidence_bias=True,
                 ),
                 dict(
                     input_offset=0,

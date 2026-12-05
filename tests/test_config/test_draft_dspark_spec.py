@@ -25,6 +25,8 @@ def dspark_spec(**overrides):
         mtp=None,
         markov=MarkovHeadSpec(type="vanilla", rank=8),
         confidence=ConfidenceHeadSpec(with_markov=True),
+        confidence_input="post_norm",
+        confidence_bias=True,
     )
     return DSparkSpec(**(values | overrides))
 
@@ -122,6 +124,32 @@ class DSparkSpecTest(unittest.TestCase):
             decode_config(payload)
         self.assertIsNone(
             parse_draft(payload, target_config=None).spec_config.context_window
+        )
+
+    def test_confidence_input_and_bias_default_to_the_normed_output_with_a_bias(self):
+        for changes, message in (
+            ({"confidence_input": "normed"}, "confidence_input"),
+            ({"confidence_bias": 1}, "confidence_bias"),
+            (
+                {"confidence": None, "confidence_input": "pre_norm"},
+                "require a confidence",
+            ),
+            ({"confidence": None, "confidence_bias": False}, "require a confidence"),
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    dspark_spec(**changes)
+        spec = dspark_spec(confidence_input="pre_norm", confidence_bias=False)
+        node = draft_config(architecture="DSparkDraftModel", spec_config=spec)
+        payload = encode_config(node)
+        self.assertEqual(decode_config(payload), node)
+        for name in ("confidence_input", "confidence_bias"):
+            payload["spec_config"].pop(name)
+        with self.assertRaisesRegex(ValueError, "confidence_"):
+            decode_config(payload)
+        restored = parse_draft(payload, target_config=None).spec_config
+        self.assertEqual(
+            (restored.confidence_input, restored.confidence_bias), ("post_norm", True)
         )
 
     def test_target_context_constraints_are_shared_without_algorithm_inheritance(self):

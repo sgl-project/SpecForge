@@ -334,6 +334,11 @@ def dspark(config):
         config.spec_config.context_window is None,
         "pinned SGLang DSpark has no block-anchored context_window",
     )
+    require(
+        config.spec_config.confidence_input == "post_norm"
+        and config.spec_config.confidence_bias,
+        "pinned SGLang DSpark scores confidence on the normed output with a bias",
+    )
     result = context(config)
     spec = config.spec_config
     require(spec.markov is not None, "pinned DSpark requires a Markov head")
