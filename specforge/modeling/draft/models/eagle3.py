@@ -4,8 +4,35 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from transformers.utils import ModelOutput
+
+RETRIEVAL_FACTOR_KEYS = frozenset(
+    {"efficient_lm_head.weight", "efficient_lm_head_down_proj.weight"}
+)
+
+
+@torch.no_grad()
+def compute_retrieval_svd(weight: Tensor, rank: int) -> tuple[Tensor, Tensor]:
+    """Compute FP32 truncated SVD factors (up = U_r S_r, down = Vh_r) for a dense head."""
+    if not torch.isfinite(weight).all():
+        raise ValueError("cannot SVD-factorize a non-finite head")
+    svd_device = (
+        weight.device
+        if weight.is_cuda
+        else ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    u, singular, vh = torch.linalg.svd(
+        weight.to(device=svd_device, dtype=torch.float32), full_matrices=False
+    )
+    up = (
+        (u[:, :rank] * singular[:rank])
+        .to(device=weight.device, dtype=weight.dtype)
+        .contiguous()
+    )
+    down = vh[:rank].to(device=weight.device, dtype=weight.dtype).contiguous()
+    return up, down
+
 
 from ..hf_config import SpecForgeDraftConfig
 from ..layers.attention.kv import AttentionKV
@@ -61,6 +88,17 @@ class Eagle3DraftModel(DraftPreTrainedModel):
             draft_vocab_size=draft.draft_vocab_size,
             device=device,
         )
+        head = spec.retrieval_head
+        if head is not None and head.learned:
+            self.efficient_lm_head_down_proj = nn.Linear(
+                draft.hidden_size, head.rank, bias=False, device=device, dtype=dtype
+            )
+            self.efficient_lm_head = nn.Linear(
+                head.rank, draft.vocab_size, bias=False, device=device, dtype=dtype
+            )
+        else:
+            self.efficient_lm_head_down_proj = None
+            self.efficient_lm_head = None
         self.post_init()
 
     def feedback_hidden(self, hidden: Tensor) -> Tensor:
@@ -68,11 +106,60 @@ class Eagle3DraftModel(DraftPreTrainedModel):
         post_norm = self.backbone.layers[0].post_mlp_layernorm
         return post_norm(hidden) if post_norm is not None else hidden
 
+    def head_hidden(self, hidden: Tensor) -> Tensor:
+        """Normalize once before head projection when norm_output is False."""
+        return (
+            hidden
+            if self.config.draft.spec_config.norm_output
+            else self.backbone.final_norm(hidden)
+        )
+
+    def retrieval_projection(self, head_hidden: Tensor) -> dict[str, Tensor]:
+        """Low-rank candidate scores from already-normalized head hidden states."""
+        return {
+            "logits": self.efficient_lm_head(
+                self.efficient_lm_head_down_proj(head_hidden)
+            )
+        }
+
     def compute_logits(self, hidden: Tensor) -> Tensor:
         self.vocabulary.require_ready()
-        if not self.config.draft.spec_config.norm_output:
-            hidden = self.backbone.final_norm(hidden)
-        return self.lm_head(hidden)
+        hidden = self.head_hidden(hidden)
+        if self.efficient_lm_head is None:
+            return self.lm_head(hidden)
+        k = self.config.draft.spec_config.retrieval_head.num_candidates
+        scores = self.efficient_lm_head(self.efficient_lm_head_down_proj(hidden))
+        flat_hidden = hidden.reshape(-1, hidden.shape[-1])
+        flat_scores = scores.reshape(-1, scores.shape[-1])
+        out = torch.full_like(flat_scores, torch.finfo(flat_scores.dtype).min)
+        weight = self.lm_head.weight
+        for start in range(0, flat_hidden.shape[0], 128):
+            end = start + 128
+            chosen = flat_scores[start:end].topk(k, dim=-1).indices
+            exact = torch.einsum("nh,nkh->nk", flat_hidden[start:end], weight[chosen])
+            out[start:end].scatter_(-1, chosen, exact)
+        return out.reshape_as(scores)
+
+    @torch.no_grad()
+    def finalize_initialization(self, *, loaded_keys: frozenset[str]) -> None:
+        head = self.config.draft.spec_config.retrieval_head
+        if head is None or not head.learned:
+            return
+        required = set(self.state_dict()) - RETRIEVAL_FACTOR_KEYS
+        required -= {f"{name}.weight" for name in self.config.draft.target_bindings}
+        if not required <= loaded_keys:
+            raise ValueError(
+                "stage 2 requires a complete trained drafter: "
+                f"{sorted(required - loaded_keys)}"
+            )
+        present = RETRIEVAL_FACTOR_KEYS & loaded_keys
+        if present and present != RETRIEVAL_FACTOR_KEYS:
+            raise ValueError("load both retrieval factors together")
+        if present:
+            return
+        up, down = compute_retrieval_svd(self.lm_head.weight, head.rank)
+        self.efficient_lm_head.weight.copy_(up)
+        self.efficient_lm_head_down_proj.weight.copy_(down)
 
     def new_rollout(self, backend, *, ring_group=None, ulysses_group=None):
         """Create a cache owned by one caller; it is never saved in model state.

@@ -25,6 +25,17 @@ def resolve_config(cfg, *, target_config=None):
     supplied = (
         parse_draft(draft, target_config=target_config) if draft is not None else None
     )
+    if supplied is not None and cfg.training.objective is not None:
+        from specforge.algorithms.objectives.registry import protocol_registrations
+
+        entry = protocol_registrations().get(cfg.training.objective)
+        prepare = (
+            getattr(entry.factory, "prepare_draft", None)
+            if entry is not None and supplied.architecture in entry.architectures
+            else None
+        )
+        if prepare is not None:
+            supplied = prepare(supplied)
     initialization = cfg.initialization
     source = initialization.checkpoint if initialization else None
     if cfg.resume_path:
@@ -127,6 +138,9 @@ def resolve_run(cfg, *, target_config=None):
         )
         validate_target_initialization(draft, target, cfg.initialization.from_target)
     resolved = resolve_objective(draft.architecture, **_objective_settings(cfg))
+    validate = getattr(resolved.objective, "validate_draft", None)
+    if validate is not None:
+        validate(draft)
     from specforge.algorithms.objectives.base import validate_anchor_sampling
 
     # At resolution, before a producer ingests data for a run that cannot train.

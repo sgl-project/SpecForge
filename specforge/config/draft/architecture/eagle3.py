@@ -14,14 +14,23 @@ from .eagle_fusion import (
 
 @dataclass(frozen=True, kw_only=True)
 class RetrievalHeadSpec:
-    """Low-rank candidate retrieval head for full-vocabulary serving export."""
+    """Low-rank candidate retrieval head for full-vocabulary serving.
+
+    With ``learned=False`` (stage 1), SGLang serving export computes truncated-SVD
+    factors from ``lm_head.weight``. With ``learned=True`` (stage 2), the draft
+    model materializes trainable ``efficient_lm_head_down_proj`` and
+    ``efficient_lm_head`` factors initialized from SVD when absent and preserved
+    verbatim on serving export.
+    """
 
     rank: int
     num_candidates: int
+    learned: bool
 
     def __post_init__(self):
         positive_int("rank", self.rank)
         positive_int("num_candidates", self.num_candidates)
+        boolean("learned", self.learned)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -56,6 +65,14 @@ class Eagle3Spec(ArchitectureSpec):
             "retrieval_head": None,
         }
 
+    @classmethod
+    def fill_absent_fields(cls, spec: Mapping) -> dict:
+        updated = super().fill_absent_fields(spec)
+        head = updated.get("retrieval_head")
+        if isinstance(head, Mapping) and "learned" not in head:
+            updated["retrieval_head"] = {**head, "learned": False}
+        return updated
+
     def validate_target(self, target: Mapping) -> None:
         self.target_features.validate_target(target)
 
@@ -88,3 +105,7 @@ def validate_eagle3(config) -> None:
             or head.num_candidates > config.vocab_size
         ):
             raise ValueError("retrieval head dimensions exceed the dense head")
+        if head.learned and not 4 <= head.num_candidates < config.vocab_size:
+            raise ValueError(
+                "learned retrieval_head requires 4 <= num_candidates < vocab_size"
+            )
