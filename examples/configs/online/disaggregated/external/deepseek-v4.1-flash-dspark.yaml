@@ -6,7 +6,7 @@ model:
   embedding_key: embed.weight
   lm_head_key: head.weight
   torch_dtype: bfloat16
-  # 510 GB of weights on four 178 GB B200s: 0.80 keeps the fp4 MoE kernels' workspace
+  # 510 GB of weights on four 178 GB GPUs: 0.80 keeps the fp4 MoE kernels' workspace
   # for a 16k-token prefill (0.85 runs out of memory there).
   sglang_mem_fraction_static: 0.80
   # data.max_length plus headroom: capture rejects inputs at exactly context length.
