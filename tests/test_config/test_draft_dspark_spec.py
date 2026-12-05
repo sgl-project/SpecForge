@@ -20,10 +20,13 @@ from tests.test_config.draft_fixtures import draft_config
 def dspark_spec(**overrides):
     values = dict(
         block=DraftOnlyBlockSpec(block_size=7),
+        context_window=None,
         target_features=draft_config().spec_config.target_features,
         mtp=None,
         markov=MarkovHeadSpec(type="vanilla", rank=8),
         confidence=ConfidenceHeadSpec(with_markov=True),
+        confidence_input="post_norm",
+        confidence_bias=True,
     )
     return DSparkSpec(**(values | overrides))
 
@@ -104,6 +107,50 @@ class DSparkSpecTest(unittest.TestCase):
                 decode_config(payload)
         with self.assertRaises(dataclasses.FrozenInstanceError):
             node.spec_config.markov.rank = 16
+
+    def test_context_window_is_optional_and_absent_in_older_files(self):
+        for value in (0, -1, True, 2.0, "128"):
+            with self.assertRaisesRegex(ValueError, "context_window"):
+                dspark_spec(context_window=value)
+        windowed = draft_config(
+            architecture="DSparkDraftModel", spec_config=dspark_spec(context_window=128)
+        )
+        payload = encode_config(windowed)
+        self.assertEqual(payload["spec_config"]["context_window"], 128)
+        self.assertEqual(decode_config(payload), windowed)
+        # Decoding stays strict; YAML and older artifacts get the unlimited prefix.
+        payload["spec_config"].pop("context_window")
+        with self.assertRaisesRegex(ValueError, "context_window"):
+            decode_config(payload)
+        self.assertIsNone(
+            parse_draft(payload, target_config=None).spec_config.context_window
+        )
+
+    def test_confidence_input_and_bias_default_to_the_normed_output_with_a_bias(self):
+        for changes, message in (
+            ({"confidence_input": "normed"}, "confidence_input"),
+            ({"confidence_bias": 1}, "confidence_bias"),
+            (
+                {"confidence": None, "confidence_input": "pre_norm"},
+                "require a confidence",
+            ),
+            ({"confidence": None, "confidence_bias": False}, "require a confidence"),
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    dspark_spec(**changes)
+        spec = dspark_spec(confidence_input="pre_norm", confidence_bias=False)
+        node = draft_config(architecture="DSparkDraftModel", spec_config=spec)
+        payload = encode_config(node)
+        self.assertEqual(decode_config(payload), node)
+        for name in ("confidence_input", "confidence_bias"):
+            payload["spec_config"].pop(name)
+        with self.assertRaisesRegex(ValueError, "confidence_"):
+            decode_config(payload)
+        restored = parse_draft(payload, target_config=None).spec_config
+        self.assertEqual(
+            (restored.confidence_input, restored.confidence_bias), ("post_norm", True)
+        )
 
     def test_target_context_constraints_are_shared_without_algorithm_inheritance(self):
         spec = dspark_spec()

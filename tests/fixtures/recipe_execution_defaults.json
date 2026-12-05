@@ -207,6 +207,15 @@
    "loss_checkpoint": true,
    "loss_chunk": 128
   },
+  "online/disaggregated/external/deepseek-v4.1-flash-dspark.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 8,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": false,
+   "loss_checkpoint": true,
+   "loss_chunk": 128
+  },
   "online/disaggregated/external/gemma3-1b-eagle3.yaml": {
    "attention_backend": "sdpa",
    "dataloader_workers": 4,

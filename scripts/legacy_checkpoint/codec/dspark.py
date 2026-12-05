@@ -83,10 +83,13 @@ def decode_dspark(payload, *, target_config):
         architecture="DSparkDraftModel",
         spec_config=DSparkSpec(
             block=DraftOnlyBlockSpec(block_size=block_size),
+            context_window=None,
             target_features=features,
             mtp=None,
             markov=markov,
             confidence=ConfidenceHeadSpec(with_markov=with_markov) if enabled else None,
+            confidence_input="post_norm",
+            confidence_bias=True,
         ),
         **fields,
     )

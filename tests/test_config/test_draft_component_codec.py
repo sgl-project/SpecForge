@@ -51,7 +51,12 @@ MOE = {
     "type": "moe",
     "num_experts": 8,
     "num_experts_per_tok": 1,
-    "experts": {"intermediate_size": 96, "hidden_act": "silu", "gated": True},
+    "experts": {
+        "intermediate_size": 96,
+        "hidden_act": "silu",
+        "gated": True,
+        "act_limit": None,
+    },
     "shared_expert": None,
     "shared_expert_gate": False,
     "router": {
@@ -131,6 +136,24 @@ class ComponentCodecTest(unittest.TestCase):
         self.assertEqual(
             encode_component("attention", decode_component("attention", mha)), mha
         )
+        deepseek = {
+            "type": "deepseek_v4",
+            "rope_parameters": None,
+            "num_attention_heads": 8,
+            "head_dim": 16,
+            "qk_rope_head_dim": 8,
+            "q_lora_rank": 12,
+            "o_groups": 4,
+            "o_lora_rank": 6,
+            "q_head_norm": False,
+            "is_causal": False,
+            "sliding_window": None,
+            "attention_dropout": 0.0,
+        }
+        self.assertEqual(
+            encode_component("attention", decode_component("attention", deepseek)),
+            deepseek,
+        )
         mhc = {"type": "mhc", "num_streams": 4, "sinkhorn_iters": 20, "eps": 1e-6}
         mhc |= {"rms_eps": 1e-6, "pre_from_prev": True}
         self.assertEqual(
@@ -138,10 +161,28 @@ class ComponentCodecTest(unittest.TestCase):
         )
 
     def test_moe_mlp_round_trips_with_its_nested_nodes(self):
-        gated = {"intermediate_size": 48, "hidden_act": "silu", "gated": True}
-        relu2 = {"intermediate_size": 48, "hidden_act": "relu2", "gated": False}
+        gated = {
+            "intermediate_size": 48,
+            "hidden_act": "silu",
+            "gated": True,
+            "act_limit": None,
+        }
+        relu2 = {**gated, "hidden_act": "relu2", "gated": False}
         qwen = {**MOE, "shared_expert": gated, "shared_expert_gate": True}
-        for payload in (MOE, qwen, {**MOE, "shared_expert": relu2}):
+        # DeepSeek-V4: sqrtsoftplus routing, clamped SwiGLU, an ungated-output shared expert.
+        deepseek = {
+            **MOE,
+            "num_experts_per_tok": 2,
+            "experts": {**MOE["experts"], "act_limit": 10.0},
+            "shared_expert": {**gated, "act_limit": 10.0},
+            "router": {
+                **MOE["router"],
+                "scoring": "sqrtsoftplus",
+                "normalize_top_k": True,
+                "route_scale": 1.5,
+            },
+        }
+        for payload in (MOE, qwen, {**MOE, "shared_expert": relu2}, deepseek):
             with self.subTest(shared_expert=payload["shared_expert"]):
                 node = decode_component("mlp", payload)
                 self.assertEqual(encode_component("mlp", node), payload)
