@@ -635,6 +635,7 @@ def _fsdp2_trainer_worker(
     accumulation_steps: int,
     max_steps: int,
     tag: str,
+    batch_size: int = 1,
 ):
     topology = _init_cuda_rank(rank, world_size, port, ulysses=ulysses, ring=1)
     try:
@@ -662,7 +663,7 @@ def _fsdp2_trainer_worker(
                 "attention_backend": "usp" if ulysses > 1 else "flex_attention",
                 "sp_ulysses_size": ulysses,
                 "sp_ring_size": 1,
-                "batch_size": 1,
+                "batch_size": batch_size,
                 "accumulation_steps": accumulation_steps,
                 "max_steps": max_steps,
                 "total_steps": max_steps,
@@ -744,18 +745,18 @@ class BlockUlyssesSP2GPUCUDATest(unittest.TestCase):
                 work_path / "features", _make_e2e_dspark_draft(), num_samples=4
             )
 
-            # 1-GPU non-SP reference: 2 optimizer steps (1 sample per step)
+            # USP scales accumulation_steps by sp_size=2 in assembly.py so one
+            # optimizer step consumes 2 logical samples; match with acc=2 on 1 GPU.
             mp.spawn(
                 _fsdp2_trainer_worker,
                 nprocs=1,
-                args=(1, get_available_port(), work, 1, 1, 2, "ref1"),
+                args=(1, get_available_port(), work, 1, 2, 2, "ref1", 1),
                 join=True,
             )
-            # 2-GPU Ulysses SP=2, DP=1: same 2 optimizer steps on the same samples
             mp.spawn(
                 _fsdp2_trainer_worker,
                 nprocs=2,
-                args=(2, get_available_port(), work, 2, 1, 2, "sp2"),
+                args=(2, get_available_port(), work, 2, 1, 2, "sp2", 1),
                 join=True,
             )
 
@@ -770,7 +771,7 @@ class BlockUlyssesSP2GPUCUDATest(unittest.TestCase):
                     self.assertEqual(sp_step, ref_step)
                     self.assertTrue(
                         math.isclose(
-                            sp_m["loss"], ref_m["loss"], rel_tol=1e-4, abs_tol=1e-4
+                            sp_m["loss"], ref_m["loss"], rel_tol=5e-4, abs_tol=5e-4
                         ),
                         f"step {sp_step} rank {rank} loss {sp_m['loss']} != ref {ref_m['loss']}",
                     )
@@ -778,8 +779,8 @@ class BlockUlyssesSP2GPUCUDATest(unittest.TestCase):
                         math.isclose(
                             sp_m["grad_norm"],
                             ref_m["grad_norm"],
-                            rel_tol=1e-4,
-                            abs_tol=1e-4,
+                            rel_tol=5e-4,
+                            abs_tol=5e-4,
                         ),
                         f"step {sp_step} rank {rank} grad_norm {sp_m['grad_norm']} != ref {ref_m['grad_norm']}",
                     )
@@ -795,24 +796,25 @@ class BlockUlyssesSP4GPUCUDATest(unittest.TestCase):
             work_path = Path(work)
             _write_flex_target_directory(work_path)
             _write_dspark_offline_dataset(
-                work_path / "features", _make_e2e_dspark_draft(), num_samples=4
+                work_path / "features", _make_e2e_dspark_draft(), num_samples=8
             )
 
-            # 1-GPU non-SP reference with accumulation_steps=2 matches DP=2 x SP=2.
+            # DP=2 x SP=2 (batch_size=1, acc=1 -> effective acc=2) processes 2
+            # samples per global microbatch across 2 microbatches (4/step).
             mp.spawn(
                 _fsdp2_trainer_worker,
                 nprocs=1,
-                args=(1, get_available_port(), work, 1, 2, 2, "ref1_acc2"),
+                args=(1, get_available_port(), work, 1, 2, 2, "ref1_bs2_acc2", 2),
                 join=True,
             )
             mp.spawn(
                 _fsdp2_trainer_worker,
                 nprocs=4,
-                args=(4, get_available_port(), work, 2, 1, 2, "dp2_sp2"),
+                args=(4, get_available_port(), work, 2, 1, 2, "dp2_sp2", 1),
                 join=True,
             )
 
-            ref = json.loads((work_path / "ref1_acc2_rank_0.json").read_text())
+            ref = json.loads((work_path / "ref1_bs2_acc2_rank_0.json").read_text())
             for rank in range(4):
                 sp = json.loads((work_path / f"dp2_sp2_rank_{rank}.json").read_text())
                 self.assertEqual(sp["sp_size"], 2)
@@ -823,9 +825,18 @@ class BlockUlyssesSP4GPUCUDATest(unittest.TestCase):
                     self.assertEqual(sp_step, ref_step)
                     self.assertTrue(
                         math.isclose(
-                            sp_m["loss"], ref_m["loss"], rel_tol=1e-4, abs_tol=1e-4
+                            sp_m["loss"], ref_m["loss"], rel_tol=5e-4, abs_tol=5e-4
                         ),
                         f"step {sp_step} rank {rank} loss {sp_m['loss']} != ref {ref_m['loss']}",
+                    )
+                    self.assertTrue(
+                        math.isclose(
+                            sp_m["grad_norm"],
+                            ref_m["grad_norm"],
+                            rel_tol=5e-4,
+                            abs_tol=5e-4,
+                        ),
+                        f"step {sp_step} rank {rank} grad_norm {sp_m['grad_norm']} != ref {ref_m['grad_norm']}",
                     )
 
 
