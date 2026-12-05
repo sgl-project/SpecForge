@@ -197,14 +197,17 @@ def host_anchor_inputs(
     return inputs
 
 
-def prepare_blocks(config, batch, *, num_anchors=512, prefix=False):
+def prepare_blocks(
+    config, batch, *, num_anchors=512, prefix=False, context_window=None
+):
     """Sample adjacent supervised anchors and isolate each independent draft block.
 
     All positions are in the original, unshifted sequence. Offsets, anchor
     eligibility and known prefix tokens come from ``config.spec_config.protocol``,
     so an external first candidate (MTP conditioning) needs no caller changes.
     Anchors the host drew (``host_anchor_inputs``) are used as given; otherwise
-    they are sampled here, on the batch's device.
+    they are sampled here, on the batch's device. ``context_window`` limits
+    every block to its last that many context rows.
     """
     if num_anchors < 1:
         raise ValueError("num_anchors must be positive")
@@ -264,6 +267,7 @@ def prepare_blocks(config, batch, *, num_anchors=512, prefix=False):
             ).clamp(0, ids.shape[1]),
             context_valid=padding.bool(),
             active_blocks=keep,
+            context_window=context_window,
         ),
     )
     entries = tuple(

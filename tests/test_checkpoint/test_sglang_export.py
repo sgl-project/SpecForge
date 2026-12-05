@@ -179,6 +179,11 @@ class SGLangExportTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "MTP conditioning"):
             convert_config(dmtp_config(bound=True))
+        for config in configurations():
+            if config.architecture == "DSparkDraftModel":
+                windowed = replace(config.spec_config, context_window=4)
+                with self.assertRaisesRegex(ValueError, "context_window"):
+                    convert_config(replace(config, spec_config=windowed))
 
     def test_qk_norm_serving_boundary(self):
         for config in serving_configs():
