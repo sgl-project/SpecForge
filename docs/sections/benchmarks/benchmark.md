@@ -194,6 +194,20 @@ tensor parallelism, and concurrency. A matrix run guarantees this by
 construction; for separately started servers, keep the config identical apart
 from `server.base_url`.
 
+To plot saved reports, install Matplotlib and select a task and metric. For example:
+
+```bash
+python -m specforge.benchmarks.plot baseline.json speculative.json \
+  --dataset gsm8k --metric output_throughput --output gsm8k.svg
+```
+
+Use `output_throughput` for tokens per second, `latency` for total elapsed seconds,
+or `accuracy` for the scored fraction. Current reports also support
+`accept_length_macro` and `accept_length_micro`. The plotter also reads legacy
+`bench_eagle3.py` reports, which record `accept_length` as a single metric.
+Missing measurements are omitted. Repeated measurements within each legacy
+configuration are averaged.
+
 ## Safety
 
 `humaneval` and `mbpp` execute model-generated Python in a subprocess with a
