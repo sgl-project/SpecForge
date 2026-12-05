@@ -1,7 +1,7 @@
 """Shared eager and chunked loss execution over deferred predictions."""
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -562,19 +562,56 @@ def evaluate_chunks(
     return result
 
 
-def _apply_aux_losses(result, aux_losses):
-    """Fold batch-level scalar losses into an ObjectiveResult after chunk reduction."""
+def _apply_aux_losses(
+    result,
+    aux_losses,
+    *,
+    sequence_parallel=None,
+    pooled_eval=False,
+):
+    """Fold batch-level scalar losses into an ObjectiveResult after chunk reduction.
+
+    Under sequence parallelism, each rank's ``term.value`` is its additive share
+    of the sequence's scalar aux loss (summing over ``sequence_group`` to the
+    full-sequence value).
+    """
     if not aux_losses:
         return result
+    sp_active = sequence_parallel is not None and sequence_parallel.size > 1
     for name, term in aux_losses.items():
         if name == "loss" or name in result.ratios:
             raise ValueError(f"aux loss {name!r} collides with an existing ratio")
         value = term.value
         if result.terms:
-            ones = torch.ones((), device=value.device, dtype=torch.float32)
-            result.ratios[name] = (value.detach(), ones)
+            weight = (
+                torch.full(
+                    (),
+                    1.0 / sequence_parallel.size,
+                    device=value.device,
+                    dtype=torch.float32,
+                )
+                if sp_active
+                else torch.ones((), device=value.device, dtype=torch.float32)
+            )
+            result.ratios[name] = (value.detach(), weight)
             result.numerator = result.numerator + term.coefficient * value
-            result.terms = result.terms + ((term.coefficient, value, ones),)
+            result.terms = result.terms + ((term.coefficient, value, weight),)
+        elif sp_active and pooled_eval:
+            # No-grad global_microbatch eval already pooled the primary loss over
+            # sequence_group with denominator 1; pool each aux loss the same way.
+            pooled_value = sequence_parallel.all_reduce_sum(value.detach())
+            denom = result.denominator.detach()
+            result.ratios[name] = (pooled_value * denom, denom)
+            result.numerator = (
+                result.numerator + term.coefficient * pooled_value * denom
+            )
+        elif sp_active:
+            local_denom = result.denominator.detach()
+            global_denom = sequence_parallel.all_reduce_sum(local_denom)
+            result.ratios[name] = (value.detach() * global_denom, local_denom)
+            result.numerator = (
+                result.numerator + term.coefficient * value * global_denom
+            )
         else:
             denom = result.denominator.detach()
             result.ratios[name] = (value.detach() * denom, denom)
@@ -583,7 +620,14 @@ def _apply_aux_losses(result, aux_losses):
 
 
 def execute_batch(
-    batch, loss, weighting, *, training, execution=LossExecution(), selection=None
+    batch,
+    loss,
+    weighting,
+    *,
+    training,
+    execution=LossExecution(),
+    selection=None,
+    sequence_parallel=None,
 ):
     """Execute a protocol's prediction batch under its reduction contract.
 
@@ -736,6 +780,30 @@ def execute_batch(
     else:
         result = combine_results(results)
         if batch.reduction == "global_microbatch":
+            if (
+                not training
+                and sequence_parallel is not None
+                and sequence_parallel.size > 1
+            ):
+                # Eval has no runner term-pooling step; pool each term's (numerator,
+                # denominator) across SP ranks so every rank reports the full-sequence loss.
+                pooled = sequence_parallel.all_reduce_sum(
+                    torch.stack(
+                        [
+                            value.detach().to(torch.float64)
+                            for term in result.terms
+                            for value in (term.numerator, term.denominator)
+                        ]
+                    )
+                )
+                terms = tuple(
+                    ObjectiveResult(
+                        pooled[2 * i].to(term.numerator.dtype),
+                        pooled[2 * i + 1].to(term.denominator.dtype),
+                    )
+                    for i, term in enumerate(result.terms)
+                )
+                result = replace(result, terms=terms)
             output = result.objective_result(normalize=True, with_terms=training)
         elif batch.reduction not in ("tokens", "sum_means"):
             raise ValueError(f"unknown protocol reduction: {batch.reduction!r}")
@@ -745,4 +813,9 @@ def execute_batch(
             )
         else:
             output = result.objective_result()
-    return _apply_aux_losses(output, batch.aux_losses)
+    return _apply_aux_losses(
+        output,
+        batch.aux_losses,
+        sequence_parallel=sequence_parallel,
+        pooled_eval=(not training and batch.reduction == "global_microbatch"),
+    )

@@ -23,6 +23,7 @@ def format_block_metrics(
     length_tag="",
     step_offset=1,
     prediction_start=1,
+    walk_fn=compute_walk_accepted_length_terms,
 ):
     """Return ratio pairs and raw counts; normalization belongs to the trainer.
 
@@ -40,22 +41,18 @@ def format_block_metrics(
             detached if step_offset == 1 else detached + (step_offset - 1) * block_den
         )
 
-    ratio_metrics[f"dflash/hard_label/{length_tag}walk_accepted_length"] = (
-        compute_walk_accepted_length_terms(
-            terms.unary_block_accepted,
+    ratio_metrics[f"dflash/hard_label/{length_tag}walk_accepted_length"] = walk_fn(
+        terms.unary_block_accepted,
+        anchor_positions,
+        block_valid,
+        step_offset=step_offset,
+    )
+    if has_selector:
+        ratio_metrics[f"dflash2/selector/{length_tag}walk_accepted_length"] = walk_fn(
+            terms.selector_block_accepted,
             anchor_positions,
             block_valid,
             step_offset=step_offset,
-        )
-    )
-    if has_selector:
-        ratio_metrics[f"dflash2/selector/{length_tag}walk_accepted_length"] = (
-            compute_walk_accepted_length_terms(
-                terms.selector_block_accepted,
-                anchor_positions,
-                block_valid,
-                step_offset=step_offset,
-            )
         )
     for name, numerators in (
         ("dflash/hard_label/unary_top1_accuracy", terms.unary_correct_num),
