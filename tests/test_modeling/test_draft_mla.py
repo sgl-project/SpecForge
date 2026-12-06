@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import torch
 
-from specforge.config.draft.attention import MLASpec
+from specforge.config.draft.attention import DeepseekV4AttentionSpec, MLASpec
 from specforge.config.draft.codec.components import decode_component
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.config.draft.registry import _SCHEMAS, register_component_schema
@@ -63,6 +63,190 @@ def build(node, rope, *, backend="eager", **options):
 def prepare(module, layout, batch_size):
     with AttentionPreparationScope() as scope:
         return module.prepare(layout, scope, batch_size=batch_size)
+
+
+def deepseek_v4_node(**changes):
+    return DeepseekV4AttentionSpec(
+        **(
+            dict(
+                num_attention_heads=4,
+                head_dim=16,
+                qk_rope_head_dim=8,
+                q_lora_rank=6,
+                o_groups=2,
+                o_lora_rank=3,
+                q_head_norm=False,
+                is_causal=True,
+                sliding_window=3,
+                attention_dropout=0.0,
+                rope_parameters=None,
+            )
+            | changes
+        )
+    )
+
+
+def deepseek_v4_reference(module, hidden, context, embeddings, mask):
+    """DeepSeek-V4.1's inference attention: softmax over [keys, sink], one group at a time."""
+    node, (batch, length) = module.config, hidden.shape[:2]
+    heads, dim, rope = node.num_attention_heads, node.head_dim, node.qk_rope_head_dim
+
+    def rotate(states, cos, sin):
+        pairs = states[..., dim - rope :].float().unflatten(-1, (-1, 2)).contiguous()
+        angle = torch.complex(cos[..., : rope // 2], sin[..., : rope // 2])
+        rotated = torch.view_as_real(torch.view_as_complex(pairs) * angle).flatten(-2)
+        return torch.cat((states[..., : dim - rope], rotated.to(states.dtype)), dim=-1)
+
+    query = module.q_b_proj(module.q_a_norm(module.q_a_proj(hidden)))
+    query = query.view(batch, length, heads, dim)
+    if node.q_head_norm:
+        scale = torch.rsqrt(query.float().square().mean(-1, keepdim=True) + 1e-6)
+        query = query * scale.to(query.dtype)
+    kv = module.kv_norm(module.kv_proj(torch.cat((context, hidden), dim=1)))
+    if embeddings is not None:
+        cos, sin = embeddings
+        query_cos, query_sin = cos[:, -length:, None], sin[:, -length:, None]
+        query, kv = rotate(query, query_cos, query_sin), rotate(kv, cos, sin)
+    logits = torch.einsum("blhd,bkd->bhlk", query, kv) * dim**-0.5
+    logits = logits.masked_fill(~mask, -torch.inf)
+    sink = module.sinks.view(1, heads, 1, 1).expand(batch, heads, length, 1)
+    weights = torch.cat((logits, sink), dim=-1).softmax(dim=-1)[..., :-1]
+    output = torch.einsum("bhlk,bkd->blhd", weights, kv)
+    if embeddings is not None:
+        output = rotate(output, query_cos, -query_sin)
+    grouped = output.reshape(batch, length, node.o_groups, -1)
+    weight = module.o_a_proj.weight.view(node.o_groups, node.o_lora_rank, -1)
+    projected = torch.stack(
+        [grouped[:, :, group] @ weight[group].T for group in range(node.o_groups)],
+        dim=2,
+    )
+    output = module.o_b_proj(projected.flatten(2))
+    return output.masked_fill(~mask.any(-1).any(1).unsqueeze(-1), 0)
+
+
+class DeepseekV4AttentionTest(unittest.TestCase):
+    ROPE = DefaultRoPESpec(
+        interleaved=True, rope_theta=10000.0, partial_rotary_factor=1.0
+    )
+
+    def test_backends_without_lse_fail_before_allocation(self):
+        for node, backend, message in (
+            (deepseek_v4_node(), "sdpa", "eager or flex_attention"),
+            (deepseek_v4_node(), "fa", "eager or flex_attention"),
+            (deepseek_v4_node(attention_dropout=0.1), "flex_attention", "dropout"),
+        ):
+            with patch("torch.nn.Linear") as allocate:
+                with self.assertRaisesRegex(ValueError, message):
+                    build(node, NoRoPESpec(), backend=backend)
+                allocate.assert_not_called()
+
+    @staticmethod
+    def _randomize(module):
+        torch.manual_seed(0)
+        with torch.no_grad():
+            for parameter in module.parameters():
+                parameter.normal_(std=0.5)
+
+    def test_outputs_and_gradients_match_the_inference_attention(self):
+        for q_head_norm, rope in (
+            (False, self.ROPE),
+            (True, self.ROPE),
+            (False, NoRoPESpec()),
+        ):
+            with self.subTest(q_head_norm=q_head_norm, rope=type(rope).__name__):
+                node = deepseek_v4_node(q_head_norm=q_head_norm)
+                module = build(node, rope)
+                self._randomize(module)
+                # Transformers' DeepseekV4Attention names; o_a_proj keeps the checkpoint's 2-D layout.
+                self.assertEqual(
+                    {
+                        name: tuple(value.shape)
+                        for name, value in module.state_dict().items()
+                    },
+                    {
+                        "q_a_proj.weight": (6, 16),
+                        "q_a_norm.weight": (6,),
+                        "q_b_proj.weight": (64, 6),
+                        "kv_proj.weight": (16, 16),
+                        "kv_norm.weight": (16,),
+                        "o_a_proj.weight": (6, 32),
+                        "o_b_proj.weight": (16, 6),
+                        "sinks": (4,),
+                    },
+                )
+                hidden, context = torch.randn(2, 4, 16), torch.randn(2, 3, 16)
+                upstream = torch.randn(2, 4, 16)
+                layout = layout_for(hidden, 3)
+                layout.visibility[:, :, -1] = False
+                mask = dense_attention_mask(
+                    layout, is_causal=node.is_causal, sliding_window=node.sliding_window
+                )
+                rotary = build_rotary(rope, head_dim=node.qk_rope_head_dim)
+                embeddings = (
+                    None if rotary is None else rotary(hidden, layout.key_positions)
+                )
+
+                def run(forward):
+                    module.zero_grad()
+                    x = hidden.clone().requires_grad_()
+                    c = context.clone().requires_grad_()
+                    output = forward(x, c)
+                    output.backward(upstream)
+                    grads = {n: p.grad.clone() for n, p in module.named_parameters()}
+                    return {
+                        "output": output.detach(),
+                        "hidden": x.grad,
+                        "context": c.grad,
+                    } | grads
+
+                ours = run(
+                    lambda x, c: module(
+                        x,
+                        attention=prepare(module, layout, 2),
+                        position_embeddings=embeddings,
+                        target_context=c,
+                    )
+                )
+                theirs = run(
+                    lambda x, c: deepseek_v4_reference(module, x, c, embeddings, mask)
+                )
+                for name, expected in theirs.items():
+                    torch.testing.assert_close(
+                        ours[name], expected, rtol=1e-4, atol=1e-5, msg=name
+                    )
+                self.assertEqual(ours["output"][:, -1].count_nonzero().item(), 0)
+                self.assertGreater(ours["sinks"].abs().sum().item(), 0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_flex_matches_eager_outputs_and_gradients(self):
+        node = deepseek_v4_node()
+        eager = build(node, self.ROPE, device="cuda")
+        self._randomize(eager)
+        flex = build(node, self.ROPE, backend="flex_attention", device="cuda")
+        flex.load_state_dict(eager.state_dict())
+        hidden = torch.randn(1, 4, 16, device="cuda")
+        context = torch.randn(1, 3, 16, device="cuda")
+        layout = replace(
+            layout_for(hidden, 3),
+            active_queries=torch.ones(1, 4, device="cuda", dtype=torch.bool),
+        )
+        layout.visibility[:, :, -1] = False
+        rotary = build_rotary(self.ROPE, head_dim=node.qk_rope_head_dim)
+        embeddings = rotary(hidden, layout.key_positions)
+        results = []
+        for module in (eager, flex):
+            x = hidden.clone().requires_grad_()
+            output = module(
+                x,
+                attention=prepare(module, layout, 1),
+                position_embeddings=embeddings,
+                target_context=context,
+            )
+            output.square().sum().backward()
+            self.assertEqual(output[:, -1].count_nonzero().item(), 0)
+            self.assertGreater(module.sinks.grad.abs().sum().item(), 0)
+            results.append((output, x.grad, *(p.grad for p in module.parameters())))
+        torch.testing.assert_close(results[0], results[1], rtol=3e-4, atol=3e-5)
 
 
 class MLATest(unittest.TestCase):
