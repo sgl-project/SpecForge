@@ -68,6 +68,7 @@
     "block": {
       "block_size": 7
     },
+    "context_window": null,
     "target_features": {
       "hidden_size": 32,
       "mask_token_id": 63,
@@ -82,7 +83,9 @@
       "rank": 8
     },
     "confidence": {
-      "with_markov": true
+      "with_markov": true,
+      "input": "post_norm",
+      "bias": true
     }
   },
   "target_bindings": [

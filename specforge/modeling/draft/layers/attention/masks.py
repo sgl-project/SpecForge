@@ -48,16 +48,20 @@ class ContextBlocks:
     slots; keys are the context rows followed by those queries. Block ``n`` of
     row ``b`` sees the context rows before ``context_lengths[b, n]`` that are
     ``context_valid``, and every slot of its own block. Inactive blocks see
-    nothing. Lengths lie in ``[0, context rows]``.
+    nothing. Lengths lie in ``[0, context rows]``. ``context_window`` keeps only
+    the last that many of those context rows, the same rows for every slot.
     """
 
     block_size: int
     context_lengths: Tensor
     context_valid: Tensor
     active_blocks: Tensor
+    context_window: int | None = None
 
     def __post_init__(self):
         positive_int("block_size", self.block_size)
+        if self.context_window is not None:
+            positive_int("context_window", self.context_window)
         lengths, valid, active = (
             self.context_lengths,
             self.context_valid,
@@ -95,9 +99,12 @@ class ContextBlocks:
             is_context = k < num_context
             # zero non-context indices before indexing context_valid
             context_k = torch.where(is_context, k, 0)
-            context_visible = (
-                k < self.context_lengths[b_blocks, block_id]
-            ) & self.context_valid[b % self.context_valid.shape[0], context_k]
+            lengths = self.context_lengths[b_blocks, block_id]
+            context_visible = (k < lengths) & self.context_valid[
+                b % self.context_valid.shape[0], context_k
+            ]
+            if self.context_window is not None:
+                context_visible = context_visible & (k >= lengths - self.context_window)
             draft_visible = ((k - num_context) // self.block_size) == block_id
             visible = torch.where(is_context, context_visible, draft_visible)
         return visible & self.active_blocks[b_blocks, block_id]
@@ -107,9 +114,10 @@ class ContextBlocks:
         batch, count = self.context_lengths.shape
         device = self.context_lengths.device
         rows = torch.arange(self.num_context_rows, device=device)
-        context_visible = (rows < self.context_lengths[..., None]) & self.context_valid[
-            :, None, :
-        ]
+        lengths = self.context_lengths[..., None]
+        context_visible = (rows < lengths) & self.context_valid[:, None, :]
+        if self.context_window is not None:
+            context_visible &= rows >= lengths - self.context_window
         context_visible = context_visible.repeat_interleave(self.block_size, dim=1)
         block_ids = torch.arange(count, device=device).repeat_interleave(
             self.block_size
