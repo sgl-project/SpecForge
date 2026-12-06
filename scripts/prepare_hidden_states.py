@@ -38,7 +38,11 @@ from specforge.data.preprocessing import (
     build_eagle3_dataset,
     generate_vocab_mapping_file,
 )
-from specforge.offline_capture import OfflineCaptureClient
+from specforge.offline_capture import (
+    OfflineCaptureClient,
+    VllmOfflineCaptureClient,
+    vllm_server_args,
+)
 from specforge.utils import (
     load_tokenizer,
     print_args_with_dots,
@@ -101,6 +105,17 @@ def parse_args():
 
     inference_group = parser.add_argument_group("inference")
     inference_group.add_argument("--server-urls", nargs="+", required=True)
+    inference_group.add_argument(
+        "--capture-backend",
+        choices=("sglang", "vllm"),
+        default="sglang",
+        help=(
+            "sglang: SGLang servers with the capture plugin and Mooncake. "
+            "vllm: vLLM servers with extract_hidden_states and "
+            "ExampleHiddenStatesConnector (auxiliary-feature algorithms only; "
+            "the client must see the server's shared_storage_path)"
+        ),
+    )
     inference_group.add_argument("--capture-timeout", type=float, default=300.0)
     inference_group.add_argument("--batch-size", type=int, default=32)
 
@@ -319,6 +334,16 @@ def build_capture_client(args, model_config, plan):
             plan.draft_config.spec_config.mtp_conditioning.hidden_size,
             hidden_size,
             context="offline capture",
+        )
+    if getattr(args, "capture_backend", "sglang") == "vllm":
+        return VllmOfflineCaptureClient(
+            args.server_urls,
+            target_model_path=args.target_model_path,
+            capture_layers=plan.capture_layers,
+            layout=plan.layout,
+            target_hidden_size=hidden_size,
+            mtp_hidden_size=mtp_hidden_size,
+            timeout_s=args.capture_timeout,
         )
     return OfflineCaptureClient(
         args.server_urls,
@@ -567,6 +592,18 @@ def main():
             f"capture method {capture_plan.capture_method!r}, layers: "
             f"{list(capture_plan.capture_layers)}"
         )
+        if args.capture_backend == "vllm" and _rank() == 0:
+            import shlex
+
+            flags = vllm_server_args(
+                capture_plan.capture_layers,
+                "<shared dir>",
+                served_model_name=args.target_model_path,
+            )
+            print(
+                "vLLM capture servers need: "
+                + " ".join(shlex.quote(flag) for flag in flags)
+            )
 
         target_vocab_size = capture_plan.draft_config.vocab_size
         if draft_vocab_size > target_vocab_size:
