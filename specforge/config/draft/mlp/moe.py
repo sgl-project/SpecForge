@@ -7,7 +7,7 @@ from .._validation import boolean, nonempty_string, positive_int, positive_numbe
 from .base import FFNSpec
 from .dense import SUPPORTED_ACTIVATIONS
 
-ROUTER_SCORINGS = frozenset({"softmax", "sigmoid"})
+ROUTER_SCORINGS = frozenset({"softmax", "sigmoid", "sqrtsoftplus"})
 EXPERT_ACTIVATIONS = SUPPORTED_ACTIVATIONS | {"relu2"}
 
 
@@ -39,6 +39,8 @@ class MoEExpertSpec:
     intermediate_size: int
     hidden_act: str
     gated: bool
+    # Caps gate from above and clamps up to [-limit, limit] (DeepSeek-V4's swiglu_limit); None is unclamped.
+    act_limit: float | None
 
     def __post_init__(self):
         positive_int("intermediate_size", self.intermediate_size)
@@ -49,6 +51,15 @@ class MoEExpertSpec:
                 f"supported: {sorted(EXPERT_ACTIVATIONS)}"
             )
         boolean("gated", self.gated)
+        if self.act_limit is not None:
+            positive_number("act_limit", self.act_limit)
+            if not self.gated:
+                raise ValueError("act_limit requires a gated expert")
+
+    @classmethod
+    def absent_field_defaults(cls):
+        """Fields that artifacts written before they existed do not carry."""
+        return {"act_limit": None}
 
 
 @dataclass(frozen=True, kw_only=True)

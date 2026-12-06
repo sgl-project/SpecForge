@@ -29,7 +29,7 @@ def _decode_value(annotation, value, path):
             if not isinstance(node, annotation):
                 raise ValueError(f"{path}: expected {annotation.__name__}")
             return node
-        return decode_node(annotation, value, path)
+        return decode_node(annotation, value, path, fill_absent=True)
     if origin is tuple:
         if not isinstance(value, (list, tuple)):
             raise ValueError(f"{path}: expected an array")
@@ -59,7 +59,9 @@ def _describe(value) -> str:
     return type(value).__name__
 
 
-def decode_node(schema: type, payload: Mapping, path: str):
+def decode_node(
+    schema: type, payload: Mapping, path: str, *, fill_absent: bool = False
+):
     if not isinstance(payload, Mapping):
         raise ValueError(f"{path}: expected a configuration object")
     annotations = get_type_hints(schema)
@@ -72,6 +74,10 @@ def decode_node(schema: type, payload: Mapping, path: str):
         )
         for name, value in payload.items()
     }
+    if fill_absent:
+        # A nested node may declare fields that older artifacts do not carry.
+        defaults = getattr(schema, "absent_field_defaults", dict)()
+        values = {**defaults, **values}
     return _construct(schema, values, path)
 
 
