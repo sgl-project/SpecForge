@@ -246,10 +246,13 @@ def build_query_kwargs(args, messages, max_tokens=None):
     if args.repetition_penalty is not None:
         # Not an OpenAI field; SGLang and vLLM read it from the request body.
         extra_body["repetition_penalty"] = args.repetition_penalty
-    if args.reasoning == "disable":
-        extra_body["chat_template_kwargs"] = {"enable_thinking": False}
-    elif args.reasoning == "save":
-        extra_body["chat_template_kwargs"] = {"enable_thinking": True}
+    if args.reasoning in ("disable", "save"):
+        # Most chat templates read enable_thinking; SGLang's DeepSeek-V4.1 renderer reads thinking.
+        thinking = args.reasoning == "save"
+        extra_body["chat_template_kwargs"] = {
+            "enable_thinking": thinking,
+            "thinking": thinking,
+        }
     if extra_body:
         query_kwargs["extra_body"] = extra_body
     if args.is_gpt_oss:
