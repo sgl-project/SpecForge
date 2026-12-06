@@ -297,8 +297,8 @@ class TestRegenerationGuards(TestCase):
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(
-            calls[0]["extra_body"]["chat_template_kwargs"]["enable_thinking"],
-            True,
+            calls[0]["extra_body"]["chat_template_kwargs"],
+            {"enable_thinking": True, "thinking": True},
         )
         history_assistant = calls[1]["messages"][1]
         self.assertEqual(history_assistant["content"], "first answer")
