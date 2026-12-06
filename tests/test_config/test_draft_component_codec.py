@@ -188,11 +188,6 @@ class ComponentCodecTest(unittest.TestCase):
                 self.assertEqual(encode_component("mlp", node), payload)
                 restored = decode_component("mlp", json.loads(json.dumps(payload)))
                 self.assertEqual((restored, hash(restored)), (node, hash(node)))
-        # A payload written before act_limit existed reads back unclamped and is written in full.
-        older = json.loads(json.dumps(qwen))
-        for name in ("experts", "shared_expert"):
-            del older[name]["act_limit"]
-        self.assertEqual(encode_component("mlp", decode_component("mlp", older)), qwen)
         for payload, message in (
             ({**MOE, "norm_topk_prob": False}, "unknown fields"),
             ({**MOE, "router": {**MOE["router"], "top_k": 1}}, "router: unknown"),

@@ -13,7 +13,13 @@ from specforge.config.draft.architecture.dspark import (
     ConfidenceHeadSpec,
     MarkovHeadSpec,
 )
-from specforge.config.draft.codec import decode_config, encode_config, parse_draft
+from specforge.config.draft.codec import (
+    decode_config,
+    encode_config,
+    fill_absent_spec_defaults,
+    parse_draft,
+)
+from specforge.config.draft.mlp import MoEExpertSpec, MoEFFNSpec, MoERouterSpec
 from tests.test_config.draft_fixtures import draft_config
 
 
@@ -145,10 +151,41 @@ class DSparkSpecTest(unittest.TestCase):
             {"with_markov": True, "input": "pre_norm", "bias": False},
         )
         self.assertEqual(decode_config(payload), node)
-        # an artifact written before the two fields existed keeps its head as it was
-        payload["spec_config"]["confidence"] = {"with_markov": True}
-        restored = decode_config(payload).spec_config.confidence
-        self.assertEqual((restored.input, restored.bias), ("post_norm", True))
+
+    def test_an_older_record_fills_to_the_encoding_a_resume_compares(self):
+        """Nested nodes gained fields older records lack; only the boundary fills them."""
+        expert = MoEExpertSpec(
+            intermediate_size=64, hidden_act="silu", gated=True, act_limit=None
+        )
+        moe = MoEFFNSpec(
+            num_experts=4,
+            num_experts_per_tok=1,
+            experts=expert,
+            shared_expert=expert,
+            shared_expert_gate=False,
+            router=MoERouterSpec(
+                scoring="softmax",
+                normalize_top_k=False,
+                route_scale=1.0,
+                expert_bias=True,
+            ),
+        )
+        node = draft_config(
+            architecture="DSparkDraftModel",
+            spec_config=dspark_spec(),
+            mlp_configs={"dense": moe},
+        )
+        payload = encode_config(node)
+        older = json.loads(json.dumps(payload))
+        del older["spec_config"]["context_window"]
+        older["spec_config"]["confidence"] = {"with_markov": True}
+        for name in ("experts", "shared_expert"):
+            del older["mlp_configs"]["dense"][name]["act_limit"]
+        with self.assertRaisesRegex(ValueError, "missing fields"):
+            decode_config(older)
+        # On resume the trainer compares this filled record with the run's encoding.
+        self.assertEqual(fill_absent_spec_defaults(older), payload)
+        self.assertEqual(parse_draft(older, target_config=None), node)
 
     def test_target_context_constraints_are_shared_without_algorithm_inheritance(self):
         spec = dspark_spec()
