@@ -96,3 +96,47 @@ batches and use `--capture-timeout` appropriate to the target.
 
 The service still runs SGLang's normal prefill/logits path with
 `max_new_tokens=0`; this migration does not bypass the target LM head.
+
+## Capture with vLLM
+
+For algorithms whose offline features are auxiliary hidden states only
+(`dflash`, `dflash2` and `domino`), a stock vLLM server can produce the same
+files without SGLang or Mooncake. vLLM's `extract_hidden_states` speculative
+method and `ExampleHiddenStatesConnector` save each request's hidden states to
+a safetensors file; the client reads it from the shared storage path, checks
+the tokens and shape, writes the usual `.ckpt` record and deletes the file.
+EAGLE3 and DSpark also persist the post-norm final hidden state, which vLLM
+does not export, so they still need the SGLang plugin.
+
+`target_layer_ids` name the output of layer `k`; vLLM's
+`eagle_aux_hidden_state_layer_ids` name the input of layer `i`, so the server is
+launched with `k + 1`. The preparation script prints the exact flags. For
+`specforge/config/draft/presets/qwen3-4b-dflash.yaml` (layers 1, 9, 17, 25, 33):
+
+```bash
+vllm serve Qwen/Qwen3-4B --port 8000 --served-model-name Qwen/Qwen3-4B \
+  --speculative-config '{"method": "extract_hidden_states", "num_speculative_tokens": 1, "draft_model_config": {"hf_config": {"eagle_aux_hidden_state_layer_ids": [2, 10, 18, 26, 34]}}}' \
+  --kv-transfer-config '{"kv_connector": "ExampleHiddenStatesConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"shared_storage_path": "/dev/shm/specforge-hs"}}'
+```
+
+```bash
+python scripts/prepare_hidden_states.py --capture-backend vllm \
+  --server-urls http://127.0.0.1:8000 \
+  --target-model-path Qwen/Qwen3-4B \
+  --draft specforge/config/draft/presets/qwen3-4b-dflash.yaml \
+  --data-path ./cache/dataset/sharegpt_train.jsonl \
+  --output-path ./cache/hidden_states/qwen3-4b-dflash-sharegpt \
+  --chat-template qwen --max-length 3072 --batch-size 32
+```
+
+- `--served-model-name` must equal `--target-model-path`: the client checks
+  `/v1/models`, and vLLM may otherwise report a resolved local path.
+- The client must see `shared_storage_path` (same host, or a shared
+  filesystem). A RAM filesystem such as `/dev/shm` is fastest. Keep the
+  connector's default `use_synchronization_lock`; the client waits on each
+  file's lock until the server has finished writing it.
+- vLLM cannot report which layers it captures, so the client checks the layer
+  count, hidden size and token ids of every file. Use the printed flags.
+- Each batch is sent as concurrent `max_tokens=1` completions, so vLLM's
+  scheduler batches the prefills. Resume, worker sharding and output layout are
+  the same as above.
