@@ -131,6 +131,10 @@ class CanonicalDSparkTest(unittest.TestCase):
         self.assertIsNotNone(hidden_only.pre_norm_hidden_states)
         with self.assertRaisesRegex(ValueError, "pre_norm_hidden"):
             model.project(output.hidden_states, predecessor_ids=previous)
+        # The fp32 projection also runs on a meta build, where autocast is refused.
+        meta = build_draft_model(replace(config, spec_config=spec), device="meta")
+        empty = torch.empty(2, 8, meta.confidence_head.proj.in_features, device="meta")
+        self.assertEqual(meta.confidence_head(empty).shape, (2, 8))
 
     def test_binding_checkpoint_and_hf_restore(self):
         config = model_config(bound=True)

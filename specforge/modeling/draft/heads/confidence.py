@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -28,7 +30,11 @@ class AcceptRatePredictor(nn.Module):
             return self.proj(features).squeeze(-1)
         # As DeepSeek does for a readout that is not normalized: project in fp32.
         bias = None if self.proj.bias is None else self.proj.bias.float()
-        with torch.autocast(device_type=features.device.type, enabled=False):
+        with (
+            nullcontext()
+            if features.is_meta
+            else torch.autocast(device_type=features.device.type, enabled=False)
+        ):
             return F.linear(features.float(), self.proj.weight.float(), bias).squeeze(
                 -1
             )
