@@ -293,6 +293,30 @@ class TestTemplatePreprocessing(unittest.TestCase):
             messages=self.reasoning_multi_turn_messages,
         )
 
+    def test_deepseek_v41_template_matches_the_official_encoder(self):
+        """The repository's chat_template.jinja against its Python encoder's golden cases."""
+        tokenizer = load_tokenizer("deepseek-ai/DeepSeek-V4.1-Flash")
+        path = os.path.join(self.REF_DIR, "deepseek-v4.1_official-encoding-cases.json")
+        with open(path, encoding="utf-8") as f:
+            cases = json.load(f)
+        for case in cases:
+            for message in case["messages"]:
+                for call in message.get("tool_calls") or []:
+                    # Parsers decode JSON-string arguments before rendering.
+                    if isinstance(call["function"]["arguments"], str):
+                        call["function"]["arguments"] = json.loads(
+                            call["function"]["arguments"]
+                        )
+            with self.subTest(case=case["name"]):
+                rendered = tokenizer.apply_chat_template(
+                    case["messages"],
+                    tools=case["tools"],
+                    tokenize=False,
+                    add_generation_prompt=case["add_generation_prompt"],
+                    **case["kwargs"],
+                )
+                self.assertEqual(rendered, case["expected"])
+
     def test_deepseek_r1_distill(self):
         self._run_template_test(
             "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "deepseek-r1-distill"
