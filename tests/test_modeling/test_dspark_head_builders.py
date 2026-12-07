@@ -22,7 +22,9 @@ class DSparkHeadBuilderTest(unittest.TestCase):
                 node, vocab_size=16, hidden_size=8, device="meta", dtype=torch.bfloat16
             )
             confidence = AcceptRatePredictor(
-                ConfidenceHeadSpec(with_markov=True).input_width(8, node),
+                ConfidenceHeadSpec(
+                    with_markov=True, input="post_norm", bias=True
+                ).input_width(8, node),
                 device="meta",
                 dtype=torch.bfloat16,
             )
@@ -56,6 +58,19 @@ class DSparkHeadBuilderTest(unittest.TestCase):
                     for p in head.parameters()
                 )
             )
+
+    def test_confidence_bias_and_fp32_projection(self):
+        torch.manual_seed(0)
+        plain = AcceptRatePredictor(8)
+        self.assertEqual(sorted(plain.state_dict()), ["proj.bias", "proj.weight"])
+        head = AcceptRatePredictor(8, bias=False, fp32=True, dtype=torch.bfloat16)
+        self.assertEqual(sorted(head.state_dict()), ["proj.weight"])
+        features = 50 * torch.randn(2, 3, 8, dtype=torch.bfloat16)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            scores = head(features)
+        self.assertEqual(scores.dtype, torch.float32)
+        expected = features.float() @ head.proj.weight.float().squeeze(0)
+        torch.testing.assert_close(scores, expected, rtol=0, atol=0)
 
     def test_none_and_invalid_nodes(self):
         self.assertIsNone(build_markov_head(None, vocab_size=16, hidden_size=8))

@@ -88,11 +88,44 @@ tracking are also config features rather than custom launchers; see the
 ## Draft components and architectures
 
 Copy a YAML file from `specforge/config/draft/presets/` and pass its path as
-`draft` in the run config. Named `attention_configs` select GQA, MHA or MLA;
+`draft` in the run config. Named `attention_configs` select GQA, MHA, MLA or
+DeepSeek-V4's attention;
 `mlp_configs` define FFNs; `layer_configs` composes these nodes and `layer_types`
 selects one named layer per position. Attention direction and sliding windows are
 explicit on each attention node. Changing components does not require a new
 training launcher.
+
+`type: deepseek_v4` is the attention of DeepSeek-V4 and V4.1: low-rank queries
+(`q_lora_rank`), one key/value head shared by every query head, a learned sink per
+head inside the softmax, RoPE on the trailing `qk_rope_head_dim` of each head, and an
+output projection in `o_groups` groups of rank `o_lora_rank`.
+
+```yaml
+attention_configs:
+  deepseek_v4:
+    type: deepseek_v4
+    rope_parameters: null
+    num_attention_heads: 64
+    head_dim: 512
+    qk_rope_head_dim: 64
+    q_lora_rank: 1280
+    o_groups: 8
+    o_lora_rank: 1024
+    q_head_norm: false    # true: DeepSeek-V4's per-head query norm; false: DeepSeek-V4.1
+    is_causal: false
+    sliding_window: null
+    attention_dropout: 0.0
+```
+
+The sink needs the attention's log-sum-exp, so this node trains on `eager` or
+`flex_attention` and refuses `sdpa`.
+
+DSpark has three options for DeepSeek's own drafts, all off unless set:
+`spec_config.context_window` lets every block read only the last that many context
+positions before its anchor, `confidence.input: pre_norm` makes the confidence head
+score the backbone's output before the final norm instead of after it, and
+`confidence.bias: false` drops that head's bias. The SGLang converter targets SGLang's
+generic DSpark draft, which has none of the three, and refuses a draft that sets them.
 
 `residual_config` sets the residual layout of the whole model. `standard` is one
 stream. `mhc` is DeepSeek's manifold-constrained hyper-connections: every sublayer
