@@ -39,6 +39,7 @@ class MoEExpertSpec:
     intermediate_size: int
     hidden_act: str
     gated: bool
+    swiglu_limit: float | None
 
     def __post_init__(self):
         positive_int("intermediate_size", self.intermediate_size)
@@ -49,6 +50,17 @@ class MoEExpertSpec:
                 f"supported: {sorted(EXPERT_ACTIVATIONS)}"
             )
         boolean("gated", self.gated)
+        if self.swiglu_limit is not None:
+            positive_number("swiglu_limit", self.swiglu_limit)
+            if not (self.gated and self.hidden_act in ("silu", "swish")):
+                raise ValueError(
+                    "swiglu_limit requires a SwiGLU expert: gated with silu"
+                )
+
+    @classmethod
+    def absent_field_defaults(cls):
+        """Fields that artifacts written before they existed do not carry."""
+        return {"swiglu_limit": None}
 
 
 @dataclass(frozen=True, kw_only=True)

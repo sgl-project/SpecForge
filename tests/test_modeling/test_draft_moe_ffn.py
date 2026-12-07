@@ -36,9 +36,12 @@ def router_spec(**overrides):
     return MoERouterSpec(**{**values, **overrides})
 
 
-def expert_spec(intermediate_size=32, hidden_act="silu", gated=True):
+def expert_spec(intermediate_size=32, hidden_act="silu", gated=True, swiglu_limit=None):
     return MoEExpertSpec(
-        intermediate_size=intermediate_size, hidden_act=hidden_act, gated=gated
+        intermediate_size=intermediate_size,
+        hidden_act=hidden_act,
+        gated=gated,
+        swiglu_limit=swiglu_limit,
     )
 
 
