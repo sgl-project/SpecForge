@@ -97,8 +97,10 @@ class TopKRouter(nn.Module):
             scores = logits.softmax(dim=-1)
         elif self.config.scoring == "sigmoid":
             scores = torch.sigmoid(logits)
-        else:  # sqrtsoftplus, DeepSeek-V4
+        elif self.config.scoring == "sqrtsoftplus":  # DeepSeek-V4
             scores = F.softplus(logits).sqrt()
+        else:
+            raise ValueError(f"unsupported router scoring {self.config.scoring!r}")
         # bias shifts selection only; weights use unshifted scores
         choice = scores if self.expert_bias is None else scores + self.expert_bias
         indices = choice.topk(self.top_k, dim=-1).indices
