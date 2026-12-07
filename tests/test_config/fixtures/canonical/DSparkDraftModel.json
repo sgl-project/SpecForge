@@ -83,7 +83,9 @@
       "rank": 8
     },
     "confidence": {
-      "with_markov": true
+      "with_markov": true,
+      "input": "post_norm",
+      "bias": true
     }
   },
   "target_bindings": [
