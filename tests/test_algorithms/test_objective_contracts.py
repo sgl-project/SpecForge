@@ -162,6 +162,26 @@ class ObjectiveContractTest(unittest.TestCase):
         self.assertEqual(captured[0].weights.flatten().tolist(), [1.0, 0.0, 0.0, 0.0])
         self.assertEqual(result.denominator.item(), 1)
         self.assertIn("acc", result.ratios)
+        layout = captured[0].layer_inputs[0].attention_layout
+        self.assertIsNone(layout.context_blocks.context_window)
+        # The spec's block-anchored window reaches the layout the layers attend with.
+        windowed = replace(
+            config, spec_config=replace(config.spec_config, context_window=2)
+        )
+        runtime = build_objective_model(
+            build_draft_model(windowed),
+            options={"num_anchors": 1},
+            target_head=nn.Linear(32, config.vocab_size),
+        )
+        with patch(
+            "specforge.algorithms.objectives.protocols.dspark.prepare_blocks",
+            side_effect=prepare,
+        ):
+            self.assertTrue(
+                torch.isfinite(runtime(batch, step=0, total_steps=None).loss)
+            )
+        layout = captured[1].layer_inputs[0].attention_layout
+        self.assertEqual(layout.context_blocks.context_window, 2)
 
     def test_common_loss_and_weighting_keep_selector(self):
         config = dflash2_config()

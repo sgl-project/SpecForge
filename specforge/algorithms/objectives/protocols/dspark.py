@@ -75,12 +75,14 @@ class DSparkObjective:
 
     def __call__(self, runtime, batch, **context):
         model = runtime.draft_model
-        protocol = model.config.draft.spec_config.protocol
+        spec = model.config.draft.spec_config
+        protocol = spec.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
             prefix=True,
+            context_window=spec.context_window,
             sequence_parallel=runtime.sequence_parallel,
         )
         output = model(
