@@ -101,6 +101,7 @@ class DFlashObjective:
             batch,
             compute=compute,
             projection=LinearProjection(model.project, model.lm_head),
+            ordered_unit_chains=True,
         )
         chunk_size = block_chunk_size(batch)
         aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)
