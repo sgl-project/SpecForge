@@ -240,7 +240,9 @@ and fails with that rule rather than falling back.
 
 A draft's FFN may be a mixture of experts. The `mlp_configs` node `type: moe`
 holds the expert count, top-k, an `experts` sub-node (per-expert
-`intermediate_size`, `hidden_act`, `gated`), an optional `shared_expert` sub-node
+`intermediate_size`, `hidden_act`, `gated`, and `swiglu_limit`: a clamp of a SwiGLU
+expert, the gate from above and the up branch on both sides, or `null`), an
+optional `shared_expert` sub-node
 of the same shape (gated as in Qwen and DeepSeek, or Nemotron's non-gated `relu2`
 MLP) with an optional sigmoid `shared_expert_gate`, and a `router` sub-node: `softmax`,
 `sigmoid` or DeepSeek-V4's `sqrtsoftplus` scoring, top-k renormalization (rejected with top-1, where it would fix

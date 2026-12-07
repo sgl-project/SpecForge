@@ -260,13 +260,13 @@ class MoEFFNTest(unittest.TestCase):
         for name, param in expert.named_parameters():
             self.assertIsNotNone(param.grad, name)
 
-    def test_deepseek_v4_scoring_matches_the_inference_moe(self):
-        """sqrtsoftplus routing against DeepSeek-V4.1's per-expert MoE."""
+    def test_deepseek_v4_scoring_and_swiglu_limit_match_the_inference_moe(self):
+        """sqrtsoftplus routing and the SwiGLU clamp against DeepSeek-V4.1's per-expert MoE."""
         torch.manual_seed(0)
-        width = 16
+        limit, width = 0.5, 16
         spec = moe_spec(
-            experts=expert_spec(width),
-            shared_expert=expert_spec(width),
+            experts=expert_spec(width, swiglu_limit=limit),
+            shared_expert=expert_spec(width, swiglu_limit=limit),
             router=router_spec(
                 scoring="sqrtsoftplus", route_scale=1.5, expert_bias=True
             ),
@@ -274,14 +274,14 @@ class MoEFFNTest(unittest.TestCase):
         module = MoEFFN(spec, hidden_size=H)
         with torch.no_grad():
             for parameter in module.parameters():
-                parameter.normal_(std=0.2)
+                parameter.normal_(std=0.2)  # wide enough for the clamp to bind
             module.gate.expert_bias.normal_(std=0.1)
         x = torch.randn(2, 5, H, requires_grad=True)
         upstream = torch.randn(2, 5, H)
 
         def expert(gate_proj, up_proj, down_proj, hidden):
-            gate = F.linear(hidden, gate_proj)
-            up = F.linear(hidden, up_proj)
+            gate = F.linear(hidden, gate_proj).clamp(max=limit)
+            up = F.linear(hidden, up_proj).clamp(min=-limit, max=limit)
             return F.linear(F.silu(gate) * up, down_proj)
 
         def reference(hidden):
@@ -326,6 +326,25 @@ class MoEFFNTest(unittest.TestCase):
             )
         _, _, weights = module.gate(x.detach().reshape(-1, H))
         torch.testing.assert_close(weights.sum(-1), torch.full((10,), 1.5))
+        # The clamp binds here: the same weights without a limit give another output.
+        unclamped = MoEFFN(
+            moe_spec(
+                experts=expert_spec(width),
+                shared_expert=expert_spec(width),
+                router=spec.router,
+            ),
+            hidden_size=H,
+        )
+        unclamped.load_state_dict(module.state_dict())
+        self.assertGreater((unclamped(x) - ours[0]).abs().max().item(), 1e-3)
+        # A fused SwiGLU kernel receives the clamped gate and up.
+        seen = []
+        module.shared_expert.liger_swiglu = lambda gate, up: (
+            seen.append((gate, up)) or F.silu(gate) * up
+        )
+        torch.testing.assert_close(module(x), ours[0], rtol=0, atol=0)
+        self.assertLessEqual(seen[0][0].max().item(), limit)
+        self.assertLessEqual(seen[0][1].abs().max().item(), limit)
 
     def test_configure_kernels_probes_the_expert_widths(self):
         aligned = torch.nn.Sequential(
