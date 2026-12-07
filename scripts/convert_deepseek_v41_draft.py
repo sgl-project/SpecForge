@@ -6,6 +6,8 @@ per byte) with one e8m0 ``.scale`` per 32 inputs, one tensor per expert. Only co
 the index and the shards that hold ``mtp.*`` are read.
 """
 
+FP8_BLOCK = 32
+
 
 def draft_values(text) -> dict:
     """The draft's canonical configuration from the checkpoint's text configuration."""
@@ -102,3 +104,12 @@ def draft_values(text) -> dict:
         "target_bindings": ["embed_tokens", "lm_head"],
         "target_logit_transform": {"type": "none"},
     }
+
+
+def dequantize_fp8(weight, scale):
+    """e4m3 ``[out, in]`` with one e8m0 scale per 32x32 block, as bf16."""
+    out, width = weight.shape
+    if (scale.shape[0] * FP8_BLOCK, scale.shape[1] * FP8_BLOCK) != (out, width):
+        raise ValueError(f"FP8 scale {tuple(scale.shape)} does not fit {(out, width)}")
+    blocks = weight.float().view(out // FP8_BLOCK, FP8_BLOCK, width // FP8_BLOCK, -1)
+    return (blocks * scale.float()[:, None, :, None]).view(out, width).bfloat16()

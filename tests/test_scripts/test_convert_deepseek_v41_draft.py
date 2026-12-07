@@ -3,9 +3,10 @@
 import unittest
 from pathlib import Path
 
+import torch
 import yaml
 
-from scripts.convert_deepseek_v41_draft import draft_values
+from scripts.convert_deepseek_v41_draft import dequantize_fp8, draft_values
 from specforge.config.draft.codec import parse_draft
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,11 +50,27 @@ OFFICIAL_TEXT = {
 }
 
 
+def _scales(*shape):
+    """e8m0 scales: powers of two from 1/8 to 2."""
+    return torch.randint(124, 129, shape, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+
 class ConvertDeepseekV41DraftTest(unittest.TestCase):
     def test_official_configuration_derives_the_preset(self):
         derived = parse_draft(draft_values(OFFICIAL_TEXT), target_config=OFFICIAL_TEXT)
         preset = parse_draft(yaml.safe_load(PRESET.read_text()), target_config=None)
         self.assertEqual(derived, preset)
+
+    def test_scales_that_do_not_tile_their_weight_are_refused(self):
+        for dequantize, weight, scale in (
+            (
+                dequantize_fp8,
+                torch.zeros(33, 64).to(torch.float8_e4m3fn),
+                _scales(1, 2),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "does not fit"):
+                dequantize(weight, scale)
 
 
 if __name__ == "__main__":
