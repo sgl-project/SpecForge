@@ -12,7 +12,7 @@ from .implementations.registry import (
 from .implementations.token_kernels import register_token_kernel
 from .losses import LossOutput, loss_registrations, register_loss
 from .plan import LossPlan, LossTerm
-from .predictions import PredictionBatch, Predictions
+from .predictions import AuxLoss, PredictionBatch, Predictions
 from .projection import DominoSuffixProjection, LinearProjection, Projection
 from .registry import (
     TrainingRequirements,
@@ -48,6 +48,7 @@ __all__ = [
     "resolve_objective",
     "protocol_registrations",
     "default_protocol",
+    "AuxLoss",
     "Predictions",
     "PredictionBatch",
     "LossOutput",

@@ -14,12 +14,21 @@ class LossDefinition:
     coefficient: float = 1.0
     modules: tuple[str, ...] = ()
     capabilities: frozenset[str] = frozenset()
+    in_plan: bool = True
+
+    def __post_init__(self):
+        if not self.in_plan and self.loss.registration.input_kind != "value":
+            raise ValueError(
+                "batch-level loss definitions (in_plan=False) require input_kind='value'"
+            )
 
 
 @dataclass(frozen=True)
 class ConfiguredLoss:
     loss: TokenLoss
     coefficient: float
+    optional: bool = False
+    in_plan: bool = True
 
 
 @dataclass(frozen=True)
@@ -40,15 +49,25 @@ class LossConfiguration:
             )
         )
 
+    @property
+    def aux_coefficients(self) -> dict[str, float]:
+        """Configured coefficients of active batch-level terms (in_plan=False)."""
+        return {
+            name: term.coefficient
+            for name, term in self.terms.items()
+            if not term.in_plan and term.coefficient != 0
+        }
+
     def bind(self, plan):
         """Bind an algorithm plan to validated settings, preserving schedule factors."""
         names = tuple(
             term.name or ("token" if term.output == "logits" else term.output)
             for term in plan.terms
         )
-        if len(set(names)) != len(names) or set(names) != set(self.terms):
+        plan_terms = {name for name, term in self.terms.items() if term.in_plan}
+        if len(set(names)) != len(names) or set(names) != plan_terms:
             raise ValueError(
-                f"Algorithm loss terms {names} do not match configured terms {tuple(self.terms)}"
+                f"Algorithm loss terms {names} do not match configured terms {tuple(plan_terms)}"
             )
         terms = tuple(
             replace(
@@ -67,6 +86,7 @@ class LossConfiguration:
             "terms": {
                 name: {**asdict(term.loss), "coefficient": term.coefficient}
                 for name, term in self.terms.items()
+                if not (term.optional and term.coefficient == 0)
             },
         }
 
@@ -126,7 +146,10 @@ def resolve_loss_configuration(objective, payload):
         if definition.capabilities - loss.registration.capabilities:
             raise ValueError(f"{path}.kind={kind!r}: lacks required capabilities")
         resolved[name] = ConfiguredLoss(
-            loss, options.get("coefficient", definition.coefficient)
+            loss,
+            options.get("coefficient", definition.coefficient),
+            optional=definition.coefficient == 0,
+            in_plan=definition.in_plan,
         )
     execution = LossExecution(fused=parsed.fused, **parsed.execution.model_dump())
     return LossConfiguration(resolved), execution
