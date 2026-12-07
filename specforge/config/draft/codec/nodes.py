@@ -6,7 +6,7 @@ from types import UnionType
 from typing import Union, get_args, get_origin, get_type_hints
 
 from .._validation import finite_number
-from ..registry import component_kind
+from ..registry import component_kind, component_schema, component_type_field
 from ._schema import _construct, serialized_fields
 
 
@@ -73,6 +73,39 @@ def decode_node(schema: type, payload: Mapping, path: str):
         for name, value in payload.items()
     }
     return _construct(schema, values, path)
+
+
+def fill_absent_node(schema: type, payload):
+    """Fill the fields `schema` and its nested nodes declare absent; decoding stays strict."""
+    if not isinstance(payload, Mapping):
+        return payload
+    annotations = get_type_hints(schema)
+    values = {
+        name: _fill_absent(annotations.get(name), value)
+        for name, value in payload.items()
+    }
+    return {**getattr(schema, "absent_field_defaults", dict)(), **values}
+
+
+def fill_absent_component(kind: str, payload):
+    """`fill_absent_node` for a component payload, whose type field names its schema."""
+    try:
+        schema = component_schema(kind, payload[component_type_field(kind)])
+    except (KeyError, TypeError, ValueError):
+        return payload  # decoding reports the malformed component
+    return fill_absent_node(schema, payload)
+
+
+def _fill_absent(annotation, value):
+    choices = [item for item in get_args(annotation) if item is not type(None)]
+    if get_origin(annotation) in (Union, UnionType) and len(choices) == 1:
+        annotation = choices[0]
+    if not (isinstance(annotation, type) and is_dataclass(annotation)):
+        return value
+    kind = component_kind(annotation)
+    if kind is None:
+        return fill_absent_node(annotation, value)
+    return fill_absent_component(kind, value)
 
 
 def encode_node(value):
