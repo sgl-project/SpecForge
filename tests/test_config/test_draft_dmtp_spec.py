@@ -169,6 +169,7 @@ class MTPConditioningSpecTest(unittest.TestCase):
                 "dspark_dropped",
                 DSparkSpec(
                     block=DraftOnlyBlockSpec(block_size=5),
+                    context_window=None,
                     target_features=tf,
                     mtp=mtp_spec(drop_anchor=True),
                     markov=MarkovHeadSpec(type="rnn", rank=8),
@@ -193,6 +194,7 @@ class MTPConditioningSpecTest(unittest.TestCase):
                 "dspark_dual",
                 DSparkSpec(
                     block=DraftOnlyBlockSpec(block_size=5),
+                    context_window=None,
                     target_features=tf,
                     mtp=mtp_spec(drop_anchor=False),
                     markov=MarkovHeadSpec(type="rnn", rank=8),

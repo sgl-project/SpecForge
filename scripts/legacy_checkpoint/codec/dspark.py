@@ -83,6 +83,7 @@ def decode_dspark(payload, *, target_config):
         architecture="DSparkDraftModel",
         spec_config=DSparkSpec(
             block=DraftOnlyBlockSpec(block_size=block_size),
+            context_window=None,
             target_features=features,
             mtp=None,
             markov=markov,

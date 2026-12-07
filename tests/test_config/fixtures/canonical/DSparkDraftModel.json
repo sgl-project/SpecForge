@@ -68,6 +68,7 @@
     "block": {
       "block_size": 7
     },
+    "context_window": null,
     "target_features": {
       "hidden_size": 32,
       "mask_token_id": 63,

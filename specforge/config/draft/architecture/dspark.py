@@ -44,6 +44,8 @@ class ConfidenceHeadSpec:
 @dataclass(frozen=True, kw_only=True)
 class DSparkSpec(ArchitectureSpec):
     block: DraftOnlyBlockSpec
+    # Each block reads only its last this many context rows (DeepSeek-V4); None reads all.
+    context_window: int | None
     target_features: TargetFeatureSpec
     mtp: MTPConditioningSpec | None
     markov: MarkovHeadSpec | None
@@ -52,6 +54,8 @@ class DSparkSpec(ArchitectureSpec):
     def __post_init__(self):
         if type(self.block) is not DraftOnlyBlockSpec:
             raise ValueError("block must be a DraftOnlyBlockSpec")
+        if self.context_window is not None:
+            positive_int("context_window", self.context_window)
         if type(self.target_features) is not TargetFeatureSpec:
             raise ValueError("target_features must be a TargetFeatureSpec")
         validate_mtp_field(self.mtp)
@@ -71,7 +75,7 @@ class DSparkSpec(ArchitectureSpec):
 
     @classmethod
     def absent_field_defaults(cls) -> Mapping[str, object]:
-        return {"mtp": None}
+        return {"mtp": None, "context_window": None}
 
     @property
     def mtp_conditioning(self) -> MTPConditioningSpec | None:
