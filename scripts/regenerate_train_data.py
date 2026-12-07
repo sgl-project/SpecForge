@@ -233,10 +233,13 @@ def build_query_kwargs(args, messages, max_tokens=None):
     extra_body = {}
     if args.top_k is not None:
         extra_body["top_k"] = args.top_k
-    if args.reasoning == "disable":
-        extra_body["chat_template_kwargs"] = {"enable_thinking": False}
-    elif args.reasoning == "save":
-        extra_body["chat_template_kwargs"] = {"enable_thinking": True}
+    if args.reasoning in ("disable", "save"):
+        # Most chat templates read enable_thinking; SGLang's DeepSeek-V4.1 renderer reads thinking.
+        thinking = args.reasoning == "save"
+        extra_body["chat_template_kwargs"] = {
+            "enable_thinking": thinking,
+            "thinking": thinking,
+        }
     if extra_body:
         query_kwargs["extra_body"] = extra_body
     if args.is_gpt_oss:

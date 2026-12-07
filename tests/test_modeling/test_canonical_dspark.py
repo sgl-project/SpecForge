@@ -2,12 +2,14 @@
 
 import copy
 import json
+import math
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
+import yaml
 from safetensors.torch import load_file, save_file
 
 from specforge.config.draft.architecture.block import DraftOnlyBlockSpec
@@ -15,8 +17,12 @@ from specforge.config.draft.architecture.dspark import (
     ConfidenceHeadSpec,
     MarkovHeadSpec,
 )
+from specforge.config.draft.attention import DeepseekV4AttentionSpec
+from specforge.config.draft.codec import parse_draft
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.mlp import DenseFFNSpec
+from specforge.config.draft.residual import MHCResidualSpec
+from specforge.config.draft.rope import DefaultRoPESpec
 from specforge.loading import load_draft
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.layers.inputs import LayerInputs
@@ -36,7 +42,11 @@ def model_config(kind="rnn", *, confidence=True, with_markov=True, bound=False):
             block=DraftOnlyBlockSpec(block_size=4),
             markov=None if kind is None else MarkovHeadSpec(type=kind, rank=4),
             confidence=(
-                ConfidenceHeadSpec(with_markov=with_markov) if confidence else None
+                ConfidenceHeadSpec(
+                    with_markov=with_markov, input="post_norm", bias=True
+                )
+                if confidence
+                else None
             ),
         ),
         **({} if bound else {"target_bindings": (), "target_logit_transform": None}),
@@ -76,6 +86,58 @@ def moe_model_config(expert_bias=True):
     )
 
 
+def deepseek_v41_model_config():
+    """DeepSeek-V4.1's own draft in miniature: its attention, mHC, MoE and DSpark options."""
+    limited = expert_spec(16, swiglu_limit=10.0)
+    config = model_config(kind="vanilla")
+    return replace(
+        config,
+        attention_configs={
+            "full": DeepseekV4AttentionSpec(
+                rope_parameters=None,
+                num_attention_heads=4,
+                head_dim=8,
+                qk_rope_head_dim=4,
+                q_lora_rank=8,
+                o_groups=2,
+                o_lora_rank=4,
+                q_head_norm=False,
+                is_causal=False,
+                sliding_window=None,
+                attention_dropout=0.0,
+            )
+        },
+        mlp_configs={
+            "dense": moe_spec(
+                num_experts=4,
+                num_experts_per_tok=2,
+                experts=limited,
+                shared_expert=limited,
+                router=router_spec(
+                    scoring="sqrtsoftplus", route_scale=1.5, expert_bias=True
+                ),
+            )
+        },
+        residual_config=MHCResidualSpec(
+            num_streams=4,
+            sinkhorn_iters=20,
+            eps=1e-6,
+            rms_eps=1e-20,
+            pre_from_prev=True,
+        ),
+        rope_parameters=DefaultRoPESpec(
+            interleaved=True, rope_theta=10000.0, partial_rotary_factor=1.0
+        ),
+        spec_config=replace(
+            config.spec_config,
+            context_window=2,
+            confidence=replace(
+                config.spec_config.confidence, input="pre_norm", bias=False
+            ),
+        ),
+    )
+
+
 def moe_layers(model):
     return [module for module in model.modules() if isinstance(module, MoEFFN)]
 
@@ -99,6 +161,74 @@ class CanonicalDSparkTest(unittest.TestCase):
             atol=0,
         )
         self.assertFalse(torch.equal(other.logits[:, :4], output.logits[:, :4]))
+
+    def test_confidence_scores_the_pre_norm_readout_without_a_bias(self):
+        config = model_config()
+        args, previous = model_inputs(config)
+        default = build_draft_model(config)(*args, predecessor_ids=previous)
+        self.assertIsNone(default.pre_norm_hidden_states)
+        head = replace(config.spec_config.confidence, input="pre_norm", bias=False)
+        spec = replace(config.spec_config, confidence=head)
+        model = build_draft_model(replace(config, spec_config=spec))
+        self.assertIsNone(model.confidence_head.proj.bias)
+        with torch.no_grad():
+            model.confidence_head.proj.weight.normal_()
+        output = model(*args, predecessor_ids=previous)
+        readout = output.pre_norm_hidden_states
+        # The readout is the final norm's input; the head projects it in fp32.
+        torch.testing.assert_close(
+            model.backbone.final_norm(readout), output.hidden_states, rtol=0, atol=0
+        )
+        embedded = model.markov_head.get_prev_embeddings(previous.reshape(2, 2, 4))
+        features = torch.cat((readout.reshape(2, 2, 4, 32), embedded), dim=-1)
+        expected = features.float() @ model.confidence_head.proj.weight.float()[0]
+        torch.testing.assert_close(
+            output.confidence_scores, expected.reshape(2, 8), rtol=0, atol=0
+        )
+        hidden_only = model(*args, output_logits=False)
+        self.assertIsNotNone(hidden_only.pre_norm_hidden_states)
+        with self.assertRaisesRegex(ValueError, "pre_norm_hidden"):
+            model.project(output.hidden_states, predecessor_ids=previous)
+        # The fp32 projection also runs on a meta build, where autocast is refused.
+        meta = build_draft_model(replace(config, spec_config=spec), device="meta")
+        empty = torch.empty(2, 8, meta.confidence_head.proj.in_features, device="meta")
+        self.assertEqual(meta.confidence_head(empty).shape, (2, 8))
+
+    def test_deepseek_v41_preset_has_the_checkpoint_draft_layout(self):
+        """On meta: the 75 tensors and 14,225,362,146 values of the checkpoint's mtp.* draft."""
+        path = Path(__file__).parents[2] / "specforge/config/draft/presets"
+        payload = yaml.safe_load((path / "deepseek-v4.1-flash-dspark.yaml").read_text())
+        config = parse_draft(payload, target_config=None)
+        model = build_draft_model(config, device="meta", dtype=torch.bfloat16)
+        shapes = {name: tuple(v.shape) for name, v in model.state_dict().items()}
+        self.assertEqual(len(shapes), 75)
+        self.assertEqual(sum(map(math.prod, shapes.values())), 14_225_362_146)
+        for name, shape in {
+            "backbone.layers.2.self_attn.o_a_proj.weight": (8192, 4096),
+            "backbone.layers.2.self_attn.sinks": (64,),
+            "backbone.layers.2.attention_connection.fn": (24, 20480),
+            "backbone.layers.2.mlp.experts.gate_up_proj": (128, 4608, 5120),
+            "backbone.layers.2.mlp.gate.expert_bias": (128,),
+            "fusion.fc.weight": (5120, 15360),
+            "markov_head.markov_w1.weight": (129280, 256),
+            "confidence_head.proj.weight": (1, 5376),
+        }.items():
+            self.assertEqual(shapes[name], shape, name)
+
+    def test_deepseek_v41_components_run_together(self):
+        torch.manual_seed(0)
+        config = deepseek_v41_model_config()
+        model = build_draft_model(config)
+        with torch.no_grad():
+            model.confidence_head.proj.weight.normal_()
+        args, previous = model_inputs(config)
+        output = model(*args, predecessor_ids=previous)
+        self.assertEqual(tuple(output.logits.shape), (2, 8, 64))
+        self.assertEqual(len(output.expert_routing), 2)
+        self.assertTrue(torch.isfinite(output.confidence_scores).all())
+        (output.logits.sum() + output.confidence_scores.sum()).backward()
+        for name, parameter in model.named_parameters():
+            self.assertEqual(parameter.grad is not None, parameter.requires_grad, name)
 
     def test_binding_checkpoint_and_hf_restore(self):
         config = model_config(bound=True)

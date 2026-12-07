@@ -6,6 +6,9 @@ from dataclasses import dataclass
 from .._validation import positive_int
 from .block import AnchoredBlockSpec
 
+# SGLang's DeepSeek-V4 hook takes id k as the state entering layer k, so the final layer is a tap.
+LAYER_INPUT_TARGETS = frozenset({"deepseek_v4", "deepseek_v41_text"})
+
 
 @dataclass(frozen=True, kw_only=True)
 class FinalHiddenFeatureSpec:
@@ -59,7 +62,10 @@ class TargetFeatureSpec:
         positive_int("target_config.num_hidden_layers", count)
         if any(layer >= count for layer in self.target_layer_ids):
             raise ValueError("target_layer_ids exceed target num_hidden_layers")
-        if count - 1 in self.target_layer_ids:
+        if (
+            count - 1 in self.target_layer_ids
+            and target.get("model_type") not in LAYER_INPUT_TARGETS
+        ):
             # no layer L reads it: SGLang drops the tap, HF returns the normed state
             raise ValueError("target_layer_ids cannot include the final target layer")
 

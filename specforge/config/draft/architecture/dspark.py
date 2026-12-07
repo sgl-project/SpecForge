@@ -28,9 +28,20 @@ class MarkovHeadSpec:
 @dataclass(frozen=True, kw_only=True)
 class ConfidenceHeadSpec:
     with_markov: bool
+    # What the head scores: the backbone output, or its final norm's input (DeepSeek-V4).
+    input: str
+    bias: bool
 
     def __post_init__(self):
         boolean("confidence.with_markov", self.with_markov)
+        if self.input not in ("post_norm", "pre_norm"):
+            raise ValueError("confidence.input must be post_norm or pre_norm")
+        boolean("confidence.bias", self.bias)
+
+    @classmethod
+    def absent_field_defaults(cls) -> Mapping[str, object]:
+        """Fields that artifacts written before they existed do not carry."""
+        return {"input": "post_norm", "bias": True}
 
     def input_width(self, hidden_size: int, markov: MarkovHeadSpec | None) -> int:
         positive_int("hidden_size", hidden_size)
@@ -44,6 +55,8 @@ class ConfidenceHeadSpec:
 @dataclass(frozen=True, kw_only=True)
 class DSparkSpec(ArchitectureSpec):
     block: DraftOnlyBlockSpec
+    # Each block reads only its last this many context rows (DeepSeek-V4); None reads all.
+    context_window: int | None
     target_features: TargetFeatureSpec
     mtp: MTPConditioningSpec | None
     markov: MarkovHeadSpec | None
@@ -52,6 +65,8 @@ class DSparkSpec(ArchitectureSpec):
     def __post_init__(self):
         if type(self.block) is not DraftOnlyBlockSpec:
             raise ValueError("block must be a DraftOnlyBlockSpec")
+        if self.context_window is not None:
+            positive_int("context_window", self.context_window)
         if type(self.target_features) is not TargetFeatureSpec:
             raise ValueError("target_features must be a TargetFeatureSpec")
         validate_mtp_field(self.mtp)
@@ -71,7 +86,7 @@ class DSparkSpec(ArchitectureSpec):
 
     @classmethod
     def absent_field_defaults(cls) -> Mapping[str, object]:
-        return {"mtp": None}
+        return {"mtp": None, "context_window": None}
 
     @property
     def mtp_conditioning(self) -> MTPConditioningSpec | None:

@@ -4,6 +4,7 @@ direct registry-built optimizers/schedulers, and conformance checks."""
 from __future__ import annotations
 
 import copy
+import math
 import os
 import tempfile
 import unittest
@@ -418,8 +419,86 @@ def _pair_worker(rank, world, out_dir):
             resumed.close()
 
 
+def _deepseek_v41_worker(rank, world, out_dir):
+    """The miniature DeepSeek-V4.1 draft: one bf16-gradient window, then the saved state."""
+    from tests.test_modeling.test_canonical_dspark import deepseek_v41_model_config
+
+    del world
+    backend = None
+    try:
+        torch.manual_seed(0)
+        config = deepseek_v41_model_config()
+        draft = build_draft_model(config, dtype=torch.bfloat16)
+        head = nn.Linear(32, config.vocab_size, bias=False, dtype=torch.bfloat16)
+        program = build_objective_model(
+            draft, options={"num_anchors": 2}, target_head=head, frozen_modules=[head]
+        )
+        backend = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy="FULL_SHARD", fsdp_process_group=dist.group.WORLD
+            ),
+            optimizer_spec=_opt_spec(),
+            scheduler_spec=_sched_spec(),
+            max_grad_norm=1.0,
+            precision=PrecisionSpec.resolve(
+                runtime="fsdp2",
+                model_dtype=torch.bfloat16,
+                gradient_dtype=torch.bfloat16,
+            ),
+        )
+        spec = program_spec(program)
+        wrapped = backend.prepare_model(
+            program,
+            optimizer_target=program.draft_model,
+            frozen_modules=program.frozen_modules,
+            blocks=spec.partition.blocks,
+        )
+        runner = DataParallelRunner(wrapped, backend, spec)
+        # Read outside a module forward (einsum, fp32 projection) or without weight decay.
+        names = (
+            "backbone.layers.0.self_attn.o_a_proj.weight",
+            "backbone.layers.0.self_attn.sinks",
+            "backbone.layers.0.attention_connection.fn",
+            "confidence_head.proj.weight",
+        )
+        parameters = dict(program.draft_model.named_parameters())
+        before = {name: parameters[name].full_tensor().clone() for name in names}
+        torch.manual_seed(10 + rank)
+        batches = [
+            TrainBatch([f"{rank}-{index}"], "dspark", training_batch(config))
+            for index in range(2)
+        ]
+        loss = train_window(runner, batches).loss
+        moved = {
+            name: not torch.equal(parameters[name].full_tensor(), before[name])
+            for name in names
+        }
+        state = backend.state_dict()
+        report = {"loss": float(loss), "moved": moved}
+        if rank == 0:
+            path = os.path.join(out_dir, "deepseek_v41_state.pt")
+            torch.save(state, path)
+            saved = torch.load(path, weights_only=False)["model"]
+            report["saved"] = {
+                name: str(saved["draft_model." + name].dtype) for name in names
+            }
+        return report
+    finally:
+        if backend is not None:
+            backend.close()
+
+
 @unittest.skipUnless(_GLOO, "needs gloo")
 class FSDP2RuntimeTest(unittest.TestCase):
+    def test_deepseek_v41_stack_steps_and_saves_with_bf16_gradients(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            reports = spawn_gloo(_deepseek_v41_worker, workdir=workdir)
+        self.assertEqual(len(reports), 2)
+        for report in reports:
+            self.assertTrue(math.isfinite(report["loss"]))
+            self.assertEqual(set(report["moved"].values()), {True}, report["moved"])
+        self.assertEqual(set(reports[0]["saved"].values()), {"torch.bfloat16"})
+
     def test_two_ranks_train_resume_and_write_the_draft_in_its_dtype(self):
         for sharding in ("SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"):
             with self.subTest(sharding=sharding), tempfile.TemporaryDirectory() as d:
