@@ -55,7 +55,7 @@ MOE = {
         "intermediate_size": 96,
         "hidden_act": "silu",
         "gated": True,
-        "act_limit": None,
+        "swiglu_limit": None,
     },
     "shared_expert": None,
     "shared_expert_gate": False,
@@ -165,7 +165,7 @@ class ComponentCodecTest(unittest.TestCase):
             "intermediate_size": 48,
             "hidden_act": "silu",
             "gated": True,
-            "act_limit": None,
+            "swiglu_limit": None,
         }
         relu2 = {**gated, "hidden_act": "relu2", "gated": False}
         qwen = {**MOE, "shared_expert": gated, "shared_expert_gate": True}
@@ -173,8 +173,8 @@ class ComponentCodecTest(unittest.TestCase):
         deepseek = {
             **MOE,
             "num_experts_per_tok": 2,
-            "experts": {**MOE["experts"], "act_limit": 10.0},
-            "shared_expert": {**gated, "act_limit": 10.0},
+            "experts": {**MOE["experts"], "swiglu_limit": 10.0},
+            "shared_expert": {**gated, "swiglu_limit": 10.0},
             "router": {
                 **MOE["router"],
                 "scoring": "sqrtsoftplus",

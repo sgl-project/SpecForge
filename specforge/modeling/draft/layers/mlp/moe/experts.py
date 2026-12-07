@@ -10,8 +10,10 @@ from specforge.config.draft._validation import positive_int
 from specforge.config.draft.mlp import MoEExpertSpec
 
 
-def clamp_gated(gate: Tensor, up: Tensor, limit: float | None) -> tuple[Tensor, Tensor]:
-    """`act_limit`: gate capped at `limit`, up clamped to [-limit, limit]; None is unclamped."""
+def clamp_swiglu(
+    gate: Tensor, up: Tensor, limit: float | None
+) -> tuple[Tensor, Tensor]:
+    """`swiglu_limit`: gate capped at `limit`, up clamped to [-limit, limit]; None is unclamped."""
     if limit is None:
         return gate, up
     return gate.clamp(max=limit), up.clamp(min=-limit, max=limit)
@@ -25,11 +27,11 @@ def grouped_mm_experts(
     gate_up_proj: Tensor,
     down_proj: Tensor,
     act_fn,
-    act_limit: float | None = None,
+    swiglu_limit: float | None = None,
 ) -> Tensor:
     """Run fused gated experts on expert-sorted tokens [S, H] with int32 `offsets` [E]."""
     gate_up = F.grouped_mm(x_sorted, gate_up_proj.transpose(-1, -2), offs=offsets)
-    gate, up = clamp_gated(*gate_up.chunk(2, dim=-1), act_limit)
+    gate, up = clamp_swiglu(*gate_up.chunk(2, dim=-1), swiglu_limit)
     # weight before down GEMM so autograd does not retain [S, H]
     hidden = (act_fn(gate) * up * w_sorted).to(gate_up.dtype)
     return F.grouped_mm(hidden, down_proj.transpose(-1, -2), offs=offsets)
@@ -105,7 +107,7 @@ class RoutedExperts(nn.Module):
             gate_up_proj=self.gate_up_proj,
             down_proj=self.down_proj,
             act_fn=self.act_fn,
-            act_limit=self.config.act_limit,
+            swiglu_limit=self.config.swiglu_limit,
         )
         # index_copy_ is deterministic where index_add_ is not
         out = torch.empty_like(out).index_copy_(0, order, out)
@@ -156,7 +158,7 @@ class SharedExpert(nn.Module):
         up = self.up_proj(x)
         if self.gate_proj is None:
             return self.down_proj(self.act_fn(up))
-        gate, up = clamp_gated(self.gate_proj(x), up, self.config.act_limit)
+        gate, up = clamp_swiglu(self.gate_proj(x), up, self.config.swiglu_limit)
         activated = (
             self.liger_swiglu(gate, up)
             if self.liger_swiglu is not None

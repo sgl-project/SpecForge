@@ -155,7 +155,7 @@ class DSparkSpecTest(unittest.TestCase):
     def test_an_older_record_fills_to_the_encoding_a_resume_compares(self):
         """Nested nodes gained fields older records lack; only the boundary fills them."""
         expert = MoEExpertSpec(
-            intermediate_size=64, hidden_act="silu", gated=True, act_limit=None
+            intermediate_size=64, hidden_act="silu", gated=True, swiglu_limit=None
         )
         moe = MoEFFNSpec(
             num_experts=4,
@@ -180,7 +180,7 @@ class DSparkSpecTest(unittest.TestCase):
         del older["spec_config"]["context_window"]
         older["spec_config"]["confidence"] = {"with_markov": True}
         for name in ("experts", "shared_expert"):
-            del older["mlp_configs"]["dense"][name]["act_limit"]
+            del older["mlp_configs"]["dense"][name]["swiglu_limit"]
         with self.assertRaisesRegex(ValueError, "missing fields"):
             decode_config(older)
         # On resume the trainer compares this filled record with the run's encoding.

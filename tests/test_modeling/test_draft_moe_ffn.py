@@ -36,12 +36,12 @@ def router_spec(**overrides):
     return MoERouterSpec(**{**values, **overrides})
 
 
-def expert_spec(intermediate_size=32, hidden_act="silu", gated=True, act_limit=None):
+def expert_spec(intermediate_size=32, hidden_act="silu", gated=True, swiglu_limit=None):
     return MoEExpertSpec(
         intermediate_size=intermediate_size,
         hidden_act=hidden_act,
         gated=gated,
-        act_limit=act_limit,
+        swiglu_limit=swiglu_limit,
     )
 
 
@@ -260,13 +260,13 @@ class MoEFFNTest(unittest.TestCase):
         for name, param in expert.named_parameters():
             self.assertIsNotNone(param.grad, name)
 
-    def test_deepseek_v4_scoring_and_act_limit_match_the_inference_moe(self):
+    def test_deepseek_v4_scoring_and_swiglu_limit_match_the_inference_moe(self):
         """sqrtsoftplus routing and the SwiGLU clamp against DeepSeek-V4.1's per-expert MoE."""
         torch.manual_seed(0)
         limit, width = 0.5, 16
         spec = moe_spec(
-            experts=expert_spec(width, act_limit=limit),
-            shared_expert=expert_spec(width, act_limit=limit),
+            experts=expert_spec(width, swiglu_limit=limit),
+            shared_expert=expert_spec(width, swiglu_limit=limit),
             router=router_spec(
                 scoring="sqrtsoftplus", route_scale=1.5, expert_bias=True
             ),

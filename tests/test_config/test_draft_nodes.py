@@ -44,7 +44,7 @@ def moe(**overrides):
         "num_experts": 8,
         "num_experts_per_tok": 1,
         "experts": MoEExpertSpec(
-            intermediate_size=96, hidden_act="silu", gated=True, act_limit=None
+            intermediate_size=96, hidden_act="silu", gated=True, swiglu_limit=None
         ),
         "shared_expert": None,
         "shared_expert_gate": False,
@@ -178,7 +178,7 @@ class DraftNodesTest(unittest.TestCase):
 
     def test_moe_ffn_node(self):
         expert = dict(
-            intermediate_size=48, hidden_act="silu", gated=True, act_limit=None
+            intermediate_size=48, hidden_act="silu", gated=True, swiglu_limit=None
         )
         router = dict(
             scoring="softmax", normalize_top_k=False, route_scale=1.0, expert_bias=True
@@ -200,11 +200,19 @@ class DraftNodesTest(unittest.TestCase):
                 "hidden_act",
             ),
             (lambda: MoEExpertSpec(**{**expert, "gated": 1}), "gated"),
-            (lambda: MoEExpertSpec(**{**expert, "act_limit": 0}), "act_limit"),
-            (lambda: MoEExpertSpec(**{**expert, "act_limit": True}), "act_limit"),
+            (lambda: MoEExpertSpec(**{**expert, "swiglu_limit": 0}), "swiglu_limit"),
+            (lambda: MoEExpertSpec(**{**expert, "swiglu_limit": True}), "swiglu_limit"),
             (
-                lambda: MoEExpertSpec(**{**expert, "gated": False, "act_limit": 10.0}),
-                "requires a gated expert",
+                lambda: MoEExpertSpec(
+                    **{**expert, "gated": False, "swiglu_limit": 10.0}
+                ),
+                "requires a SwiGLU expert",
+            ),
+            (
+                lambda: MoEExpertSpec(
+                    **{**expert, "hidden_act": "gelu", "swiglu_limit": 10.0}
+                ),
+                "requires a SwiGLU expert",
             ),
             (lambda: moe(shared_expert_gate=True), "requires a shared expert"),
             (lambda: MoERouterSpec(**{**router, "scoring": "relu"}), "scoring"),
@@ -233,7 +241,9 @@ class DraftNodesTest(unittest.TestCase):
             MoERouterSpec(**{**router, "scoring": "sqrtsoftplus"}).scoring,
             "sqrtsoftplus",
         )
-        self.assertEqual(MoEExpertSpec(**{**expert, "act_limit": 10.0}).act_limit, 10.0)
+        for act in ("silu", "swish"):
+            limited = {**expert, "hidden_act": act, "swiglu_limit": 10.0}
+            self.assertEqual(MoEExpertSpec(**limited).swiglu_limit, 10.0)
         normalized = MoERouterSpec(**{**router, "normalize_top_k": True})
         self.assertEqual(
             moe(num_experts_per_tok=2, router=normalized).router, normalized
