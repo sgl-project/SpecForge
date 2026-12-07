@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import torch
 
-from specforge.config.draft.attention import MLASpec
+from specforge.config.draft.attention import DeepseekV4AttentionSpec, MLASpec
 from specforge.config.draft.codec.components import decode_component
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.config.draft.registry import _SCHEMAS, register_component_schema
@@ -63,6 +63,44 @@ def build(node, rope, *, backend="eager", **options):
 def prepare(module, layout, batch_size):
     with AttentionPreparationScope() as scope:
         return module.prepare(layout, scope, batch_size=batch_size)
+
+
+def deepseek_v4_node(**changes):
+    return DeepseekV4AttentionSpec(
+        **(
+            dict(
+                num_attention_heads=4,
+                head_dim=16,
+                qk_rope_head_dim=8,
+                q_lora_rank=6,
+                o_groups=2,
+                o_lora_rank=3,
+                q_head_norm=False,
+                is_causal=True,
+                sliding_window=3,
+                attention_dropout=0.0,
+                rope_parameters=None,
+            )
+            | changes
+        )
+    )
+
+
+class DeepseekV4AttentionTest(unittest.TestCase):
+    ROPE = DefaultRoPESpec(
+        interleaved=True, rope_theta=10000.0, partial_rotary_factor=1.0
+    )
+
+    def test_backends_without_lse_fail_before_allocation(self):
+        for node, backend, message in (
+            (deepseek_v4_node(), "sdpa", "eager or flex_attention"),
+            (deepseek_v4_node(), "fa", "eager or flex_attention"),
+            (deepseek_v4_node(attention_dropout=0.1), "flex_attention", "dropout"),
+        ):
+            with patch("torch.nn.Linear") as allocate:
+                with self.assertRaisesRegex(ValueError, message):
+                    build(node, NoRoPESpec(), backend=backend)
+                allocate.assert_not_called()
 
 
 class MLATest(unittest.TestCase):

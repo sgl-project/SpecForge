@@ -131,6 +131,24 @@ class ComponentCodecTest(unittest.TestCase):
         self.assertEqual(
             encode_component("attention", decode_component("attention", mha)), mha
         )
+        deepseek = {
+            "type": "deepseek_v4",
+            "rope_parameters": None,
+            "num_attention_heads": 8,
+            "head_dim": 16,
+            "qk_rope_head_dim": 8,
+            "q_lora_rank": 12,
+            "o_groups": 4,
+            "o_lora_rank": 6,
+            "q_head_norm": False,
+            "is_causal": False,
+            "sliding_window": None,
+            "attention_dropout": 0.0,
+        }
+        self.assertEqual(
+            encode_component("attention", decode_component("attention", deepseek)),
+            deepseek,
+        )
         mhc = {"type": "mhc", "num_streams": 4, "sinkhorn_iters": 20, "eps": 1e-6}
         mhc |= {"rms_eps": 1e-6, "pre_from_prev": True}
         self.assertEqual(
