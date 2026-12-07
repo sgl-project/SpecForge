@@ -6,8 +6,11 @@ per byte) with one e8m0 ``.scale`` per 32 inputs, one tensor per expert. Only co
 the index and the shards that hold ``mtp.*`` are read.
 """
 
+import re
+
 import torch
 
+PREFIX = "mtp."
 FP8_BLOCK = 32
 FP4_GROUP = 32
 # e2m1 codes 0-15; a byte holds two along the input axis, low nibble first.
@@ -16,6 +19,45 @@ _FP4_VALUES = torch.tensor(_FP4_VALUES + tuple(-value for value in _FP4_VALUES))
 _FP4_PAIRS = torch.stack(
     (_FP4_VALUES[torch.arange(256) & 0xF], _FP4_VALUES[torch.arange(256) >> 4]), dim=-1
 )
+
+# Official stage tensor -> canonical tensor under ``backbone.layers.{stage}.``.
+_LAYER_NAMES = {
+    "attn.wq_a.weight": "self_attn.q_a_proj.weight",
+    "attn.q_norm.weight": "self_attn.q_a_norm.weight",
+    "attn.wq_b.weight": "self_attn.q_b_proj.weight",
+    "attn.wkv.weight": "self_attn.kv_proj.weight",
+    "attn.kv_norm.weight": "self_attn.kv_norm.weight",
+    "attn.wo_a.weight": "self_attn.o_a_proj.weight",
+    "attn.wo_b.weight": "self_attn.o_b_proj.weight",
+    "attn.attn_sink": "self_attn.sinks",
+    "attn_norm.weight": "input_layernorm.weight",
+    "ffn_norm.weight": "post_attention_layernorm.weight",
+    "ffn.gate.weight": "mlp.gate.weight",
+    "ffn.gate.bias": "mlp.gate.expert_bias",
+    "ffn.shared_experts.w1.weight": "mlp.shared_expert.gate_proj.weight",
+    "ffn.shared_experts.w3.weight": "mlp.shared_expert.up_proj.weight",
+    "ffn.shared_experts.w2.weight": "mlp.shared_expert.down_proj.weight",
+    "hc_attn_fn": "attention_connection.fn",
+    "hc_attn_scale": "attention_connection.scale",
+    "hc_attn_base": "attention_connection.base",
+    "hc_ffn_fn": "mlp_connection.fn",
+    "hc_ffn_scale": "mlp_connection.scale",
+    "hc_ffn_base": "mlp_connection.base",
+}
+# Tensors only the first and only the last stage carry.
+_FIRST_STAGE_NAMES = {
+    "main_proj.weight": "fusion.fc.weight",
+    "main_norm.weight": "fusion.hidden_norm.weight",
+}
+_LAST_STAGE_NAMES = {
+    "norm.weight": "backbone.final_norm.weight",
+    "markov_head.embed.weight": "markov_head.markov_w1.weight",
+    "markov_head.head.weight": "markov_head.markov_w2.weight",
+    "confidence_head.proj.weight": "confidence_head.proj.weight",
+}
+_EXPERT = re.compile(r"ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight")
+# The image-token routing bias has no draft tensor.
+_DROPPED = ("ffn.gate.bias_vl",)
 
 
 def draft_values(text) -> dict:
@@ -131,3 +173,56 @@ def dequantize_fp4(weight, scale):
         raise ValueError(f"FP4 scale {tuple(scale.shape)} does not fit {(out, half)}")
     values = _FP4_PAIRS[weight.view(torch.uint8).int()].view(out, -1, FP4_GROUP)
     return (values * scale.float()[:, :, None]).view(out, -1).bfloat16()
+
+
+def draft_state(names, read) -> dict:
+    """Canonical tensor name -> value; every ``mtp.*`` tensor is used or refused."""
+    names = [key for key in names if key.startswith(PREFIX)]
+    present = frozenset(names)
+    stages = sorted({int(key.split(".")[1]) for key in names})
+    if not stages or stages != list(range(len(stages))):
+        raise ValueError(f"expected contiguous {PREFIX} stages, got {stages}")
+
+    def value(key):
+        tensor, scale = read(key), key.removesuffix(".weight") + ".scale"
+        if not key.endswith(".weight") or scale not in present:
+            return tensor
+        if tensor.dtype == torch.float8_e4m3fn:
+            return dequantize_fp8(tensor, read(scale))
+        if tensor.dtype == torch.int8:
+            return dequantize_fp4(tensor, read(scale))
+        raise ValueError(f"{key}: no dequantization for a scaled {tensor.dtype}")
+
+    state, experts = {}, {}
+    for key in names:
+        stage_text, rest = key[len(PREFIX) :].split(".", 1)
+        stage = int(stage_text)
+        if rest.endswith(".scale"):
+            if key.removesuffix(".scale") + ".weight" not in present:
+                raise ValueError(f"{key} has no weight")
+            continue
+        if rest in _DROPPED:
+            continue
+        match = _EXPERT.fullmatch(rest)
+        if match:
+            experts.setdefault((stage, match[2]), {})[int(match[1])] = key
+        elif rest in _LAYER_NAMES:
+            state[f"backbone.layers.{stage}.{_LAYER_NAMES[rest]}"] = value(key)
+        elif stage == 0 and rest in _FIRST_STAGE_NAMES:
+            state[_FIRST_STAGE_NAMES[rest]] = value(key)
+        elif stage == stages[-1] and rest in _LAST_STAGE_NAMES:
+            state[_LAST_STAGE_NAMES[rest]] = value(key)
+        else:
+            raise ValueError(f"unexpected DeepSeek-V4.1 draft tensor {key}")
+    for stage in stages:
+        w1, w2, w3 = (experts.get((stage, name), {}) for name in ("w1", "w2", "w3"))
+        count = len(w1)
+        if not count or any(sorted(w) != list(range(count)) for w in (w1, w2, w3)):
+            raise ValueError(f"stage {stage} has an incomplete set of routed experts")
+        layer = f"backbone.layers.{stage}.mlp.experts."
+        # w1 is the gate projection and w3 the up projection, fused as [gate; up].
+        state[layer + "gate_up_proj"] = torch.stack(
+            [torch.cat([value(w1[e]), value(w3[e])]) for e in range(count)]
+        )
+        state[layer + "down_proj"] = torch.stack([value(w2[e]) for e in range(count)])
+    return state
