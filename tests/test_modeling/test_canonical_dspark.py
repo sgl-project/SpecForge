@@ -36,7 +36,11 @@ def model_config(kind="rnn", *, confidence=True, with_markov=True, bound=False):
             block=DraftOnlyBlockSpec(block_size=4),
             markov=None if kind is None else MarkovHeadSpec(type=kind, rank=4),
             confidence=(
-                ConfidenceHeadSpec(with_markov=with_markov) if confidence else None
+                ConfidenceHeadSpec(
+                    with_markov=with_markov, input="post_norm", bias=True
+                )
+                if confidence
+                else None
             ),
         ),
         **({} if bound else {"target_bindings": (), "target_logit_transform": None}),

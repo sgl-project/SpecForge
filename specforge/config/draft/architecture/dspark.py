@@ -28,9 +28,20 @@ class MarkovHeadSpec:
 @dataclass(frozen=True, kw_only=True)
 class ConfidenceHeadSpec:
     with_markov: bool
+    # What the head scores: the backbone output, or its final norm's input (DeepSeek-V4).
+    input: str
+    bias: bool
 
     def __post_init__(self):
         boolean("confidence.with_markov", self.with_markov)
+        if self.input not in ("post_norm", "pre_norm"):
+            raise ValueError("confidence.input must be post_norm or pre_norm")
+        boolean("confidence.bias", self.bias)
+
+    @classmethod
+    def absent_field_defaults(cls) -> Mapping[str, object]:
+        """Fields that artifacts written before they existed do not carry."""
+        return {"input": "post_norm", "bias": True}
 
     def input_width(self, hidden_size: int, markov: MarkovHeadSpec | None) -> int:
         positive_int("hidden_size", hidden_size)

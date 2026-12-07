@@ -87,7 +87,13 @@ def decode_dspark(payload, *, target_config):
             target_features=features,
             mtp=None,
             markov=markov,
-            confidence=ConfidenceHeadSpec(with_markov=with_markov) if enabled else None,
+            confidence=(
+                ConfidenceHeadSpec(
+                    with_markov=with_markov, input="post_norm", bias=True
+                )
+                if enabled
+                else None
+            ),
         ),
         **fields,
     )

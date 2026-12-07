@@ -23,6 +23,11 @@ from specforge.config.draft.mlp import MoEExpertSpec, MoEFFNSpec, MoERouterSpec
 from tests.test_config.draft_fixtures import draft_config
 
 
+def confidence_spec(with_markov=True, **changes):
+    values = dict(with_markov=with_markov, input="post_norm", bias=True)
+    return ConfidenceHeadSpec(**(values | changes))
+
+
 def dspark_spec(**overrides):
     values = dict(
         block=DraftOnlyBlockSpec(block_size=7),
@@ -30,7 +35,7 @@ def dspark_spec(**overrides):
         target_features=draft_config().spec_config.target_features,
         mtp=None,
         markov=MarkovHeadSpec(type="vanilla", rank=8),
-        confidence=ConfidenceHeadSpec(with_markov=True),
+        confidence=confidence_spec(),
     )
     return DSparkSpec(**(values | overrides))
 
@@ -67,7 +72,7 @@ class DSparkSpecTest(unittest.TestCase):
 
     def test_heads_are_explicitly_optional(self):
         for markov in (None, MarkovHeadSpec(type="gated", rank=4)):
-            for confidence in (None, ConfidenceHeadSpec(with_markov=False)):
+            for confidence in (None, confidence_spec(with_markov=False)):
                 spec = dspark_spec(markov=markov, confidence=confidence)
                 node = draft_config(architecture="DSparkDraftModel", spec_config=spec)
                 self.assertEqual(decode_config(encode_config(node)), node)
@@ -76,7 +81,7 @@ class DSparkSpecTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires a Markov head"):
             dspark_spec(markov=None)
         with self.assertRaisesRegex(ValueError, "requires a Markov head"):
-            ConfidenceHeadSpec(with_markov=True).input_width(32, None)
+            confidence_spec().input_width(32, None)
 
     def test_invalid_nodes_fail_without_coercion(self):
         for kind in (None, "unknown", [], True):
@@ -87,7 +92,7 @@ class DSparkSpecTest(unittest.TestCase):
                 MarkovHeadSpec(type="vanilla", rank=rank)
         for value in (1, "true", None):
             with self.assertRaisesRegex(ValueError, "boolean"):
-                ConfidenceHeadSpec(with_markov=value)
+                confidence_spec(with_markov=value)
         for name, value in (
             ("block", AnchoredBlockSpec(block_size=8)),
             ("target_features", {}),
@@ -130,6 +135,23 @@ class DSparkSpecTest(unittest.TestCase):
             parse_draft(payload, target_config=None).spec_config.context_window
         )
 
+    def test_confidence_input_and_bias_default_to_the_normed_output_with_a_bias(self):
+        for changes, message in (
+            ({"input": "normed"}, "confidence.input"),
+            ({"bias": 1}, "confidence.bias"),
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    confidence_spec(**changes)
+        spec = dspark_spec(confidence=confidence_spec(input="pre_norm", bias=False))
+        node = draft_config(architecture="DSparkDraftModel", spec_config=spec)
+        payload = encode_config(node)
+        self.assertEqual(
+            payload["spec_config"]["confidence"],
+            {"with_markov": True, "input": "pre_norm", "bias": False},
+        )
+        self.assertEqual(decode_config(payload), node)
+
     def test_an_older_record_fills_to_the_encoding_a_resume_compares(self):
         """Nested nodes gained fields older records lack; only the boundary fills them."""
         expert = MoEExpertSpec(
@@ -156,6 +178,7 @@ class DSparkSpecTest(unittest.TestCase):
         payload = encode_config(node)
         older = json.loads(json.dumps(payload))
         del older["spec_config"]["context_window"]
+        older["spec_config"]["confidence"] = {"with_markov": True}
         for name in ("experts", "shared_expert"):
             del older["mlp_configs"]["dense"][name]["swiglu_limit"]
         with self.assertRaisesRegex(ValueError, "missing fields"):

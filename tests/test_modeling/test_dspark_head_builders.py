@@ -22,7 +22,9 @@ class DSparkHeadBuilderTest(unittest.TestCase):
                 node, vocab_size=16, hidden_size=8, device="meta", dtype=torch.bfloat16
             )
             confidence = AcceptRatePredictor(
-                ConfidenceHeadSpec(with_markov=True).input_width(8, node),
+                ConfidenceHeadSpec(
+                    with_markov=True, input="post_norm", bias=True
+                ).input_width(8, node),
                 device="meta",
                 dtype=torch.bfloat16,
             )
