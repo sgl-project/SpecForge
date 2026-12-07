@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 import torch
-from torch import nn
+from torch import Tensor, nn
 from transformers import initialization as init
 
 from specforge.config.draft._validation import boolean, positive_int
@@ -12,6 +12,7 @@ from specforge.config.draft.norm import NormSpec, RMSNormSpec
 from specforge.config.draft.rope import RopeSpec, attention_rotary_dim
 
 from ..registry import build_component, register_component_builder
+from ..rope import apply_rotary
 from .backends import (
     AttentionBackend,
     AttentionPreparationScope,
@@ -21,6 +22,7 @@ from .backends import (
     resolve_attention_backend,
 )
 from .masks import AttentionLayout
+from .validation import validate_attention_inputs
 
 
 class DeepseekV4Attention(nn.Module):
@@ -122,6 +124,75 @@ class DeepseekV4Attention(nn.Module):
             is_causal=self.config.is_causal,
             sliding_window=self.config.sliding_window,
         )
+
+    def _rotate(self, hidden: Tensor, embeddings, *, inverse: bool = False) -> Tensor:
+        """Rotate each head's trailing RoPE slice; `inverse` conjugates the rotation."""
+        if embeddings is None:
+            return hidden
+        cos, sin = embeddings
+        width = self.config.qk_rope_head_dim
+        split = hidden.shape[-1] - width
+        rope = apply_rotary(
+            hidden[..., split:],
+            (cos, -sin if inverse else sin),
+            interleaved=self.rope.interleaved,
+        )
+        return torch.cat((hidden[..., :split], rope), dim=-1)
+
+    def forward(
+        self,
+        hidden: Tensor,
+        *,
+        attention: PreparedAttention,
+        position_embeddings: tuple[Tensor, Tensor] | None,
+        target_context: Tensor | None = None,
+    ) -> Tensor:
+        node = self.config
+        batch, length, context_length = validate_attention_inputs(
+            hidden,
+            attention,
+            position_embeddings,
+            target_context,
+            input_size=self.kv_proj.in_features,
+            config=node,
+            backend=self.backend,
+            rotary_dim=self.rotary_dim,
+        )
+        query = self.q_b_proj(self.q_a_norm(self.q_a_proj(hidden))).view(
+            batch, length, node.num_attention_heads, node.head_dim
+        )
+        if self.q_b_norm is not None:
+            query = self.q_b_norm(query)
+        query = query.transpose(1, 2)
+        # Keep separate context/draft projections to retain existing GEMM shapes.
+        kv = self.kv_norm(self.kv_proj(hidden))
+        if target_context is not None:
+            kv = torch.cat((self.kv_norm(self.kv_proj(target_context)), kv), dim=1)
+        kv = kv.unsqueeze(1)
+        query_embeddings = None
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+            query_embeddings = (cos[:, context_length:], sin[:, context_length:])
+            query = self._rotate(query, query_embeddings)
+            kv = self._rotate(kv, position_embeddings)
+        result = attention.attend(
+            query,
+            kv,
+            kv,
+            scale=self.scaling,
+            dropout_p=node.attention_dropout,
+            training=self.training,
+            return_lse=True,
+        )
+        # softmax over [keys, sink] equals softmax over keys times sigmoid(lse - sink).
+        gate = torch.sigmoid(result.lse.float() - self.sinks.float().view(1, -1, 1))
+        output = result.output * gate.unsqueeze(-1).to(result.output.dtype)
+        # V is K, so the output carries the keys' rotation; undo the query's to keep it relative.
+        output = self._rotate(output, query_embeddings, inverse=True)
+        output = output.transpose(1, 2).reshape(batch, length, node.o_groups, -1)
+        weight = self.o_a_proj.weight.view(node.o_groups, node.o_lora_rank, -1)
+        output = torch.einsum("blgd,grd->blgr", output, weight).flatten(2)
+        return result.mask_output(self.o_b_proj(output))
 
 
 register_component_builder("attention", DeepseekV4AttentionSpec, DeepseekV4Attention)
