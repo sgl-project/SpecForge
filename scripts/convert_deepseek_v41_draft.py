@@ -6,7 +6,16 @@ per byte) with one e8m0 ``.scale`` per 32 inputs, one tensor per expert. Only co
 the index and the shards that hold ``mtp.*`` are read.
 """
 
+import torch
+
 FP8_BLOCK = 32
+FP4_GROUP = 32
+# e2m1 codes 0-15; a byte holds two along the input axis, low nibble first.
+_FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_FP4_VALUES = torch.tensor(_FP4_VALUES + tuple(-value for value in _FP4_VALUES))
+_FP4_PAIRS = torch.stack(
+    (_FP4_VALUES[torch.arange(256) & 0xF], _FP4_VALUES[torch.arange(256) >> 4]), dim=-1
+)
 
 
 def draft_values(text) -> dict:
@@ -113,3 +122,12 @@ def dequantize_fp8(weight, scale):
         raise ValueError(f"FP8 scale {tuple(scale.shape)} does not fit {(out, width)}")
     blocks = weight.float().view(out // FP8_BLOCK, FP8_BLOCK, width // FP8_BLOCK, -1)
     return (blocks * scale.float()[:, None, :, None]).view(out, width).bfloat16()
+
+
+def dequantize_fp4(weight, scale):
+    """e2m1 code pairs ``[out, in / 2]`` with one e8m0 scale per 32 inputs, as bf16."""
+    out, half = weight.shape
+    if (scale.shape[0], scale.shape[1] * FP4_GROUP) != (out, half * 2):
+        raise ValueError(f"FP4 scale {tuple(scale.shape)} does not fit {(out, half)}")
+    values = _FP4_PAIRS[weight.view(torch.uint8).int()].view(out, -1, FP4_GROUP)
+    return (values * scale.float()[:, :, None]).view(out, -1).bfloat16()

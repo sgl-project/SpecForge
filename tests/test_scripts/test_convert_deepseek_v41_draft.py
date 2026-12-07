@@ -6,7 +6,11 @@ from pathlib import Path
 import torch
 import yaml
 
-from scripts.convert_deepseek_v41_draft import dequantize_fp8, draft_values
+from scripts.convert_deepseek_v41_draft import (
+    dequantize_fp4,
+    dequantize_fp8,
+    draft_values,
+)
 from specforge.config.draft.codec import parse_draft
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -68,6 +72,7 @@ class ConvertDeepseekV41DraftTest(unittest.TestCase):
                 torch.zeros(33, 64).to(torch.float8_e4m3fn),
                 _scales(1, 2),
             ),
+            (dequantize_fp4, torch.zeros(2, 17, dtype=torch.int8), _scales(2, 1)),
         ):
             with self.assertRaisesRegex(ValueError, "does not fit"):
                 dequantize(weight, scale)
