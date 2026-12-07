@@ -1,18 +1,25 @@
 """DeepSeek-V4.1's official draft tensors convert to a canonical directory the package loads."""
 
+import json
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import yaml
+from safetensors.torch import save_file
 
 from scripts.convert_deepseek_v41_draft import (
     dequantize_fp4,
     dequantize_fp8,
     draft_state,
     draft_values,
+    main,
 )
 from specforge.config.draft.codec import parse_draft
+from specforge.loading import load_draft
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PRESET = REPO_ROOT / "specforge/config/draft/presets/deepseek-v4.1-flash-dspark.yaml"
@@ -212,6 +219,50 @@ class ConvertDeepseekV41DraftTest(unittest.TestCase):
         derived = parse_draft(draft_values(OFFICIAL_TEXT), target_config=OFFICIAL_TEXT)
         preset = parse_draft(yaml.safe_load(PRESET.read_text()), target_config=None)
         self.assertEqual(derived, preset)
+
+    def test_official_draft_converts_to_a_loadable_checkpoint(self):
+        stored, values = official_tensors(SMALL_TEXT)
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "official", Path(tmp) / "draft"
+            source.mkdir()
+            (source / "config.json").write_text(
+                json.dumps({"model_type": "deepseek_v41", "text_config": SMALL_TEXT})
+            )
+            shards = {"model-00001-of-00003.safetensors": {}}
+            for name, tensor in stored.items():
+                shard = f"model-0000{2 + int(name.split('.')[1])}-of-00003.safetensors"
+                shards.setdefault(shard, {})[name] = tensor
+            tables = {
+                name: torch.randn(96, 64).bfloat16()
+                for name in ("embed.weight", "head.weight")
+            }
+            index = {name: "model-00001-of-00003.safetensors" for name in tables} | {
+                name: shard for shard, tensors in shards.items() for name in tensors
+            }
+            (source / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {}, "weight_map": index})
+            )
+            for shard, tensors in shards.items():
+                if tensors:
+                    save_file(tensors, source / shard)
+            # The shard without draft tensors does not exist yet: it is never opened.
+            argv = ["convert", "--checkpoint", str(source), "--output-dir", str(output)]
+            with patch.object(sys, "argv", argv):
+                main()
+            save_file(tables, source / "model-00001-of-00003.safetensors")
+            model = load_draft(output, target=source, dtype=torch.bfloat16)
+        state = model.state_dict()
+        self.assertEqual(state.keys(), values.keys())
+        for name, value in values.items():
+            self.assertTrue(torch.equal(state[name], value.to(state[name].dtype)), name)
+        # the routing bias keeps the checkpoint's fp32
+        bias = state["backbone.layers.0.mlp.gate.expert_bias"]
+        self.assertEqual(bias.dtype, torch.float32)
+        self.assertEqual(
+            model.config.draft,
+            parse_draft(draft_values(SMALL_TEXT), target_config=None),
+        )
+        self.assertTrue(torch.equal(model.embed_tokens.weight, tables["embed.weight"]))
 
     def test_unknown_and_incomplete_tensors_are_refused(self):
         stored, _ = official_tensors(SMALL_TEXT)

@@ -6,9 +6,19 @@ per byte) with one e8m0 ``.scale`` per 32 inputs, one tensor per expert. Only co
 the index and the shards that hold ``mtp.*`` are read.
 """
 
+import argparse
 import re
+from pathlib import Path
 
 import torch
+from safetensors import safe_open
+
+from specforge.checkpoint.draft_dir import write_artifact
+from specforge.checkpoint.layout import read_weight_map_file
+from specforge.checkpoint.resolve import read_target_config
+from specforge.config.draft.codec import parse_draft
+from specforge.modeling import build_draft_model
+from specforge.modeling.draft.hf_config import SpecForgeDraftConfig
 
 PREFIX = "mtp."
 FP8_BLOCK = 32
@@ -226,3 +236,52 @@ def draft_state(names, read) -> dict:
         )
         state[layer + "down_proj"] = torch.stack([value(w2[e]) for e in range(count)])
     return state
+
+
+def convert_checkpoint(source, output):
+    """Write the official checkpoint's draft as a new canonical directory; the source is only read."""
+    source, output = Path(source), Path(output)
+    if not source.is_dir():
+        raise FileNotFoundError(source)
+    if output.exists():
+        raise FileExistsError(output)
+    text = read_target_config(source)
+    if text.get("model_type") != "deepseek_v41_text":
+        raise ValueError(f"{source} is not a DeepSeek-V4.1 checkpoint")
+    config = parse_draft(draft_values(text), target_config=text)
+    shards = read_weight_map_file(str(source / "model.safetensors.index.json"))
+
+    def read(key):
+        with safe_open(source / shards[key], framework="pt", device="cpu") as handle:
+            return handle.get_tensor(key)
+
+    state = draft_state(shards, read)
+    # The meta model names every tensor the draft owns, with its shape and stored dtype.
+    expected = build_draft_model(
+        config, device="meta", dtype=torch.bfloat16
+    ).state_dict()
+    if state.keys() != expected.keys():
+        raise ValueError(
+            f"draft tensors differ: {sorted(state.keys() ^ expected.keys())[:6]}"
+        )
+    for name, tensor in state.items():
+        if tensor.shape != expected[name].shape:
+            raise ValueError(
+                f"{name}: {tuple(tensor.shape)} != {tuple(expected[name].shape)}"
+            )
+        state[name] = tensor.to(expected[name].dtype)
+    write_artifact(output, SpecForgeDraftConfig(config).to_dict(), state)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--checkpoint", required=True, help="official checkpoint directory"
+    )
+    parser.add_argument("--output-dir", required=True, type=Path)
+    args = parser.parse_args()
+    convert_checkpoint(args.checkpoint, args.output_dir)
+
+
+if __name__ == "__main__":
+    main()
