@@ -2,12 +2,14 @@
 
 import copy
 import json
+import math
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
+import yaml
 from safetensors.torch import load_file, save_file
 
 from specforge.config.draft.architecture.block import DraftOnlyBlockSpec
@@ -16,6 +18,7 @@ from specforge.config.draft.architecture.dspark import (
     MarkovHeadSpec,
 )
 from specforge.config.draft.attention import DeepseekV4AttentionSpec
+from specforge.config.draft.codec import parse_draft
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.mlp import DenseFFNSpec
 from specforge.config.draft.residual import MHCResidualSpec
@@ -190,6 +193,27 @@ class CanonicalDSparkTest(unittest.TestCase):
         meta = build_draft_model(replace(config, spec_config=spec), device="meta")
         empty = torch.empty(2, 8, meta.confidence_head.proj.in_features, device="meta")
         self.assertEqual(meta.confidence_head(empty).shape, (2, 8))
+
+    def test_deepseek_v41_preset_has_the_checkpoint_draft_layout(self):
+        """On meta: the 75 tensors and 14,225,362,146 values of the checkpoint's mtp.* draft."""
+        path = Path(__file__).parents[2] / "specforge/config/draft/presets"
+        payload = yaml.safe_load((path / "deepseek-v4.1-flash-dspark.yaml").read_text())
+        config = parse_draft(payload, target_config=None)
+        model = build_draft_model(config, device="meta", dtype=torch.bfloat16)
+        shapes = {name: tuple(v.shape) for name, v in model.state_dict().items()}
+        self.assertEqual(len(shapes), 75)
+        self.assertEqual(sum(map(math.prod, shapes.values())), 14_225_362_146)
+        for name, shape in {
+            "backbone.layers.2.self_attn.o_a_proj.weight": (8192, 4096),
+            "backbone.layers.2.self_attn.sinks": (64,),
+            "backbone.layers.2.attention_connection.fn": (24, 20480),
+            "backbone.layers.2.mlp.experts.gate_up_proj": (128, 4608, 5120),
+            "backbone.layers.2.mlp.gate.expert_bias": (128,),
+            "fusion.fc.weight": (5120, 15360),
+            "markov_head.markov_w1.weight": (129280, 256),
+            "confidence_head.proj.weight": (1, 5376),
+        }.items():
+            self.assertEqual(shapes[name], shape, name)
 
     def test_deepseek_v41_components_run_together(self):
         torch.manual_seed(0)
