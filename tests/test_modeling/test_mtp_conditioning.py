@@ -29,7 +29,7 @@ def _mtp_spec(
     drop_anchor: bool = True,
     conditioning: str = "replace",
 ) -> MTPConditioningSpec:
-    if conditioning == "residual_lowrank":
+    if conditioning in ("residual_lowrank", "residual_lowrank_linear"):
         return MTPConditioningSpec(
             hidden_size=hidden_size,
             conditioning=conditioning,
@@ -105,7 +105,12 @@ class OrthogonalMTPModelTest(unittest.TestCase):
         ]
         for label, base_cfg, model_cls in cases:
             for drop_anchor in (True, False):
-                for conditioning in ("replace", "residual_lowrank", "residual_fusion"):
+                for conditioning in (
+                    "replace",
+                    "residual_lowrank",
+                    "residual_lowrank_linear",
+                    "residual_fusion",
+                ):
                     with self.subTest(
                         model=label,
                         drop_anchor=drop_anchor,
@@ -160,8 +165,43 @@ class OrthogonalMTPModelTest(unittest.TestCase):
                                 key,
                             )
 
+    def test_residual_lowrank_linear_omits_activation(self):
+        torch.manual_seed(7)
+        base_cfg = dflash2_config()
+        linear_cfg = _with_mtp(
+            base_cfg, drop_anchor=False, conditioning="residual_lowrank_linear"
+        )
+        silu_cfg = _with_mtp(
+            base_cfg, drop_anchor=False, conditioning="residual_lowrank"
+        )
+        linear_model = build_draft_model(linear_cfg)
+        silu_model = build_draft_model(silu_cfg)
+        with torch.no_grad():
+            linear_model.mtp_fusion.down.weight.normal_(std=0.2)
+            linear_model.mtp_fusion.up.weight.normal_(std=0.2)
+        silu_model.mtp_fusion.load_state_dict(linear_model.mtp_fusion.state_dict())
+
+        embeddings = torch.randn(2, 3, base_cfg.hidden_size)
+        features = torch.randn(2, 3, 48)
+        out_linear = linear_model.mtp_fusion(embeddings, features)
+        out_silu = silu_model.mtp_fusion(embeddings, features)
+
+        h = features.float()
+        normed = (h * torch.rsqrt(h.square().mean(dim=-1, keepdim=True) + 1e-6)).to(
+            features.dtype
+        )
+        expected_linear = embeddings + linear_model.mtp_fusion.up(
+            linear_model.mtp_fusion.down(normed)
+        )
+        torch.testing.assert_close(out_linear, expected_linear, rtol=0, atol=0)
+        self.assertFalse(torch.allclose(out_linear, out_silu))
+
     def test_zero_linear_meta_materialization_and_step0_identity(self):
-        for conditioning in ("residual_lowrank", "residual_fusion"):
+        for conditioning in (
+            "residual_lowrank",
+            "residual_lowrank_linear",
+            "residual_fusion",
+        ):
             with self.subTest(conditioning=conditioning):
                 torch.manual_seed(11)
                 base_cfg = draft_config(target_bindings=(), target_logit_transform=None)
@@ -175,7 +215,7 @@ class OrthogonalMTPModelTest(unittest.TestCase):
 
                 zero_mod = (
                     materialized.mtp_fusion.up
-                    if conditioning == "residual_lowrank"
+                    if conditioning in ("residual_lowrank", "residual_lowrank_linear")
                     else materialized.mtp_fusion.fc
                 )
                 self.assertEqual(torch.count_nonzero(zero_mod.weight).item(), 0)
