@@ -382,6 +382,19 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+# DeepSeek-V4.1 renders with the chat_template.jinja its repository ships.
+TEMPLATE_REGISTRY.register(
+    name="deepseek-v4.1",
+    template=ChatTemplate(
+        assistant_header="<｜Assistant｜>",
+        user_header="<｜User｜>",
+        system_prompt=None,
+        end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="thinking",
+        enable_thinking=False,
+    ),
+)
+
 TEMPLATE_REGISTRY.register(
     name="glm-5.2",
     template=ChatTemplate(
