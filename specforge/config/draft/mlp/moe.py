@@ -7,7 +7,7 @@ from .._validation import boolean, nonempty_string, positive_int, positive_numbe
 from .base import FFNSpec
 from .dense import SUPPORTED_ACTIVATIONS
 
-ROUTER_SCORINGS = frozenset({"softmax", "sigmoid"})
+ROUTER_SCORINGS = frozenset({"softmax", "sigmoid", "sqrtsoftplus"})
 EXPERT_ACTIVATIONS = SUPPORTED_ACTIVATIONS | {"relu2"}
 
 

@@ -141,7 +141,18 @@ class ComponentCodecTest(unittest.TestCase):
         gated = {"intermediate_size": 48, "hidden_act": "silu", "gated": True}
         relu2 = {"intermediate_size": 48, "hidden_act": "relu2", "gated": False}
         qwen = {**MOE, "shared_expert": gated, "shared_expert_gate": True}
-        for payload in (MOE, qwen, {**MOE, "shared_expert": relu2}):
+        # DeepSeek-V4: sqrtsoftplus routing.
+        deepseek = {
+            **MOE,
+            "num_experts_per_tok": 2,
+            "router": {
+                **MOE["router"],
+                "scoring": "sqrtsoftplus",
+                "normalize_top_k": True,
+                "route_scale": 1.5,
+            },
+        }
+        for payload in (MOE, qwen, {**MOE, "shared_expert": relu2}, deepseek):
             with self.subTest(shared_expert=payload["shared_expert"]):
                 node = decode_component("mlp", payload)
                 self.assertEqual(encode_component("mlp", node), payload)

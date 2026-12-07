@@ -186,6 +186,11 @@ class DraftNodesTest(unittest.TestCase):
             with self.subTest(message=message):
                 with self.assertRaisesRegex(ValueError, message):
                     build()
+        # DeepSeek-V4: sqrtsoftplus scores
+        self.assertEqual(
+            MoERouterSpec(**{**router, "scoring": "sqrtsoftplus"}).scoring,
+            "sqrtsoftplus",
+        )
         normalized = MoERouterSpec(**{**router, "normalize_top_k": True})
         self.assertEqual(
             moe(num_experts_per_tok=2, router=normalized).router, normalized

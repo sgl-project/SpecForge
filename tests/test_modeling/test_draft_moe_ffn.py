@@ -3,6 +3,7 @@
 import unittest
 
 import torch
+import torch.nn.functional as F
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import (
     Qwen3_5MoeTextConfig,
 )
@@ -255,6 +256,73 @@ class MoEFFNTest(unittest.TestCase):
         self.assertIsNotNone(x.grad)
         for name, param in expert.named_parameters():
             self.assertIsNotNone(param.grad, name)
+
+    def test_deepseek_v4_scoring_matches_the_inference_moe(self):
+        """sqrtsoftplus routing against DeepSeek-V4.1's per-expert MoE."""
+        torch.manual_seed(0)
+        width = 16
+        spec = moe_spec(
+            experts=expert_spec(width),
+            shared_expert=expert_spec(width),
+            router=router_spec(
+                scoring="sqrtsoftplus", route_scale=1.5, expert_bias=True
+            ),
+        )
+        module = MoEFFN(spec, hidden_size=H)
+        with torch.no_grad():
+            for parameter in module.parameters():
+                parameter.normal_(std=0.2)
+            module.gate.expert_bias.normal_(std=0.1)
+        x = torch.randn(2, 5, H, requires_grad=True)
+        upstream = torch.randn(2, 5, H)
+
+        def expert(gate_proj, up_proj, down_proj, hidden):
+            gate = F.linear(hidden, gate_proj)
+            up = F.linear(hidden, up_proj)
+            return F.linear(F.silu(gate) * up, down_proj)
+
+        def reference(hidden):
+            tokens = hidden.reshape(-1, H)
+            scores = F.softplus(F.linear(tokens, module.gate.weight)).sqrt()
+            indices = (scores + module.gate.expert_bias).topk(2, dim=-1).indices
+            weights = scores.gather(-1, indices)
+            weights = 1.5 * weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+            shared = module.shared_expert
+            out = expert(
+                shared.gate_proj.weight,
+                shared.up_proj.weight,
+                shared.down_proj.weight,
+                tokens,
+            )
+            for index in range(spec.num_experts):
+                rows, slots = torch.where(indices == index)
+                gate_up = module.experts.gate_up_proj[index]
+                routed = expert(
+                    gate_up[:width],
+                    gate_up[width:],
+                    module.experts.down_proj[index],
+                    tokens[rows],
+                )
+                out = out.index_add(0, rows, weights[rows, slots, None] * routed)
+            return out.view(hidden.shape)
+
+        def run(forward):
+            module.zero_grad()
+            x.grad = None
+            output = forward(x)
+            output.backward(upstream)
+            grads = {name: p.grad.clone() for name, p in module.named_parameters()}
+            return output.detach(), x.grad.clone(), grads
+
+        ours, theirs = run(module), run(reference)
+        torch.testing.assert_close(ours[0], theirs[0], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(ours[1], theirs[1], rtol=1e-5, atol=1e-5)
+        for name, grad in theirs[2].items():
+            torch.testing.assert_close(
+                ours[2][name], grad, rtol=1e-5, atol=1e-5, msg=name
+            )
+        _, _, weights = module.gate(x.detach().reshape(-1, H))
+        torch.testing.assert_close(weights.sum(-1), torch.full((10,), 1.5))
 
     def test_configure_kernels_probes_the_expert_widths(self):
         aligned = torch.nn.Sequential(
