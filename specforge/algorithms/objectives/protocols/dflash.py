@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from ..base import check_options
+from ..configuration import LossDefinition
 from ..diagnostics import (
     accepted_length_tag,
     block_diagnostics,
@@ -24,6 +25,8 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
+        supports_sequence_parallel=True,
+        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
         capture_method="dflash",
         dataloader_workers=8,
         liger_by_default=True,
@@ -53,6 +56,15 @@ class DFlashObjective:
     default_weighting_options = ("loss_decay_gamma",)
 
     @property
+    def loss_terms(self):
+        return {
+            "token": LossDefinition(self.default_loss),
+            "moe_balance": LossDefinition(
+                TokenLoss("value"), coefficient=0.0, in_plan=False
+            ),
+        }
+
+    @property
     def default_weighting(self):
         return decay_weighting(self.loss_decay_gamma)
 
@@ -69,6 +81,7 @@ class DFlashObjective:
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
+            sequence_parallel=runtime.sequence_parallel,
         )
         output = model(
             blocks.input_ids,
@@ -90,9 +103,11 @@ class DFlashObjective:
             projection=LinearProjection(model.project, model.lm_head),
         )
         chunk_size = block_chunk_size(batch)
+        aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)
         return PredictionBatch(
             (predictions,),
-            statistics=runtime.observe_statistics(output, blocks.kept_tokens),
+            aux_losses=aux_losses,
+            statistics=statistics,
             diagnostics=block_diagnostics(
                 runtime,
                 predictions,

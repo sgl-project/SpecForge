@@ -22,6 +22,8 @@ from .dflash import COMMON_MODULES
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
+        supports_sequence_parallel=True,
+        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
         capture_method="dflash",
         dataloader_workers=8,
     ),
@@ -74,6 +76,7 @@ class DominoObjective:
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
+            sequence_parallel=runtime.sequence_parallel,
         )
         output = model(
             blocks.input_ids,

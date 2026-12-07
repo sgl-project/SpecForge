@@ -187,14 +187,27 @@ class CanonicalDSparkTest(unittest.TestCase):
             rtol=0,
             atol=0,
         )
-        (output.logits.sum() + output.confidence_scores.sum()).backward()
-        (expected.logits.sum() + expected.confidence_scores.sum()).backward()
         # The MoE layer's routing travels out as a typed output; dense layers add none.
         (routing,) = output.expert_routing
+        (expected_routing,) = expected.expert_routing
         self.assertEqual(tuple(routing.expert_ids.shape), (16, 2))
-        self.assertTrue(
-            torch.equal(routing.expert_ids, expected.expert_routing[0].expert_ids)
+        self.assertEqual(tuple(routing.scores.shape), (16, 4))
+        self.assertTrue(routing.scores.requires_grad)
+        self.assertTrue(torch.equal(routing.expert_ids, expected_routing.expert_ids))
+        torch.testing.assert_close(
+            routing.scores, expected_routing.scores, rtol=0, atol=0
         )
+        # Backprop through routing.scores too so checkpointing covers aux-loss gradients.
+        (
+            output.logits.sum()
+            + output.confidence_scores.sum()
+            + routing.scores.square().sum()
+        ).backward()
+        (
+            expected.logits.sum()
+            + expected.confidence_scores.sum()
+            + expected_routing.scores.square().sum()
+        ).backward()
         dense = build_draft_model(model_config())
         self.assertEqual(dense(*args, predecessor_ids=previous).expert_routing, ())
         others = dict(checkpointed.named_parameters())

@@ -48,13 +48,33 @@ class SequenceParallelGroups(Protocol):
     ring_group: Any
     #: Group of the Ulysses all-to-all.
     ulysses_group: Any
+    #: The ranks that share one sequence: the product of the two.
+    sequence_group: Any
 
     @property
     def size(self) -> int:
         """Number of ranks one sequence is split over."""
 
+    @property
+    def rank(self) -> int:
+        """This rank's position in ``sequence_group``."""
+
+    def all_reduce_sum(self, tensor: Tensor) -> Tensor:
+        """Sum a detached tensor over the ranks of one sequence."""
+
     def reduce_statistics(self, accepted, count, denominator):
         """Sum detached loss statistics over the ranks of one sequence."""
+
+    def all_gather_sequence(self, tensor: Tensor, *, dim: int = 1) -> Tensor:
+        """Gather equal-length sequence shards along ``dim`` over one sequence."""
+
+    def broadcast_anchors(self, anchors: Tensor, keep: Tensor) -> tuple[Tensor, Tensor]:
+        """Broadcast device-sampled global anchors from SP rank 0."""
+
+    def gather_sharded_rows(
+        self, local_sequence: Tensor, local_positions: Tensor
+    ) -> Tensor:
+        """Gather rows at global ``local_positions`` from a sequence-sharded tensor."""
 
 
 def validate_anchor_sampling(name, training, anchor_sampling, anchor_seed):
@@ -251,15 +271,29 @@ class ObjectiveModel(nn.Module):
         def align(value):
             return value.reshape(-1, unit_size, *value.shape[mask.ndim :])
 
+        sharded_teacher = options.pop("sharded_teacher", False)
+        if (
+            sharded_teacher
+            and self.sequence_parallel is not None
+            and self.sequence_parallel.size > 1
+        ):
+            _gather_teacher = self.sequence_parallel.gather_sharded_rows
+        else:
+            _gather_teacher = gather
+
         teacher = None
         if "target_logits" in batch:
             teacher = Teacher(
-                align(gather(batch["target_logits"], teacher_positions)).detach()
+                align(
+                    _gather_teacher(batch["target_logits"], teacher_positions)
+                ).detach()
             )
         elif self.target_head is not None and "target_last_hidden_states" in batch:
             teacher = Teacher(
                 align(
-                    gather(batch["target_last_hidden_states"], teacher_positions)
+                    _gather_teacher(
+                        batch["target_last_hidden_states"], teacher_positions
+                    )
                 ).detach(),
                 self.target_head,
             )
@@ -295,14 +329,26 @@ class ObjectiveModel(nn.Module):
             **options,
         )
 
-    def observe_statistics(self, output, keep) -> dict[str, Tensor]:
-        """Collect after-step statistics over `keep` tokens during training."""
-        if self.statistics is None or not self.training:
-            return {}
-        return {
-            self.statistics.statistic: self.statistics.observe(
-                output, keep=keep.reshape(-1)
+    def collect_balancing(
+        self, output, keep
+    ) -> tuple[dict[str, Any], dict[str, Tensor]]:
+        """Compute active MoE aux losses and training after-step statistics."""
+        if self.statistics is None:
+            return {}, {}
+        keep = keep.reshape(-1)
+        coefficient = self.loss_configuration.aux_coefficients.get("moe_balance", 0.0)
+        if coefficient:
+            from .predictions import AuxLoss
+
+            value, counts = self.statistics.balance(
+                output, keep=keep, sequence_parallel=self.sequence_parallel
             )
+            statistics = {self.statistics.statistic: counts} if self.training else {}
+            return {"moe_balance": AuxLoss(value, coefficient)}, statistics
+        if not self.training:
+            return {}, {}
+        return {}, {
+            self.statistics.statistic: self.statistics.observe(output, keep=keep)
         }
 
     def block_predictions(self, output, blocks, batch, **options):
@@ -324,6 +370,11 @@ class ObjectiveModel(nn.Module):
         acceptance_slots = torch.zeros_like(slot_ids, dtype=torch.bool)
         for position in protocol.candidate_positions:
             acceptance_slots |= slot_ids == position
+        sp_active = (
+            self.sequence_parallel is not None and self.sequence_parallel.size > 1
+        )
+        if sp_active and "reduce_statistics" not in options:
+            options["reduce_statistics"] = self.sequence_parallel.reduce_statistics
         return self.predictions(
             output.hidden_states,
             batch,
@@ -333,6 +384,7 @@ class ObjectiveModel(nn.Module):
             unit_size=slots,
             positions=slot_ids - protocol.prediction_positions[0],
             acceptance_slots=acceptance_slots,
+            sharded_teacher=sp_active,
             **options,
         )
 
@@ -345,6 +397,9 @@ class ObjectiveModel(nn.Module):
             epoch: The epoch the batch belongs to.
         """
         training = self.registration.training if self.registration else None
+        sp_active = (
+            self.sequence_parallel is not None and self.sequence_parallel.size > 1
+        )
         if self.anchor_sampling == "host":
             # The anchors replace the anchor capacity, the only host input an
             # objective that samples anchors has (``validate_anchor_sampling``).
@@ -353,8 +408,31 @@ class ObjectiveModel(nn.Module):
             if epoch is None:
                 raise ValueError("host-drawn anchors need the batch's epoch")
             protocol = self.draft_model.config.draft.spec_config.protocol
+            anchor_tensors = tensors
+            if sp_active:
+                device = next(self.parameters()).device
+                local_loss = tensors["loss_mask"].to(device)
+                local_attn = (
+                    tensors.get(
+                        "attention_mask",
+                        torch.ones_like(tensors["loss_mask"], dtype=torch.bool),
+                    )
+                    .bool()
+                    .to(device)
+                )
+                packed = torch.stack((local_loss > 0.5, local_attn), dim=-1)
+                gathered = self.sequence_parallel.all_gather_sequence(
+                    packed, dim=1
+                ).cpu()
+                full_loss = gathered[..., 0].to(tensors["loss_mask"].dtype)
+                full_attn = gathered[..., 1]
+                anchor_tensors = {
+                    "input_ids": torch.zeros(full_loss.shape, dtype=torch.long),
+                    "loss_mask": full_loss,
+                    "attention_mask": full_attn,
+                }
             return host_anchor_inputs(
-                tensors,
+                anchor_tensors,
                 num_anchors=self.objective.num_anchors,
                 seed=self.anchor_seed,
                 sample_ids=sample_ids,
@@ -363,6 +441,9 @@ class ObjectiveModel(nn.Module):
                 min_anchor=protocol.min_anchor,
                 anchor_span=protocol.anchor_span,
             )
+        if sp_active and training is not None and training.samples_anchors:
+            # Global anchor capacity is determined after gathering the 1D mask across SP peers.
+            return {}
         prepare = training.host_inputs if training else None
         return (
             {} if prepare is None else prepare(tensors, self.draft_model.config.draft)
@@ -501,6 +582,14 @@ class ObjectiveModel(nn.Module):
                     f"{self.objective_name} declares the {declared!r} reduction and "
                     f"returned a {prepared.reduction!r} prediction batch"
                 )
+        expected_aux = self.loss_configuration.aux_coefficients
+        actual_aux = {
+            name: term.coefficient for name, term in prepared.aux_losses.items()
+        }
+        if actual_aux != expected_aux:
+            raise ValueError(
+                f"aux_losses {actual_aux} do not match configured terms {expected_aux}"
+            )
         result = execute_batch(
             prepared,
             None,
@@ -508,10 +597,16 @@ class ObjectiveModel(nn.Module):
             training=self.draft_model.training,
             execution=self.execution,
             selection=self.loss_implementations,
+            sequence_parallel=self.sequence_parallel,
         )
         if prepared.diagnostics is not None:
             with torch.no_grad():
                 ratios, sums = prepared.diagnostics()
+            overlap = set(prepared.aux_losses) & set(ratios)
+            if overlap:
+                raise ValueError(
+                    f"diagnostic ratios collide with aux losses: {sorted(overlap)}"
+                )
             result.ratios.update(ratios)
             result.sums.update(sums)
         if self.training and not prepass:

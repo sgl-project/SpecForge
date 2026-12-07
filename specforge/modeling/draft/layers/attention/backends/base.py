@@ -25,6 +25,11 @@ class AttentionResult:
 class AttentionBackend(ABC):
     _uses_dense_visibility: bool = False
 
+    @property
+    def sequence_parallel_size(self) -> int:
+        """Sequence-parallel shard factor expected on local Q/K/V inputs."""
+        return 1
+
     def validate(self, *, head_dim: int, value_head_dim: int, dropout_p: float) -> None:
         """Check static execution limits before parameters are allocated.
 
@@ -84,11 +89,15 @@ class PreparedAttention:
     ) -> AttentionResult:
         if any(t.ndim != 4 for t in (query, key, value)):
             raise ValueError("query/key/value must have rank four")
+        sp_size = self.backend.sequence_parallel_size
+        q_full = self.layout.query_positions.shape[1]
+        k_full = self.layout.key_positions.shape[1]
         if (
-            query.shape[:3]
-            != (self.batch_size, self.num_heads, self.layout.query_positions.shape[1])
+            q_full % sp_size
+            or k_full % sp_size
+            or query.shape[:3] != (self.batch_size, self.num_heads, q_full // sp_size)
             or key.shape[0] != self.batch_size
-            or key.shape[2] != self.layout.key_positions.shape[1]
+            or key.shape[2] != k_full // sp_size
             or key.shape[-1] != query.shape[-1]
             or value.shape[:3] != key.shape[:3]
             or key.shape[1] == 0

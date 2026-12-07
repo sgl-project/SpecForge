@@ -22,6 +22,7 @@ from ..registry import TrainingRequirements, register_protocol
         supports_vocab_mapping=True,
         attention_backends=frozenset({"eager", "sdpa", "flex_attention", "fa", "usp"}),
         supports_sequence_parallel=True,
+        supports_ring_sequence_parallel=True,
         # evaluation reports the expected acceptance of every depth
         evaluation_diagnostics=True,
     ),

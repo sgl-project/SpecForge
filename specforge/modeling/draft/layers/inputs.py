@@ -48,6 +48,7 @@ class ExpertRouting:
     """Routing decisions of one MoE layer."""
 
     expert_ids: Tensor  # [tokens, top_k]
+    scores: Tensor  # [tokens, num_experts] fp32 router scores
 
 
 @dataclass(frozen=True, eq=False)

@@ -50,6 +50,7 @@ class TrainingRequirements:
     minimum_loss_tokens: int | None = None
     loss_mask_filter: Callable[[object], bool] | None = None
     supports_sequence_parallel: bool = False
+    supports_ring_sequence_parallel: bool = False
     attention_backends: frozenset[str] = frozenset({"eager", "sdpa", "flex_attention"})
     window_statistic: WindowStatistic | None = None
     #: Additive statistics returned in ``ObjectiveResult.statistics`` on every
@@ -86,6 +87,10 @@ class TrainingRequirements:
             raise ValueError(f"unknown reduction: {self.reduction!r}")
         if self.draws_per_anchor and not self.samples_anchors:
             raise ValueError("draws_per_anchor needs an objective that samples anchors")
+        if self.supports_ring_sequence_parallel and not self.supports_sequence_parallel:
+            raise ValueError(
+                "supports_ring_sequence_parallel requires supports_sequence_parallel"
+            )
         if len(set(self.after_step_statistics)) != len(self.after_step_statistics):
             raise ValueError(
                 f"duplicate after_step_statistics: {self.after_step_statistics!r}"
@@ -443,6 +448,18 @@ def build_objective_model(
         )
     if sequence_parallel is not None and not entry.training.supports_sequence_parallel:
         raise ValueError(f"objective {name!r} does not support sequence parallelism")
+    if (
+        sequence_parallel is not None
+        and not entry.training.supports_ring_sequence_parallel
+    ):
+        ring_group = getattr(sequence_parallel, "ring_group", None)
+        ring_size_fn = getattr(ring_group, "size", None)
+        ring_size = int(ring_size_fn()) if callable(ring_size_fn) else 1
+        if ring_size > 1:
+            raise ValueError(
+                f"objective {name!r} does not yet support ring sequence parallelism "
+                f"(sp_ring_size={ring_size}); set training.sp_ring_size=1 to use Ulysses SP"
+            )
     if attention_backend == "usp" and sequence_parallel is None:
         raise ValueError("attention backend 'usp' needs the sequence-parallel groups")
     if sequence_parallel is not None:
@@ -523,7 +540,11 @@ def build_objective_model(
         sequence_parallel=sequence_parallel,
         anchor_sampling=anchor_sampling,
         anchor_seed=anchor_seed,
-        statistics=MoEBalancer.from_settings(draft_model, resolved.statistics_settings),
+        statistics=MoEBalancer.from_settings(
+            draft_model,
+            resolved.statistics_settings,
+            balance_term="moe_balance" in resolved.losses.aux_coefficients,
+        ),
     )
 
 
