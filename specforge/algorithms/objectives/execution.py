@@ -517,6 +517,16 @@ def evaluate_chunks(
             context_counts.append(mask.float().sum().detach())
     from torch.utils.checkpoint import checkpoint
 
+    supervision_weighting = weighting if weights is None else PositionWeighting()
+    requires_teacher = "teacher_logits" in (
+        predictions.requires | supervision_weighting.requires
+    )
+    requires_teacher = requires_teacher or any(
+        "teacher_logits"
+        in selected.requires
+        | (term.weighting.requires if term.weighting is not None else frozenset())
+        for term, selected in zip(predictions.plan.terms, losses)
+    )
     results = []
     for part in prediction_slices(predictions, chunk_size):
         item = predictions.select(part)
@@ -534,6 +544,30 @@ def evaluate_chunks(
             and predictions.projection.recompute_safe
             and torch.is_grad_enabled()
         ):
+            # Frozen teacher projections need not participate in checkpoint
+            # replay. Keep vocabulary mapping/tiling on the regular path; without
+            # them, prepare the raw teacher input without changing supervision
+            # preparation or the checkpointed draft projection/loss function.
+            teacher = item.teacher
+            if (
+                requires_teacher
+                and teacher is not None
+                and teacher.head is not None
+                and item.vocab_mask is None
+                and item.draft_to_target is None
+                and execution.teacher_chunk_size is None
+            ):
+                from specforge.modeling.draft.bindings import BoundLMHead
+
+                if (
+                    type(teacher.head) in (torch.nn.Linear, BoundLMHead)
+                    and not teacher.head._forward_hooks
+                    and not teacher.head._forward_pre_hooks
+                ):
+                    item = replace(
+                        item,
+                        teacher=replace(teacher, values=teacher.logits(), head=None),
+                    )
             result = checkpoint(
                 evaluate_predictions,
                 item,
