@@ -15,8 +15,11 @@ from specforge.config.draft.architecture.dspark import (
     ConfidenceHeadSpec,
     MarkovHeadSpec,
 )
+from specforge.config.draft.attention import DeepseekV4AttentionSpec
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.mlp import DenseFFNSpec
+from specforge.config.draft.residual import MHCResidualSpec
+from specforge.config.draft.rope import DefaultRoPESpec
 from specforge.loading import load_draft
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.layers.inputs import LayerInputs
@@ -80,6 +83,58 @@ def moe_model_config(expert_bias=True):
     )
 
 
+def deepseek_v41_model_config():
+    """DeepSeek-V4.1's own draft in miniature: its attention, mHC, MoE and DSpark options."""
+    limited = expert_spec(16, swiglu_limit=10.0)
+    config = model_config(kind="vanilla")
+    return replace(
+        config,
+        attention_configs={
+            "full": DeepseekV4AttentionSpec(
+                rope_parameters=None,
+                num_attention_heads=4,
+                head_dim=8,
+                qk_rope_head_dim=4,
+                q_lora_rank=8,
+                o_groups=2,
+                o_lora_rank=4,
+                q_head_norm=False,
+                is_causal=False,
+                sliding_window=None,
+                attention_dropout=0.0,
+            )
+        },
+        mlp_configs={
+            "dense": moe_spec(
+                num_experts=4,
+                num_experts_per_tok=2,
+                experts=limited,
+                shared_expert=limited,
+                router=router_spec(
+                    scoring="sqrtsoftplus", route_scale=1.5, expert_bias=True
+                ),
+            )
+        },
+        residual_config=MHCResidualSpec(
+            num_streams=4,
+            sinkhorn_iters=20,
+            eps=1e-6,
+            rms_eps=1e-20,
+            pre_from_prev=True,
+        ),
+        rope_parameters=DefaultRoPESpec(
+            interleaved=True, rope_theta=10000.0, partial_rotary_factor=1.0
+        ),
+        spec_config=replace(
+            config.spec_config,
+            context_window=2,
+            confidence=replace(
+                config.spec_config.confidence, input="pre_norm", bias=False
+            ),
+        ),
+    )
+
+
 def moe_layers(model):
     return [module for module in model.modules() if isinstance(module, MoEFFN)]
 
@@ -135,6 +190,21 @@ class CanonicalDSparkTest(unittest.TestCase):
         meta = build_draft_model(replace(config, spec_config=spec), device="meta")
         empty = torch.empty(2, 8, meta.confidence_head.proj.in_features, device="meta")
         self.assertEqual(meta.confidence_head(empty).shape, (2, 8))
+
+    def test_deepseek_v41_components_run_together(self):
+        torch.manual_seed(0)
+        config = deepseek_v41_model_config()
+        model = build_draft_model(config)
+        with torch.no_grad():
+            model.confidence_head.proj.weight.normal_()
+        args, previous = model_inputs(config)
+        output = model(*args, predecessor_ids=previous)
+        self.assertEqual(tuple(output.logits.shape), (2, 8, 64))
+        self.assertEqual(len(output.expert_routing), 2)
+        self.assertTrue(torch.isfinite(output.confidence_scores).all())
+        (output.logits.sum() + output.confidence_scores.sum()).backward()
+        for name, parameter in model.named_parameters():
+            self.assertEqual(parameter.grad is not None, parameter.requires_grad, name)
 
     def test_binding_checkpoint_and_hf_restore(self):
         config = model_config(bound=True)
