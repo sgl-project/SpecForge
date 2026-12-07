@@ -159,7 +159,14 @@ trains the plain draft.
 - `spec_config.mtp.conditioning` selects the T1 adapter:
   - `residual_lowrank` (with `residual_rank: 256`, `residual_eps: 1.0e-06`):
     weightless RMSNorm on `h_MTP` followed by `up(silu(down(·)))` with
-    zero-initialized `up`, added as a residual to `e_T1` (27B style).
+    zero-initialized `up`, added as a residual to `e_T1` (Qwen3.6-27B style).
+  - `residual_lowrank_linear` (with `residual_rank`, `residual_eps`):
+    weightless RMSNorm on `h_MTP` followed by `up(down(·))` without SiLU and
+    zero-initialized `up`, added as a residual to `e_T1`.
+  - `residual_lowrank_rmsnorm` (with `residual_rank`, `residual_eps`):
+    learnable RMSNorm (`weight_offset: 0`) on `h_MTP` followed by `up(down(·))`
+    without SiLU and zero-initialized `up`, added as a residual to `e_T1`
+    (Qwen4-35B-A3B style, see `specforge/config/draft/presets/qwen4-35b-a3b-dmtp.yaml`).
   - `residual_fusion` (`residual_rank: null`, `residual_eps: null`): normalized
     `[e_T1, h_MTP]` projection with zero-initialized `fc`, added as a residual
     to `e_T1` (120B style).

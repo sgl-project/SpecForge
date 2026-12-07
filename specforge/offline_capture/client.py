@@ -37,6 +37,7 @@ class OfflineCaptureClient:
         layout,
         target_hidden_size,
         mtp_hidden_size=None,
+        target_hidden_source=None,
         timeout_s=300.0,
         store=None,
         server_info_fn=None,
@@ -81,6 +82,13 @@ class OfflineCaptureClient:
                         f"{url}: mtp_hidden capture requires launching the server "
                         "with --enable-return-mtp-hidden-states and --disable-radix-cache"
                     )
+                if state.get("spec_capture_aux_hidden_source") != target_hidden_source:
+                    raise ValueError(
+                        f"{url}: aux_hidden_source="
+                        f"{state.get('spec_capture_aux_hidden_source')!r}, "
+                        f"expected {target_hidden_source!r}; configure "
+                        "--return-aux-hidden-state-source to match the draft config"
+                    )
         aux = "aux_hidden_states" if layout.aux_feature is not None else None
         last = "last_hidden_states" if layout.last_hidden_feature is not None else None
         mtp = "mtp_hidden_states" if layout.mtp_hidden_feature is not None else None
@@ -90,6 +98,7 @@ class OfflineCaptureClient:
             target_repr="hidden_state" if last else None,
             target_hidden_size=target_hidden_size,
             mtp_hidden_size=mtp_hidden_size,
+            target_hidden_source=target_hidden_source,
         )
         self.store = store if store is not None else self._connect_store()
         adapter_info_fn = (

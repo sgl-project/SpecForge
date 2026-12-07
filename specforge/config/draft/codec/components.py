@@ -62,4 +62,7 @@ def decode_layer(payload: Mapping) -> LayerSpec:
 def encode_layer(node: LayerSpec) -> dict:
     if type(node) is not LayerSpec:
         raise ValueError("layer: expected LayerSpec")
-    return asdict(node)
+    result = asdict(node)
+    if result["mlp_output_clip"] is None:
+        result.pop("mlp_output_clip")
+    return result

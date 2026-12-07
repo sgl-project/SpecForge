@@ -69,7 +69,10 @@ def draft_config(**overrides):
             "spec_config": DFlashSpec(
                 block=AnchoredBlockSpec(block_size=8),
                 target_features=TargetFeatureSpec(
-                    hidden_size=hidden_size, mask_token_id=63, target_layer_ids=(1, 3)
+                    hidden_size=hidden_size,
+                    mask_token_id=63,
+                    target_layer_ids=(1, 3),
+                    hidden_source=None,
                 ),
                 mtp=None,
             ),

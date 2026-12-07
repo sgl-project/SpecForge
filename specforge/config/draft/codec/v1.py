@@ -233,8 +233,21 @@ def fill_absent_spec_defaults(payload: Mapping) -> dict:
         for name, default in schema.absent_field_defaults().items()
         if name not in spec
     }
-    if missing:
-        values["spec_config"] = {**spec, **missing}
+    updated_spec = {**spec, **missing} if missing else dict(spec)
+    target_features = updated_spec.get("target_features")
+    if (
+        isinstance(target_features, Mapping)
+        and "mask_token_id" in target_features
+        and "target_layer_ids" in target_features
+        and "hidden_source" not in target_features
+    ):
+        updated_spec["target_features"] = {
+            **target_features,
+            "hidden_source": None,
+        }
+        values["spec_config"] = updated_spec
+    elif missing:
+        values["spec_config"] = updated_spec
     return values
 
 

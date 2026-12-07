@@ -80,7 +80,8 @@
       "target_layer_ids": [
         1,
         3
-      ]
+      ],
+      "hidden_source": null
     },
     "mtp": null,
     "selector_rank": 8,

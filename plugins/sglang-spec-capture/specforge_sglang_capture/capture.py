@@ -743,8 +743,12 @@ def install(scheduler) -> CaptureRuntime:
         # size now rather than failing every capture batch.
         arena_bytes()
 
+    aux_hidden_source = getattr(features, "return_aux_hidden_state_source", None)
     runtime = CaptureRuntime(
-        sink=SpecCaptureSink(features.return_aux_hidden_state_layer_ids),
+        sink=SpecCaptureSink(
+            features.return_aux_hidden_state_layer_ids,
+            aux_hidden_source=aux_hidden_source,
+        ),
         is_writer=get_parallel().attn_tp_rank == 0,
         gpu_put=gpu_put_enabled(),
         max_pending_batches=int(os.environ.get(MAX_PENDING_BATCHES_ENV, "2")),

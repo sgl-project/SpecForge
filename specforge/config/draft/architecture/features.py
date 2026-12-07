@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from .._validation import positive_int
 from .block import AnchoredBlockSpec
 
+VALID_TARGET_HIDDEN_SOURCES = ("layer_output_mean", "post_next_hc_mix")
+
 
 @dataclass(frozen=True, kw_only=True)
 class FinalHiddenFeatureSpec:
@@ -27,11 +29,23 @@ class FinalHiddenFeatureSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class TargetFeatureSpec:
-    """Tap k is decoder layer k's output before the final norm, read as layer k+1's input."""
+    """Target intermediate feature tap contract.
+
+    With ``hidden_source=None`` (standard Transformer targets), tap ``k`` is
+    decoder layer ``k``'s output before the final norm, read as layer ``k+1``'s
+    input, so the final layer ``L - 1`` cannot be captured.
+
+    With ``hidden_source`` set for multi-stream hyper-connection (HC) targets:
+    - ``"layer_output_mean"``: mean across target HC streams after layer ``k``.
+    - ``"post_next_hc_mix"``: mixed single stream from layer ``k + 1``'s HC mix
+      (or the target's final ``hc_mixer`` for ``k = L - 1``).
+    Both HC sources capture after layer ``k`` and therefore allow ``L - 1``.
+    """
 
     hidden_size: int
     mask_token_id: int
     target_layer_ids: tuple[int, ...]
+    hidden_source: str | None
 
     def __post_init__(self):
         positive_int("target_features.hidden_size", self.hidden_size)
@@ -47,6 +61,14 @@ class TargetFeatureSpec:
             raise ValueError(
                 "target_layer_ids must be strictly increasing, the capture order"
             )
+        if (
+            self.hidden_source is not None
+            and self.hidden_source not in VALID_TARGET_HIDDEN_SOURCES
+        ):
+            raise ValueError(
+                "target_features.hidden_source must be None or one of "
+                f"{VALID_TARGET_HIDDEN_SOURCES}, got {self.hidden_source!r}"
+            )
 
     def validate_target(self, target: Mapping) -> None:
         width = target.get("hidden_size")
@@ -59,7 +81,7 @@ class TargetFeatureSpec:
         positive_int("target_config.num_hidden_layers", count)
         if any(layer >= count for layer in self.target_layer_ids):
             raise ValueError("target_layer_ids exceed target num_hidden_layers")
-        if count - 1 in self.target_layer_ids:
+        if self.hidden_source is None and count - 1 in self.target_layer_ids:
             # no layer L reads it: SGLang drops the tap, HF returns the normed state
             raise ValueError("target_layer_ids cannot include the final target layer")
 

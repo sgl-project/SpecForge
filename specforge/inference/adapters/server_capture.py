@@ -597,6 +597,7 @@ class SGLangServerCaptureAdapter:
                         if recorded_aux_layer_ids is not None
                         else None
                     ),
+                    recorded_hidden_source=result.get("aux_hidden_source"),
                     aux_feature_name=self.schema.aux_feature or "hidden_state",
                     target_feature_name=self.schema.last_hidden_feature or "target",
                     mtp_feature_name=self.schema.mtp_hidden_feature,
