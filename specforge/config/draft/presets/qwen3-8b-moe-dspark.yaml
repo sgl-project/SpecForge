@@ -34,7 +34,7 @@ mlp_configs:
       intermediate_size: 1536
       hidden_act: silu
       gated: true
-      act_limit: null
+      swiglu_limit: null
     shared_expert: null
     shared_expert_gate: false
     router:

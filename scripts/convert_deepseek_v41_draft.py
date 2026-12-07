@@ -78,7 +78,7 @@ def draft_values(text) -> dict:
         "intermediate_size": text["moe_intermediate_size"],
         "hidden_act": text["hidden_act"],
         "gated": True,
-        "act_limit": float(text["swiglu_limit"]) or None,
+        "swiglu_limit": float(text["swiglu_limit"]) or None,
     }
     layers = text["num_nextn_predict_layers"]
     return {

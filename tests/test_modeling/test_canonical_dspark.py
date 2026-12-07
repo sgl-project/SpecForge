@@ -88,7 +88,7 @@ def moe_model_config(expert_bias=True):
 
 def deepseek_v41_model_config():
     """DeepSeek-V4.1's own draft in miniature: its attention, mHC, MoE and DSpark options."""
-    limited = expert_spec(16, act_limit=10.0)
+    limited = expert_spec(16, swiglu_limit=10.0)
     config = model_config(kind="vanilla")
     return replace(
         config,

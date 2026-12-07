@@ -32,12 +32,12 @@ mlp_configs:
       intermediate_size: 2304
       hidden_act: silu
       gated: true
-      act_limit: 10.0
+      swiglu_limit: 10.0
     shared_expert:
       intermediate_size: 2304
       hidden_act: silu
       gated: true
-      act_limit: 10.0
+      swiglu_limit: 10.0
     shared_expert_gate: false
     router:
       scoring: sqrtsoftplus
