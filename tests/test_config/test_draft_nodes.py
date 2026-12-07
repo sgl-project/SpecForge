@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 
-from specforge.config.draft.attention import GQASpec, MHASpec
+from specforge.config.draft.attention import DeepseekV4AttentionSpec, GQASpec, MHASpec
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.mlp import (
@@ -54,12 +54,26 @@ def moe(**overrides):
 
 
 MHC = dict(num_streams=4, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6, pre_from_prev=True)
+DEEPSEEK_V4 = dict(
+    rope_parameters=None,
+    num_attention_heads=8,
+    head_dim=16,
+    qk_rope_head_dim=8,
+    q_lora_rank=12,
+    o_groups=4,
+    o_lora_rank=6,
+    q_head_norm=False,
+    is_causal=False,
+    sliding_window=None,
+    attention_dropout=0.0,
+)
 
 
 class DraftNodesTest(unittest.TestCase):
     def test_nodes_are_immutable_hashable_values(self):
         nodes = (
             gqa(),
+            DeepseekV4AttentionSpec(**DEEPSEEK_V4),
             moe(),
             DenseFFNSpec(intermediate_size=256, hidden_act="silu"),
             RMSNormSpec(has_weight=True, eps=1e-6, weight_offset=0),
@@ -97,6 +111,24 @@ class DraftNodesTest(unittest.TestCase):
             MHASpec(**values)
         values["num_key_value_heads"] = 8
         self.assertEqual(MHASpec(**values).num_key_value_groups, 1)
+        # DeepSeek-V4: RoPE on a trailing slice, heads grouped for the output projection
+        node = DeepseekV4AttentionSpec(**DEEPSEEK_V4)
+        self.assertEqual(node.rotary_input_dim, 8)
+        self.assertEqual(node.capabilities(), {"target_context_kv"})
+        causal = DeepseekV4AttentionSpec(**{**DEEPSEEK_V4, "is_causal": True})
+        self.assertEqual(causal.capabilities(), {"target_context_kv", "causal"})
+        for changes, message in (
+            ({"qk_rope_head_dim": 7}, "qk_rope_head_dim"),
+            ({"qk_rope_head_dim": 18}, "qk_rope_head_dim"),
+            ({"o_groups": 3}, "divisible by o_groups"),
+            ({"q_lora_rank": 0}, "q_lora_rank"),
+            ({"o_lora_rank": True}, "o_lora_rank"),
+            ({"q_head_norm": 1}, "q_head_norm"),
+            ({"attention_dropout": 1.0}, "attention_dropout"),
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    DeepseekV4AttentionSpec(**{**DEEPSEEK_V4, **changes})
 
     def test_window_and_causality_are_independent(self):
         for causal in (True, False):
