@@ -93,16 +93,19 @@ class TopKRouter(nn.Module):
     def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         """`x` [T, H] -> fp32 scores [T, E], indices [T, K], fp32 weights [T, K]."""
         logits = F.linear(x, self.weight).float()
-        scores = (
-            logits.softmax(dim=-1)
-            if self.config.scoring == "softmax"
-            else torch.sigmoid(logits)
-        )
+        if self.config.scoring == "softmax":
+            scores = logits.softmax(dim=-1)
+        elif self.config.scoring == "sigmoid":
+            scores = torch.sigmoid(logits)
+        elif self.config.scoring == "sqrtsoftplus":  # DeepSeek-V4
+            scores = F.softplus(logits).sqrt()
+        else:
+            raise ValueError(f"unsupported router scoring {self.config.scoring!r}")
         # bias shifts selection only; weights use unshifted scores
         choice = scores if self.expert_bias is None else scores + self.expert_bias
         indices = choice.topk(self.top_k, dim=-1).indices
         weights = scores.gather(-1, indices)
         if self.config.normalize_top_k:
-            # guards zero top-k sum under sigmoid
+            # guards zero top-k sum under sigmoid and sqrtsoftplus
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         return scores, indices, weights * self.config.route_scale

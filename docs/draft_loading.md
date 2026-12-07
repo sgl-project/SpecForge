@@ -78,6 +78,9 @@ Continuing a reduced-vocabulary EAGLE checkpoint requires its saved `t2d` and
 the caller must install its mapping before using logits.
 Native drafts inside target checkpoints use an explicit preset and
 `from_target`, rather than an import adapter. SGLang artifacts are rejected.
+`from_target` copies bit for bit, so a native draft stored quantized is converted
+once outside the package: `scripts/convert_deepseek_v41_draft.py` writes
+DeepSeek-V4.1's own draft as a canonical directory for `initialization.checkpoint`.
 
 For distributed construction, use the same `make_initialization_plan` or
 `make_weight_plan` on each rank, then `apply_weight_plan` after materialization;

@@ -12,7 +12,7 @@ from ..model import DraftConfig
 from ..registry import architecture_spec
 from ._schema import _construct
 from .components import decode_component, decode_layer, encode_component, encode_layer
-from .nodes import decode_node, encode_node
+from .nodes import decode_node, encode_node, fill_absent_component, fill_absent_node
 from .target import resolve_target_logits, validate_target
 
 # Canonical v1 is provisional until the format cutover (design step 6).
@@ -208,7 +208,7 @@ def encode_config(config: DraftConfig) -> dict:
 
 
 def fill_absent_spec_defaults(payload: Mapping) -> dict:
-    """Fill omitted optional spec_config fields declared by the architecture schema.
+    """Fill omitted optional fields declared by the architecture schema or a nested node.
 
     Any other payload (including unregistered architectures) is returned
     unchanged so downstream decode_config produces the authoritative
@@ -228,13 +228,14 @@ def fill_absent_spec_defaults(payload: Mapping) -> dict:
         schema = architecture_spec(architectures[0]).schema
     except ValueError:
         return values
-    missing = {
-        name: default
-        for name, default in schema.absent_field_defaults().items()
-        if name not in spec
-    }
-    if missing:
-        values["spec_config"] = {**spec, **missing}
+    values["spec_config"] = fill_absent_node(schema, spec)
+    # Components hold nested nodes as well, such as an MoE's experts.
+    for field, kind in _GROUPS.items():
+        if isinstance(values.get(field), Mapping):
+            values[field] = {
+                name: fill_absent_component(kind, node)
+                for name, node in values[field].items()
+            }
     return values
 
 

@@ -215,6 +215,15 @@ class TargetSettingsTest(unittest.TestCase):
             decode_config(payload, target_config=TARGET)
         payload["spec_config"]["target_features"]["target_layer_ids"] = [1, 6]
         decode_config(payload, target_config=TARGET)
+        # DeepSeek-V4 targets name the layer that reads the state, so their last layer is a tap.
+        payload["spec_config"]["target_features"]["target_layer_ids"] = [1, 7]
+        for model_type in ("deepseek_v4", "deepseek_v41_text"):
+            decode_config(payload, target_config={**TARGET, "model_type": model_type})
+        payload["spec_config"]["target_features"]["target_layer_ids"] = [1, 8]
+        with self.assertRaisesRegex(ValueError, "exceed target num_hidden_layers"):
+            decode_config(
+                payload, target_config={**TARGET, "model_type": "deepseek_v41_text"}
+            )
 
     def test_bound_vocab_uses_the_padded_target_size(self):
         payload = encode_config(draft_config(vocab_size=128, draft_vocab_size=128))
