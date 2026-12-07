@@ -286,6 +286,13 @@ class TestTemplatePreprocessing(unittest.TestCase):
     def test_deepseek_v41(self):
         self._run_template_test("deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-v4.1")
 
+    def test_deepseek_v41_thinking(self):
+        self._run_template_test(
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            "deepseek-v4.1-thinking",
+            messages=self.reasoning_multi_turn_messages,
+        )
+
     def test_deepseek_r1_distill(self):
         self._run_template_test(
             "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", "deepseek-r1-distill"
