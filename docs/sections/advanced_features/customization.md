@@ -94,6 +94,13 @@ selects one named layer per position. Attention direction and sliding windows ar
 explicit on each attention node. Changing components does not require a new
 training launcher.
 
+DSpark has three options for DeepSeek's own drafts, all off unless set:
+`spec_config.context_window` lets every block read only the last that many context
+positions before its anchor, `confidence.input: pre_norm` makes the confidence head
+score the backbone's output before the final norm instead of after it, and
+`confidence.bias: false` drops that head's bias. The SGLang converter targets SGLang's
+generic DSpark draft, which has none of the three, and refuses a draft that sets them.
+
 `residual_config` sets the residual layout of the whole model. `standard` is one
 stream. `mhc` is DeepSeek's manifold-constrained hyper-connections: every sublayer
 reads `num_streams` parallel streams as one weighted sum, then writes its update back
