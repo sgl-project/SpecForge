@@ -160,6 +160,9 @@ trains the plain draft.
   - `residual_lowrank` (with `residual_rank: 256`, `residual_eps: 1.0e-06`):
     weightless RMSNorm on `h_MTP` followed by `up(silu(down(·)))` with
     zero-initialized `up`, added as a residual to `e_T1` (27B style).
+  - `residual_lowrank_linear` (with `residual_rank: 256`, `residual_eps: 1.0e-06`):
+    weightless RMSNorm on `h_MTP` followed by linear `up(down(·))` with no
+    activation and zero-initialized `up`, added as a residual to `e_T1`.
   - `residual_fusion` (`residual_rank: null`, `residual_eps: null`): normalized
     `[e_T1, h_MTP]` projection with zero-initialized `fc`, added as a residual
     to `e_T1` (120B style).
@@ -217,6 +220,16 @@ python scripts/prepare_hidden_states.py \
 Then train offline with `specforge train` pointing `data.hidden_states_path` at
 `./cache/hidden_states/qwen3.6-27b-dmtp` and `draft` at
 `specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml`.
+
+To warm-start a dual-anchor linear low-rank residual run from an existing
+canonical DFlash2 checkpoint (preserving its backbone, convolutions, context
+projection, and selector while initializing only `mtp_fusion`), see
+`examples/configs/offline/colocated/qwen3.8-27b-dmtp-residual.yaml` and its
+preset `specforge/config/draft/presets/qwen3.8-27b-dmtp-residual.yaml`:
+
+```bash
+specforge train -c examples/configs/offline/colocated/qwen3.8-27b-dmtp-residual.yaml
+```
 
 ## Inference
 

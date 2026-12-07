@@ -6,7 +6,10 @@ from torch import Tensor, nn
 from transformers import initialization as init
 
 from specforge.config.draft._validation import positive_int, positive_number
-from specforge.config.draft.architecture.mtp_conditioning import MTPConditioningSpec
+from specforge.config.draft.architecture.mtp_conditioning import (
+    LOWRANK_MTP_CONDITIONING_MODES,
+    MTPConditioningSpec,
+)
 from specforge.config.draft.model import DraftConfig
 from specforge.config.draft.norm import NormSpec
 
@@ -91,7 +94,7 @@ class NormalizedTokenFeatureFusion(nn.Module):
 
 
 class LowRankMTPResidualConditioner(nn.Module):
-    """Low-rank residual adapter adding ``up(silu(down(rms_norm(h_MTP))))`` to ``e_T1``."""
+    """Low-rank residual adapter adding ``up([silu(]down(rms_norm(h_MTP))[)])`` to ``e_T1``."""
 
     def __init__(
         self,
@@ -100,6 +103,7 @@ class LowRankMTPResidualConditioner(nn.Module):
         feature_size: int,
         rank: int,
         eps: float = 1e-6,
+        use_activation: bool = True,
         device=None,
         dtype=None,
     ):
@@ -108,10 +112,13 @@ class LowRankMTPResidualConditioner(nn.Module):
         positive_int("feature_size", feature_size)
         positive_int("rank", rank)
         positive_number("eps", eps)
+        if type(use_activation) is not bool:
+            raise TypeError("use_activation must be boolean")
         self.hidden_size = hidden_size
         self.feature_size = feature_size
         self.rank = rank
         self.eps = float(eps)
+        self.use_activation = use_activation
         self.down = nn.Linear(
             feature_size, rank, bias=False, device=device, dtype=dtype
         )
@@ -133,8 +140,10 @@ class LowRankMTPResidualConditioner(nn.Module):
         normalized = (
             h * torch.rsqrt(h.square().mean(dim=-1, keepdim=True) + self.eps)
         ).to(features.dtype)
-        residual = self.up(F.silu(self.down(normalized)))
-        return embeddings + residual
+        hidden = self.down(normalized)
+        if self.use_activation:
+            hidden = F.silu(hidden)
+        return embeddings + self.up(hidden)
 
 
 def build_mtp_conditioner(
@@ -147,12 +156,13 @@ def build_mtp_conditioner(
     """Construct the optional T1 MTP conditioning module (None when mtp is disabled)."""
     if mtp is None:
         return None
-    if mtp.conditioning == "residual_lowrank":
+    if mtp.conditioning in LOWRANK_MTP_CONDITIONING_MODES:
         return LowRankMTPResidualConditioner(
             hidden_size=draft.hidden_size,
             feature_size=mtp.hidden_size,
             rank=mtp.residual_rank,
             eps=mtp.residual_eps,
+            use_activation=(mtp.conditioning == "residual_lowrank"),
             device=device,
             dtype=dtype,
         )

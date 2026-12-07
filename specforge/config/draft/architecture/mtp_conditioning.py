@@ -7,7 +7,12 @@ from typing import ClassVar
 from .._validation import boolean, positive_int, positive_number
 from .block import BlockProtocol
 
-VALID_MTP_CONDITIONING_MODES = ("replace", "residual_lowrank", "residual_fusion")
+LOWRANK_MTP_CONDITIONING_MODES = ("residual_lowrank", "residual_lowrank_linear")
+VALID_MTP_CONDITIONING_MODES = (
+    "replace",
+    *LOWRANK_MTP_CONDITIONING_MODES,
+    "residual_fusion",
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -18,6 +23,9 @@ class MTPConditioningSpec:
     - ``"replace"``: normalized token/MTP concat projection replacing ``e_T1``.
     - ``"residual_lowrank"``: RMSNorm(h_MTP) -> down -> SiLU -> zero-init up,
       added as a residual to ``e_T1`` (requires ``residual_rank`` & ``residual_eps``).
+    - ``"residual_lowrank_linear"``: RMSNorm(h_MTP) -> down -> zero-init up
+      without activation, added as a residual to ``e_T1`` (requires
+      ``residual_rank`` & ``residual_eps``).
     - ``"residual_fusion"``: normalized token/MTP concat -> zero-init fc,
       added as a residual to ``e_T1``.
 
@@ -41,25 +49,25 @@ class MTPConditioningSpec:
                 f"mtp.conditioning must be one of "
                 f"{VALID_MTP_CONDITIONING_MODES}, got {self.conditioning!r}"
             )
-        if self.conditioning == "residual_lowrank":
+        if self.conditioning in LOWRANK_MTP_CONDITIONING_MODES:
             if self.residual_rank is None:
                 raise ValueError(
-                    "mtp.residual_rank is required for conditioning='residual_lowrank'"
+                    f"mtp.residual_rank is required for conditioning={self.conditioning!r}"
                 )
             positive_int("mtp.residual_rank", self.residual_rank)
             if self.residual_eps is None:
                 raise ValueError(
-                    "mtp.residual_eps is required for conditioning='residual_lowrank'"
+                    f"mtp.residual_eps is required for conditioning={self.conditioning!r}"
                 )
             positive_number("mtp.residual_eps", self.residual_eps)
         else:
             if self.residual_rank is not None:
                 raise ValueError(
-                    "mtp.residual_rank is only valid for conditioning='residual_lowrank'"
+                    "mtp.residual_rank is only valid for low-rank residual conditioning"
                 )
             if self.residual_eps is not None:
                 raise ValueError(
-                    "mtp.residual_eps is only valid for conditioning='residual_lowrank'"
+                    "mtp.residual_eps is only valid for low-rank residual conditioning"
                 )
         boolean("mtp.drop_anchor", self.drop_anchor)
 

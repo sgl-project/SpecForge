@@ -45,7 +45,7 @@ def dmtp_config(
     **overrides,
 ):
     base = draft_config(**overrides)
-    if conditioning != "residual_lowrank":
+    if conditioning not in ("residual_lowrank", "residual_lowrank_linear"):
         residual_rank = None
         residual_eps = None
     return dataclasses.replace(
@@ -97,22 +97,31 @@ class MTPConditioningSpecTest(unittest.TestCase):
                     drop_anchor=True,
                 )
 
-        with self.assertRaisesRegex(ValueError, "residual_rank"):
-            MTPConditioningSpec(
+        for mode in ("residual_lowrank", "residual_lowrank_linear"):
+            spec = MTPConditioningSpec(
                 hidden_size=32,
-                conditioning="residual_lowrank",
-                residual_rank=None,
+                conditioning=mode,
+                residual_rank=8,
                 residual_eps=1e-6,
                 drop_anchor=False,
             )
-        with self.assertRaisesRegex(ValueError, "residual_eps"):
-            MTPConditioningSpec(
-                hidden_size=32,
-                conditioning="residual_lowrank",
-                residual_rank=8,
-                residual_eps=None,
-                drop_anchor=False,
-            )
+            self.assertEqual(spec.conditioning, mode)
+            with self.assertRaisesRegex(ValueError, "residual_rank"):
+                MTPConditioningSpec(
+                    hidden_size=32,
+                    conditioning=mode,
+                    residual_rank=None,
+                    residual_eps=1e-6,
+                    drop_anchor=False,
+                )
+            with self.assertRaisesRegex(ValueError, "residual_eps"):
+                MTPConditioningSpec(
+                    hidden_size=32,
+                    conditioning=mode,
+                    residual_rank=8,
+                    residual_eps=None,
+                    drop_anchor=False,
+                )
 
     def test_four_families_dropped_and_dual_protocol_geometry(self):
         tf = draft_config().spec_config.target_features
