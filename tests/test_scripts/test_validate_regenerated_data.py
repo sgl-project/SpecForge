@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -344,6 +345,86 @@ class TestRegenerationGuards(TestCase):
             self.assertEqual(submitted, 2)
             self.assertEqual(len(output_path.read_text().splitlines()), 2)
             self.assertEqual(len(skipped_path.read_text().splitlines()), 1)
+
+    def test_resume_after_interruption_keeps_every_row_once(self):
+        class Preempted(Exception):
+            pass
+
+        class InterruptingProgress:
+            interrupt_after = None
+
+            def __init__(self, *args, **kwargs):
+                self.updates = 0
+
+            def update(self, n=1):
+                self.updates += n
+                if self.interrupt_after and self.updates >= self.interrupt_after:
+                    raise Preempted()
+
+        with TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "input.jsonl"
+            output_path = Path(tmpdir) / "output.jsonl"
+            rows = [
+                {
+                    "id": str(index),
+                    "conversations": [{"role": "user", "content": f"question {index}"}],
+                }
+                for index in range(6)
+            ]
+            input_path.write_text(
+                "".join(json.dumps(row) + "\n" for row in rows),
+                encoding="utf-8",
+            )
+            # The first row is a long generation that is still running when
+            # the job stops; later rows finish first.
+            first_row_released = threading.Event()
+
+            def fake_call(args, server_address, data, max_tokens=None):
+                if max_tokens is not None:
+                    return {"status": "success", "conversations": []}
+                if data["id"] == "0":
+                    first_row_released.wait(timeout=30)
+                return {
+                    **data,
+                    "status": "success",
+                    "conversations": [
+                        *data["conversations"],
+                        {"role": "assistant", "content": f"answer {data['id']}"},
+                    ],
+                }
+
+            argv = [
+                "regenerate_train_data.py",
+                "--model",
+                "Qwen/Qwen3-8B",
+                "--server-address",
+                "localhost:30000",
+                "--input-file-path",
+                str(input_path),
+                "--output-file-path",
+                str(output_path),
+                "--concurrency",
+                "2",
+            ]
+            with (
+                patch("scripts.regenerate_train_data.call_sglang", fake_call),
+                patch("scripts.regenerate_train_data.tqdm", InterruptingProgress),
+            ):
+                InterruptingProgress.interrupt_after = 5
+                try:
+                    with patch("sys.argv", argv), self.assertRaises(Preempted):
+                        regenerate_main()
+                finally:
+                    first_row_released.set()
+
+                InterruptingProgress.interrupt_after = None
+                with patch("sys.argv", [*argv, "--resume"]):
+                    regenerate_main()
+
+            written_ids = [
+                json.loads(line)["id"] for line in output_path.read_text().splitlines()
+            ]
+            self.assertEqual(written_ids, [row["id"] for row in rows])
 
 
 class TestQwenRegenerationRecipe(TestCase):

@@ -34,7 +34,8 @@ import argparse
 import json
 import os
 import random
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any, Dict, List
 
 from tqdm import tqdm
@@ -433,11 +434,40 @@ def main():
         executor = ThreadPoolExecutor(
             max_workers=args.concurrency * len(valid_server_addresses)
         )
-        waiting_queue = {
-            server_address: [] for server_address in valid_server_addresses
-        }
+        # Requests finish out of order, but results are written in input
+        # order: --resume skips as many input lines as the output files hold,
+        # so those files must always contain a prefix of the input.
+        pending_results = deque()
+        in_flight = {server_address: set() for server_address in valid_server_addresses}
         pbar = tqdm(total=total_lines, desc="Processing", initial=skip_lines)
         start_server_index = 0
+
+        def write_finished_results(wait_for_all: bool = False) -> None:
+            nonlocal success_samples, error_samples, skipped_samples
+            nonlocal context_token_sum, context_token_min, context_token_max
+            while pending_results and (wait_for_all or pending_results[0].done()):
+                regen_data = pending_results.popleft().result()
+                if regen_data["status"] == "error":
+                    file_handle = error_file_handle
+                    error_samples += 1
+                elif regen_data["status"] == "skipped":
+                    file_handle = skipped_file_handle
+                    skipped_samples += 1
+                else:
+                    ctx_len = compute_context_length(
+                        regen_data.get("conversations", [])
+                    )
+                    context_token_sum += ctx_len
+                    if context_token_min is None:
+                        context_token_min = ctx_len
+                    else:
+                        context_token_min = min(context_token_min, ctx_len)
+                    context_token_max = max(context_token_max, ctx_len)
+                    file_handle = output_file_handle
+                    success_samples += 1
+                file_handle.write(json.dumps(regen_data, ensure_ascii=False) + "\n")
+                # Flush every row so a killed run leaves no gap across the files.
+                file_handle.flush()
 
         if skip_lines > 0:
             print(f"Skipping {skip_lines} already processed samples...")
@@ -452,11 +482,11 @@ def main():
             data = json.loads(line.strip())
             invalid_reason = validate_regen_input(data)
             if invalid_reason is not None:
-                skipped_file_handle.write(
-                    json.dumps(set_skipped(data, invalid_reason), ensure_ascii=False)
-                    + "\n"
-                )
-                skipped_samples += 1
+                # Queued like a request so it is written in input order.
+                skipped_result = Future()
+                skipped_result.set_result(set_skipped(data, invalid_reason))
+                pending_results.append(skipped_result)
+                write_finished_results()
                 pbar.update(1)
                 continue
 
@@ -464,44 +494,12 @@ def main():
             server_address = valid_server_addresses[start_server_index]
             start_server_index = (start_server_index + 1) % len(valid_server_addresses)
 
-            # submit prompt to sglang
-            while len(waiting_queue[server_address]) >= args.concurrency:
-                finished_on_request = False
-                # check if any future is done, if so, write the result to the output file
-                for req_future in waiting_queue[server_address]:
-                    if req_future.done():
-                        regen_data = req_future.result()
-
-                        if regen_data["status"] == "error":
-                            error_file_handle.write(
-                                json.dumps(regen_data, ensure_ascii=False) + "\n"
-                            )
-                            error_samples += 1
-                        elif regen_data["status"] == "skipped":
-                            skipped_file_handle.write(
-                                json.dumps(regen_data, ensure_ascii=False) + "\n"
-                            )
-                            skipped_samples += 1
-                        else:
-                            ctx_len = compute_context_length(
-                                regen_data.get("conversations", [])
-                            )
-                            context_token_sum += ctx_len
-                            if context_token_min is None:
-                                context_token_min = ctx_len
-                            else:
-                                context_token_min = min(context_token_min, ctx_len)
-                            context_token_max = max(context_token_max, ctx_len)
-
-                            output_file_handle.write(
-                                json.dumps(regen_data, ensure_ascii=False) + "\n"
-                            )
-                            success_samples += 1
-                        waiting_queue[server_address].remove(req_future)
-                        finished_on_request = True
-
-                if finished_on_request:
-                    break
+            # wait for a free request slot on this server
+            server_in_flight = in_flight[server_address]
+            while len(server_in_flight) >= args.concurrency:
+                finished, _ = wait(server_in_flight, return_when=FIRST_COMPLETED)
+                server_in_flight -= finished
+                write_finished_results()
 
             req_future = executor.submit(
                 call_sglang,
@@ -509,39 +507,14 @@ def main():
                 server_address,
                 data,
             )
-            waiting_queue[server_address].append(req_future)
+            server_in_flight.add(req_future)
+            pending_results.append(req_future)
             submitted_samples += 1
             pbar.update(1)
+            write_finished_results()
 
         # deal with all the remaining requests
-        for server_address, waiting_queue_items in waiting_queue.items():
-            for req_future in waiting_queue_items:
-                regen_data = req_future.result()
-                if regen_data["status"] == "error":
-                    error_file_handle.write(
-                        json.dumps(regen_data, ensure_ascii=False) + "\n"
-                    )
-                    error_samples += 1
-                elif regen_data["status"] == "skipped":
-                    skipped_file_handle.write(
-                        json.dumps(regen_data, ensure_ascii=False) + "\n"
-                    )
-                    skipped_samples += 1
-                else:
-                    ctx_len = compute_context_length(
-                        regen_data.get("conversations", [])
-                    )
-                    context_token_sum += ctx_len
-                    if context_token_min is None:
-                        context_token_min = ctx_len
-                    else:
-                        context_token_min = min(context_token_min, ctx_len)
-                    context_token_max = max(context_token_max, ctx_len)
-
-                    output_file_handle.write(
-                        json.dumps(regen_data, ensure_ascii=False) + "\n"
-                    )
-                    success_samples += 1
+        write_finished_results(wait_for_all=True)
 
     print(f"\nProcessing completed!")
     if success_samples > 0:
