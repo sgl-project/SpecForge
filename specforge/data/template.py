@@ -488,3 +488,36 @@ TEMPLATE_REGISTRY.register(
         ],
     ),
 )
+
+# IQuest-Q1 always wraps assistant turns with a think block and closes every
+# turn with '<|iquest_end|>':
+#   '<|iquest_assistant|><think></think>' + content + '<|iquest_end|>'
+#   '<|iquest_assistant|><think>' + reasoning + '</think>' + content + '<|iquest_end|>'
+# With thinking disabled, the generation prompt ends after '<think></think>', so
+# that empty tag pair stays inside assistant_header and outside the loss mask.
+TEMPLATE_REGISTRY.register(
+    name="iquest-q1",
+    template=ChatTemplate(
+        assistant_header="<|iquest_assistant|><think></think>",
+        user_header="<|iquest_user|>",
+        system_prompt=None,
+        end_of_turn_token="<|iquest_end|>",
+        parser_type="thinking",
+        enable_thinking=False,
+    ),
+)
+
+# Thinking variant: the generation prompt stops right after '<think>', so the
+# supervised span covers reasoning, '</think>', content / tool calls, and
+# '<|iquest_end|>'.
+TEMPLATE_REGISTRY.register(
+    name="iquest-q1-thinking",
+    template=ChatTemplate(
+        assistant_header="<|iquest_assistant|><think>",
+        user_header="<|iquest_user|>",
+        system_prompt=None,
+        end_of_turn_token="<|iquest_end|>",
+        parser_type="thinking",
+        enable_thinking=True,
+    ),
+)
