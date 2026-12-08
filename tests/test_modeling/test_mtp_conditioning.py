@@ -247,6 +247,42 @@ class OrthogonalMTPModelTest(unittest.TestCase):
                     t1_slot=bad_slot,
                 )
 
+    def test_lowrank_linear_and_rmsnorm_conditioner_math_and_identity(self):
+        from specforge.modeling.draft.models.token_feature_fusion import (
+            LowRankMTPResidualConditioner,
+        )
+
+        torch.manual_seed(3)
+        emb = torch.randn(2, 3, 16)
+        feat = torch.randn(2, 3, 24)
+
+        for use_act, norm_weight in ((False, False), (False, True)):
+            cond = LowRankMTPResidualConditioner(
+                hidden_size=16,
+                feature_size=24,
+                rank=8,
+                eps=1e-6,
+                use_activation=use_act,
+                norm_weight=norm_weight,
+            )
+            self.assertEqual(cond.norm.weight is not None, norm_weight)
+            # Zero-initialized up starts at exact identity
+            torch.testing.assert_close(cond(emb, feat), emb)
+
+            with torch.no_grad():
+                cond.up.weight.normal_(0.0, 0.1)
+                if norm_weight:
+                    cond.norm.weight.uniform_(0.5, 1.5)
+            out = cond(emb, feat)
+            h = feat.float()
+            normed = (h * torch.rsqrt(h.square().mean(dim=-1, keepdim=True) + 1e-6)).to(
+                feat.dtype
+            )
+            if norm_weight:
+                normed = cond.norm.weight * normed
+            expected = emb + cond.up(cond.down(normed))
+            torch.testing.assert_close(out, expected, atol=1e-6, rtol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

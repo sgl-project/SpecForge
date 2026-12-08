@@ -320,6 +320,8 @@ def build_capture_client(args, model_config, plan):
             hidden_size,
             context="offline capture",
         )
+    target_features = getattr(plan.draft_config.spec_config, "target_features", None)
+    target_hidden_source = getattr(target_features, "hidden_source", None)
     return OfflineCaptureClient(
         args.server_urls,
         target_model_path=args.target_model_path,
@@ -327,6 +329,7 @@ def build_capture_client(args, model_config, plan):
         layout=plan.layout,
         target_hidden_size=hidden_size,
         mtp_hidden_size=mtp_hidden_size,
+        target_hidden_source=target_hidden_source,
         timeout_s=args.capture_timeout,
     )
 
