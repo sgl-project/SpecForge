@@ -1,5 +1,7 @@
 """Public draft loading: files and weight plans, never training state."""
 
+import logging
+
 import torch
 
 from specforge.checkpoint import apply_weight_plan, make_weight_plan
@@ -19,6 +21,75 @@ from specforge.config.draft.codec.target import validate_target
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.models.vocabulary import DraftVocabulary
 
+
+logger = logging.getLogger(__name__)
+
+_MASK_TOKEN_MIN_REFERENCE_RATIO = 1e-2
+_EMBEDDING_WEIGHT_NDIM = 2
+
+
+def _warn_if_mask_token_weight_is_dead(
+    embedding_weight: torch.Tensor,
+    mask_token_id: int,
+    *,
+    sample_size: int = 1024,
+) -> bool:
+    """Warn when a mask token row is near-zero relative to sampled live rows."""
+    if embedding_weight.ndim != _EMBEDDING_WEIGHT_NDIM:
+        raise ValueError(
+            f"embedding_weight must be 2-D, got {tuple(embedding_weight.shape)}"
+        )
+    if not 0 <= mask_token_id < embedding_weight.shape[0]:
+        raise ValueError(
+            "mask_token_id must be within the embedding vocabulary: "
+            f"got {mask_token_id}, expected 0 <= id < {embedding_weight.shape[0]}"
+        )
+    if embedding_weight.device.type == "meta":
+        return False
+
+    with torch.no_grad():
+        weight = embedding_weight.detach()
+        mask_norm = weight[mask_token_id].float().norm()
+        num_rows = weight.shape[0]
+        sample_rows = min(num_rows, max(sample_size, 1))
+        indices = (
+            torch.linspace(
+                0,
+                num_rows - 1,
+                steps=sample_rows,
+                device=weight.device,
+            )
+            .long()
+            .unique()
+        )
+        reference_norm = weight[indices].float().norm(dim=1).median()
+
+    if reference_norm <= 0 or not torch.isfinite(reference_norm):
+        return False
+    ratio = float(mask_norm / reference_norm)
+    if ratio < _MASK_TOKEN_MIN_REFERENCE_RATIO:
+        logger.warning(
+            "mask_token_id=%d has embedding norm %.6g, only %.4g%% of the "
+            "sampled median %.6g. This row may be untrained; use a live "
+            "token id or initialize the row.",
+            mask_token_id,
+            float(mask_norm),
+            ratio * 100,
+            float(reference_norm),
+        )
+        return True
+    return False
+
+
+def _check_mask_token_embedding(model, config: DraftConfig) -> None:
+    mask_token_id = config.draft.spec_config.target_features.mask_token_id
+    embedding = getattr(model, "embed_tokens", None)
+    weight = getattr(embedding, "weight", None)
+    if weight is None or weight.device.type == "meta":
+        return
+    if getattr(embedding, "_bound", True) is False:
+        return
+    _warn_if_mask_token_weight_is_dead(weight, mask_token_id)
 
 def _target_config(source, cache_dir):
     if isinstance(source, TargetWeights):
@@ -151,6 +222,7 @@ def load_draft(
             setattr(model.config, key, value)
     apply_weight_plan(model, plan)
     _validate_vocabulary(model, plan)
+    _check_mask_token_embedding(model, checkpoint.config)
     return model.eval()
 
 
@@ -232,6 +304,7 @@ def initialize_draft(
     apply_weight_plan(model, plan)
     _validate_vocabulary(model, plan)
     model.finalize_initialization(loaded_keys=frozenset(dict(plan.weights)))
+    _check_mask_token_embedding(model, draft)
     return model
 
 
