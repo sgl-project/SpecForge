@@ -196,12 +196,18 @@ class ComponentCodecTest(unittest.TestCase):
                 component_schema(kind, "decoder")
 
     def test_layer_is_a_fixed_reference_schema(self):
-        payload = {"attention": "full", "mlp": "dense", "sublayer_conv": "conv"}
+        payload = {
+            "attention": "full",
+            "mlp": "dense",
+            "sublayer_conv": "conv",
+            "mlp_output_clip": None,
+        }
         node = decode_layer(payload)
         self.assertEqual(node, LayerSpec(**payload))
         self.assertEqual(encode_layer(node), payload)
         without_conv = decode_layer({"attention": "full", "mlp": "dense"})
         self.assertIsNone(without_conv.sublayer_conv)
+        self.assertIsNone(without_conv.mlp_output_clip)
         self.assertEqual(decode_layer(encode_layer(without_conv)), without_conv)
         for field, value in (
             ("type", "decoder"),

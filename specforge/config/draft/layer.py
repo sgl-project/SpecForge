@@ -21,6 +21,10 @@ class LayerSpec:
         if self.mlp_output_clip is not None:
             positive_number("mlp_output_clip", self.mlp_output_clip)
 
+    @classmethod
+    def absent_field_defaults(cls) -> dict:
+        return {"mlp_output_clip": None}
+
 
 KIND_BY_REFERENCE_FIELD = MappingProxyType(
     {"attention": "attention", "mlp": "mlp", "sublayer_conv": "conv"}

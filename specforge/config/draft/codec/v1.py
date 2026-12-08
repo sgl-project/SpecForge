@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 
 from .._validation import positive_int
+from ..layer import LayerSpec
 from ..model import DraftConfig
 from ..registry import architecture_spec
 from ._schema import _construct
@@ -231,6 +232,18 @@ def fill_absent_spec_defaults(payload: Mapping) -> dict:
     updated_spec = fill_absent_node_defaults(schema, spec)
     if updated_spec != spec:
         values["spec_config"] = updated_spec
+    layer_configs = values.get("layer_configs")
+    if isinstance(layer_configs, Mapping):
+        updated_layers = {
+            name: (
+                fill_absent_node_defaults(LayerSpec, layer)
+                if isinstance(layer, Mapping)
+                else layer
+            )
+            for name, layer in layer_configs.items()
+        }
+        if updated_layers != layer_configs:
+            values["layer_configs"] = updated_layers
     return values
 
 
