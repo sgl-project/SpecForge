@@ -168,7 +168,7 @@ def build_mtp_conditioner(
             rank=mtp.residual_rank,
             eps=mtp.residual_eps,
             use_activation=mtp.conditioning == "residual_lowrank",
-            norm_weight=mtp.conditioning == "residual_lowrank_rmsnorm",
+            norm_weight=mtp.conditioning == "residual_lowrank_linear_rmsnorm",
             device=device,
             dtype=dtype,
         )

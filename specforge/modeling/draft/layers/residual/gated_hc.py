@@ -51,12 +51,17 @@ class _GroupedRMSNorm(nn.Module):
     def forward(self, streams: Tensor) -> Tensor:
         wide = streams.float()
         normed = wide * torch.rsqrt(wide.square().mean(dim=-1, keepdim=True) + self.eps)
-        scale = self.weight.float()
         if self.weight_offset:
-            scale = 1.0 + scale
-        if self.per_branch:
-            scale = scale.view(self.num_streams, self.hidden_size)
-        return (normed * scale).to(streams.dtype)
+            scale = 1.0 + self.weight.float()
+            if self.per_branch:
+                scale = scale.view(self.num_streams, self.hidden_size)
+            return (normed * scale).to(streams.dtype)
+        weight = (
+            self.weight.view(self.num_streams, self.hidden_size)
+            if self.per_branch
+            else self.weight
+        )
+        return weight * normed.to(streams.dtype)
 
 
 class _GatedHCMixMixin(nn.Module):
@@ -153,6 +158,10 @@ class GatedHCConnection(_GatedHCMixMixin, ResidualConnection):
             )
         mixed, normed_flat = self._mix(hidden)
         update = sublayer(mixed)
+        if update.shape != mixed.shape:
+            raise ValueError(
+                "residual sublayer must return a tensor with the mixed shape"
+            )
         inject = 2.0 * torch.sigmoid(
             self.block_inject_weight(normed_flat) / self.num_streams
         )

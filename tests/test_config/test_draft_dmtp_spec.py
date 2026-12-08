@@ -313,7 +313,7 @@ class MTPConditioningSpecTest(unittest.TestCase):
             mismatch.validate_target(target)
 
     def test_lowrank_linear_and_rmsnorm_conditioning_modes(self):
-        for mode in ("residual_lowrank_linear", "residual_lowrank_rmsnorm"):
+        for mode in ("residual_lowrank_linear", "residual_lowrank_linear_rmsnorm"):
             spec = mtp_spec(conditioning=mode, residual_rank=16, residual_eps=1e-6)
             base = dmtp_config()
             cfg = dataclasses.replace(

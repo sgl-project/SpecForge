@@ -88,6 +88,10 @@ class TargetFeatureSpec:
     def input_width(self) -> int:
         return len(self.target_layer_ids) * self.hidden_size
 
+    @classmethod
+    def absent_field_defaults(cls) -> Mapping[str, object]:
+        return {"hidden_source": None}
+
 
 def validate_anchored_inputs(block, target_features) -> None:
     if type(block) is not AnchoredBlockSpec:

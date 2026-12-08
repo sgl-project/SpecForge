@@ -137,8 +137,12 @@ class GatedHCConfigAndCodecTest(unittest.TestCase):
     def test_layer_spec_mlp_output_clip_codec_and_validation(self):
         plain = LayerSpec(attention="a", mlp="m", sublayer_conv=None)
         plain_encoded = encode_layer(plain)
-        self.assertNotIn("mlp_output_clip", plain_encoded)
+        self.assertIsNone(plain_encoded["mlp_output_clip"])
         self.assertEqual(decode_layer(plain_encoded), plain)
+        # Older configs omitting mlp_output_clip still decode with None.
+        omitted = dict(plain_encoded)
+        omitted.pop("mlp_output_clip")
+        self.assertEqual(decode_layer(omitted), plain)
 
         clipped = LayerSpec(
             attention="a", mlp="m", sublayer_conv=None, mlp_output_clip=1000.0
@@ -362,7 +366,7 @@ class GatedHCModelingTest(unittest.TestCase):
                 ),
                 mtp=MTPConditioningSpec(
                     hidden_size=base.hidden_size,
-                    conditioning="residual_lowrank_rmsnorm",
+                    conditioning="residual_lowrank_linear_rmsnorm",
                     residual_rank=8,
                     residual_eps=1e-6,
                     drop_anchor=False,
@@ -408,7 +412,9 @@ class GatedHCModelingTest(unittest.TestCase):
         cfg = decode_config(yaml.safe_load(preset_path.read_text()))
         self.assertEqual(decode_config(encode_config(cfg)), cfg)
         self.assertEqual(cfg.residual_config.type, "gated_hc")
-        self.assertEqual(cfg.spec_config.mtp.conditioning, "residual_lowrank_rmsnorm")
+        self.assertEqual(
+            cfg.spec_config.mtp.conditioning, "residual_lowrank_linear_rmsnorm"
+        )
         self.assertEqual(
             cfg.spec_config.target_features.target_layer_ids, (0, 10, 20, 30, 39)
         )
@@ -487,7 +493,7 @@ class GatedHCModelingTest(unittest.TestCase):
                 dflash2_cfg.spec_config,
                 mtp=MTPConditioningSpec(
                     hidden_size=base.hidden_size,
-                    conditioning="residual_lowrank_rmsnorm",
+                    conditioning="residual_lowrank_linear_rmsnorm",
                     residual_rank=8,
                     residual_eps=1e-6,
                     drop_anchor=False,
@@ -516,7 +522,7 @@ class GatedHCModelingTest(unittest.TestCase):
                 src.backbone.residual.hc_mixer.hc_norm.weight,
             )
 
-            # 2) Warm-start DMTP (residual_lowrank_rmsnorm) from DFlash2 with allow_new=("mtp_fusion",)
+            # 2) Warm-start DMTP (residual_lowrank_linear_rmsnorm) from DFlash2 with allow_new=("mtp_fusion",)
             warm = initialize_draft(
                 dmtp_cfg,
                 weights_from=tmpdir,
@@ -742,6 +748,94 @@ class GatedHCModelingTest(unittest.TestCase):
                 ),
                 server_info_fn=fake_info("layer_output_mean"),
             )
+
+    def test_server_capture_adapter_prechecks_target_hidden_source(self):
+        from types import SimpleNamespace
+
+        from specforge.inference.adapters.server_capture import (
+            ServerCaptureSchema,
+            SGLangServerCaptureAdapter,
+        )
+
+        store = SimpleNamespace(
+            store_id="s",
+            adopt=lambda *a, **k: None,
+            track_external_attempt=lambda *a, **k: None,
+            discard_external_attempts=lambda *a, **k: None,
+        )
+        schema = ServerCaptureSchema(
+            aux_feature="aux_hidden_state",
+            last_hidden_feature=None,
+            passthrough=(),
+            mtp_hidden_feature=None,
+        )
+
+        def fake_info(source):
+            return lambda _url, _timeout: {
+                "internal_states": [
+                    {
+                        "spec_capture_backend": "plugin",
+                        **(
+                            {"spec_capture_aux_hidden_source": source}
+                            if source is not None
+                            else {}
+                        ),
+                    }
+                ]
+            }
+
+        ok_adapter = SGLangServerCaptureAdapter(
+            "http://127.0.0.1:30000",
+            store,
+            run_id="r",
+            algorithm="dflash",
+            schema=schema,
+            server_capture="plugin",
+            server_info_fn=fake_info("post_next_hc_mix"),
+            target_hidden_source="post_next_hc_mix",
+        )
+        self.assertEqual(ok_adapter._resolve_server_capture(), "plugin")
+
+        for bad_source in (None, "layer_output_mean"):
+            bad_adapter = SGLangServerCaptureAdapter(
+                "http://127.0.0.1:30000",
+                store,
+                run_id="r",
+                algorithm="dflash",
+                schema=schema,
+                server_capture="plugin",
+                server_info_fn=fake_info(bad_source),
+                target_hidden_source="post_next_hc_mix",
+            )
+            with self.assertRaisesRegex(RuntimeError, "spec_capture_aux_hidden_source"):
+                bad_adapter._resolve_server_capture()
+
+    def test_gated_hc_connection_rejects_mismatched_sublayer_shape_and_aligns_rms_cast(
+        self,
+    ):
+        spec = GatedHCResidualSpec(
+            num_streams=4,
+            lowrank=8,
+            rms_eps=1e-6,
+            per_branch_norm=False,
+            weight_offset=0,
+            final_mixer=False,
+        )
+        conn = GatedHCConnection(spec, hidden_size=16, dtype=torch.bfloat16)
+        streams = torch.randn(2, 3, 4, 16, dtype=torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "mixed shape"):
+            conn(streams, lambda x: x[..., :8])
+
+        # weight_offset == 0 casts normalized activations before scaling (RMSNorm).
+        with torch.no_grad():
+            conn.hc_norm.weight.uniform_(0.5, 1.5)
+        out = conn.hc_norm(streams)
+        wide = streams.float()
+        normed = (
+            wide * torch.rsqrt(wide.square().mean(dim=-1, keepdim=True) + 1e-6)
+        ).to(streams.dtype)
+        expected = conn.hc_norm.weight * normed
+        self.assertTrue(torch.equal(out, expected))
 
 
 if __name__ == "__main__":

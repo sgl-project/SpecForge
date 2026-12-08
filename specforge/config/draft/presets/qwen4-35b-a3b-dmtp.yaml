@@ -106,7 +106,7 @@ spec_config:
     hidden_source: post_next_hc_mix
   mtp:
     hidden_size: 2048
-    conditioning: residual_lowrank_rmsnorm
+    conditioning: residual_lowrank_linear_rmsnorm
     residual_rank: 256
     residual_eps: 1.0e-06
     drop_anchor: false

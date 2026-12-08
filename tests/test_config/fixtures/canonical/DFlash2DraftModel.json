@@ -47,7 +47,8 @@
     "full_dense": {
       "attention": "full",
       "mlp": "dense",
-      "sublayer_conv": "conv"
+      "sublayer_conv": "conv",
+      "mlp_output_clip": null
     }
   },
   "layer_types": [

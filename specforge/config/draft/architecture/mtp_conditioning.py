@@ -10,7 +10,7 @@ from .block import BlockProtocol
 LOWRANK_MTP_CONDITIONING_MODES = (
     "residual_lowrank",
     "residual_lowrank_linear",
-    "residual_lowrank_rmsnorm",
+    "residual_lowrank_linear_rmsnorm",
 )
 VALID_MTP_CONDITIONING_MODES = (
     "replace",
@@ -31,7 +31,7 @@ class MTPConditioningSpec:
     - ``"residual_lowrank_linear"``: weightless RMSNorm(h_MTP) -> down ->
       zero-init up without activation, added as a residual to ``e_T1`` (requires
       ``residual_rank`` & ``residual_eps``).
-    - ``"residual_lowrank_rmsnorm"``: learnable RMSNorm(h_MTP) -> down ->
+    - ``"residual_lowrank_linear_rmsnorm"``: learnable RMSNorm(h_MTP) -> down ->
       zero-init up without activation, added as a residual to ``e_T1`` (requires
       ``residual_rank`` & ``residual_eps``).
     - ``"residual_fusion"``: normalized token/MTP concat -> zero-init fc,

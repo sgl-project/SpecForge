@@ -120,6 +120,8 @@ class OfflineCaptureClient:
                 server_capture="plugin",
                 server_info_fn=adapter_info_fn,
                 mtp_verified=layout.mtp_hidden_feature is not None,
+                target_hidden_source=target_hidden_source,
+                aux_hidden_source_verified=target_hidden_source is not None,
                 post_fn=post_fn,
             )
             for url in self.urls

@@ -756,6 +756,7 @@ def _build_online(
                     request_input_adapter=input_adapter,
                     target_model_version=cfg.model.target_model_path,
                     server_capture=_server_capture(cfg),
+                    target_hidden_source=target_hidden_source,
                 )
                 for url in _server_urls(cfg)
             ]

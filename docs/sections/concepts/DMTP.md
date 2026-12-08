@@ -163,7 +163,7 @@ trains the plain draft.
   - `residual_lowrank_linear` (with `residual_rank`, `residual_eps`):
     weightless RMSNorm on `h_MTP` followed by `up(down(·))` without SiLU and
     zero-initialized `up`, added as a residual to `e_T1`.
-  - `residual_lowrank_rmsnorm` (with `residual_rank`, `residual_eps`):
+  - `residual_lowrank_linear_rmsnorm` (with `residual_rank`, `residual_eps`):
     learnable RMSNorm (`weight_offset: 0`) on `h_MTP` followed by `up(down(·))`
     without SiLU and zero-initialized `up`, added as a residual to `e_T1`
     (Qwen4-35B-A3B style, see `specforge/config/draft/presets/qwen4-35b-a3b-dmtp.yaml`).
@@ -189,6 +189,12 @@ spec_config:
 ```
 
 > [!NOTE]
+> The bundled `qwen4-35b-a3b-dmtp.yaml` and `qwen3.8-next-120b-dmtp.yaml` presets
+> train under SpecForge's unshifted (`label_offset=0`), shared-`mask_token_id`
+> DFlash2 + MTP protocol with strict `distance < sliding_window` attention
+> masks, rather than the shifted `sample_from_anchor` / consecutive-mask layout
+> used by external `Piggy12` serving checkpoints.
+>
 > SGLang serving export (`specforge export --format sglang`) rejects drafts with
 > `spec_config.mtp` until upstream DMTP serving support
 > ([SGLang PR #50270](https://github.com/sgl-project/sglang/pull/50270)) is
