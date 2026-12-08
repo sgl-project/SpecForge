@@ -989,7 +989,7 @@ class NativeBlockRuntimeTest(unittest.TestCase):
                 key: value.to(device) for key, value in training_batch(config).items()
             }
             for chunk_size, checkpoint in ((0, False), (1, True), (2, False)):
-                for fused in ((False, None, True) if device == "cuda" else (False,)):
+                for fused in (False, None, True) if device == "cuda" else (False,):
                     with self.subTest(
                         architecture=architecture,
                         token_loss=(
