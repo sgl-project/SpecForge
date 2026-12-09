@@ -431,9 +431,10 @@ def main():
         open(error_file_path, file_mode) as error_file_handle,
         open(skipped_file_path, file_mode, encoding="utf-8") as skipped_file_handle,
     ):
-        executor = ThreadPoolExecutor(
-            max_workers=args.concurrency * len(valid_server_addresses)
-        )
+        max_workers = args.concurrency * len(valid_server_addresses)
+        # Cap buffered completed rows when an early slow request stalls the head.
+        max_pending_results = max_workers * 4
+        executor = ThreadPoolExecutor(max_workers=max_workers)
         # Requests finish out of order, but results are written in input
         # order: --resume skips as many input lines as the output files hold,
         # so those files must always contain a prefix of the input.
@@ -478,6 +479,10 @@ def main():
         for line in input_file:
             if args.num_samples is not None and submitted_samples >= args.num_samples:
                 break
+
+            while len(pending_results) >= max_pending_results:
+                wait((pending_results[0],))
+                write_finished_results()
 
             data = json.loads(line.strip())
             invalid_reason = validate_regen_input(data)

@@ -367,7 +367,11 @@ class TestRegenerationGuards(TestCase):
             rows = [
                 {
                     "id": str(index),
-                    "conversations": [{"role": "user", "content": f"question {index}"}],
+                    "conversations": (
+                        []
+                        if index == 2
+                        else [{"role": "user", "content": f"question {index}"}]
+                    ),
                 }
                 for index in range(6)
             ]
@@ -417,6 +421,12 @@ class TestRegenerationGuards(TestCase):
                 finally:
                     first_row_released.set()
 
+                skipped_path = Path(
+                    str(output_path).replace(".jsonl", "_skipped.jsonl")
+                )
+                # Invalid row 2 must not be written ahead of in-flight row 0.
+                self.assertEqual(skipped_path.read_text().splitlines(), [])
+
                 InterruptingProgress.interrupt_after = None
                 with patch("sys.argv", [*argv, "--resume"]):
                     regenerate_main()
@@ -424,7 +434,11 @@ class TestRegenerationGuards(TestCase):
             written_ids = [
                 json.loads(line)["id"] for line in output_path.read_text().splitlines()
             ]
-            self.assertEqual(written_ids, [row["id"] for row in rows])
+            skipped_ids = [
+                json.loads(line)["id"] for line in skipped_path.read_text().splitlines()
+            ]
+            self.assertEqual(written_ids, ["0", "1", "3", "4", "5"])
+            self.assertEqual(skipped_ids, ["2"])
 
 
 class TestQwenRegenerationRecipe(TestCase):
