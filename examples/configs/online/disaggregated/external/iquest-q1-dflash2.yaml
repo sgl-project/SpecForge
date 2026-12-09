@@ -1,9 +1,18 @@
 # IQuest-Q1 (320B-A15B MoE) DFlash2 disaggregated online training with
 # externally managed SGLang capture servers (TP=8 on H200 with FA3 for
 # learned attention sinks) and a DP=8 DFlash2 trainer node.
+#
+# Launch each external capture server with plugins/sglang-spec-capture,
+# SPECFORGE_SPEC_CAPTURE=1, --trust-remote-code, --attention-backend fa3,
+# --speculative-algorithm DFLASH --enable-return-aux-hidden-states
+# --return-aux-hidden-state-layer-ids 1 22 43 64 85 --return-hidden-states-mode full.
+# Size MOONCAKE_GLOBAL_SEGMENT_SIZE across capture servers for the in-flight
+# watermark (~240 MiB/sample at 8192 tokens; >=128 GiB total for 512 in-flight
+# refs) and override the loopback server/Mooncake URLs below for multi-node runs.
 model:
   target_model_path: IQuestLab/IQuest-Q1
   target_backend: sglang
+  trust_remote_code: true
   embedding_key: model.embed_tokens.weight
   lm_head_key: lm_head.weight
   torch_dtype: bfloat16

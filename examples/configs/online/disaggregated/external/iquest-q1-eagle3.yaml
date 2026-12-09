@@ -1,7 +1,18 @@
+# IQuest-Q1 (320B-A15B MoE) EAGLE3 disaggregated online training with
+# externally managed SGLang capture servers (TP=8 on H200 with FA3 for
+# learned attention sinks) and a DP=8 EAGLE3 trainer node.
+#
+# Launch each external capture server with plugins/sglang-spec-capture,
+# SPECFORGE_SPEC_CAPTURE=1, --trust-remote-code, --attention-backend fa3,
+# --speculative-algorithm EAGLE3 --enable-return-aux-hidden-states
+# --return-aux-hidden-state-layer-ids 1 43 84 --return-hidden-states-mode full,
+# ensure model.vocab_mapping_path exists, and override the loopback URLs below
+# for multi-node runs.
 model:
   target_model_path: "IQuestLab/IQuest-Q1"
   vocab_mapping_path: cache/vocab_mapping/iquest-q1-eagle3.pt
   target_backend: "sglang"
+  trust_remote_code: true
   embedding_key: "model.embed_tokens.weight"
   torch_dtype: "bfloat16"
   sglang_attention_backend: "fa3"

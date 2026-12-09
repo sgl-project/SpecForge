@@ -64,6 +64,7 @@ spec_config:
     block_size: 8
   target_features:
     hidden_size: 3072
+    # IQuest-Q1 defines mask_token=None; 511 is an unused reserved special token (<|reserved_485|>).
     mask_token_id: 511
     target_layer_ids:
     - 1

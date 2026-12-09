@@ -91,6 +91,14 @@ class TestIQuestQ1LossMask(unittest.TestCase):
             )
         )
 
+    def test_dflash2_mask_token_id_uses_reserved_special_token(self):
+        # IQuest-Q1 ships with mask_token=None; the DFlash2 preset uses id 511
+        # (<|reserved_485|>), an unused reserved special token.
+        self.assertIsNone(self.tokenizer.mask_token)
+        self.assertIsNone(self.tokenizer.mask_token_id)
+        self.assertEqual(self.tokenizer.convert_ids_to_tokens(511), "<|reserved_485|>")
+        self.assertEqual(self.tokenizer.convert_tokens_to_ids("<|reserved_485|>"), 511)
+
     def test_non_thinking_supervises_answers_only(self):
         conversation = [
             {"role": "user", "content": "What is 2+2?"},
