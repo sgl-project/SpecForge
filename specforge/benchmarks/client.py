@@ -39,12 +39,12 @@ class PromptRenderer:
             model, trust_remote_code=trust_remote_code
         )
         self._enable_thinking = enable_thinking
-        self._server_bos = server_added_bos(self._tokenizer)
+        self._server_bos = _server_added_bos(self._tokenizer)
 
     def render(self, messages: List[Dict[str, Any]]) -> str:
         prompt = self._apply_chat_template(messages)
-        if self._server_bos is not None and prompt.startswith(self._server_bos):
-            return prompt[len(self._server_bos) :]
+        if self._server_bos is not None:
+            return prompt.removeprefix(self._server_bos)
         return prompt
 
     def _apply_chat_template(self, messages: List[Dict[str, Any]]) -> str:
@@ -63,22 +63,18 @@ class PromptRenderer:
             return self._tokenizer.apply_chat_template(messages, **kwargs)
 
 
-def server_added_bos(tokenizer: Any) -> Optional[str]:
+def _server_added_bos(tokenizer: Any) -> Optional[str]:
     """The BOS text the server prepends when it tokenizes ``/generate`` text.
 
     ``None`` when the tokenizer has no BOS token or does not add it by default
     (Qwen, for example), so nothing is stripped from the rendered prompt.
     """
-    bos_token = getattr(tokenizer, "bos_token", None)
-    bos_token_id = getattr(tokenizer, "bos_token_id", None)
-    if not isinstance(bos_token, str) or not bos_token:
-        return None
-    if not isinstance(bos_token_id, int):
+    bos_token = tokenizer.bos_token
+    bos_token_id = tokenizer.bos_token_id
+    if not bos_token or bos_token_id is None:
         return None
     input_ids = tokenizer.encode("a")
-    if len(input_ids) > 0 and input_ids[0] == bos_token_id:
-        return bos_token
-    return None
+    return bos_token if input_ids and input_ids[0] == bos_token_id else None
 
 
 @dataclass(frozen=True)
@@ -156,4 +152,4 @@ class SGLangClient:
         return Generation.from_response(payload)
 
 
-__all__ = ["Generation", "PromptRenderer", "SGLangClient", "server_added_bos"]
+__all__ = ["Generation", "PromptRenderer", "SGLangClient"]

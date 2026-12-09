@@ -18,12 +18,7 @@ import psutil
 import requests
 
 from specforge.benchmarks import runner as runner_module
-from specforge.benchmarks.client import (
-    Generation,
-    PromptRenderer,
-    SGLangClient,
-    server_added_bos,
-)
+from specforge.benchmarks.client import Generation, PromptRenderer, SGLangClient
 from specforge.benchmarks.config import BenchmarkConfig
 from specforge.benchmarks.report import (
     BenchmarkReport,
@@ -814,7 +809,7 @@ class ManagedServerLifecycleTest(unittest.TestCase):
 
 class PromptRendererTest(unittest.TestCase):
     def _renderer(self, apply_fn, enable_thinking=False):
-        tok = mock.Mock()
+        tok = mock.Mock(bos_token=None)
         tok.apply_chat_template.side_effect = apply_fn
         with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=tok):
             return PromptRenderer("fake-model", enable_thinking=enable_thinking), tok
@@ -894,9 +889,6 @@ class PromptRendererBosTest(unittest.TestCase):
             lambda messages, **kwargs: "<|begin_of_text|><|begin_of_text|>x"
         )
         self.assertEqual(self._render(tokenizer), "<|begin_of_text|>x")
-
-    def test_server_added_bos_ignores_untyped_tokenizer_attributes(self):
-        self.assertIsNone(server_added_bos(mock.Mock()))
 
 
 class ReportTest(unittest.TestCase):
