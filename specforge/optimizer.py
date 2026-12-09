@@ -21,6 +21,7 @@ import torch.distributed as dist
 from torch import nn
 
 from specforge.lr_scheduler import build_lr_scheduler
+from specforge.optimizers.common import is_no_decay_1d
 from specforge.training.contracts import OptimizerSpec, SchedulerSpec
 from specforge.utils import print_on_rank0
 
@@ -196,10 +197,10 @@ def _no_decay_1d_param_groups(
             if param_ndims is not None
             else param.ndim
         )
-        if ndim >= 2 and not name.endswith(".bias") and name != "bias":
-            decay.append(param)
-        else:
+        if is_no_decay_1d(name, ndim):
             no_decay.append(param)
+        else:
+            decay.append(param)
     groups: List[Dict[str, Any]] = []
     if decay:
         groups.append({"params": decay, "weight_decay": spec.weight_decay})
