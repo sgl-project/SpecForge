@@ -472,6 +472,57 @@ class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
             },
         )
 
+    def test_gated_hc_connections_stay_on_auxiliary_adamw(self):
+        from specforge.config.draft.residual import GatedHCResidualSpec
+        from specforge.modeling.draft.layers.residual.gated_hc import GatedHCResidual
+
+        spec = GatedHCResidualSpec(
+            num_streams=4,
+            lowrank=16,
+            rms_eps=1e-6,
+            weight_offset=1,
+            per_branch_norm=True,
+            final_mixer=True,
+        )
+        residual = GatedHCResidual(spec, hidden_size=64, dtype=torch.float32)
+
+        class _GatedHCBackbone(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                layer = nn.Module()
+                layer.attention_connection = residual.build_connection(
+                    hidden_size=64,
+                    layer_index=0,
+                    sublayer="attention",
+                    dtype=torch.float32,
+                )
+                layer.mlp_connection = residual.build_connection(
+                    hidden_size=64,
+                    layer_index=0,
+                    sublayer="mlp",
+                    dtype=torch.float32,
+                )
+                self.layers = nn.ModuleList([layer])
+                self.residual = residual
+
+        manifest = classify_muon_parameters(_GatedHCBackbone().named_parameters())
+        group_map = manifest.as_group_map()
+        self.assertEqual(manifest.matrix, ())
+        for conn in ("attention_connection", "mlp_connection"):
+            self.assertEqual(
+                group_map[f"layers.0.{conn}.input_mix_weight_down.weight"],
+                "adamw_decay",
+            )
+            # 16x16 (1:1 aspect ratio) must still stay on aux AdamW, not Muon.
+            self.assertEqual(
+                group_map[f"layers.0.{conn}.input_mix_weight_up.weight"],
+                "adamw_decay",
+            )
+            self.assertEqual(
+                group_map[f"layers.0.{conn}.block_inject_weight.weight"],
+                "adamw_decay",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

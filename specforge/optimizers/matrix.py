@@ -21,8 +21,9 @@ Boundary component placement (explicit contract):
   on auxiliary AdamW.
 * ``MoEFFN.shared_expert_gate.weight`` (``(1, H)``) stays on auxiliary AdamW via
   the ``min(shape) > 1`` degeneracy guard.
-* ``MHCConnection.fn`` stays on auxiliary AdamW via the ``leaf == "weight"``
-  rule.
+* Residual hyper-connection modules (``attention_connection``, ``mlp_connection``,
+  covering both ``MHCConnection`` and ``GatedHCConnection``) stay on auxiliary
+  AdamW via ``_EXCLUDED_EXACT_SEGMENTS``.
 * ``MAX_MATRIX_ASPECT_RATIO`` (128) acts as a safety rail against skewed
   vocabulary-shaped or per-head/stream gate matrices inside ``layers.<i>.``;
   non-matrix low-aspect-ratio ``nn.Linear`` layers inside future decoder blocks
@@ -41,11 +42,14 @@ from specforge.optimizers.common import is_no_decay_1d
 
 # Exact path segments inside a decoder block (`layers.<i>.`) that always stay
 # on auxiliary AdamW even when a parameter is a 2-D `weight` (e.g. MoE
-# TopKRouter `mlp.gate.weight` and zero-initialized conv `kernel_projection`).
+# TopKRouter `mlp.gate.weight`, zero-initialized conv `kernel_projection`, and
+# residual hyper-connection modules `attention_connection` / `mlp_connection`).
 _EXCLUDED_EXACT_SEGMENTS = frozenset(
     {
+        "attention_connection",
         "gate",
         "kernel_projection",
+        "mlp_connection",
     }
 )
 
