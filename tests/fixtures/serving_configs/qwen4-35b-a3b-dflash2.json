@@ -1,0 +1,87 @@
+{
+  "hidden_size": 2048,
+  "vocab_size": 248320,
+  "draft_vocab_size": 248320,
+  "max_position_embeddings": 1048576,
+  "initializer_range": 0.02,
+  "num_hidden_layers": 5,
+  "model_type": "qwen3",
+  "tie_word_embeddings": false,
+  "intermediate_size": 6144,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-06,
+  "use_gemma_norm": false,
+  "num_attention_heads": 16,
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "is_causal": true,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "sliding_window": 2048,
+  "use_sliding_window": true,
+  "max_window_layers": 5,
+  "rope_theta": 10000000,
+  "partial_rotary_factor": 1.0,
+  "rope_scaling": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  },
+  "rope_parameters": {
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 1.0,
+    "rope_type": "default",
+    "use_fope": false
+  },
+  "rope_is_neox_style": true,
+  "is_neox_style": true,
+  "attention_sink_bias": false,
+  "pad_token_id": null,
+  "bos_token_id": null,
+  "eos_token_id": null,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "block_size": 8,
+  "num_target_layers": null,
+  "has_embed_tokens": false,
+  "dflash_config": {
+    "block_size": 8,
+    "target_layer_ids": [
+      19,
+      23,
+      27,
+      31,
+      35
+    ],
+    "num_target_layers": null,
+    "mask_token_id": 248077,
+    "mask_token": "<|MASK|>",
+    "attention_mode": "gqa",
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "output_multiplier": 1.0,
+    "final_logit_softcapping": null,
+    "projector_type": null,
+    "attention_sink_bias": false,
+    "attention_value_scale": null
+  },
+  "architectures": [
+    "DFlash2DraftModel"
+  ],
+  "torch_dtype": "bfloat16",
+  "specforge_artifact": {
+    "format": "sglang",
+    "version": 1,
+    "converter_version": 1,
+    "sglang_commit": "c19e9c7d19a873498c4fee1d789596c1a2b6e6f0"
+  },
+  "dtype": "bfloat16"
+}
