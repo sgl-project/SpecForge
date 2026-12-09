@@ -150,10 +150,12 @@ EXCEPTED_COLLECTIVES = {
         reads=(_T, f"{_T}.get_world_size"),
     ),
     "specforge/modeling/draft/layers/attention/backends/usp.py": Excepted(
-        "sequence-parallel axis: Ulysses all-to-all exchange over ulysses_group",
-        {f"{_T}.all_to_all_single": 2},
+        "sequence-parallel axis: exchange heads and pool active queries across "
+        "head shards of the same sequence in ulysses_group",
+        {f"{_T}.all_to_all_single": 2, f"{_T}.all_reduce": 1},
         reads=(
             _T,
+            f"{_T}.ReduceOp.MAX",
             f"{_T}.get_rank",
             f"{_T}.get_world_size",
             f"{_T}.is_available",

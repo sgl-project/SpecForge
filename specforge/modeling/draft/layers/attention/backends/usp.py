@@ -21,7 +21,7 @@ completely independent:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 import torch
@@ -323,17 +323,19 @@ class _PreparedUSPMask:
 def _slice_head_layout(
     layout: AttentionLayout, *, head_start: int, head_end: int
 ) -> tuple[AttentionLayout, bool]:
-    """Slice head-dependent tensor visibility to this Ulysses rank's heads."""
+    """Map this Ulysses rank's local head IDs to the model's visibility."""
+    if layout.mask_heads(head_end - head_start) is None:
+        return layout, False
     visibility = layout.visibility
-    if isinstance(visibility, Tensor) and visibility.shape[1] > 1:
-        sliced = AttentionLayout(
-            query_positions=layout.query_positions,
-            key_positions=layout.key_positions,
-            visibility=visibility[:, head_start:head_end],
-            active_queries=layout.active_queries,
-        )
-        return sliced, True
-    return layout, False
+    if isinstance(visibility, Tensor):
+        return replace(layout, visibility=visibility[:, head_start:head_end]), True
+    if head_start == 0:
+        return layout, True
+
+    def local_visibility(b, h, q, k):
+        return visibility(b, h + head_start, q, k)
+
+    return replace(layout, visibility=local_visibility), True
 
 
 def _kv_repeat_factor(num_kv_heads: int, ulysses_size: int) -> int:
@@ -471,6 +473,14 @@ class USPAttentionBackend(AttentionBackend):
             ring_group=self.sequence_parallel.ring_group,
             ring_size=ring_size,
         )
+        if head_dependent and ulysses_size > 1:
+            # A query is active if any global head can see a key.
+            active_ring = active_ring.clone(memory_format=torch.contiguous_format)
+            dist.all_reduce(
+                active_ring,
+                op=dist.ReduceOp.MAX,
+                group=self.sequence_parallel.ulysses_group,
+            )
         local_q = qlen // sp_size
         local_ctx = ctx_full // sp_size
         # ``active_ring`` covers either the ring segment [B, Q_full / R] or the
