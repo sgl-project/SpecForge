@@ -126,7 +126,16 @@ def parse_arguments():
         "--repetition-penalty",
         type=float,
         default=None,
-        help="Mapped to presence_penalty in the OpenAI API",
+        help=(
+            "Multiplicative repetition penalty (1.0 = none), sent via extra_body "
+            "as the server's repetition_penalty sampling parameter"
+        ),
+    )
+    sampling_params_group.add_argument(
+        "--presence-penalty",
+        type=float,
+        default=None,
+        help="Additive OpenAI presence_penalty (0.0 = none)",
     )
     sampling_params_group.add_argument(
         "--max-tokens",
@@ -229,11 +238,14 @@ def build_query_kwargs(args, messages, max_tokens=None):
     )
     if args.top_p is not None:
         query_kwargs["top_p"] = args.top_p
-    if args.repetition_penalty is not None:
-        query_kwargs["presence_penalty"] = args.repetition_penalty
+    if args.presence_penalty is not None:
+        query_kwargs["presence_penalty"] = args.presence_penalty
     extra_body = {}
     if args.top_k is not None:
         extra_body["top_k"] = args.top_k
+    if args.repetition_penalty is not None:
+        # Not an OpenAI field; SGLang and vLLM read it from the request body.
+        extra_body["repetition_penalty"] = args.repetition_penalty
     if args.reasoning == "disable":
         extra_body["chat_template_kwargs"] = {"enable_thinking": False}
     elif args.reasoning == "save":
@@ -346,6 +358,9 @@ def main():
 
     if args.max_tokens <= 0:
         raise ValueError("Max tokens must be greater than 0")
+
+    if args.repetition_penalty is not None and args.repetition_penalty <= 0:
+        raise ValueError("Repetition penalty must be greater than 0 (1.0 = none)")
 
     print(f"Configuration:")
     print(f"  Model path: {args.model}")

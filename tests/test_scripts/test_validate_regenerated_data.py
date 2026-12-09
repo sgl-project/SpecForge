@@ -10,9 +10,13 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from scripts.regenerate_train_data import call_sglang
+from scripts.regenerate_train_data import build_query_kwargs, call_sglang
 from scripts.regenerate_train_data import main as regenerate_main
-from scripts.regenerate_train_data import set_skipped, validate_regen_input
+from scripts.regenerate_train_data import (
+    parse_arguments,
+    set_skipped,
+    validate_regen_input,
+)
 from scripts.validate_regenerated_data import validate_dataset, validate_row
 
 
@@ -152,6 +156,48 @@ class TestRegenerationGuards(TestCase):
         self.assertIn("role order", validate_regen_input(bad_order))
         self.assertIn("non-empty string", validate_regen_input(empty_content))
 
+    def test_penalty_flags_reach_their_own_sampling_parameters(self):
+        base_argv = [
+            "regenerate_train_data.py",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--input-file-path",
+            "in.jsonl",
+            "--output-file-path",
+            "out.jsonl",
+        ]
+        messages = [{"role": "user", "content": "question"}]
+
+        with patch.object(sys, "argv", [*base_argv, "--repetition-penalty", "1.05"]):
+            kwargs = build_query_kwargs(parse_arguments(), messages)
+        # repetition_penalty is multiplicative (1.0 = none); presence_penalty
+        # is additive (0.0 = none), so 1.05 must not become a presence penalty.
+        self.assertNotIn("presence_penalty", kwargs)
+        self.assertEqual(kwargs["extra_body"]["repetition_penalty"], 1.05)
+
+        with patch.object(sys, "argv", [*base_argv, "--presence-penalty", "0.5"]):
+            kwargs = build_query_kwargs(parse_arguments(), messages)
+        self.assertEqual(kwargs["presence_penalty"], 0.5)
+        self.assertNotIn("extra_body", kwargs)
+
+    def test_rejects_nonpositive_repetition_penalty(self):
+        argv = [
+            "regenerate_train_data.py",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--input-file-path",
+            "in.jsonl",
+            "--output-file-path",
+            "out.jsonl",
+            "--repetition-penalty",
+            "0",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            self.assertRaisesRegex(ValueError, "Repetition penalty"),
+        ):
+            regenerate_main()
+
     def test_non_object_input_can_be_recorded_as_skipped(self):
         skipped = set_skipped([], "Expected a JSON object")
 
@@ -165,6 +211,7 @@ class TestRegenerationGuards(TestCase):
             temperature=0,
             top_p=None,
             repetition_penalty=None,
+            presence_penalty=None,
             top_k=None,
             reasoning="disable",
             is_gpt_oss=False,
@@ -199,6 +246,7 @@ class TestRegenerationGuards(TestCase):
             temperature=0,
             top_p=None,
             repetition_penalty=None,
+            presence_penalty=None,
             top_k=None,
             reasoning="save",
             is_gpt_oss=False,
@@ -266,6 +314,7 @@ class TestRegenerationGuards(TestCase):
             temperature=0,
             top_p=None,
             repetition_penalty=None,
+            presence_penalty=None,
             top_k=None,
             reasoning="save",
             is_gpt_oss=False,
