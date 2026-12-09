@@ -153,7 +153,12 @@ def _gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
             rope_theta=10000.0, partial_rotary_factor=1.0, interleaved=False
         )
 
-        if mode in ("gqa_std", "gqa_kv_repeat", "gqa_head_mask"):
+        if mode in (
+            "gqa_std",
+            "gqa_kv_repeat",
+            "gqa_head_mask",
+            "gqa_tensor_head_mask",
+        ):
             num_kv_heads = 1 if mode == "gqa_kv_repeat" else 2
             attn_cfg = GQASpec(
                 num_attention_heads=4,
@@ -253,7 +258,7 @@ def _gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
             ),
         )
         ref_layout = layout
-        if mode == "gqa_head_mask":
+        if mode in ("gqa_head_mask", "gqa_tensor_head_mask"):
             # Heads 0 and 3 see context. Only the second shard sees slot 0.
             blocks = layout.context_blocks
 
@@ -270,11 +275,15 @@ def _gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
             ref_layout = AttentionLayout(
                 query_positions=q_pos, key_positions=k_pos, visibility=full_mask
             )
-            layout = AttentionLayout(
-                query_positions=q_pos,
-                key_positions=k_pos,
-                visibility=visible,
-                active_queries=blocks.compute_active_queries(),
+            layout = (
+                ref_layout
+                if mode == "gqa_tensor_head_mask"
+                else AttentionLayout(
+                    query_positions=q_pos,
+                    key_positions=k_pos,
+                    visibility=visible,
+                    active_queries=blocks.compute_active_queries(),
+                )
             )
         grad_out_full = torch.randn(batch, q_full, hidden_size)
 
@@ -455,7 +464,14 @@ class USPAttentionBackendUnitTest(unittest.TestCase):
             )
 
     def test_gloo_2rank_gqa_mla_kv_repeat_and_sharded_gather_parity(self):
-        for mode in ("gather_rows", "gqa_std", "gqa_kv_repeat", "gqa_head_mask", "mla"):
+        for mode in (
+            "gather_rows",
+            "gqa_std",
+            "gqa_kv_repeat",
+            "gqa_head_mask",
+            "gqa_tensor_head_mask",
+            "mla",
+        ):
             with self.subTest(mode=mode):
                 mp.spawn(
                     _gloo_worker,
