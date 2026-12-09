@@ -44,6 +44,24 @@ def test_meta_mask_token_weight_is_skipped():
     assert not _warn_if_mask_token_weight_is_dead(embedding_weight, 3)
 
 
+def test_check_skips_missing_mask_token_id(caplog):
+    embedding = types.SimpleNamespace(weight=torch.zeros(16, 8), _bound=True)
+    config = types.SimpleNamespace(
+        draft=types.SimpleNamespace(
+            spec_config=types.SimpleNamespace(
+                target_features=types.SimpleNamespace(mask_token_id=None)
+            )
+        )
+    )
+
+    with caplog.at_level(logging.WARNING):
+        _check_mask_token_embedding(
+            types.SimpleNamespace(embed_tokens=embedding), config
+        )
+
+    assert caplog.text == ""
+
+
 def test_check_skips_unbound_target_embedding(caplog):
     embedding = types.SimpleNamespace(
         weight=torch.zeros(16, 8),
@@ -58,6 +76,8 @@ def test_check_skips_unbound_target_embedding(caplog):
     )
 
     with caplog.at_level(logging.WARNING):
-        _check_mask_token_embedding(types.SimpleNamespace(embed_tokens=embedding), config)
+        _check_mask_token_embedding(
+            types.SimpleNamespace(embed_tokens=embedding), config
+        )
 
     assert caplog.text == ""

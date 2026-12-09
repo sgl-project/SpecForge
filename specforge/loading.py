@@ -83,6 +83,8 @@ def _warn_if_mask_token_weight_is_dead(
 
 def _check_mask_token_embedding(model, config: DraftConfig) -> None:
     mask_token_id = config.draft.spec_config.target_features.mask_token_id
+    if mask_token_id is None:
+        return
     embedding = getattr(model, "embed_tokens", None)
     weight = getattr(embedding, "weight", None)
     if weight is None or weight.device.type == "meta":
@@ -90,6 +92,7 @@ def _check_mask_token_embedding(model, config: DraftConfig) -> None:
     if getattr(embedding, "_bound", True) is False:
         return
     _warn_if_mask_token_weight_is_dead(weight, mask_token_id)
+
 
 def _target_config(source, cache_dir):
     if isinstance(source, TargetWeights):
