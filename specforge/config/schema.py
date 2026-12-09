@@ -240,8 +240,7 @@ def _validate_sglang_extra_args(
             )
         if flag in _SGLANG_UNSUPPORTED_FLAGS:
             raise ValueError(
-                f"{field_name} must not set {flag}; "
-                f"{_SGLANG_UNSUPPORTED_FLAGS[flag]}"
+                f"{field_name} must not set {flag}; {_SGLANG_UNSUPPORTED_FLAGS[flag]}"
             )
         for other in spellings:
             # Compare both directions: a global abbreviation can precede a
@@ -1463,9 +1462,6 @@ class Config(StrictConfigModel):
                 )
         if self.training.role == "producer" and self.resume_path is not None:
             raise ValueError("training.resume_from is valid only for a trainer role")
-        if self.training.attention_backend == "usp":
-            if mode != "offline":
-                raise ValueError("USP attention currently requires offline features")
         if mode == "offline" and self.training.tp_size != 1:
             raise ValueError(
                 "offline feature consumers do not implement trainer tensor "
@@ -1475,16 +1471,12 @@ class Config(StrictConfigModel):
         if (
             mode == "online"
             and deployment == "disaggregated"
-            and (
-                self.training.tp_size != 1
-                or self.training.sp_ulysses_size != 1
-                or self.training.sp_ring_size != 1
-            )
+            and self.training.tp_size != 1
         ):
             raise ValueError(
-                "the disaggregated online consumer uses every trainer rank for "
-                "data parallelism; configure target TP on the external server and "
-                "keep training.tp_size/sp sizes at 1"
+                "the disaggregated online consumer does not implement trainer "
+                "tensor parallelism; configure target TP on the external server "
+                "and keep training.tp_size=1"
             )
         return self
 

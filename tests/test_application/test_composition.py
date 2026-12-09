@@ -120,6 +120,40 @@ class ApplicationCompositionTest(unittest.TestCase):
         ):
             _validate_training_topology(invalid_config, FeatureMode.OFFLINE)
 
+    def test_online_usp_is_scoped_to_dspark(self):
+        dspark = Config.model_validate(_payload("dspark"))
+        dspark = dspark.model_copy(
+            update={
+                "training": dspark.training.model_copy(
+                    update={
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 2,
+                        "sp_ring_size": 1,
+                    }
+                )
+            }
+        )
+        _validate_training_topology(
+            dspark, FeatureMode.STREAMING, SimpleNamespace(name="dspark")
+        )
+
+        eagle3 = Config.model_validate(_payload("eagle3"))
+        eagle3 = eagle3.model_copy(
+            update={
+                "training": eagle3.training.model_copy(
+                    update={
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 2,
+                        "sp_ring_size": 1,
+                    }
+                )
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "only for DSpark"):
+            _validate_training_topology(
+                eagle3, FeatureMode.STREAMING, SimpleNamespace(name="eagle3")
+            )
+
     def test_peagle_remains_server_streaming_capable(self):
         resolved = resolve_run(Config.model_validate(_payload("peagle")))
 

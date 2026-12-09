@@ -903,6 +903,13 @@ def _build_online(
         if total_steps is None and cfg.training.max_steps is None:
             total_steps = _read_online_total_steps(cfg, channel_path)
         bundle = build_model_bundle(cfg)
+        accumulation_steps = cfg.training.accumulation_steps
+        if cfg.training.attention_backend == "usp":
+            accumulation_steps *= (
+                cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+            )
+        streaming = algorithm.providers.server_streaming_for(modality)
+        per_sample_transform = streaming.create_sample_transform(cfg, topology)
         trainer = build_disagg_online_consumer(
             algorithm=algorithm,
             modality=modality,
@@ -915,7 +922,7 @@ def _build_online(
             run_id=cfg.run_id,
             output_dir=cfg.output_dir,
             batch_size=cfg.training.batch_size,
-            accumulation_steps=cfg.training.accumulation_steps,
+            accumulation_steps=accumulation_steps,
             max_steps=cfg.training.max_steps,
             total_steps=total_steps,
             save_interval=cfg.training.save_interval,
@@ -933,6 +940,7 @@ def _build_online(
             dataloader_num_workers=_dataloader_num_workers(cfg, algorithm),
             profiling_options=_profiling_options(cfg),
             async_ack=_consumer_async_ack(cfg),
+            per_sample_transform=per_sample_transform,
             consumer_dispatch=cfg.runtime.consumer_dispatch,
             dispatch_num_anchors=cfg.training.objective_options.get("num_anchors", 512),
         )

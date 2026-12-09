@@ -54,6 +54,15 @@ def _validate_algorithm_capabilities(
             f"{sorted(capabilities.attention_backends)}"
         )
     if (
+        algorithm.name == "dspark"
+        and training.attention_backend == "usp"
+        and training.sp_ring_size != 1
+    ):
+        raise ValueError(
+            "DSpark USP currently supports Ulysses sequence parallelism only; "
+            "set training.sp_ring_size=1"
+        )
+    if (
         capabilities.required_batch_size is not None
         and training.batch_size != capabilities.required_batch_size
     ):
@@ -92,6 +101,7 @@ def _validate_algorithm_capabilities(
 def _validate_training_topology(
     cfg: Config,
     mode: FeatureMode,
+    algorithm: AlgorithmRegistration | None = None,
 ) -> None:
     deployment_mode = cfg.deployment.mode
     if mode is FeatureMode.OFFLINE and cfg.training.tp_size != 1:
@@ -119,22 +129,28 @@ def _validate_training_topology(
             )
         if cfg.model.shard_target_output:
             raise ValueError(
-                "model.shard_target_output is unavailable with external server "
-                "capture"
+                "model.shard_target_output is unavailable with external server capture"
             )
-        if (
-            cfg.training.tp_size != 1
-            or cfg.training.sp_ulysses_size != 1
-            or cfg.training.sp_ring_size != 1
-        ):
+        if cfg.training.tp_size != 1:
             raise ValueError(
-                "the disaggregated online consumer uses every trainer rank for "
-                "data parallelism; configure target TP on the external server and "
-                "keep training.tp_size/sp sizes at 1"
+                "the disaggregated online consumer does not implement trainer "
+                "tensor parallelism; configure target TP on the external server "
+                "and keep training.tp_size=1"
+            )
+        sp_size = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+        if sp_size > 1 and (algorithm is None or algorithm.name != "dspark"):
+            raise ValueError(
+                "online sequence parallelism is currently implemented only for DSpark"
             )
 
-    if cfg.training.attention_backend == "usp" and mode is not FeatureMode.OFFLINE:
-        raise ValueError("USP attention currently requires offline features")
+    if (
+        cfg.training.attention_backend == "usp"
+        and mode is FeatureMode.STREAMING
+        and (algorithm is None or algorithm.name != "dspark")
+    ):
+        raise ValueError(
+            "online USP attention is currently implemented only for DSpark"
+        )
 
 
 def _uses_full_vocabulary(cfg: Config) -> bool:
@@ -172,7 +188,7 @@ def validate_resolved_run(
     mode = _feature_mode(cfg)
     _validate_feature_provider(cfg, algorithm, mode)
     _validate_algorithm_capabilities(cfg, algorithm, mode)
-    _validate_training_topology(cfg, mode)
+    _validate_training_topology(cfg, mode, algorithm)
     _validate_vocab_mapping(cfg, algorithm, mode)
 
 

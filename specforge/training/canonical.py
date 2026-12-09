@@ -280,6 +280,11 @@ def resolve_run(cfg, *, target_config=None):
             mtp_hidden_feature=mtp_hidden,
         )
     )
+    overlap = (
+        0
+        if requirements.samples_anchors
+        else getattr(resolved.objective, "ttt_length", 1)
+    )
     offline = OfflineDataProvider(
         modality="text",
         normalizer_id=normalizer,
@@ -288,11 +293,7 @@ def resolve_run(cfg, *, target_config=None):
             canonical_data.build_normalizer,
             keys=keys,
             loss_mask_filter=loss_mask_filter,
-            overlap=(
-                0
-                if requirements.samples_anchors
-                else getattr(resolved.objective, "ttt_length", 1)
-            ),
+            overlap=overlap,
             require_right_padding=(
                 family == "eagle3"
                 and cfg.training.attention_backend in ("fa", "flex_attention")
@@ -319,6 +320,12 @@ def resolve_run(cfg, *, target_config=None):
                 target_representation=target_repr,
                 layout=server_layout,
                 build_collator=partial(canonical_data.build_collator, keys=keys),
+                build_sample_transform=partial(
+                    canonical_data.build_streaming_transform,
+                    keys=keys,
+                    loss_mask_filter=loss_mask_filter,
+                    overlap=overlap,
+                ),
                 select_layout=None,
             ),
         )

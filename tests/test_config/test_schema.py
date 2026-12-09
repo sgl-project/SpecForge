@@ -807,8 +807,8 @@ class ConfigSchemaTest(unittest.TestCase):
         online_usp["training"].update(
             {"attention_backend": "usp", "sp_ulysses_size": 2}
         )
-        with self.assertRaisesRegex(ValidationError, "offline features"):
-            Config.model_validate(online_usp)
+        online = Config.model_validate(online_usp)
+        online.validate_world_size(2)
         with self.assertRaisesRegex(ValidationError, "attention_backend=usp"):
             Config.model_validate(
                 {
