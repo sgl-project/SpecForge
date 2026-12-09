@@ -150,6 +150,7 @@ def collect_block_metrics(
         loss_weights = weights[part].unsqueeze(0)
         position_den = mask.sum((0, 1))
         selected = None
+        predecessors = None
         if selector is not None:
             predecessors = blocks.predecessors.reshape(units, size)[part].unsqueeze(0)
             selected = dflash2_selector_diagnostics(
@@ -166,6 +167,7 @@ def collect_block_metrics(
             unary=unary,
             hidden=hidden,
             target_ids=labels,
+            predecessor_ids=predecessors,
             weight_mask=mask,
             position_den=position_den,
             prediction_start=prediction_start,

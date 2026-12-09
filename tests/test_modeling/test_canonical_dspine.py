@@ -23,7 +23,9 @@ def model_config():
     base = dspine_config()
     return replace(
         base,
-        spec_config=replace(base.spec_config, block=AnchoredBlockSpec(block_size=4)),
+        spec_config=replace(
+            base.spec_config, block=AnchoredBlockSpec(block_size=4, shift_label=False)
+        ),
     )
 
 

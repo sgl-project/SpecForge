@@ -89,6 +89,7 @@ def dflash_greedy_diagnostics(
     unary: _DFlashUnaryDiagnostics,
     hidden: torch.Tensor,
     target_ids: torch.Tensor,
+    predecessor_ids: Optional[torch.Tensor],
     weight_mask: torch.Tensor,
     position_den: torch.Tensor,
     prediction_start: int = 1,
@@ -145,7 +146,7 @@ def dflash_greedy_diagnostics(
             draft_slots,
             hidden_size,
         ),
-        anchor_token_ids=target_ids[:, :, prediction_start - 1].reshape(-1),
+        anchor_token_ids=predecessor_ids[:, :, prediction_start].reshape(-1),
     ).reshape(batch_size, num_blocks, draft_slots)
     greedy_hit = greedy_ids == target_ids[:, :, prediction_start:]
     return _DFlashGreedyDiagnostics(

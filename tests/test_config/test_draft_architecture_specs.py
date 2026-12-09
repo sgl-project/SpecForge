@@ -18,7 +18,7 @@ from specforge.config.draft.architecture.mtp_conditioning import (
 def dflash2(**overrides):
     return DFlash2Spec(
         **dict(
-            block=AnchoredBlockSpec(block_size=16),
+            block=AnchoredBlockSpec(block_size=16, shift_label=False),
             target_features=TargetFeatureSpec(
                 hidden_size=32,
                 mask_token_id=31,
@@ -38,11 +38,18 @@ def dflash2(**overrides):
 class ArchitectureSpecsTest(unittest.TestCase):
     def test_each_protocol_owns_its_counts(self):
         cases = (
-            (AnchoredBlockSpec(block_size=16), 16, 15, 0, 16, tuple(range(1, 16))),
+            (
+                AnchoredBlockSpec(block_size=16, shift_label=False),
+                16,
+                15,
+                0,
+                16,
+                tuple(range(1, 16)),
+            ),
             (DraftOnlyBlockSpec(block_size=7), 7, 7, 0, 8, tuple(range(7))),
             (
                 resolve_mtp_protocol(
-                    AnchoredBlockSpec(block_size=7),
+                    AnchoredBlockSpec(block_size=7, shift_label=False),
                     MTPConditioningSpec(
                         hidden_size=32,
                         conditioning="replace",
@@ -59,7 +66,7 @@ class ArchitectureSpecsTest(unittest.TestCase):
             ),
             (
                 resolve_mtp_protocol(
-                    AnchoredBlockSpec(block_size=8),
+                    AnchoredBlockSpec(block_size=8, shift_label=False),
                     MTPConditioningSpec(
                         hidden_size=32,
                         conditioning="replace",
@@ -119,10 +126,10 @@ class ArchitectureSpecsTest(unittest.TestCase):
 
     def test_invalid_block_sizes_are_rejected(self):
         factories = (
-            lambda size: AnchoredBlockSpec(block_size=size),
+            lambda size: AnchoredBlockSpec(block_size=size, shift_label=False),
             lambda size: DraftOnlyBlockSpec(block_size=size),
             lambda size: resolve_mtp_protocol(
-                AnchoredBlockSpec(block_size=size),
+                AnchoredBlockSpec(block_size=size, shift_label=False),
                 MTPConditioningSpec(
                     hidden_size=32,
                     conditioning="replace",
@@ -132,7 +139,7 @@ class ArchitectureSpecsTest(unittest.TestCase):
                 ),
             ),
             lambda size: resolve_mtp_protocol(
-                AnchoredBlockSpec(block_size=size),
+                AnchoredBlockSpec(block_size=size, shift_label=False),
                 MTPConditioningSpec(
                     hidden_size=32,
                     conditioning="replace",
@@ -153,7 +160,7 @@ class ArchitectureSpecsTest(unittest.TestCase):
             factories[3](2)
         self.assertEqual(
             resolve_mtp_protocol(
-                AnchoredBlockSpec(block_size=7),
+                AnchoredBlockSpec(block_size=7, shift_label=False),
                 MTPConditioningSpec(
                     hidden_size=32,
                     conditioning="replace",
@@ -166,7 +173,7 @@ class ArchitectureSpecsTest(unittest.TestCase):
         )
         self.assertEqual(
             resolve_mtp_protocol(
-                AnchoredBlockSpec(block_size=8),
+                AnchoredBlockSpec(block_size=8, shift_label=False),
                 MTPConditioningSpec(
                     hidden_size=32,
                     conditioning="replace",
@@ -239,7 +246,7 @@ class ArchitectureSpecsTest(unittest.TestCase):
         fields = dataclasses.asdict(dflash2())
         # Reconstruct typed children, rather than letting dictionaries into a frozen node.
         fields.update(
-            block=AnchoredBlockSpec(block_size=16),
+            block=AnchoredBlockSpec(block_size=16, shift_label=False),
             target_features=TargetFeatureSpec(
                 hidden_size=32,
                 mask_token_id=31,
@@ -272,7 +279,9 @@ class ArchitectureSpecsTest(unittest.TestCase):
                 )
         with self.assertRaisesRegex(ValueError, "TargetFeatureSpec"):
             DFlashSpec(
-                block=AnchoredBlockSpec(block_size=16), target_features={}, mtp=None
+                block=AnchoredBlockSpec(block_size=16, shift_label=False),
+                target_features={},
+                mtp=None,
             )
 
     def test_selector_and_logit_parameters_are_explicit(self):

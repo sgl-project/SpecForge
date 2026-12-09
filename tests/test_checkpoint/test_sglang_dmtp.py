@@ -139,6 +139,7 @@ def _qwen4_golden() -> dict:
         sliding_window=2049,
         dflash_config=dict(
             block_size=8,
+            sample_from_anchor=True,
             mask_token_id=248280,
             swa_window_size=2048,
             target_layer_ids=[0, 10, 20, 30, 39],
@@ -296,8 +297,9 @@ class SGLangDMTPConverterTest(unittest.TestCase):
                 q4_out["rope_scaling"]["rope_type"],
                 q4_out["sliding_window"],
                 q4_out["dflash_config"]["swa_window_size"],
+                q4_out["dflash_config"]["sample_from_anchor"],
             ),
-            (["DFlash2DraftModel"], "qwen3", "default", 2049, 2048),
+            (["DFlash2DraftModel"], "qwen3", "default", 2049, 2048, True),
         )
         self.assertEqual(dmtp_config_to_draft_config(q4_out), q4_cfg)
 

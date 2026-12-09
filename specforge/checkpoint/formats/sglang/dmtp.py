@@ -367,7 +367,12 @@ def dmtp_config_to_draft_config(raw: Mapping[str, Any]) -> DraftConfig:
         residual_config=residual,
         rope_parameters=rope,
         spec_config=DFlash2Spec(
-            block=AnchoredBlockSpec(block_size=block_size),
+            block=AnchoredBlockSpec(
+                block_size=block_size,
+                shift_label=_pick(
+                    ("sample_from_anchor", "shift_label"), dc, default=False
+                ),
+            ),
             target_features=TargetFeatureSpec(
                 hidden_size=dc.get("target_hidden_size") or hidden_size,
                 mask_token_id=dc["mask_token_id"],
@@ -462,6 +467,7 @@ def draft_config_to_dmtp_config(
 
     dc: dict[str, Any] = {
         "block_size": block_size,
+        "sample_from_anchor": spec.block.shift_label,
         "mask_token_id": spec.target_features.mask_token_id,
         "is_causal": a.is_causal,
         "swa_window_size": None if top_sw is None else top_sw - 1,

@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, replace
 
+from specforge.config.draft.architecture.block import AnchoredBlockSpec
 from specforge.config.draft.attention import GQASpec, MHASpec, MLASpec
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.logits import MuPLogitTransformSpec, NoLogitTransformSpec
@@ -251,6 +252,10 @@ def context(config):
     )
     result, a, conv = common(config)
     spec = config.spec_config
+    require(
+        not (type(spec.block) is AnchoredBlockSpec and spec.block.shift_label),
+        "pinned SGLang DFlash/DFlash2 does not support shift_label=True",
+    )
     protocol = spec.protocol
     window = result["sliding_window"]
     require(
