@@ -102,7 +102,7 @@ def normalize_math(answer: str) -> str:
     text = text.replace("\\!", "").replace("\\,", "").replace("\\;", "")
     text = text.replace("$", "").replace(" ", "")
     text = re.sub(r"\\dfrac|\\tfrac", r"\\frac", text)
-    text = text.rstrip(".")
+    text = _normalize_number(text)
     return text.lower()
 
 

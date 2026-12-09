@@ -47,6 +47,9 @@ class AnswerHelpersTest(unittest.TestCase):
         for prediction, label in [
             (r"\text{cm}", "cm"),
             (r"\frac{448}{15,625}", r"\frac{448}{15625}"),
+            (r"\dfrac{448}{15,625}", r"\frac{448}{15625}"),
+            ("10080", r"10,\!080"),
+            ("11111111100", r"11,\! 111,\! 111,\! 100"),
             ("4,210_{5}", "4210_{5}"),
         ]:
             with self.subTest(prediction=prediction, label=label):
