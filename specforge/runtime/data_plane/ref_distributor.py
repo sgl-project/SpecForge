@@ -106,6 +106,7 @@ class RefDistributor:
         num_anchors: int,
         block_size: int,
         refs_per_rank_batch: Optional[int] = None,
+        sp_size: int = 1,
         skip_ids: Optional[Iterable[str]] = None,
         requeued_ids: Optional[Iterable[str]] = None,
         worker_id: str = "ref-distributor",
@@ -116,6 +117,8 @@ class RefDistributor:
     ) -> None:
         if dp_size < 1:
             raise ValueError(f"dp_size must be >= 1, got {dp_size}")
+        if sp_size < 1:
+            raise ValueError(f"sp_size must be >= 1, got {sp_size}")
         if refs_per_rank_step < 1:
             raise ValueError(
                 f"refs_per_rank_step must be >= 1, got {refs_per_rank_step}"
@@ -134,6 +137,8 @@ class RefDistributor:
         self.source = source
         self.controller = controller
         self.dp_size = dp_size
+        self.sp_size = sp_size
+        self.world_size = dp_size * sp_size
         self.feature_store = feature_store
         self.refs_per_rank_step = refs_per_rank_step
         self.refs_per_rank_batch = refs_per_rank_batch
@@ -162,7 +167,7 @@ class RefDistributor:
         # fresh so a restarted run cannot replay a previous attempt's dispatch.
         # Rank 0 broadcasts setup success before any rank opens a reader.
         os.makedirs(inbox_dir, exist_ok=True)
-        for rank in range(dp_size):
+        for rank in range(self.world_size):
             base = self.inbox_path(inbox_dir, rank)
             for suffix in _INBOX_SUFFIXES:
                 try:
@@ -171,7 +176,7 @@ class RefDistributor:
                     pass
         self._inboxes = [
             StreamingRefChannel(self.inbox_path(inbox_dir, rank))
-            for rank in range(dp_size)
+            for rank in range(self.world_size)
         ]
         # Rebuild exact release totals from durable IDs, not a publication prefix.
         # Duplicate publications are already settled in this snapshot and must
@@ -211,7 +216,7 @@ class RefDistributor:
         self._pending_bytes[inbox].extend(max(0, ref.estimated_bytes) for ref in refs)
 
     def _forward_consumed(self) -> bool:
-        """Forward the count and bytes of the actual acknowledged inbox refs."""
+        """Forward one logical-DP count for each SP group of inboxes."""
         deltas = {
             inbox: inbox.consumed_remote() - self._inbox_consumed[inbox]
             for inbox in self._inboxes
@@ -219,19 +224,36 @@ class RefDistributor:
         for inbox, delta in deltas.items():
             if not 0 <= delta <= len(self._pending_bytes[inbox]):
                 raise RuntimeError("inbox acknowledgement exceeds dispatched refs")
-        count = sum(deltas.values())
+        count = 0
+        num_bytes = 0
+        for start in range(0, self.world_size, self.sp_size):
+            group = self._inboxes[start : start + self.sp_size]
+            group_delta = min(deltas[inbox] for inbox in group)
+            if group_delta <= 0:
+                continue
+            count += group_delta
+            # Every SP peer was dispatched the same refs, so charge one peer's
+            # bytes and advance all peers together.
+            num_bytes += sum(islice(self._pending_bytes[group[0]], group_delta))
+            for inbox in group:
+                for _ in range(group_delta):
+                    self._pending_bytes[inbox].popleft()
+                self._inbox_consumed[inbox] += group_delta
         if not count:
             return False
-        num_bytes = sum(
-            sum(islice(self._pending_bytes[inbox], delta))
-            for inbox, delta in deltas.items()
-        )
         self.source.mark_consumed(count, num_bytes=num_bytes)
-        for inbox, delta in deltas.items():
-            for _ in range(delta):
-                self._pending_bytes[inbox].popleft()
-            self._inbox_consumed[inbox] += delta
         return True
+
+    def _spread_batches(self, batches: List[List[SampleRef]]) -> List[List[SampleRef]]:
+        """Replicate each logical-DP batch to its SP peer ranks."""
+        if self.sp_size == 1:
+            return batches
+        out: List[List[SampleRef]] = [[] for _ in range(self.world_size)]
+        for dp_index, batch in enumerate(batches):
+            start = dp_index * self.sp_size
+            for rank in range(start, start + self.sp_size):
+                out[rank] = list(batch)
+        return out
 
     def _sample_cost(self, ref: SampleRef) -> tuple[int, int]:
         length = max(1, ref.num_tokens)
@@ -393,7 +415,9 @@ class RefDistributor:
                         for offset in range(0, count, self.dispatch_quantum)
                     ]
                 for window in windows:
-                    for inbox, batch in zip(self._inboxes, window):
+                    for inbox, batch in zip(
+                        self._inboxes, self._spread_batches(window)
+                    ):
                         self._publish(inbox, batch)
                 self.stats["dispatched"] += count
                 progress = True
@@ -402,7 +426,9 @@ class RefDistributor:
                 if queue.depth() < self.dispatch_quantum:
                     break
                 refs = queue.get(self.dispatch_quantum, timeout_s=0.0)
-                for inbox, batch in zip(self._inboxes, self._balanced_batches(refs)):
+                for inbox, batch in zip(
+                    self._inboxes, self._spread_batches(self._balanced_batches(refs))
+                ):
                     self._publish(inbox, batch)
                 self.stats["dispatched"] += self.dispatch_quantum
                 progress = True
@@ -422,10 +448,10 @@ class RefDistributor:
                 self._window.extend(queue.get(need, timeout_s=0.0))
             if len(self._window) < self.dispatch_round_quantum:
                 break
-            rank_batches: List[List[SampleRef]] = [[] for _ in range(self.dp_size)]
+            dp_batches: List[List[SampleRef]] = [[] for _ in range(self.dp_size)]
             for index, ref in enumerate(self._window):
-                rank_batches[index % self.dp_size].append(ref)
-            for inbox, refs in zip(self._inboxes, rank_batches):
+                dp_batches[index % self.dp_size].append(ref)
+            for inbox, refs in zip(self._inboxes, self._spread_batches(dp_batches)):
                 self._publish(inbox, refs)
             self.stats["dispatched"] += self.dispatch_round_quantum
             self._window_dispatched += self.dispatch_round_quantum
