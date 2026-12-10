@@ -56,33 +56,61 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/install-ru
     sh /tmp/install-rust.sh -y --profile minimal --default-toolchain 1.92 --no-modify-path && \
     rm /tmp/install-rust.sh
 
+# Override these with --build-arg to move to another Torch build or SGLang
+# revision. SGLANG_REV matches docs/sections/get_started/installation.md.
+ARG TORCH_VERSION=2.14.1
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu130
+ARG SGLANG_REV=c19e9c7d19a873498c4fee1d789596c1a2b6e6f0
+
 # Keep the isolated environment outside the workspace bind mount.
 RUN uv venv --seed -p 3.11 "$VIRTUAL_ENV" && \
     uv pip install --python "$VIRTUAL_ENV/bin/python" \
         wheel setuptools setuptools-rust setuptools-scm psutil packaging ninja && \
     uv pip install --python "$VIRTUAL_ENV/bin/python" \
-        torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
+        "torch==${TORCH_VERSION}" --index-url "$TORCH_INDEX_URL"
 
 # Only dependency metadata invalidates this expensive layer. Register the
 # mounted source and capture plugin in postCreateCommand, not in the image.
 COPY pyproject.toml /tmp/specforge-build/pyproject.toml
 RUN /opt/specforge-venv/bin/python - <<'PY'
+import os
+import re
 import subprocess
 import sys
+import tempfile
 import tomllib
+from importlib.metadata import version
 
 with open("/tmp/specforge-build/pyproject.toml", "rb") as metadata:
     project = tomllib.load(metadata)["project"]
+
+# Torch already came from TORCH_INDEX_URL. Drop it from the project
+# requirements and pin the installed build (local tag included, e.g.
+# +cu130) so this install cannot swap in the default PyPI wheel.
+installed_torch = version("torch")
+dependencies = [
+    requirement
+    for requirement in project["dependencies"]
+    if re.split(r"[\s<>=!~;\[(@]", requirement, maxsplit=1)[0].lower() != "torch"
+]
+with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as constraints:
+    constraints.write(f"torch=={installed_torch}\n")
 
 subprocess.run(
     [
         "uv", "pip", "install", "--python", sys.executable,
         "--no-build-isolation", "--prerelease=allow",
-        *project["dependencies"],
+        "--constraint", constraints.name,
+        *dependencies,
         *project["optional-dependencies"]["dev"],
-        "sglang @ git+https://github.com/sgl-project/sglang.git@c757c4bb7c55d1eb69fdb2bdc6e6fb8507acb7a0#subdirectory=python",
+        "sglang @ git+https://github.com/sgl-project/sglang.git"
+        f"@{os.environ['SGLANG_REV']}#subdirectory=python",
         "mooncake-transfer-engine-cuda13",
     ],
     check=True,
 )
+os.unlink(constraints.name)
+
+if version("torch") != installed_torch:
+    sys.exit(f"torch changed from {installed_torch} to {version('torch')}")
 PY

@@ -75,11 +75,13 @@ python -m pip --version
 python -m pip check
 specforge --help
 python - <<'PY'
+import torch
 import specforge
 import specforge_sglang_capture
 from sglang.srt.model_executor.forward_observer import ForwardObserver
 from sglang.srt.managers.deferred_output import ResponseCompletion
 
+print(torch.__version__, torch.version.cuda)
 print(specforge.__file__)
 print(specforge_sglang_capture.__file__)
 PY
@@ -88,8 +90,9 @@ PY
 All three commands must resolve under `/opt/specforge-venv/bin`, `sys.prefix`
 must be `/opt/specforge-venv`, and pip must report an installation inside that
 environment. The module paths must point into the mounted checkout, with the
-capture plugin under `plugins/sglang-spec-capture`. `pip check` should report
-no broken requirements.
+capture plugin under `plugins/sglang-spec-capture`. Torch must report the
+`+cu130` build and CUDA `13.0`. `pip check` should report no broken
+requirements.
 
 Check a fresh interactive shell and a noninteractive shell too:
 
@@ -188,6 +191,11 @@ On the Linux GPU host, build from the repository root:
 docker build -f .devcontainer/Dockerfile -t specforge-dev \
   --build-arg HOST_UID="$(id -u)" --build-arg HOST_GID="$(id -g)" .
 ```
+
+The Torch build and SGLang revision are build arguments too:
+`TORCH_VERSION`, `TORCH_INDEX_URL` and `SGLANG_REV`. Their defaults match the
+installation guide. The dependency step fails if it would replace the Torch
+build installed from `TORCH_INDEX_URL`.
 
 Then reopen through Dev Containers to exercise its actual lifecycle command
 and run the environment checks above. Repeat the build to verify dependency
