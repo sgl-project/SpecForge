@@ -169,12 +169,12 @@ class EagleCachedStep:
         return hidden, key, value
 
     def _flash(self, query, key, value, keys, values, padding, depth):
-        if self.backend == "usp" and query.device.type == "npu":
-            from specforge.modeling.draft.layers.attention.backends.ascend_usp import (
-                ascend_usp_attention,
+        if self.backend == "usp":
+            from specforge.modeling.draft.layers.attention.backends.cached_usp import (
+                usp_cached_attention,
             )
 
-            return ascend_usp_attention(
+            return usp_cached_attention(
                 query,
                 key,
                 value,
@@ -188,49 +188,16 @@ class EagleCachedStep:
             _FlashCachedMergeFunc,
             _raise_standard_flash_attn_unavailable,
             _std_flash_attn_varlen_func,
-            _USPRingFlashCachedMergeFunc,
         )
 
         if _std_flash_attn_varlen_func is None:
             _raise_standard_flash_attn_unavailable()
         query, key, value = [tensor.transpose(1, 2) for tensor in (query, key, value)]
-        ring = ulysses = None
-        if self.backend == "usp":
-            try:
-                from yunchang.comm import SeqAllToAll4D
-            except ImportError as exc:
-                raise ImportError("USP attention requires yunchang") from exc
-
-            ring, ulysses = self.ring_group, self.ulysses_group
-            if ring is None or ulysses is None:
-                raise ValueError(
-                    "USP requires explicit ring and Ulysses process groups"
-                )
-            query, key, value = [
-                SeqAllToAll4D.apply(ulysses, tensor, 2, 1, False)
-                for tensor in (query, key, value)
-            ]
         all_keys = torch.stack((*keys, key), 1)
         all_values = torch.stack((*values, value), 1)
         scale = query.shape[-1] ** -0.5
-        if ring is not None and dist.get_world_size(ring) > 1:
-            output = _USPRingFlashCachedMergeFunc.apply(
-                query, all_keys, all_values, ring, scale
-            )
-        else:
-            lengths = (
-                (padding.sum(-1) - depth).clamp(0, query.shape[1])
-                if ulysses is None
-                else torch.full(
-                    (query.shape[0],),
-                    query.shape[1],
-                    device=query.device,
-                    dtype=torch.long,
-                )
-            )
-            output = _FlashCachedMergeFunc.apply(
-                query, all_keys, all_values, lengths, scale
-            )
-        if ulysses is not None:
-            output = SeqAllToAll4D.apply(ulysses, output, 1, 2, False)
+        lengths = (padding.sum(-1) - depth).clamp(0, query.shape[1])
+        output = _FlashCachedMergeFunc.apply(
+            query, all_keys, all_values, lengths, scale
+        )
         return output.transpose(1, 2), key, value

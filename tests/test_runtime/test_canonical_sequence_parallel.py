@@ -103,6 +103,7 @@ class SequenceParallelTest(unittest.TestCase):
         )
         runtime = SimpleNamespace(
             attention_backend="usp",
+            sequence_parallel=None,
             draft_model=model,
             predictions=lambda *_, **kwargs: kwargs,
         )
