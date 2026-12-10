@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.config import Config
+from specforge.inference.capture import validate_mtp_hidden_size
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,8 @@ class ServerCaptureContract:
     target_hidden_size: int
     target_vocab_size: int
     draft_vocab_size: int
+    mtp_hidden_size: int | None = None
+    target_hidden_source: str | None = None
 
 
 def resolve_server_capture_contract(
@@ -24,23 +27,17 @@ def resolve_server_capture_contract(
     algorithm: AlgorithmRegistration,
 ) -> ServerCaptureContract:
     """Resolve engine flags and feature dimensions from canonical model config."""
-    from specforge.modeling.target.target_utils import (
-        load_target_config,
-        target_text_config,
-        target_vocab_size,
-    )
     from specforge.training.model_loading import draft_config_dict
 
     streaming = algorithm.providers.server_streaming_for(cfg.model.input_modality)
 
-    target_cfg = load_target_config(
-        cfg.model.target_model_path,
-        cache_dir=cfg.model.cache_dir,
-        trust_remote_code=cfg.model.trust_remote_code,
-    )
-    target_cfg = target_text_config(target_cfg)
+    from specforge.config.draft.codec.target import bound_vocab_size
+    from specforge.training.model_loading import training_target_config
+
+    target_cfg = training_target_config(cfg)
+    hidden_size, vocab_size = target_cfg["hidden_size"], bound_vocab_size(target_cfg)
     model_provider = algorithm.providers.model
-    draft_cfg = draft_config_dict(cfg, provider=model_provider.draft_config)
+    draft_cfg = draft_config_dict(cfg)
     layers = model_provider.resolve_capture_layers(cfg, draft_cfg, target_cfg)
     if not layers:
         raise ValueError("draft config does not define target capture layer ids")
@@ -57,15 +54,34 @@ def resolve_server_capture_contract(
             f"resolved server capture layer ids must be unique, got {layers!r}"
         )
 
+    mtp_hidden_size = None
+    if streaming.layout.mtp_hidden_feature is not None:
+        mtp_hidden_size = validate_mtp_hidden_size(
+            draft_cfg["spec_config"]["mtp"]["hidden_size"],
+            hidden_size,
+            context="server capture",
+        )
+    target_features = draft_cfg.get("spec_config", {}).get("target_features")
+    target_hidden_source = (
+        target_features.get("hidden_source")
+        if isinstance(target_features, dict)
+        else None
+    )
     return ServerCaptureContract(
         method=streaming.capture_method,
         aux_layer_ids=tuple(layers),
-        target_hidden_size=int(target_cfg.hidden_size),
-        target_vocab_size=target_vocab_size(target_cfg),
+        target_hidden_size=int(hidden_size),
+        target_vocab_size=int(vocab_size),
         draft_vocab_size=int(
             draft_cfg.get("draft_vocab_size") or draft_cfg["vocab_size"]
         ),
+        mtp_hidden_size=mtp_hidden_size,
+        target_hidden_source=target_hidden_source,
     )
 
 
-__all__ = ["ServerCaptureContract", "resolve_server_capture_contract"]
+__all__ = [
+    "ServerCaptureContract",
+    "resolve_server_capture_contract",
+    "validate_mtp_hidden_size",
+]

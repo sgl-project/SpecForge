@@ -7,14 +7,14 @@ What is pinned here:
   -> engine-side sink put (SpecForge key layout) -> ``SampleRef`` from
   ``meta_info`` only -> ``MooncakeFeatureStore.get`` reads the server-written
   bytes -> one real eagle3 train step (``target_repr="hidden_state"``, the
-  frozen TargetHead recomputes logits);
+  frozen target ``lm_head`` loaded via ``TargetWeights`` recomputes logits);
 - extraction correctness: the server-captured aux hidden states match an
   independent HF ``output_hidden_states=True`` forward at the configured
   layers, and ``lm_head(last_hidden)`` matches the HF logits (norm-placement
   agnostic), within the documented bf16 tolerance;
 - strategy-agnosticism: the same server serves eagle3 (aux + last_hidden) and
   dflash (aux + last_hidden, or aux only with
-  ``training.dflash_teacher_metrics=false``) requests, named per strategy by
+  a loss that does not require teacher logits) requests, named per strategy by
   the client schema; an unrequested artifact is never written.
 - cache isolation: radix cache stays enabled and sequential identical prompts
   still capture every token because each request attempt has a fresh
@@ -48,17 +48,14 @@ H, TOL = 64, 2e-2  # fixture hidden size; documented bf16 tolerance
 
 
 def _capture_schema(algorithm: str, *, teacher_metrics: bool = True):
-    from types import SimpleNamespace
-
-    from specforge.algorithms.builtin import builtin_algorithm_registry
     from specforge.algorithms.common.providers import resolve_server_capture_layout
     from specforge.inference.adapters.server_capture import ServerCaptureSchema
+    from tests.test_algorithms.fixtures import builtin_algorithm_registry
 
-    registration = builtin_algorithm_registry().resolve(algorithm)
-    config = SimpleNamespace(
-        training=SimpleNamespace(dflash_teacher_metrics=teacher_metrics)
+    registration = builtin_algorithm_registry(teacher_metrics=teacher_metrics).resolve(
+        algorithm
     )
-    layout = resolve_server_capture_layout(registration, config, modality="text")
+    layout = resolve_server_capture_layout(registration, None, modality="text")
     return ServerCaptureSchema(
         aux_feature=layout.aux_feature,
         last_hidden_feature=layout.last_hidden_feature,
@@ -345,8 +342,8 @@ class TestServerCaptureGate(unittest.TestCase):
         from pathlib import Path
 
         from scripts.prepare_hidden_states import HiddenStatesGenerator
-        from specforge.algorithms.builtin import builtin_algorithm_registry
         from specforge.offline_capture import OfflineCaptureClient
+        from tests.test_algorithms.fixtures import builtin_algorithm_registry
 
         layout = (
             builtin_algorithm_registry()
@@ -386,7 +383,7 @@ class TestServerCaptureGate(unittest.TestCase):
                 self.assertEqual(set(record), set(layout.output_names))
                 self.assertEqual(record["input_ids"].tolist(), row)
                 torch.testing.assert_close(
-                    record["aux_hidden_state"].float(),
+                    record[layout.aux_feature].float(),
                     aux[0].float(),
                     rtol=TOL,
                     atol=TOL,
@@ -412,10 +409,9 @@ class TestServerCaptureGate(unittest.TestCase):
         contract = CaptureConfig.from_strategy(
             required_features={
                 "input_ids",
-                "attention_mask",
                 "loss_mask",
-                "hidden_state",
-                "target",
+                "hidden_states",
+                "target_last_hidden_states",
             },
             aux_hidden_state_layer_ids=tuple(AUX_LAYER_IDS),
             target_repr="hidden_state",
@@ -430,9 +426,9 @@ class TestServerCaptureGate(unittest.TestCase):
             self.assertIsInstance(ref, SampleRef, f"expected a ref, got failure: {ref}")
 
         aux_ref, logits_ref = self._hf_reference(rows)
-        from specforge.modeling.target.target_head import TargetHead
+        from tests.test_runtime import _fixtures as fx
 
-        head = TargetHead.from_pretrained(self.target_dir)
+        head = fx.load_target_head(self.target_dir)
 
         fetched = []
         for i, ref in enumerate(refs):
@@ -440,61 +436,50 @@ class TestServerCaptureGate(unittest.TestCase):
             fetched.append(out)
             length = len(rows[i])
             self.assertEqual(
-                out["hidden_state"].shape, (1, length, len(AUX_LAYER_IDS) * H)
+                out["hidden_states"].shape, (1, length, len(AUX_LAYER_IDS) * H)
             )
-            self.assertEqual(out["target"].shape, (1, length, H))
+            self.assertEqual(out["target_last_hidden_states"].shape, (1, length, H))
             self.assertEqual(out["input_ids"].tolist(), [rows[i]])
             self.assertEqual(out["loss_mask"].shape, (1, length))
             # extraction correctness vs the independent HF forward
             torch.testing.assert_close(
-                out["hidden_state"].float(),
+                out["hidden_states"].float(),
                 aux_ref[i].float(),
                 rtol=TOL,
                 atol=TOL,
             )
             with torch.no_grad():
-                recomputed = head(out["target"].cuda()).cpu().float()
+                recomputed = head(out["target_last_hidden_states"].cuda()).cpu().float()
             torch.testing.assert_close(
                 recomputed, logits_ref[i].float(), rtol=TOL, atol=TOL
             )
             store.release(handle)
 
         # one real train step from the server-captured features
-        self._train_step(fetched, head)
+        self._train_step(fetched)
 
-    def _train_step(self, fetched, head):
-        from specforge.algorithms.eagle3.model import OnlineEagle3Model
-        from specforge.modeling.auto import AutoDraftModel, AutoDraftModelConfig
+    def _train_step(self, fetched):
         from specforge.optimizer import BF16Optimizer
         from specforge.runtime.contracts import TrainBatch
         from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
-        from specforge.training.controller import TrainerCore
-        from specforge.training.strategies.base import Eagle3TrainStrategy
         from tests.test_runtime import _fixtures as fx
 
-        fx.build_single_rank_distributed(
+        topology = fx.build_single_rank_distributed(
             port=os.environ.get("SPECFORGE_CAPTURE_GATE_TRAIN_PORT", "29576")
         )
         torch.manual_seed(0)
-        draft_cfg = AutoDraftModelConfig.from_file(
-            fx.write_draft_config(os.path.join(self.workdir, "draft.json"))
-        )
-        dm = AutoDraftModel.from_config(
-            draft_cfg, attention_backend="sdpa", torch_dtype=torch.bfloat16
-        ).cuda()
-        dm.load_vocab_mapping(
-            fx.write_vocab_mapping(os.path.join(self.workdir, "vm.pt"))
-        )
-        dm.freeze_embedding()
-        model = OnlineEagle3Model(dm, length=3, attention_backend="sdpa").cuda()
-        backend = FSDPTrainingBackend(ParallelConfig.from_distributed())
+        config_path = fx.write_draft_config(os.path.join(self.workdir, "draft.json"))
+        vocab_path = fx.write_vocab_mapping(os.path.join(self.workdir, "vm.pt"))
+        model = fx.load_eagle3(config_path, self.target_dir, vocab_path, ttt=3)
+        dm = model.draft_model
+        backend = FSDPTrainingBackend(ParallelConfig.from_topology(topology))
         backend.prepare_model(model, wrap=False)
         backend.set_optimizer(
             BF16Optimizer(
                 dm, lr=1e-3, max_grad_norm=0.5, warmup_ratio=0.0, total_steps=10
             )
         )
-        core = TrainerCore(Eagle3TrainStrategy(model, target_head=head), backend)
+        runner = fx.build_runner(model, backend)
         # batch_size=1 batches (ragged lengths), one step each
         for i, out in enumerate(fetched):
             batch = TrainBatch(
@@ -502,15 +487,16 @@ class TestServerCaptureGate(unittest.TestCase):
                 strategy="eagle3",
                 tensors={
                     "input_ids": out["input_ids"].cuda(),
-                    "attention_mask": out["attention_mask"].cuda(),
                     "loss_mask": out["loss_mask"].cuda(),
-                    "target": out["target"].cuda(),
-                    "hidden_state": out["hidden_state"].cuda(),
+                    "target_last_hidden_states": out[
+                        "target_last_hidden_states"
+                    ].cuda(),
+                    "hidden_states": out["hidden_states"].cuda(),
                 },
                 metadata={"target_repr": "hidden_state", "ttt_length": 3},
             )
-            result = core.train_step(batch)
-            self.assertTrue(torch.isfinite(torch.tensor(result.loss)))
+            metrics = fx.train_window(runner, [batch])
+            self.assertTrue(torch.isfinite(torch.tensor(metrics.loss)))
 
     def test_dflash_capture_same_server(self):
         from specforge.inference.adapters.server_capture import (

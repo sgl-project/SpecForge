@@ -29,6 +29,7 @@ def dflash2_config():
         spec_config=DFlash2Spec(
             block=base.spec_config.block,
             target_features=base.spec_config.target_features,
+            mtp=None,
             selector_rank=8,
             selector_top_k=4,
             output_multiplier=1.0,

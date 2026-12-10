@@ -21,6 +21,7 @@ def dspark_spec(**overrides):
     values = dict(
         block=DraftOnlyBlockSpec(block_size=7),
         target_features=draft_config().spec_config.target_features,
+        mtp=None,
         markov=MarkovHeadSpec(type="vanilla", rank=8),
         confidence=ConfidenceHeadSpec(with_markov=True),
     )

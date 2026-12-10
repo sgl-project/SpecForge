@@ -17,8 +17,12 @@ capture. The server needs `SPECFORGE_SPEC_CAPTURE=1` and:
 --speculative-algorithm <EAGLE3|DFLASH|DSPARK> \
 --enable-return-aux-hidden-states \
 --return-aux-hidden-state-layer-ids <layer ids> \
---return-hidden-states-mode full --chunked-prefill-size -1
+--return-hidden-states-mode full
 ```
+
+Both single-forward (`--chunked-prefill-size -1`) and chunked prefills are
+supported; when chunked prefill is enabled, the plugin assembles contiguous
+chunks per request before publishing to Mooncake.
 
 Requests carry a JSON spec in `sampling_params.custom_params["spec_capture"]`.
 The plugin publishes auxiliary and unscaled post-norm final hidden states to
@@ -41,7 +45,7 @@ to plugin servers through `--server-urls`. The CPU client checks the target,
 capture method and layer order, reads Mooncake features, and writes the existing
 algorithm-specific `.ckpt` or `.ckpt.gz` files before releasing temporary objects.
 There is no local ModelRunner or SGLang patch in the preparation client.
-See [offline preparation](../../examples/offline/README.md) for server setup,
+See [offline preparation](../../docs/sections/basic_usage/offline_capture.md) for server setup,
 worker sharding and resume behavior.
 
 Training from already prepared feature files does not require a capture server.

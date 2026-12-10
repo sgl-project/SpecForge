@@ -102,9 +102,9 @@ avoids terminating healthy training merely because it runs longer than a fixed
 wall-clock default. An explicitly configured timeout is terminal: expiration
 fails the attempt and runs its feature cleanup.
 
-The file loader translates the former `training.deployment_mode`,
-`training.server_urls`, and `training.metadata_db_path` fields at its migration
-boundary. New recipes use `deployment`; `training.role` remains the canonical
+The former `training.deployment_mode`, `training.server_urls` and
+`training.metadata_db_path` fields are rejected with the `deployment` setting
+that replaces each. Recipes use `deployment`; `training.role` remains the canonical
 persisted role selection and normally stays `auto` for a shared config.
 
 ## Single-node producer and consumer
@@ -435,7 +435,9 @@ The online producer sends prompts to the URLs in
 with the model, capture method, and auxiliary layer ids matching the draft
 config. DFlash, DFlash2, and Domino use the DFlash capture contract, DSpark
 uses its dedicated K3 capture contract, and EAGLE3 and P-EAGLE use the EAGLE3
-capture contract. Capture rejects chunked prefill and
+capture contract. Capture accepts chunked prefill (the plugin assembles each
+prompt's chunks before publishing; managed-local servers are still launched
+with `--chunked-prefill-size -1`) and
 gives every request attempt a unique radix-cache namespace so cached prefixes
 cannot truncate the captured sequence. Online capture is text-only: VLM
 training, including Qwen2.5-VL, is not supported. Online evaluation is also not

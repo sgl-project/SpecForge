@@ -1,59 +1,58 @@
-from __future__ import annotations
+"""A runner sees the same objective model through DDP as it sees bare."""
 
-import os
+import gc
 import unittest
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
 
+import torch
 import torch.distributed as dist
-import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from specforge.training.strategies.base import DFlashTrainStrategy
+from specforge.runtime.contracts import TrainBatch
+from tests.test_algorithms.test_objective_contracts import build_runtime
+from tests.test_algorithms.test_objectives import training_batch
+from tests.test_runtime._fixtures import build_runner, forward_program
 
 
-def _free_port() -> int:
-    import socket
+class CanonicalDDPProgramTest(unittest.TestCase):
+    def test_protocol_and_host_preparation_survive_ddp(self):
+        config, runtime = build_runtime("DFlash2DraftModel")
+        batch = TrainBatch(["a"], runtime.objective_name, training_batch(config))
+        backend = SimpleNamespace(
+            state_dict=lambda: {
+                "model": runtime.state_dict(),
+                "optimizer": None,
+                "rng": None,
+            },
+            optimizer_state_is_replicated=True,
+            process_group=None,
+        )
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        def handed(model):
+            """Shapes of the tensors the objective model's forward is handed."""
+            with mock.patch.object(runtime, "forward") as forward, torch.no_grad():
+                forward_program(model, batch)
+            (tensors,) = forward.call_args.args
+            return {name: value.shape for name, value in tensors.items()}
 
-
-class _TinyDraft(nn.Module):
-    """Stands in for a DFlash2 draft: a parameter plus the selector schedule attributes."""
-
-    def __init__(self):
-        super().__init__()
-        self.linear = nn.Linear(4, 4)
-        self.selector_loss_alpha = 0.7
-        self.selector_warmup_ratio = 0.0
-        self.selector_ramp_ratio = 0.0
-        self.teacher_metrics = False
-
-    def forward(self, x):
-        return self.linear(x)
-
-
-class DFlashStrategySelectorAttrTest(unittest.TestCase):
-    def test_reads_selector_alpha_on_plain_module(self):
-        strategy = DFlashTrainStrategy(_TinyDraft())
-        self.assertAlmostEqual(strategy._selector_loss_alpha(None), 0.7)
-
-    def test_reads_selector_alpha_through_ddp_wrapper(self):
-        # NO_SHARD wraps the draft in DistributedDataParallel; the wrapper does not
-        # forward attribute access, so the strategy has to look through it.
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", str(_free_port()))
-        dist.init_process_group(backend="gloo", rank=0, world_size=1)
-        try:
-            wrapped = DDP(_TinyDraft())
-            self.assertFalse(hasattr(wrapped, "selector_loss_alpha"))
-            strategy = DFlashTrainStrategy(wrapped)
-            self.assertAlmostEqual(strategy._selector_loss_alpha(None), 0.7)
-            # training.dflash_teacher_metrics=false must survive the wrapper too.
-            self.assertFalse(bool(strategy._draft_attr("teacher_metrics", 1.0)))
-        finally:
-            dist.destroy_process_group()
-
-
-if __name__ == "__main__":
-    unittest.main()
+        plain = build_runner(runtime, backend)
+        with TemporaryDirectory() as root:
+            dist.init_process_group(
+                "gloo", init_method=f"file://{root}/store", rank=0, world_size=1
+            )
+            try:
+                wrapped = DDP(runtime)
+                runner = build_runner(wrapped, backend)
+                self.assertEqual(runner.spec, plain.spec)
+                through_ddp = handed(wrapped)
+                self.assertIn("anchor_capacity", through_ddp)
+                self.assertEqual(through_ddp, handed(runtime))
+                torch.testing.assert_close(
+                    runner.checkpoint_state().draft, plain.checkpoint_state().draft
+                )
+                del runner, wrapped
+                gc.collect()
+            finally:
+                dist.destroy_process_group()

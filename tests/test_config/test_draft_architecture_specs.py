@@ -7,9 +7,12 @@ from specforge.config.draft.architecture import DFlash2Spec, DFlashSpec
 from specforge.config.draft.architecture.block import (
     AnchoredBlockSpec,
     DraftOnlyBlockSpec,
-    ExternalFirstBlockSpec,
 )
 from specforge.config.draft.architecture.features import TargetFeatureSpec
+from specforge.config.draft.architecture.mtp_conditioning import (
+    MTPConditioningSpec,
+    resolve_mtp_protocol,
+)
 
 
 def dflash2(**overrides):
@@ -17,14 +20,18 @@ def dflash2(**overrides):
         **dict(
             block=AnchoredBlockSpec(block_size=16),
             target_features=TargetFeatureSpec(
-                hidden_size=32, mask_token_id=31, target_layer_ids=(1, 4, 7)
+                hidden_size=32,
+                mask_token_id=31,
+                target_layer_ids=(1, 4, 7),
+                hidden_source=None,
             ),
             selector_rank=8,
             selector_top_k=4,
             output_multiplier=1.0,
             final_logit_softcapping=None,
             **overrides,
-        )
+        ),
+        mtp=None,
     )
 
 
@@ -33,7 +40,74 @@ class ArchitectureSpecsTest(unittest.TestCase):
         cases = (
             (AnchoredBlockSpec(block_size=16), 16, 15, 0, 16, tuple(range(1, 16))),
             (DraftOnlyBlockSpec(block_size=7), 7, 7, 0, 8, tuple(range(7))),
-            (ExternalFirstBlockSpec(block_size=7), 7, 6, 1, 8, tuple(range(1, 7))),
+            (
+                resolve_mtp_protocol(
+                    AnchoredBlockSpec(block_size=7),
+                    MTPConditioningSpec(
+                        hidden_size=32,
+                        conditioning="replace",
+                        residual_rank=None,
+                        residual_eps=None,
+                        drop_anchor=True,
+                    ),
+                ),
+                7,
+                6,
+                1,
+                8,
+                tuple(range(1, 7)),
+            ),
+            (
+                resolve_mtp_protocol(
+                    AnchoredBlockSpec(block_size=8),
+                    MTPConditioningSpec(
+                        hidden_size=32,
+                        conditioning="replace",
+                        residual_rank=None,
+                        residual_eps=None,
+                        drop_anchor=False,
+                    ),
+                ),
+                8,
+                6,
+                1,
+                8,
+                tuple(range(2, 8)),
+            ),
+            (
+                resolve_mtp_protocol(
+                    DraftOnlyBlockSpec(block_size=7),
+                    MTPConditioningSpec(
+                        hidden_size=32,
+                        conditioning="replace",
+                        residual_rank=None,
+                        residual_eps=None,
+                        drop_anchor=True,
+                    ),
+                ),
+                7,
+                7,
+                1,
+                9,
+                tuple(range(7)),
+            ),
+            (
+                resolve_mtp_protocol(
+                    DraftOnlyBlockSpec(block_size=8),
+                    MTPConditioningSpec(
+                        hidden_size=32,
+                        conditioning="replace",
+                        residual_rank=None,
+                        residual_eps=None,
+                        drop_anchor=False,
+                    ),
+                ),
+                8,
+                7,
+                1,
+                9,
+                tuple(range(1, 8)),
+            ),
         )
         for node, slots, predictions, external, window, positions in cases:
             with self.subTest(node=node):
@@ -44,42 +118,114 @@ class ArchitectureSpecsTest(unittest.TestCase):
                 self.assertEqual(node.prediction_positions, positions)
 
     def test_invalid_block_sizes_are_rejected(self):
-        for schema in (AnchoredBlockSpec, DraftOnlyBlockSpec, ExternalFirstBlockSpec):
+        factories = (
+            lambda size: AnchoredBlockSpec(block_size=size),
+            lambda size: DraftOnlyBlockSpec(block_size=size),
+            lambda size: resolve_mtp_protocol(
+                AnchoredBlockSpec(block_size=size),
+                MTPConditioningSpec(
+                    hidden_size=32,
+                    conditioning="replace",
+                    residual_rank=None,
+                    residual_eps=None,
+                    drop_anchor=True,
+                ),
+            ),
+            lambda size: resolve_mtp_protocol(
+                AnchoredBlockSpec(block_size=size),
+                MTPConditioningSpec(
+                    hidden_size=32,
+                    conditioning="replace",
+                    residual_rank=None,
+                    residual_eps=None,
+                    drop_anchor=False,
+                ),
+            ),
+        )
+        for make in factories:
             for value in (True, 0, -1, 2.0, "2", None):
-                with (
-                    self.subTest(schema=schema, value=value),
-                    self.assertRaisesRegex(ValueError, "block_size"),
-                ):
-                    schema(block_size=value)
-        for schema in (AnchoredBlockSpec, DraftOnlyBlockSpec, ExternalFirstBlockSpec):
+                with self.assertRaisesRegex(ValueError, "block_size"):
+                    make(value)
+        for make in factories[:3]:
             with self.assertRaisesRegex(ValueError, "at least 2"):
-                schema(block_size=1)
+                make(1)
+        with self.assertRaisesRegex(ValueError, "leaves no draft candidate slots"):
+            factories[3](2)
+        self.assertEqual(
+            resolve_mtp_protocol(
+                AnchoredBlockSpec(block_size=7),
+                MTPConditioningSpec(
+                    hidden_size=32,
+                    conditioning="replace",
+                    residual_rank=None,
+                    residual_eps=None,
+                    drop_anchor=True,
+                ),
+            ).t1_input_slot,
+            0,
+        )
+        self.assertEqual(
+            resolve_mtp_protocol(
+                AnchoredBlockSpec(block_size=8),
+                MTPConditioningSpec(
+                    hidden_size=32,
+                    conditioning="replace",
+                    residual_rank=None,
+                    residual_eps=None,
+                    drop_anchor=False,
+                ),
+            ).t1_input_slot,
+            1,
+        )
+        for bad in (0, 1, "true", None):
+            with self.assertRaisesRegex(ValueError, "drop_anchor"):
+                MTPConditioningSpec(
+                    hidden_size=32,
+                    conditioning="replace",
+                    residual_rank=None,
+                    residual_eps=None,
+                    drop_anchor=bad,
+                )
 
     def test_target_feature_order_and_width(self):
         node = TargetFeatureSpec(
-            hidden_size=32, mask_token_id=0, target_layer_ids=(1, 4, 7)
+            hidden_size=32,
+            mask_token_id=0,
+            target_layer_ids=(1, 4, 7),
+            hidden_source=None,
         )
         self.assertEqual(node.target_layer_ids, (1, 4, 7))
         self.assertEqual(node.input_width(), 96)
         for value in ([], (), (True,), (-1,), ("1",), [1, 2], (7, 1, 7)):
             with self.assertRaisesRegex(ValueError, "target_layer_ids"):
                 TargetFeatureSpec(
-                    hidden_size=32, mask_token_id=0, target_layer_ids=value
+                    hidden_size=32,
+                    mask_token_id=0,
+                    target_layer_ids=value,
+                    hidden_source=None,
                 )
         for value in (True, -1, 0.0, "0", None):
             with self.assertRaisesRegex(ValueError, "mask_token_id"):
                 TargetFeatureSpec(
-                    hidden_size=32, mask_token_id=value, target_layer_ids=(1,)
+                    hidden_size=32,
+                    mask_token_id=value,
+                    target_layer_ids=(1,),
+                    hidden_source=None,
                 )
         for value in (True, 0, -1, 32.0, "32", None):
             with self.assertRaisesRegex(ValueError, "target_features.hidden_size"):
                 TargetFeatureSpec(
-                    hidden_size=value, mask_token_id=0, target_layer_ids=(1,)
+                    hidden_size=value,
+                    mask_token_id=0,
+                    target_layer_ids=(1,),
+                    hidden_source=None,
                 )
 
     def test_architectures_compose_nodes_without_inheriting_each_other(self):
         second = dflash2()
-        first = DFlashSpec(block=second.block, target_features=second.target_features)
+        first = DFlashSpec(
+            block=second.block, target_features=second.target_features, mtp=None
+        )
         self.assertNotIn(DFlashSpec, DFlash2Spec.__mro__)
         self.assertNotIn(DFlash2Spec, DFlashSpec.__mro__)
         self.assertIs(first.protocol, second.protocol)
@@ -95,7 +241,10 @@ class ArchitectureSpecsTest(unittest.TestCase):
         fields.update(
             block=AnchoredBlockSpec(block_size=16),
             target_features=TargetFeatureSpec(
-                hidden_size=32, mask_token_id=31, target_layer_ids=(1,)
+                hidden_size=32,
+                mask_token_id=31,
+                target_layer_ids=(1,),
+                hidden_source=None,
             ),
         )
         for name in ("conv_kernel_size", "ce_weight", "replacement_probability"):
@@ -108,18 +257,23 @@ class ArchitectureSpecsTest(unittest.TestCase):
     def test_mismatched_protocols_and_raw_children_are_rejected(self):
         for block in (
             DraftOnlyBlockSpec(block_size=16),
-            ExternalFirstBlockSpec(block_size=16),
             {"block_size": 16},
         ):
             with self.assertRaisesRegex(ValueError, "AnchoredBlockSpec"):
                 DFlashSpec(
                     block=block,
                     target_features=TargetFeatureSpec(
-                        hidden_size=32, mask_token_id=0, target_layer_ids=(1,)
+                        hidden_size=32,
+                        mask_token_id=0,
+                        target_layer_ids=(1,),
+                        hidden_source=None,
                     ),
+                    mtp=None,
                 )
         with self.assertRaisesRegex(ValueError, "TargetFeatureSpec"):
-            DFlashSpec(block=AnchoredBlockSpec(block_size=16), target_features={})
+            DFlashSpec(
+                block=AnchoredBlockSpec(block_size=16), target_features={}, mtp=None
+            )
 
     def test_selector_and_logit_parameters_are_explicit(self):
         node = dflash2()

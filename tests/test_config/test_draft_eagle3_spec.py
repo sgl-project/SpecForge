@@ -3,10 +3,11 @@
 import dataclasses
 import json
 import unittest
+from unittest.mock import patch
 
-from specforge.config.draft.architecture import Eagle3Spec
+from specforge.config.draft.architecture import Eagle3Spec, RetrievalHeadSpec
 from specforge.config.draft.architecture.eagle_fusion import AuxiliaryFeatureSpec
-from specforge.config.draft.codec import decode_config, encode_config
+from specforge.config.draft.codec import decode_config, encode_config, parse_draft
 from tests.test_config.draft_fixtures import draft_config
 
 
@@ -32,6 +33,9 @@ def eagle_config(**overrides):
                     ),
                     normalize_features=False,
                     norm_output=False,
+                    attention_fusion=False,
+                    post_mlp_norm=False,
+                    retrieval_head=None,
                 ),
             )
             | overrides
@@ -91,6 +95,13 @@ class Eagle3SpecTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 eagle_config().spec_config.attention_input_width(32, index)
 
+    def test_attention_must_support_projected_kv(self):
+        attention = eagle_config().attention_configs["full"]
+        flags = attention.capabilities() - {"projected_kv"}
+        with patch.object(type(attention), "capabilities", return_value=flags):
+            with self.assertRaisesRegex(ValueError, "projected_kv"):
+                eagle_config()
+
     def test_auxiliary_fusion_accepts_any_nonempty_ordered_selection(self):
         for layers in ((1,), (1, 3), (0, 1, 3, 4)):
             features = AuxiliaryFeatureSpec(target_layer_ids=layers, hidden_size=32)
@@ -125,11 +136,68 @@ class Eagle3SpecTest(unittest.TestCase):
             payload["spec_config"][field] = 1
             with self.assertRaisesRegex(ValueError, field):
                 decode_config(payload)
-        for field in ("target_features", "normalize_features", "norm_output"):
+        for field in (
+            "target_features",
+            "normalize_features",
+            "norm_output",
+            "attention_fusion",
+            "post_mlp_norm",
+            "retrieval_head",
+        ):
             payload = encode_config(node)
             payload["spec_config"].pop(field)
             with self.assertRaisesRegex(ValueError, field):
                 decode_config(payload)
+
+    def test_attention_fusion_post_mlp_norm_and_retrieval_head_validation(self):
+        base = eagle_config(draft_vocab_size=64)
+        spec = dataclasses.replace(
+            base.spec_config,
+            attention_fusion=True,
+            post_mlp_norm=True,
+            retrieval_head=RetrievalHeadSpec(rank=8, num_candidates=16),
+        )
+        node = dataclasses.replace(base, spec_config=spec)
+        self.assertEqual(spec.attention_input_width(32, 0), 32)
+        self.assertEqual(
+            decode_config(json.loads(json.dumps(encode_config(node)))), node
+        )
+        # Mutual exclusion between norm_output and post_mlp_norm.
+        with self.assertRaisesRegex(ValueError, "post_mlp_norm"):
+            dataclasses.replace(spec, norm_output=True)
+        # retrieval_head requires full vocabulary and valid dimensions.
+        with self.assertRaisesRegex(ValueError, "full vocabulary"):
+            eagle_config(
+                draft_vocab_size=32,
+                spec_config=dataclasses.replace(
+                    eagle_config().spec_config,
+                    retrieval_head=RetrievalHeadSpec(rank=4, num_candidates=8),
+                ),
+            )
+        for bad_head in (
+            RetrievalHeadSpec(rank=33, num_candidates=8),
+            RetrievalHeadSpec(rank=4, num_candidates=65),
+        ):
+            with self.assertRaisesRegex(ValueError, "exceed the dense head"):
+                dataclasses.replace(
+                    base,
+                    spec_config=dataclasses.replace(
+                        base.spec_config, retrieval_head=bad_head
+                    ),
+                )
+        for bad_kwargs in (
+            {"rank": 0, "num_candidates": 8},
+            {"rank": 4, "num_candidates": 0},
+        ):
+            with self.assertRaises(ValueError):
+                RetrievalHeadSpec(**bad_kwargs)
+        # parse_draft fills omitted optional EAGLE3 fields while decode stays strict.
+        payload = encode_config(eagle_config())
+        for key in ("attention_fusion", "post_mlp_norm", "retrieval_head"):
+            payload["spec_config"].pop(key)
+        with self.assertRaisesRegex(ValueError, "missing fields"):
+            decode_config(payload)
+        self.assertEqual(parse_draft(payload, target_config=None), eagle_config())
 
 
 if __name__ == "__main__":

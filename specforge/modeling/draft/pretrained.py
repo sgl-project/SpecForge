@@ -1,4 +1,4 @@
-"""Family-independent HF base; legacy base.py remains during migration."""
+"""Family-independent HF base for draft models."""
 
 from itertools import chain
 
@@ -42,7 +42,46 @@ class DraftPreTrainedModel(PreTrainedModel):
         }
         if invalid:
             raise ValueError(f"Invalid draft checkpoint: {invalid}")
+        # HF restores tensors directly, bypassing load_state_dict post-hooks.
+        for module in model.modules():
+            validate = getattr(module, "validate_draft_state", None)
+            if validate is not None:
+                validate()
         return (model, info) if output_loading_info else model
+
+    def validate_export_state(self, state) -> None:
+        """Validate owned checkpoint tensors without loading them into the model.
+
+        The model may be on meta and target bindings remain unmaterialized.
+        Components receive their local state keys; model-owned state is checked by
+        `validate_own_export_state`.
+        """
+        for name, module in self.named_modules():
+            if not name:
+                continue
+            validate = getattr(module, "validate_export_state", None)
+            if validate is not None:
+                prefix = name + "."
+                validate(
+                    {
+                        key[len(prefix) :]: value
+                        for key, value in state.items()
+                        if key.startswith(prefix)
+                    }
+                )
+        self.validate_own_export_state(state)
+
+    def validate_own_export_state(self, state) -> None:
+        """Check state the model itself owns; components are checked separately."""
+
+    def finalize_initialization(self, *, loaded_keys: frozenset[str]) -> None:
+        """Finish scratch/warm-start initialization after copying and binding weights.
+
+        loaded_keys names the draft state supplied by the weight plan. Overrides
+        may initialize fresh derived state, but must preserve loaded state and
+        reject incomplete groups. This hook performs no file I/O and is not
+        called when restoring a complete checkpoint.
+        """
 
     def init_weights(self):
         on_meta = [
@@ -80,14 +119,16 @@ class DraftPreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         """Own basic initialization without HF family defaults or name matching.
 
-        Components with special parameters or buffers implement reset_draft_parameters().
+        Components with special parameters or buffers implement
+        reset_draft_parameters(*, initializer_range), one signature for all;
+        those that scale by the model's initializer_range use it.
         They must respect HF's initialized-tensor flags when restoring partial
         weights, for example by using transformers.initialization primitives.
         HF's module flags prevent repeated post_init from overwriting weights.
         """
         custom = getattr(module, "reset_draft_parameters", None)
         if custom is not None:
-            custom()
+            custom(initializer_range=self.config.draft.initializer_range)
         elif isinstance(module, (nn.Linear, nn.Embedding)):
             init.normal_(
                 module.weight, mean=0.0, std=self.config.draft.initializer_range
@@ -111,6 +152,14 @@ class DraftPreTrainedModel(PreTrainedModel):
             raise TypeError(
                 f"{type(module).__name__} must define reset_draft_parameters"
             )
+
+    def compute_logits(self, hidden):
+        """Project decoder states; specialized models retain their own transforms."""
+        return self.lm_head(hidden)
+
+    def project(self, hidden):
+        """Run prediction heads without repeating backbone execution."""
+        return {"logits": self.compute_logits(hidden)}
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
         options = dict(gradient_checkpointing_kwargs or {})

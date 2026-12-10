@@ -5,7 +5,6 @@ import unittest
 import torch
 from torch import nn
 
-from specforge.modeling.draft.dflash2 import CandidateSelector as LegacySelector
 from specforge.modeling.draft.heads.candidate_selector import CandidateSelector
 from tests.test_modeling.test_draft_pretrained import DFlashDraftModel, model_config
 
@@ -22,8 +21,7 @@ def selector(**options):
 
 
 class SelectorInitializationTest(unittest.TestCase):
-    def test_standalone_initialization_and_legacy_alias_are_unchanged(self):
-        self.assertIs(LegacySelector, CandidateSelector)
+    def test_standalone_initialization(self):
         torch.manual_seed(71)
         module = selector()
         # Preserve the old constructor's random draw order: child Linear first,
@@ -67,7 +65,7 @@ class SelectorInitializationTest(unittest.TestCase):
             module.predecessor_codebook.fill_(3)
             module.successor_codebook.fill_(7)
         module.predecessor_codebook._is_hf_initialized = True
-        module.reset_draft_parameters()
+        module.reset_draft_parameters(initializer_range=0.02)
         torch.testing.assert_close(
             module.predecessor_codebook,
             torch.full_like(module.predecessor_codebook, 3),
@@ -83,7 +81,7 @@ class SelectorInitializationTest(unittest.TestCase):
         module.successor_codebook._is_hf_initialized = True
         with torch.no_grad():
             module.successor_codebook.fill_(5)
-        module.reset_draft_parameters()
+        module.reset_draft_parameters(initializer_range=0.02)
         torch.testing.assert_close(
             module.successor_codebook,
             torch.full_like(module.successor_codebook, 5),

@@ -13,7 +13,6 @@ from unittest import mock
 
 import torch
 
-from specforge.data.preprocessing import process_offline_eagle3_sample
 from specforge.runtime.data_plane.feature_dataloader import FeatureDataLoader
 from specforge.runtime.data_plane.feature_store import LocalFeatureStore
 from specforge.runtime.data_plane.offline_reader import OfflineManifestReader
@@ -22,8 +21,10 @@ from specforge.runtime.data_plane.streaming_ref_channel import (
     StreamingRefChannel,
     StreamingRefQueue,
 )
+from specforge.training.canonical_data import normalize_sample
 
-_OFFLINE_EAGLE3_TRANSFORM = partial(process_offline_eagle3_sample, max_len=2048)
+_OFFLINE_KEYS = ("input_ids", "loss_mask", "hidden_state", "aux_hidden_state")
+_OFFLINE_EAGLE3_TRANSFORM = partial(normalize_sample, keys=_OFFLINE_KEYS, max_len=2048)
 
 
 def _simple_collate(features):
@@ -207,9 +208,8 @@ class TestFeatureDataLoader(unittest.TestCase):
             b = batches[0]
             self.assertEqual(len(b.sample_ids), 2)
             self.assertEqual(b.tensors["input_ids"].shape, (2, 8))
-            self.assertEqual(b.tensors["target"].shape, (2, 8, 4))
-            self.assertEqual(b.tensors["hidden_state"].shape, (2, 8, 12))
-            # aux<->target swap preserved
+            self.assertEqual(b.tensors["hidden_state"].shape, (2, 8, 4))
+            self.assertEqual(b.tensors["aux_hidden_state"].shape, (2, 8, 12))
             self.assertEqual(b.metadata["target_repr"], "hidden_state")
             # all refs acked
             self.assertEqual(q.in_flight(), 0)
@@ -460,23 +460,6 @@ class TestFeatureDataLoader(unittest.TestCase):
         # only the yielded batch's 2 refs are fetched/transformed
         self.assertEqual(store.gets, 2)
         self.assertEqual(len(transform_calls), 2)
-
-    def test_offline_transform_does_not_mutate_raw_loss_mask(self):
-        raw = {
-            "input_ids": torch.arange(4),
-            "loss_mask": torch.ones(4, dtype=torch.long),
-            "hidden_state": torch.randn(1, 4, 2),
-            "aux_hidden_state": torch.randn(1, 4, 6),
-        }
-        original_loss_mask = raw["loss_mask"].clone()
-
-        transformed = process_offline_eagle3_sample(raw, max_len=3)
-
-        self.assertTrue(torch.equal(raw["loss_mask"], original_loss_mask))
-        self.assertEqual(transformed["input_ids"].shape, (1, 3))
-        self.assertEqual(transformed["hidden_state"].shape, (1, 3, 6))
-        self.assertEqual(transformed["target"].shape, (1, 3, 2))
-        self.assertEqual(transformed["loss_mask"].tolist(), [[1, 1, 0]])
 
     def test_offline_workers_prefetch_without_reordering_batches(self):
         with tempfile.TemporaryDirectory() as d:
@@ -772,6 +755,69 @@ class TestFeatureDataLoader(unittest.TestCase):
         self.assertEqual(store.health()["active_leases"], 0)
         self.assertIsNone(loader._prefetch_state)
 
+    def test_prefetch_close_settles_fetch_when_stop_precedes_claim(self):
+        inner = LocalFeatureStore("st")
+        ref = inner.put(
+            {"x": torch.tensor([1])}, sample_id="s0", metadata={"run_id": "run"}
+        )
+        queue = _RecordingQueue()
+        queue.put([ref])
+        store = _BlockingStore(inner)
+        loader = FeatureDataLoader(store, queue, batch_size=1, ack=False, num_workers=1)
+        iterator = iter(loader)
+        claim_started = threading.Event()
+        settlement_started = threading.Event()
+        claim_finished = threading.Event()
+
+        with futures.ThreadPoolExecutor(max_workers=1) as pool:
+            delivered = pool.submit(next, iterator, None)
+            try:
+                self.assertTrue(store.entered.wait(timeout=5))
+                state = loader._prefetch_state
+                claim = state.claim_for_yield
+                settle = state.settle_unyielded_fetch
+
+                def claim_during_close(future):
+                    claim_started.set()
+                    try:
+                        self.assertTrue(settlement_started.wait(timeout=5))
+                        return claim(future)
+                    finally:
+                        claim_finished.set()
+
+                def settle_after_claim(*args, **kwargs):
+                    # close has set stop but still owns this materialized fetch.
+                    settlement_started.set()
+                    self.assertTrue(claim_finished.wait(timeout=5))
+                    return settle(*args, **kwargs)
+
+                with (
+                    mock.patch.object(state, "claim_for_yield", claim_during_close),
+                    mock.patch.object(
+                        state, "settle_unyielded_fetch", settle_after_claim
+                    ),
+                ):
+                    store.resume.set()
+                    self.assertTrue(claim_started.wait(timeout=5))
+                    loader.close()
+                    self.assertIsNone(delivered.result(timeout=5))
+            finally:
+                store.resume.set()
+                settlement_started.set()
+                loader.close()
+        iterator.close()
+        self.assertEqual(queue.in_flight(), 0)
+        self.assertEqual(
+            queue.failures,
+            [
+                (
+                    ["s0"],
+                    "loader_prefetch_closed_after_materialization_from_a_consume_once_store",
+                    False,
+                )
+            ],
+        )
+
     def test_prefetch_close_is_bounded_if_store_get_stalls(self):
         import specforge.runtime.data_plane.feature_dataloader as loader_module
 
@@ -828,6 +874,143 @@ class TestFeatureDataLoader(unittest.TestCase):
             FeatureDataLoader(store)  # neither queue nor refs
         with self.assertRaises(ValueError):
             FeatureDataLoader(store, SampleRefQueue(), refs=[])  # both
+
+    def test_prefetch_does_not_leak_executor_before_worker_starts(self):
+        created = []
+
+        class _SyncExecutor:
+            def __init__(self, *args, **kwargs):
+                self.shutdown_calls = []
+                created.append(self)
+
+            def submit(self, fn, *args):
+                fut = futures.Future()
+                fut.set_result(fn(*args))
+                return fut
+
+            def shutdown(self, wait=True, *, cancel_futures=False):
+                self.shutdown_calls.append((wait, cancel_futures))
+
+        store = LocalFeatureStore("st")
+        refs = [
+            store.put(
+                {"x": torch.tensor([i])},
+                sample_id=f"s{i}",
+                metadata={"run_id": "run"},
+            )
+            for i in range(2)
+        ]
+
+        # Case 1: second concurrent iterator raises without leaking an executor.
+        q1 = _DurableQueue()
+        q1.put(refs)
+        loader1 = FeatureDataLoader(store, q1, num_workers=1)
+        with mock.patch(
+            "specforge.runtime.data_plane.feature_dataloader.futures.ThreadPoolExecutor",
+            _SyncExecutor,
+        ):
+            it1 = iter(loader1)
+            try:
+                next(it1)
+                before = len(created)
+                with self.assertRaisesRegex(
+                    RuntimeError, "already has an active iterator"
+                ):
+                    next(iter(loader1))
+                leaked = [ex for ex in created[before:] if not ex.shutdown_calls]
+                self.assertEqual(
+                    leaked, [], "leaked ThreadPoolExecutor on active iterator"
+                )
+            finally:
+                loader1.close()
+                it1.close()
+
+        # Case 2: worker.start() failure shuts down the newly created executor.
+        q2 = SampleRefQueue()
+        loader2 = FeatureDataLoader(store, q2, num_workers=1)
+        created.clear()
+        with (
+            mock.patch(
+                "specforge.runtime.data_plane.feature_dataloader.futures.ThreadPoolExecutor",
+                _SyncExecutor,
+            ),
+            mock.patch.object(
+                threading.Thread,
+                "start",
+                side_effect=RuntimeError("cannot start thread"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "cannot start thread"),
+        ):
+            next(iter(loader2))
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].shutdown_calls, [(False, True)])
+        self.assertIsNone(loader2._prefetch_state)
+
+    def test_maybe_gc_serializes_interval_check_across_threads(self):
+        in_gc = threading.Event()
+        release_gc = threading.Event()
+        gc_calls = []
+
+        class _BlockingGcStore:
+            def gc(self):
+                gc_calls.append(threading.current_thread().name)
+                in_gc.set()
+                release_gc.wait(timeout=5.0)
+
+        store = _BlockingGcStore()
+        loader = FeatureDataLoader(store, refs=[], gc_interval_s=10.0)
+        loader._last_gc = 0.0
+
+        with mock.patch(
+            "specforge.runtime.data_plane.feature_dataloader.time.monotonic",
+            return_value=100.0,
+        ):
+            first = threading.Thread(target=loader._maybe_gc, name="gc-1")
+            second = threading.Thread(target=loader._maybe_gc, name="gc-2")
+            first.start()
+            self.assertTrue(in_gc.wait(timeout=2.0))
+            try:
+                second.start()
+                second.join(timeout=2.0)
+                self.assertFalse(second.is_alive())
+            finally:
+                release_gc.set()
+                first.join(timeout=2.0)
+
+        self.assertEqual(len(gc_calls), 1)
+
+    def test_interrupted_prefetch_start_stops_worker_and_settles_leases(self):
+        store = LocalFeatureStore("st")
+        refs = [
+            store.put(
+                {"x": torch.tensor([i])},
+                sample_id=f"s{i}",
+                metadata={"run_id": "run"},
+            )
+            for i in range(2)
+        ]
+        queue = _DurableQueue()
+        queue.put(refs)
+        loader = FeatureDataLoader(store, queue, batch_size=1, num_workers=1)
+        real_start = threading.Thread.start
+
+        def interrupted_start(self_thread):
+            real_start(self_thread)
+            if self_thread.name == "loader-prefetch":
+                # Simulate a managed termination unwinding worker.start() after
+                # the OS thread started (without interrupting executor threads).
+                raise KeyboardInterrupt("sigterm during start")
+
+        with (
+            mock.patch.object(threading.Thread, "start", interrupted_start),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            next(iter(loader))
+
+        self.assertIsNone(loader._prefetch_state)
+        self.assertEqual(queue.in_flight(), 0)
+        self.assertEqual(queue.depth(), 2)
+        self.assertEqual(store.health()["active_leases"], 0)
 
 
 if __name__ == "__main__":

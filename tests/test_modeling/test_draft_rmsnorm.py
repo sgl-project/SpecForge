@@ -4,12 +4,12 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from transformers.models.llama.modeling_llama import LlamaRMSNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.modeling.draft.layers.norm import RMSNorm
-from specforge.modeling.draft.llama3_eagle import LlamaRMSNorm
-from specforge.modeling.draft.mtp.qwen3_5 import Qwen3_5RMSNorm
+from tests.test_modeling.mtp_reference import OffsetRMSNorm
 
 
 class RMSNormTest(unittest.TestCase):
@@ -17,7 +17,7 @@ class RMSNormTest(unittest.TestCase):
         for reference_type, offset in (
             (Qwen3RMSNorm, 0),
             (LlamaRMSNorm, 0),
-            (Qwen3_5RMSNorm, 1),
+            (OffsetRMSNorm, 1),
         ):
             for input_dtype in dtypes:
                 for weight_dtype in (torch.float32, input_dtype):
@@ -43,11 +43,7 @@ class RMSNormTest(unittest.TestCase):
                             2, 3, 16, device=device, dtype=input_dtype
                         ).requires_grad_()
                         right = left.detach().clone().requires_grad_()
-                        # Compare eager primitives; compilation is a separate backend choice.
-                        with patch.object(
-                            LlamaRMSNorm, "forward", LlamaRMSNorm.forward.__wrapped__
-                        ):
-                            expected_output = expected(left)
+                        expected_output = expected(left)
                         actual_output = actual(right)
                         torch.testing.assert_close(
                             actual_output, expected_output, rtol=0, atol=0
@@ -84,12 +80,12 @@ class RMSNormTest(unittest.TestCase):
             with torch.device("meta"):
                 module = RMSNorm(node, hidden_size=8)
             module.to_empty(device="cpu")
-            module.reset_draft_parameters()
+            module.reset_draft_parameters(initializer_range=0.02)
             torch.testing.assert_close(module.weight, torch.full((8,), 1.0 - offset))
             with torch.no_grad():
                 module.weight.fill_(7)
             module.weight._is_hf_initialized = True
-            module.reset_draft_parameters()
+            module.reset_draft_parameters(initializer_range=0.02)
             torch.testing.assert_close(module.weight, torch.full((8,), 7.0))
 
     def test_invalid_inputs_fail_before_parameter_allocation(self):
@@ -101,6 +97,22 @@ class RMSNormTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 RMSNorm({"eps": 1e-6}, hidden_size=8)
             allocate.assert_not_called()
+
+    def test_liger_skips_weightless_norms(self):
+        """Liger RMSNorm needs a weight; a weightless norm keeps the PyTorch path."""
+        from specforge.modeling.draft.layers.kernels import configure_kernels
+
+        weightless = RMSNorm(
+            RMSNormSpec(eps=1e-6, weight_offset=0, has_weight=False), hidden_size=8
+        )
+        model = torch.nn.Sequential(weightless)
+        kernels = (object(), object())
+        with patch(
+            "specforge.modeling.draft.layers.kernels.load_liger_kernels",
+            return_value=kernels,
+        ):
+            configure_kernels(model, use_liger=True)
+        self.assertIsNone(weightless.liger_norm)
 
 
 if __name__ == "__main__":

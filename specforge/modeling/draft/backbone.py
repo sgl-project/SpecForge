@@ -7,9 +7,15 @@ import torch
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from .layers.inputs import LayerInputs
+from .layers.decoder import DecoderLayer
+from .layers.inputs import ExpertRouting, LayerInputs, LayerOutput, MoELayerOutput
 from .layers.residual import ResidualStreams
 from .layers.rope import NODE_DETERMINED_ROTARY_TYPES
+
+
+def _call_layer(layer, hidden, inputs, layer_kwargs):
+    """Keep layer keyword arguments separate from checkpoint control options."""
+    return layer(hidden, inputs, **layer_kwargs)
 
 
 @dataclass(frozen=True, eq=False)
@@ -18,6 +24,7 @@ class BackboneState:
     layer_inputs: tuple[LayerInputs, ...]
     next_layer: int
     _owner: object = field(repr=False)
+    layer_output: LayerOutput | None = None
 
     def with_hidden(self, hidden: Tensor) -> "BackboneState":
         """Replace a layer result without detaching its graph or changing layout."""
@@ -25,13 +32,18 @@ class BackboneState:
             raise ValueError(
                 "replacement hidden state must preserve the residual layout"
             )
-        return replace(self, hidden=hidden)
+        output = self.layer_output
+        return replace(
+            self,
+            hidden=hidden,
+            layer_output=replace(output, hidden=hidden) if output is not None else None,
+        )
 
 
 class DraftBackbone(nn.Module):
     """Own modules and execution order; architectures own fusion and injections.
 
-    Each layer implements layer(hidden, inputs: LayerInputs) -> Tensor. Builders
+    Layers return a Tensor or a LayerOutput with additional typed tensors. Builders
     provide validated components; this class does not interpret configuration.
     Mutable serving caches are not part of this initial execution interface.
     """
@@ -40,13 +52,17 @@ class DraftBackbone(nn.Module):
         self,
         layers: Sequence[nn.Module],
         *,
-        final_norm: nn.Module,
+        final_norm: nn.Module | None,
         rotary: Sequence[nn.Module | None],
         residual: ResidualStreams,
     ):
         super().__init__()
         if not layers or len(rotary) != len(layers):
             raise ValueError("backbone requires layers and one rotary entry per layer")
+        if final_norm is None and not residual.skips_final_norm:
+            raise ValueError(
+                "backbone requires final_norm unless residual skips final norm"
+            )
         self.layers = nn.ModuleList(layers)
         self.final_norm = final_norm
         self.rotary = nn.ModuleList(rotary)
@@ -94,7 +110,8 @@ class DraftBackbone(nn.Module):
         if state._owner is not self._state_owner:
             raise ValueError("state belongs to another backbone")
 
-    def run_next_layer(self, state: BackboneState) -> BackboneState:
+    def run_next_layer(self, state: BackboneState, **layer_kwargs) -> BackboneState:
+        """Run one stage; optional arguments and extra results belong to that stage."""
         self._check_state(state)
         if not 0 <= state.next_layer < self.num_layers:
             raise ValueError("no next layer remains")
@@ -103,21 +120,50 @@ class DraftBackbone(nn.Module):
         if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
             # Non-reentrant checkpointing retains gradients for nested context/RoPE
             # tensors, and works when inputs are frozen but layer weights are not.
-            # Pass the selected module directly: recomputation must not close over
-            # an advancing layer index. Normal module hooks still run.
-            hidden = checkpoint(layer, state.hidden, inputs, use_reentrant=False)
+            # Pass the module and its kwargs as positional inputs, so checkpoint
+            # cannot consume a layer argument such as debug or use_reentrant.
+            result = checkpoint(
+                _call_layer,
+                layer,
+                state.hidden,
+                inputs,
+                layer_kwargs,
+                use_reentrant=False,
+            )
         else:
-            hidden = layer(state.hidden, inputs)
-        return replace(state, hidden=hidden, next_layer=state.next_layer + 1)
+            result = _call_layer(layer, state.hidden, inputs, layer_kwargs)
+        output = result if isinstance(result, LayerOutput) else None
+        return replace(
+            state,
+            hidden=output.hidden if output is not None else result,
+            next_layer=state.next_layer + 1,
+            layer_output=output,
+        )
 
     def finalize(self, state: BackboneState) -> Tensor:
         self._check_state(state)
         if state.next_layer != self.num_layers:
             raise ValueError("finalize requires every layer to have run")
-        return self.final_norm(self.residual.reduce(state.hidden))
+        reduced = self.residual.reduce(state.hidden)
+        return reduced if self.final_norm is None else self.final_norm(reduced)
 
-    def forward(self, hidden: Tensor, layer_inputs: Sequence[LayerInputs]) -> Tensor:
+    def forward(
+        self,
+        hidden: Tensor,
+        layer_inputs: Sequence[LayerInputs],
+        *,
+        return_routing: bool = False,
+    ) -> Tensor | tuple[Tensor, tuple[ExpertRouting, ...]]:
         state = self.begin(hidden, layer_inputs)
-        for _ in self.layers:
-            state = self.run_next_layer(state)
-        return self.finalize(state)
+        routing: list[ExpertRouting] = []
+        for layer in self.layers:
+            layer_kwargs = (
+                {"return_routing": True}
+                if return_routing and isinstance(layer, DecoderLayer)
+                else {}
+            )
+            state = self.run_next_layer(state, **layer_kwargs)
+            if return_routing and isinstance(state.layer_output, MoELayerOutput):
+                routing.append(state.layer_output.routing)
+        output = self.finalize(state)
+        return (output, tuple(routing)) if return_routing else output

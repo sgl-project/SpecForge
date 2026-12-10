@@ -10,7 +10,6 @@ import types
 import unittest
 from unittest import mock
 
-from specforge.algorithms.builtin import builtin_algorithm_registry
 from specforge.application import bind_run
 from specforge.cli import (
     _bootstrap_single_process_env,
@@ -21,6 +20,8 @@ from specforge.cli import (
     main,
 )
 from specforge.config import Config
+from specforge.config.draft.codec import encode_config
+from specforge.distributed import Topology
 from specforge.training.assembly import TrainingRun
 from specforge.training.disaggregated import (
     _ONLINE_CONTROL_SUFFIXES,
@@ -29,6 +30,9 @@ from specforge.training.disaggregated import (
     _mooncake_store,
     build_disaggregated_run,
 )
+from tests.test_algorithms.fixtures import builtin_algorithm_registry
+from tests.test_config.draft_fixtures import draft_config
+from tests.test_runtime._fixtures import reference_runtime
 
 ALGORITHM = builtin_algorithm_registry().resolve("dflash")
 
@@ -64,9 +68,10 @@ class TestTrainingRunLifecycle(unittest.TestCase):
     def test_online_consumer_closes_its_store_after_fit_on_success_and_failure(self):
         cfg = Config.model_validate(
             {
-                "model": {"target_model_path": "t", "draft_model_config": "d"},
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
                 "data": {"prompts_path": "prompts.jsonl"},
-                "training": {"strategy": "dflash", "role": "consumer", "max_steps": 1},
+                "training": {"role": "consumer", "max_steps": 1},
                 "deployment": _disaggregated_deployment(
                     "/shared/close-test", server_urls=["http://capture:30000"]
                 ),
@@ -79,7 +84,11 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                 store.close.side_effect = lambda: events.append("store.close")
                 trainer = _FakeTrainer(error=error, events=events)
                 bundle = types.SimpleNamespace(
-                    model=object(), target_head=None, strategy_kwargs={}
+                    model=types.SimpleNamespace(
+                        objective=types.SimpleNamespace(num_anchors=512)
+                    ),
+                    target_head=None,
+                    strategy_kwargs={},
                 )
                 preflight = mock.Mock(
                     side_effect=lambda _cfg: events.append("preflight")
@@ -107,9 +116,11 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                     run = _build_online(
                         cfg,
                         algorithm=ALGORITHM,
+                        topology=Topology(),
                         build_model_bundle=lambda _cfg: bundle,
                         prepare_prompts=mock.Mock(),
                         optimizer_factory=mock.Mock(),
+                        training_runtime=lambda _cfg: reference_runtime(),
                         logger=None,
                         preflight_model_bundle=preflight,
                     )
@@ -134,19 +145,26 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                 root = tempfile.mkdtemp(prefix="producer_layout_")
                 cfg = Config.model_validate(
                     {
-                        "model": {"target_model_path": "t", "draft_model_config": "d"},
+                        "model": {"target_model_path": "t"},
+                        "draft": encode_config(draft_config()),
                         "data": {"prompts_path": "prompts.jsonl"},
                         "training": {
-                            "strategy": "dflash",
                             "role": "producer",
                             "max_steps": 1,
-                            "dflash_teacher_metrics": teacher_metrics,
+                            "loss": {
+                                "terms": {
+                                    "token": {"kind": "lk" if teacher_metrics else "ce"}
+                                }
+                            },
                         },
                         "deployment": _disaggregated_deployment(
                             root, server_urls=["http://capture:30000"]
                         ),
                     }
                 )
+                from specforge.application import resolve_run
+
+                resolved = resolve_run(cfg)
                 prompt = {"task_id": "p0", "payload": {"input_ids": [1, 2, 3]}}
                 preflight = mock.Mock(side_effect=AssertionError("consumer-only check"))
                 with (
@@ -163,7 +181,7 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                     mock.patch("specforge.training.model_loading.resolve_draft_config"),
                     mock.patch(
                         "specforge.training.disaggregated._producer_capture_metadata",
-                        return_value=([1, 2], 8, 32, 32),
+                        return_value=([1, 2], 8, 32, 32, None, None),
                     ),
                     mock.patch(
                         "specforge.inference.adapters.server_capture."
@@ -176,10 +194,12 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                 ):
                     _build_online(
                         cfg,
-                        algorithm=ALGORITHM,
+                        algorithm=resolved.algorithm,
+                        topology=None,
                         build_model_bundle=mock.Mock(),
                         prepare_prompts=lambda *_args, **_kwargs: [prompt],
                         optimizer_factory=mock.Mock(),
+                        training_runtime=lambda _cfg: reference_runtime(),
                         logger=None,
                         preflight_model_bundle=preflight,
                     )
@@ -187,6 +207,80 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                 schema = adapter_cls.call_args.kwargs["schema"]
                 self.assertEqual("hidden_states", schema.aux_feature)
                 self.assertEqual(last_hidden, schema.last_hidden_feature)
+
+    def test_online_producer_closes_its_store_on_success_and_failure(self):
+        import tempfile
+
+        from specforge.application import resolve_run
+
+        for drive_error in (None, RuntimeError("drive exploded")):
+            with self.subTest(error=drive_error):
+                root = tempfile.mkdtemp(prefix="producer_close_")
+                channel_path = os.path.join(root, "refs.jsonl")
+                cfg = Config.model_validate(
+                    {
+                        "model": {"target_model_path": "t"},
+                        "draft": encode_config(draft_config()),
+                        "data": {"prompts_path": "prompts.jsonl"},
+                        "training": {"role": "producer", "max_steps": 1},
+                        "deployment": _disaggregated_deployment(
+                            root, server_urls=["http://capture:30000"]
+                        ),
+                    }
+                )
+                resolved = resolve_run(cfg)
+                prompt = {"task_id": "p0", "payload": {"input_ids": [1, 2, 3]}}
+                store = mock.Mock()
+                store.discard_external_attempts.return_value = 0
+
+                def fake_drive(*_args, **_kwargs):
+                    if drive_error is not None:
+                        raise drive_error
+                    with open(channel_path + ".consumer_done", "w", encoding="utf-8"):
+                        pass
+                    return 2
+
+                with (
+                    mock.patch.dict(os.environ, {"DISAGG_REF_CHANNEL": channel_path}),
+                    mock.patch(
+                        "specforge.training.disaggregated._mooncake_store",
+                        return_value=store,
+                    ),
+                    mock.patch("specforge.training.assembly._load_input_tools"),
+                    mock.patch("specforge.training.model_loading.resolve_draft_config"),
+                    mock.patch(
+                        "specforge.training.disaggregated._producer_capture_metadata",
+                        return_value=([1, 2], 8, 32, 32, None, None),
+                    ),
+                    mock.patch(
+                        "specforge.inference.adapters.server_capture."
+                        "SGLangServerCaptureAdapter"
+                    ),
+                    mock.patch(
+                        "specforge.launch.build_disagg_online_producer",
+                        return_value=([], fake_drive),
+                    ),
+                    mock.patch(
+                        "specforge.runtime.data_plane.feature_store."
+                        "drain_feature_store_removals"
+                    ),
+                ):
+                    run = _build_online(
+                        cfg,
+                        algorithm=resolved.algorithm,
+                        topology=None,
+                        build_model_bundle=mock.Mock(),
+                        prepare_prompts=lambda *_args, **_kwargs: [prompt],
+                        optimizer_factory=mock.Mock(),
+                        training_runtime=lambda _cfg: reference_runtime(),
+                        logger=None,
+                    )
+                    if drive_error is None:
+                        self.assertEqual(run.run(), 2)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "drive exploded"):
+                            run.run()
+                store.close.assert_called_once_with()
 
     def test_training_run_delegates_to_the_one_trainer_entry(self):
         trainer = _FakeTrainer(fit_step=3)
@@ -239,7 +333,8 @@ class TestTrainingRunLifecycle(unittest.TestCase):
     def test_mooncake_quarantine_budget_comes_from_typed_runtime(self):
         cfg = Config.model_validate(
             {
-                "model": {"target_model_path": "t", "draft_model_config": "d"},
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
                 "data": {"hidden_states_path": "/features"},
                 "runtime": {"feature_store_max_quarantined_bytes": 1234},
             }
@@ -300,13 +395,12 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                 channel = os.path.join(root, "refs.jsonl")
                 cfg = Config.model_validate(
                     {
+                        "draft": "specforge/config/draft/presets/qwen3-8b-eagle3.yaml",
                         "model": {
                             "target_model_path": "t",
-                            "draft_model_config": "d",
                         },
                         "data": {"prompts_path": "/prompts.jsonl"},
                         "training": {
-                            "strategy": "dflash",
                             "role": role,
                             "max_steps": 1,
                         },
@@ -314,9 +408,11 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                     }
                 )
 
-                def fail_during_assembly(*_args, **_kwargs):
+                def fail_during_assembly(*_args, claim_token=None, **_kwargs):
                     if role == "producer":
-                        _claim_fresh_control_path(channel, (".failed",))
+                        _claim_fresh_control_path(
+                            channel, (".failed",), claim_token=claim_token
+                        )
                     raise RuntimeError("assembly exploded")
 
                 with (
@@ -332,9 +428,11 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                         build_disaggregated_run(
                             cfg,
                             algorithm=ALGORITHM,
+                            topology=None if role == "producer" else Topology(),
                             build_model_bundle=mock.Mock(),
                             prepare_prompts=mock.Mock(),
                             optimizer_factory=mock.Mock(),
+                            training_runtime=lambda _cfg: reference_runtime(),
                             logger=mock.Mock(),
                         )
 
@@ -350,13 +448,14 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                 control = os.path.join(root, "control")
                 cfg = Config.model_validate(
                     {
-                        "model": {"target_model_path": "t", "draft_model_config": "d"},
+                        "model": {"target_model_path": "t"},
+                        "draft": encode_config(draft_config()),
                         "data": (
                             {"hidden_states_path": "/features"}
                             if mode == "offline"
                             else {"prompts_path": "/prompts.jsonl"}
                         ),
-                        "training": {"strategy": "dflash", "role": "consumer"},
+                        "training": {"role": "consumer"},
                         "deployment": _disaggregated_deployment(root),
                     }
                 )
@@ -383,9 +482,11 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                     build_disaggregated_run(
                         cfg,
                         algorithm=ALGORITHM,
+                        topology=Topology(),
                         build_model_bundle=build_model_bundle,
                         prepare_prompts=mock.Mock(),
                         optimizer_factory=mock.Mock(),
+                        training_runtime=lambda _cfg: reference_runtime(),
                         logger=mock.Mock(),
                         preflight_model_bundle=preflight,
                     )
@@ -401,9 +502,10 @@ class TestTrainingRunLifecycle(unittest.TestCase):
     def test_disaggregated_run_preflights_the_resolved_draft_kernels(self):
         cfg = Config.model_validate(
             {
-                "model": {"target_model_path": "t", "draft_model_config": "d"},
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
                 "data": {"hidden_states_path": "/features"},
-                "training": {"strategy": "dflash", "role": "consumer"},
+                "training": {"role": "consumer"},
                 "deployment": _disaggregated_deployment("/shared/attempt"),
             }
         )
@@ -417,9 +519,41 @@ class TestTrainingRunLifecycle(unittest.TestCase):
         ):
             from specforge.training.assembly import build_training_run
 
-            build_training_run(cfg, algorithm=ALGORITHM)
+            build_training_run(cfg, algorithm=ALGORITHM, topology=Topology())
             build.call_args.kwargs["preflight_model_bundle"](cfg)
         preflight.assert_called_once_with(cfg, algorithm=ALGORITHM)
+
+    def test_training_without_a_topology_is_refused(self):
+        from specforge.training.assembly import build_training_run
+
+        cfg = Config.model_validate(
+            {
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
+                "data": {"hidden_states_path": "/features"},
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "topology"):
+            build_training_run(cfg, algorithm=ALGORITHM)
+
+    def test_a_topology_that_disagrees_with_the_recipe_is_refused(self):
+        from specforge.distributed import Topology
+        from specforge.training.assembly import build_training_run
+
+        cfg = Config.model_validate(
+            {
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
+                "data": {"hidden_states_path": "/features"},
+            }
+        )
+        # Four ranks laid out for Ulysses 2, for a recipe that asks for none.
+        with self.assertRaisesRegex(ValueError, "configures"):
+            build_training_run(
+                cfg,
+                algorithm=ALGORITHM,
+                topology=Topology(world_size=4, sp_ulysses_size=2),
+            )
 
     def test_failed_claim_does_not_poison_an_existing_attempt(self):
         import tempfile
@@ -430,10 +564,10 @@ class TestTrainingRunLifecycle(unittest.TestCase):
             stream.write("pid=999999\n")
         cfg = Config.model_validate(
             {
-                "model": {"target_model_path": "t", "draft_model_config": "d"},
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
                 "data": {"prompts_path": "/prompts.jsonl"},
                 "training": {
-                    "strategy": "dflash",
                     "role": "producer",
                     "max_steps": 1,
                 },
@@ -451,12 +585,108 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                 build_disaggregated_run(
                     cfg,
                     algorithm=ALGORITHM,
+                    topology=None,
                     build_model_bundle=mock.Mock(),
                     prepare_prompts=mock.Mock(),
                     optimizer_factory=mock.Mock(),
+                    training_runtime=lambda _cfg: reference_runtime(),
                     logger=mock.Mock(),
                 )
         self.assertFalse(os.path.exists(channel + ".failed"))
+
+    def test_same_pid_container_cannot_poison_live_producer_channel(self):
+        import tempfile
+
+        root = tempfile.mkdtemp(prefix="assembly_same_pid_")
+        channel = os.path.join(root, "refs.jsonl")
+        # Live container A holds the claim with the same PID as container B.
+        _claim_fresh_control_path(channel, _ONLINE_CONTROL_SUFFIXES)
+        cfg = Config.model_validate(
+            {
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
+                "data": {"prompts_path": "/prompts.jsonl"},
+                "training": {"role": "producer", "max_steps": 1},
+                "deployment": _disaggregated_deployment(root),
+            }
+        )
+        with mock.patch.dict(os.environ, {"DISAGG_REF_CHANNEL": channel}, clear=False):
+            with self.assertRaisesRegex(ValueError, "existing attempt"):
+                build_disaggregated_run(
+                    cfg,
+                    algorithm=ALGORITHM,
+                    topology=None,
+                    build_model_bundle=mock.Mock(),
+                    prepare_prompts=mock.Mock(),
+                    optimizer_factory=mock.Mock(),
+                    training_runtime=lambda _cfg: reference_runtime(),
+                    logger=mock.Mock(),
+                )
+        self.assertFalse(os.path.exists(channel + ".failed"))
+
+    def test_interrupted_producer_claim_leaves_no_empty_claim(self):
+        import tempfile
+
+        root = tempfile.mkdtemp(prefix="claim_atomic_")
+        channel = os.path.join(root, "refs.jsonl")
+        with (
+            mock.patch(
+                "specforge.training.disaggregated.os.fsync",
+                side_effect=KeyboardInterrupt("sigterm during claim"),
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            _claim_fresh_control_path(channel, _ONLINE_CONTROL_SUFFIXES)
+        self.assertEqual(os.listdir(root), [])
+        # A replacement producer can immediately claim the path cleanly.
+        token = _claim_fresh_control_path(channel, _ONLINE_CONTROL_SUFFIXES)
+        with open(channel + ".producer_claim", encoding="utf-8") as stream:
+            self.assertEqual(stream.read().strip(), token)
+
+    def test_online_assembly_failure_closes_acquired_feature_store(self):
+        import tempfile
+
+        root = tempfile.mkdtemp(prefix="online_assembly_close_")
+        channel = os.path.join(root, "refs.jsonl")
+        cfg = Config.model_validate(
+            {
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
+                "data": {"prompts_path": "/prompts.jsonl"},
+                "training": {"role": "producer", "max_steps": 1},
+                "deployment": _disaggregated_deployment(root),
+            }
+        )
+        fake_store = mock.Mock()
+        with (
+            mock.patch.dict(os.environ, {"DISAGG_REF_CHANNEL": channel}, clear=False),
+            mock.patch(
+                "specforge.training.disaggregated._mooncake_store",
+                return_value=fake_store,
+            ),
+            mock.patch(
+                "specforge.training.assembly._load_input_tools",
+                return_value=mock.Mock(),
+            ),
+            mock.patch(
+                "specforge.training.model_loading.resolve_draft_config",
+                return_value=draft_config(),
+            ),
+            self.assertRaisesRegex(ValueError, "no prompts satisfy"),
+        ):
+            build_disaggregated_run(
+                cfg,
+                algorithm=ALGORITHM,
+                topology=None,
+                build_model_bundle=mock.Mock(),
+                prepare_prompts=mock.Mock(return_value=[]),
+                optimizer_factory=mock.Mock(),
+                training_runtime=lambda _cfg: reference_runtime(),
+                logger=mock.Mock(),
+            )
+        fake_store.close.assert_called_once_with()
+        with open(channel + ".failed", encoding="utf-8") as stream:
+            self.assertIn("no prompts satisfy", stream.read())
 
 
 class TestCliLifecycle(unittest.TestCase):
@@ -493,14 +723,13 @@ class TestCliLifecycle(unittest.TestCase):
     def test_capture_only_producer_does_not_import_distributed_cuda_runtime(self):
         cfg = Config.model_validate(
             {
+                "draft": "specforge/config/draft/presets/qwen3-8b-eagle3.yaml",
                 "model": {
                     "target_model_path": "target",
-                    "draft_model_config": "draft",
                     "target_backend": "sglang",
                 },
                 "data": {"train_data_path": "train.jsonl"},
                 "training": {
-                    "strategy": "dflash",
                     "role": "producer",
                     "total_steps": 1,
                 },
@@ -533,13 +762,15 @@ class TestCliLifecycle(unittest.TestCase):
         assembly.build_training_run.assert_called_once_with(
             cfg,
             algorithm=ALGORITHM,
+            topology=None,
         )
         run.run.assert_called_once_with()
 
     def test_world_size_matches_the_configured_parallel_topology(self):
         local = Config.model_validate(
             {
-                "model": {"target_model_path": "t", "draft_model_config": "d"},
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
                 "data": {"hidden_states_path": "/features"},
                 "training": {
                     "attention_backend": "usp",
@@ -554,10 +785,10 @@ class TestCliLifecycle(unittest.TestCase):
 
         consumer = Config.model_validate(
             {
-                "model": {"target_model_path": "t", "draft_model_config": "d"},
+                "model": {"target_model_path": "t"},
+                "draft": encode_config(draft_config()),
                 "data": {"prompts_path": "/prompts.jsonl"},
                 "training": {
-                    "strategy": "dflash",
                     "role": "consumer",
                     "total_steps": 10,
                 },
@@ -588,60 +819,39 @@ class TestCliLifecycle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "environment is incomplete"):
                 _bootstrap_single_process_env()
 
-    def test_hf_export_dispatches_through_shared_cli(self):
-        calls = []
-        module = types.ModuleType("specforge.export.to_hf")
-        module.export_to_hf = lambda *args, **kwargs: calls.append((args, kwargs))
-        with mock.patch.dict(sys.modules, {"specforge.export.to_hf": module}):
-            self.assertEqual(
-                main(
-                    [
-                        "export",
-                        "--to",
-                        "hf",
-                        "--checkpoint",
-                        "checkpoint",
-                        "--draft-config",
-                        "draft.json",
-                        "--output-dir",
-                        "exported",
-                        "--embedding-source",
-                        "target",
-                    ]
-                ),
-                0,
+    def test_export_dispatches_through_shared_cli(self):
+        with mock.patch("specforge.export.model.export_draft") as export:
+            status = main(
+                [
+                    "export",
+                    "--checkpoint",
+                    "checkpoint",
+                    "--output-dir",
+                    "exported",
+                    "--target-model",
+                    "target",
+                ]
             )
-        self.assertEqual(calls[0][0], ("checkpoint", "draft.json", "exported"))
-        self.assertEqual(calls[0][1]["embedding_source"], "target")
+        self.assertEqual(status, 0)
+        self.assertEqual(export.call_args.args, ("checkpoint", "exported"))
+        self.assertEqual(export.call_args.kwargs["target_model"], "target")
 
-    def test_sglang_export_rejects_embedding_source_as_usage_error(self):
-        module = types.ModuleType("specforge.export.to_sglang")
-        module.export_to_sglang = mock.Mock()
+    def test_retired_export_options_are_usage_errors(self):
         stderr = io.StringIO()
-        with (
-            mock.patch.dict(sys.modules, {"specforge.export.to_sglang": module}),
-            contextlib.redirect_stderr(stderr),
-        ):
+        with contextlib.redirect_stderr(stderr):
             status = main(
                 [
                     "export",
                     "--to",
-                    "sglang",
+                    "hf",
                     "--checkpoint",
                     "checkpoint",
-                    "--draft-config",
-                    "draft.json",
                     "--output-dir",
                     "exported",
-                    "--embedding-source",
-                    "target",
                 ]
             )
         self.assertEqual(status, 2)
-        self.assertIn(
-            "--embedding-source is only valid with --to hf", stderr.getvalue()
-        )
-        module.export_to_sglang.assert_not_called()
+        self.assertIn("No such option", stderr.getvalue())
 
     def test_main_returns_usage_status_instead_of_exiting(self):
         stderr = io.StringIO()

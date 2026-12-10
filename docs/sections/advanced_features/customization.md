@@ -85,129 +85,67 @@ EAGLE3 offline sequence parallelism is selected with
 tracking are also config features rather than custom launchers; see the
 [training guide](../basic_usage/training.md) for their validated combinations.
 
-## DFlash-family attention modes
+## Draft components and architectures
 
-DFlash-family draft models select their attention parameterization with
-`dflash_config.attention_mode`: `gqa` (the default), `mha`, or `mla`. The mode
-swaps only the attention projections inside the shared decoder layer; the
-`DFlashDraftModel`, `DFlash2DraftModel`, `DominoDraftModel`, and
-`DSparkDraftModel` architectures, target-context injection, per-layer
-full/sliding masks, objectives, capture contract, and
-`eager`/`sdpa`/`flex_attention` backend selection are identical across modes.
-Multi-head Latent Attention is therefore a draft JSON change, not a new
-architecture:
+Copy a YAML file from `specforge/config/draft/presets/` and pass its path as
+`draft` in the run config. Named `attention_configs` select GQA, MHA or MLA;
+`mlp_configs` define FFNs; `layer_configs` composes these nodes and `layer_types`
+selects one named layer per position. Attention direction and sliding windows are
+explicit on each attention node. Changing components does not require a new
+training launcher.
 
-```json
-{
-  "architectures": ["DSparkDraftModel"],
-  "hidden_size": 4096,
-  "num_attention_heads": 32,
-  "q_lora_rank": 1536,
-  "kv_lora_rank": 512,
-  "qk_nope_head_dim": 128,
-  "qk_rope_head_dim": 64,
-  "v_head_dim": 128,
-  "dflash_config": {
-    "projector_type": "dspark",
-    "attention_mode": "mla"
-  }
-}
+`residual_config` sets the residual layout of the whole model. `standard` is one
+stream. `mhc` is DeepSeek's manifold-constrained hyper-connections: every sublayer
+reads `num_streams` parallel streams as one weighted sum, then writes its update back
+while a Sinkhorn-normalized matrix mixes the streams.
+
+```yaml
+residual_config:
+  type: mhc
+  num_streams: 4
+  sinkhorn_iters: 20
+  eps: 1.0e-06          # read floor and Sinkhorn epsilon
+  rms_eps: 1.0e-06      # epsilon of the mix input's RMS
+  pre_from_prev: true   # true: DeepSeek-V4.1; false: DeepSeek-V4
 ```
 
-MLA dimensions and behavior use the standard top-level Hugging Face fields:
-`q_lora_rank` (`null` selects a direct query projection), `kv_lora_rank`, the
-head dims (`qk_nope_head_dim` may be zero; `qk_rope_head_dim` must be even),
-and `rope_interleave` for the rotation convention (omitted means interleaved,
-the DeepSeek default; `false` selects NeoX-style half rotation). Omitting
-`attention_mode` preserves the existing GQA path; `"mha"` requires equal
-query/KV head counts.
+With `pre_from_prev: true` each sublayer reads with the mix the previous sublayer
+computed and the last mix collapses the streams; with `false` it reads with the mix of
+its own input and a learned head collapses them. DFlash, DFlash2, DSpark and Domino
+accept `mhc`; DSpine, EAGLE3, P-EAGLE and MTP need a single stream and reject it
+during validation. The coefficient parameters are stored in the draft dtype and
+computed in FP32.
 
-MLA is a training-side mode: checkpoints train, evaluate through
-`spec_generate`, and export through `--to hf`. SGLang serving of DFlash-family
-drafts currently implements the GQA/MHA layout only, so plan benchmarks
-accordingly. DFlash2 otherwise follows the same mode selection; its convolution
-and selector do not change the attention projection contract.
+Attention and FFN still run on one stream, so `mhc` adds few parameters, but carrying
+the streams costs about 1.6x the step time and 1.3x to 1.5x the peak memory of
+`standard` (measured on the DeepSeek-V4-Flash DSpark preset: one 8192-token sequence,
+BF16, flex attention with Liger kernels, one B200).
+The SGLang converter targets SGLang's generic draft models, which have no
+hyper-connections, so `specforge export --converter sglang` refuses an `mhc` draft; the
+standalone export works.
 
-## Draft architectures
+The canonical codec parses complete configurations into frozen nodes before model
+construction. Architecture schemas register in `config.draft`; model classes use
+`register_draft_model` in `modeling.draft.models`. Component schemas and builders
+register separately. `build_draft_model` dispatches on the single `architectures`
+entry and constructs the declared components without reading files.
 
-Draft classes register through `@register_draft`. The key defaults to the
-class name and must match the single entry in the draft JSON's
-`architectures` list:
+An objective registers independently in `algorithms.objectives`: it declares the
+architectures, inputs, outputs and trainable modules it supports. The model owns
+learned execution, fusion and heads; the objective owns supervision and loss.
+`training.objective_options` contains training-only settings. See
+[draft training](/draft_training.md) for loading and optimization options.
 
-```python
-from transformers import PretrainedConfig
-
-from specforge.modeling.draft.base import Eagle3DraftModel
-from specforge.modeling.draft.registry import register_draft
-
-
-class MyDraftConfig(PretrainedConfig):
-    model_type = "my-draft"
-
-
-@register_draft
-class MyEagle3Draft(Eagle3DraftModel):
-    config_class = MyDraftConfig
-
-    def __init__(self, config, **kwargs):
-        super().__init__(config)
-        ...
-```
-
-Import the module from `specforge/modeling/draft/__init__.py` so registration
-runs before config resolution. A minimal draft config then contains:
-
-```json
-{
-  "architectures": ["MyEagle3Draft"],
-  "model_type": "my-draft",
-  "vocab_size": 128256,
-  "draft_vocab_size": 32000
-}
-```
-
-Point `model.draft_model_config` at that JSON. `AutoDraftConfig` (also available
-under the legacy name `AutoDraftModelConfig`) and the model assembler resolve both the config and model class from the registry; do
-not add a method-specific training launcher.
-
-An architecture alone does not define a new loss. A genuinely new training
-algorithm also needs a pure `AlgorithmSpec`, executable `AlgorithmProviders`,
-and one immutable `AlgorithmRegistration` under `specforge/algorithms`. Its
-step provider may construct a `DraftTrainStrategy`, while its model and data
-providers own algorithm-specific assembly. Add builtin registrations to the
-explicit catalog used by the application composition root; do not add a
-method-specific launcher or a second mutable registry.
-
-### Draft configuration parsing
-
-`specforge.modeling.draft.config.AutoDraftConfig` is the shared loader used by
-training, export, and `AutoDraftModel.from_pretrained` when no explicit config
-object is supplied. Use `from_dict`, `from_file`, or `from_pretrained` (a JSON
-file, directory, or Hugging Face repository). The registered draft model's
-`config_class` remains the authority for HF configuration fields; repository
-loading reads JSON without executing an `auto_map` config implementation.
-Custom draft architectures must be registered locally before loading.
-
-All entry points require exactly one registered `architectures` entry, force
-`tie_word_embeddings=False`, and default an omitted or null `draft_vocab_size`
-to the resolved `vocab_size`, including through the legacy loader. Explicit
-non-positive or non-integer draft vocabulary values are rejected. Nested custom
-fields are preserved and copied so parsing does not modify the caller's input.
-
-Training policy remains separate: explicit `model.draft_model_config` takes
-precedence over checkpoint configuration, then target-derived defaults are used
-when the algorithm supports them. Run overrides are applied afterward by the
-training resolver. Architecture-specific validation still lives in the existing
-providers and model constructors; loading a config alone does not validate all
-model-specific constraints or allocate model weights.
+Export uses `specforge export --converter sglang`. The converter checks the complete
+structure against supported serving implementations and rejects incompatible
+component combinations.
 
 ## Fused token losses
 
-Import losses from `specforge.core.fused_loss`. Unprefixed functions are eager.
+Import losses from `specforge.losses.fused`. Unprefixed functions are eager.
 
 | API pair (eager / fused) | Label input | Per-token objective |
 | --- | --- | --- |
-| `ce_loss` / `fused_ce_loss` | Teacher logits `[B, T, V]` | CE against the teacher argmax |
 | `tv_loss` / `fused_tv_loss` | Teacher logits `[B, T, V]` | `1 - sum(min(p, q))` |
 | `ce_l1_loss` / `fused_ce_l1_loss` | Explicit token IDs `[...]`; optional teacher logits `[..., V]` | CE and optional `sum(abs(p - q))`, returned separately |
 
@@ -218,7 +156,7 @@ draft normalization and combines both loss gradients before casting to the
 input dtype. This is useful when CE and teacher L1/TV train the same logits.
 
 ```python
-from specforge.core.fused_loss import fused_ce_l1_loss
+from specforge.losses.fused import fused_ce_l1_loss
 
 logits = lm_head(hidden)                    # [..., V], BF16/FP16/FP32 on CUDA
 terms = fused_ce_l1_loss(
@@ -244,15 +182,18 @@ fused implementation requires CUDA and Triton; use `ce_l1_loss` on CPU.
 Importing the public module does not require Triton. The eager reference promotes low-precision
 CE to FP32 and preserves explicitly supplied FP64 inputs for numerical checks.
 
-`training.fused_logits_loss` is a boolean, defaulting to `true` for all supported
-models, including DFlash2 and Domino. Set `false` to use eager losses.
-Unsupported devices and dtypes fall back to eager. Domino uses its specialized
-CE kernel under the same flag.
+`training.loss.fused` is unset by default: objectives then use an
+optimized implementation where one applies and the reference elsewhere.
+`false` always evaluates the reference.
+An explicit `fused: true` for a categorical loss raises off
+CUDA/ROCm or outside FP16/BF16/FP32; it does not fall back (see
+[loss execution](/draft_training.md#loss-execution)).
+Domino selects its specialized CE kernel under the same flag.
 
-`training.objective_chunk_blocks` sets the chunk size, and
-`training.objective_checkpointing` (default `true`) independently controls
-recomputation of each chunk's projection and objective. A zero chunk size treats
-the whole objective as one chunk; checkpointing still follows its own flag.
+`training.loss.execution.chunk_size` sets the chunk size, and
+`training.loss.execution.checkpoint` (default `true`) controls recomputation of
+each chunk's projection and objective. The executor checkpoints only when the
+prediction set is actually split.
 Without checkpointing, all chunks can retain
 logits until backward: smaller chunks do not bound total saved-logits memory.
 DFlash always skips its zero-weight anchor projection in multi-slot objectives;
@@ -260,13 +201,13 @@ DSpark supervises every slot. Detailed diagnostics retain the full blocks.
 
 The selector consumes top-k candidates and hidden states, computes its own CE,
 and joins the logits backward only through candidate values. Its direct hidden
-state gradient is separate; `training.dflash2_selector_stop_gradient` detaches
+state gradient is separate; `training.objective_options.selector_stop_gradient` detaches
 both inputs.
 Weights, masks and loss coefficients are applied outside the logits operators.
 
 ## Canonical draft component changes
 
-The canonical component path is still being introduced alongside legacy training.
+Legacy training is retired; the canonical component path is the only one.
 Its schema version 1 is provisional until the canonical-format cutover (design
 step 6). Intermediate configurations must include the current explicit structural
 fields, including RoPE `interleaved`, attention `qk_norm_*`, and RMSNorm
@@ -287,6 +228,9 @@ can therefore differ numerically; acceptance impact must be measured before the
 training cutover.
 
 Runtime attention names are `eager`, `sdpa`, `flex_attention`, and `fa`, matching
-training configuration. Canonical `usp` is not implemented and fails explicitly.
+training configuration. `usp` is available for canonical EAGLE3 offline
+training: the objective's cached rollout selects it together with the
+sequence-parallel groups, and `resolve_attention_backend("usp")` itself still
+fails explicitly.
 Flex defaults to the general TRITON kernel for sparse short-query batches; an
 explicit `FlexAttentionBackend(kernel_backend="FLASH")` uses `(256, 128)` blocks.

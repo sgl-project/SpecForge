@@ -1,6 +1,17 @@
 """Strict configuration encoding and decoding, with no file I/O."""
 
-from .legacy import decode_legacy_config
-from .v1 import decode_config, encode_config, parse_draft
+from .v1 import (
+    decode_config,
+    encode_config,
+    fill_absent_mtp,
+    fill_absent_spec_defaults,
+    parse_draft,
+)
 
-__all__ = ["decode_config", "decode_legacy_config", "encode_config", "parse_draft"]
+__all__ = [
+    "decode_config",
+    "encode_config",
+    "fill_absent_mtp",
+    "fill_absent_spec_defaults",
+    "parse_draft",
+]

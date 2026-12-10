@@ -1,13 +1,13 @@
 """Prepare offline features using a SGLang capture plugin server and Mooncake.
 
-Start the capture service separately (see examples/offline/README.md), then:
+Start the capture service separately (see docs/sections/basic_usage/offline_capture.md), then:
 
     python scripts/prepare_hidden_states.py \
         --server-urls http://127.0.0.1:30000 \
         --target-model-path Qwen/Qwen3-8B \
         --data-path ./cache/dataset/sharegpt_train.jsonl \
         --output-path ./cache/hidden_states/sharegpt_qwen3-8b \
-        --chat-template qwen --strategy eagle3
+        --chat-template qwen --draft specforge/config/draft/presets/qwen3-8b-eagle3.yaml
 
 Optional torchrun workers shard samples on CPU; model TP belongs to the server.
 """
@@ -30,7 +30,6 @@ import torch.distributed as dist
 from datasets import Dataset
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import AutoConfig
 
 from specforge.algorithms.common.providers import OfflineCaptureLayout
 from specforge.application import resolve_offline_capture
@@ -64,21 +63,24 @@ def parse_args():
 
     # model-related arguments
     model_group = parser.add_argument_group("model")
-    model_group.add_argument("--target-model-path", type=str, required=True)
     model_group.add_argument(
-        "--strategy",
-        type=str,
-        default="eagle3",
-        help="Offline draft strategy (default: eagle3)",
-    )
-    model_group.add_argument(
-        "--draft-model-config",
+        "--target-model-path",
         type=str,
         default=None,
+        help="Target model; defaults to model.target_model_path of --config",
+    )
+    draft_group = model_group.add_mutually_exclusive_group(required=True)
+    draft_group.add_argument(
+        "-c",
+        "--config",
         help=(
-            "Draft config used to resolve capture layers; required by strategies "
-            "without target-derived defaults"
+            "Canonical run YAML; capture follows its draft, initialization, "
+            "objective, loss and weighting"
         ),
+    )
+    draft_group.add_argument(
+        "--draft",
+        help="Canonical draft YAML file (including presets); default objective and loss",
     )
     model_group.add_argument(
         "--trust-remote-code",
@@ -148,6 +150,18 @@ def parse_args():
     for name in ("batch_size", "io_queue_size", "file_group_size", "capture_timeout"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.config:
+        from specforge.config.schema import load_config
+
+        run_target = load_config(args.config).model.target_model_path
+        if args.target_model_path not in (None, run_target):
+            parser.error(
+                f"--target-model-path {args.target_model_path!r} differs from "
+                f"model.target_model_path {run_target!r} in {args.config}"
+            )
+        args.target_model_path = run_target
+    elif args.target_model_path is None:
+        parser.error("--target-model-path is required without --config")
     return args
 
 
@@ -242,14 +256,31 @@ def _generate_shared_vocab_mapping(
 
 def resolve_offline_capture_plan(
     args: argparse.Namespace,
-    target_config: AutoConfig,
+    target_config=None,
 ) -> OfflineCapturePlan:
-    """Resolve capture layers and output keys through the algorithm registry."""
+    """Resolve capture layers and output keys through training composition."""
 
-    strategy = getattr(args, "strategy", "eagle3")
+    if getattr(args, "config", None):
+        from specforge.config.schema import load_config
+
+        cfg = load_config(args.config)
+        # offline capture mode; the run's other data settings do not shape the plan
+        data = cfg.data.model_copy(
+            update={"hidden_states_path": args.output_path or "__offline_capture__"}
+        )
+        resolved = resolve_offline_capture(
+            cfg.model_copy(update={"data": data}), target_config=target_config
+        )
+        return OfflineCapturePlan(
+            strategy=resolved.run.algorithm.name,
+            draft_config=resolved.draft_config,
+            capture_method=resolved.capture_method,
+            capture_layers=resolved.capture_layers,
+            layout=resolved.layout,
+            loss_mask_filter=resolved.loss_mask_filter,
+        )
     model = {
         "target_model_path": args.target_model_path,
-        "draft_model_config": getattr(args, "draft_model_config", None),
         "trust_remote_code": args.trust_remote_code,
         "cache_dir": getattr(args, "cache_dir", None),
     }
@@ -259,7 +290,8 @@ def resolve_offline_capture_plan(
             "hidden_states_path": args.output_path or "__offline_capture__",
             "max_length": args.max_length,
         },
-        training={"strategy": strategy},
+        draft=getattr(args, "draft", None),
+        training={"attention_backend": "eager"},
     )
     resolved = resolve_offline_capture(cfg, target_config=target_config)
     return OfflineCapturePlan(
@@ -274,12 +306,30 @@ def resolve_offline_capture_plan(
 
 def build_capture_client(args, model_config, plan):
     text_config = getattr(model_config, "text_config", model_config)
+    hidden_size = (
+        text_config["hidden_size"]
+        if isinstance(text_config, dict)
+        else text_config.hidden_size
+    )
+    mtp_hidden_size = None
+    if plan.layout.mtp_hidden_feature is not None:
+        from specforge.inference.capture import validate_mtp_hidden_size
+
+        mtp_hidden_size = validate_mtp_hidden_size(
+            plan.draft_config.spec_config.mtp_conditioning.hidden_size,
+            hidden_size,
+            context="offline capture",
+        )
+    target_features = getattr(plan.draft_config.spec_config, "target_features", None)
+    target_hidden_source = getattr(target_features, "hidden_source", None)
     return OfflineCaptureClient(
         args.server_urls,
         target_model_path=args.target_model_path,
         capture_layers=plan.capture_layers,
         layout=plan.layout,
-        target_hidden_size=text_config.hidden_size,
+        target_hidden_size=hidden_size,
+        mtp_hidden_size=mtp_hidden_size,
+        target_hidden_source=target_hidden_source,
         timeout_s=args.capture_timeout,
     )
 
@@ -495,10 +545,10 @@ def main():
             Path(__file__).parent.parent, "cache", "hidden_states"
         )
 
-    target_model_config = AutoConfig.from_pretrained(
-        args.target_model_path,
-        cache_dir=args.cache_dir,
-        trust_remote_code=args.trust_remote_code,
+    from specforge.checkpoint.resolve import read_target_config
+
+    target_model_config = read_target_config(
+        args.target_model_path, cache_dir=args.cache_dir
     )
     capture_plan = resolve_offline_capture_plan(args, target_model_config)
     draft_vocab_size = _resolve_draft_vocab_size(capture_plan.draft_config)
@@ -510,17 +560,18 @@ def main():
         print_args_with_dots(args)
         if _rank() == 0:
             print("Resolved draft model config:")
-            print(capture_plan.draft_config.to_json_string(use_diff=False))
+            import json
+
+            from specforge.config.draft.codec import encode_config
+
+            print(json.dumps(encode_config(capture_plan.draft_config), indent=2))
         print_with_rank(
             f"Resolved {capture_plan.strategy} offline "
             f"capture method {capture_plan.capture_method!r}, layers: "
             f"{list(capture_plan.capture_layers)}"
         )
 
-        target_text_config = getattr(
-            target_model_config, "text_config", target_model_config
-        )
-        target_vocab_size = int(target_text_config.vocab_size)
+        target_vocab_size = capture_plan.draft_config.vocab_size
         if draft_vocab_size > target_vocab_size:
             raise ValueError(
                 f"draft_vocab_size={draft_vocab_size} exceeds target "

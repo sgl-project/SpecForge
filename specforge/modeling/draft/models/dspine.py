@@ -13,11 +13,9 @@ from ..heads.transfer_space import initialize_transfer_space
 from ..hf_config import SpecForgeDraftConfig
 from ..layers.inputs import LayerInputs
 from ..pretrained import DraftPreTrainedModel
-from .assembly import build_decoder_backbone
+from .assembly import build_target_context_modules
 from .context import prepare_context_inputs
 from .registry import register_draft_model
-from .target_features import TargetFeatureFusion
-from .tokens import build_token_modules
 
 
 @dataclass
@@ -46,18 +44,10 @@ class DSpineDraftModel(DraftPreTrainedModel):
     ):
         super().__init__(config)
         draft, spec = config.draft, config.draft.spec_config
-        self.backbone = build_decoder_backbone(
-            draft, backend=backend, device=device, dtype=dtype
-        )
-        self.fusion = TargetFeatureFusion(
-            spec.target_features,
-            hidden_size=draft.hidden_size,
-            norm=draft.norm_config,
-            device=device,
-            dtype=dtype,
-        )
-        self.embed_tokens, self.lm_head = build_token_modules(
-            draft, device=device, dtype=dtype
+        self.backbone, self.fusion, self.embed_tokens, self.lm_head = (
+            build_target_context_modules(
+                draft, spec.target_features, backend=backend, device=device, dtype=dtype
+            )
         )
         self.injection = AdjacentInjection(
             spec.injection,
@@ -78,15 +68,27 @@ class DSpineDraftModel(DraftPreTrainedModel):
         self.register_buffer("transfer_ready", torch.tensor(False, device=device))
         self.post_init()
 
-    def reset_draft_parameters(self):
+    def reset_draft_parameters(self, *, initializer_range: float) -> None:
         init.zeros_(self.transfer_codes)
         init.zeros_(self.transfer_ready)
 
-    def get_input_embeddings(self):
-        return self.embed_tokens
+    def validate_own_export_state(self, state) -> None:
+        if not bool(state["transfer_ready"]):
+            raise ValueError("transfer_ready: serving state is not initialized")
 
-    def get_output_embeddings(self):
-        return self.lm_head
+    def finalize_initialization(self, *, loaded_keys: frozenset[str]) -> None:
+        transfer_keys = {"transfer_codes", "transfer_ready"} | {
+            f"injection.readouts.{name}"
+            for name in self.injection.readouts.state_dict()
+        }
+        loaded = transfer_keys & loaded_keys
+        if loaded and (loaded != transfer_keys or not self.transfer_ready.item()):
+            raise ValueError(
+                "Cannot initialize an incomplete DSpine transfer space over loaded state; "
+                "load the complete transfer space or mark all of it allow_new"
+            )
+        if not loaded:
+            self.initialize_transfer_space()
 
     @torch.no_grad()
     def initialize_transfer_space(self, *, chunk_size: int = 4096) -> None:
@@ -163,7 +165,7 @@ class DSpineDraftModel(DraftPreTrainedModel):
             hidden_states=hidden,
             pre_injection=pre_injection,
             layer_features=torch.stack(features),
-            logits=self.lm_head(hidden) if output_logits else None,
+            logits=self.compute_logits(hidden) if output_logits else None,
         )
 
     def refine(self, hidden: Tensor, predecessor_ids: Tensor) -> Tensor:

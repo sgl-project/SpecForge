@@ -330,12 +330,13 @@ class RefDistributor:
         if raw:
             progress = True
             candidates = []
+            settled_count = 0
+            settled_bytes = 0
             for ref in raw:
                 if ref.sample_id in self._skip:
                     if not replaying:
-                        self.source.mark_consumed(
-                            1, num_bytes=max(0, ref.estimated_bytes)
-                        )
+                        settled_count += 1
+                        settled_bytes += max(0, ref.estimated_bytes)
                     self.stats["skipped"] += 1
                     continue
                 candidates.append(ref)
@@ -355,7 +356,11 @@ class RefDistributor:
                     self._requeued.discard(ref.sample_id)
                 elif not replaying:
                     # Snapshot duplicates were accounted for during restore.
-                    self.source.mark_consumed(1, num_bytes=max(0, ref.estimated_bytes))
+                    settled_count += 1
+                    settled_bytes += max(0, ref.estimated_bytes)
+
+            if settled_count:
+                self.source.mark_consumed(settled_count, num_bytes=settled_bytes)
 
         # Release complete DP micro-batch rounds while tracking the surrounding
         # optimizer window. Round-robin assignment keeps every rank in lockstep;
@@ -540,10 +545,19 @@ class RefDistributor:
         self._thread.start()
         return self
 
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
     def stop(self, join_timeout_s: float = 10.0) -> None:
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=join_timeout_s)
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=join_timeout_s)
+            if thread.is_alive():
+                raise RuntimeError(
+                    f"RefDistributor thread did not stop within {join_timeout_s:.1f}s"
+                )
+            self._thread = None
 
 
 __all__ = ["InboxChannel", "RefDistributor"]

@@ -4,7 +4,7 @@
 The distributed leg uses the current offline builder and no-argument
 ``Trainer.fit()`` with trainer TP1, Ulysses-SP2 and world-sized FSDP groups. Its
 logged boundary loss is compared with the same initial model and samples on the
-canonical full-sequence flex-attention reference.  This replaces the deleted
+canonical full-sequence SDPA reference.  This replaces the deleted
 legacy-script differential while retaining the scale-out numerical gate.
 """
 
@@ -36,27 +36,18 @@ def _has_standard_flash_attention() -> bool:
     return True
 
 
-def _build_model(workdir: str, attention_backend: str):
-    from specforge.algorithms.eagle3.model import OnlineEagle3Model
-    from specforge.modeling.auto import AutoDraftModel, AutoDraftModelConfig
-
-    draft_config = AutoDraftModelConfig.from_file(os.path.join(workdir, "draft.json"))
-    draft_model = AutoDraftModel.from_config(
-        draft_config,
-        attention_backend=attention_backend,
-        torch_dtype=torch.bfloat16,
-    ).cuda()
-    draft_model.load_vocab_mapping(os.path.join(workdir, "vm.pt"))
-    draft_model.freeze_embedding()
-    return OnlineEagle3Model(
-        draft_model=draft_model,
-        length=3,
-        attention_backend=attention_backend,
-    ).cuda()
+def _build_model(workdir: str, attention_backend: str, topology):
+    return fx.load_eagle3(
+        os.path.join(workdir, "draft.json"),
+        os.path.join(workdir, "target"),
+        os.path.join(workdir, "vm.pt"),
+        backend=attention_backend,
+        topology=topology,
+    )
 
 
 def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
-    fx.init_rank_distributed(
+    topology = fx.init_rank_distributed(
         rank,
         world_size,
         tp_size=1,
@@ -67,25 +58,23 @@ def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
     try:
         import torch.distributed as dist
 
-        from specforge.algorithms.builtin import builtin_algorithm_registry
-        from specforge.distributed import get_draft_sp_group, get_tp_group
         from specforge.launch import _shard_offline_refs, build_offline_runtime
-        from specforge.modeling.target.target_head import TargetHead
         from specforge.optimizer import BF16Optimizer
         from specforge.runtime.data_plane import FeatureDataLoader, LocalFeatureStore
+        from tests.test_algorithms.fixtures import builtin_algorithm_registry
 
         torch.manual_seed(0)
         torch.cuda.manual_seed_all(0)
         torch.use_deterministic_algorithms(True, warn_only=True)
 
-        reference_model = _build_model(workdir, "flex_attention")
-        usp_model = _build_model(workdir, "usp")
+        reference_model = _build_model(workdir, "sdpa", topology)
+        usp_model = _build_model(workdir, "usp", topology)
         usp_model.load_state_dict(reference_model.state_dict())
-        target_head = TargetHead.from_pretrained(
+        target_head = fx.load_target_head(
             os.path.join(workdir, "target"), lm_head_key="lm_head.weight"
         )
 
-        algorithm = builtin_algorithm_registry().resolve("eagle3")
+        algorithm = builtin_algorithm_registry(ttt_length=3).resolve("eagle3")
         provider = algorithm.providers.offline_for("text")
         source_refs = provider.build_reader(
             os.path.join(workdir, "features"),
@@ -95,6 +84,7 @@ def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
         ).read()
         rank_refs = _shard_offline_refs(
             source_refs,
+            topology=topology,
             use_usp_preprocess=True,
             seed=0,
             epoch=0,
@@ -106,7 +96,7 @@ def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
 
         reference_loader = FeatureDataLoader(
             LocalFeatureStore(f"usp-reference-{rank}"),
-            refs=[rank_refs[-1]],
+            refs=rank_refs,
             batch_size=1,
             collate_fn=provider.build_collator(),
             per_sample_transform=provider.build_normalizer(
@@ -116,17 +106,14 @@ def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
             ),
             strategy=algorithm.name,
         )
-        reference_batch = next(iter(reference_loader))
         reference_model.train()
         with torch.no_grad():
-            expected_loss = (
-                algorithm.providers.step.build(
-                    reference_model,
-                    target_head=target_head,
-                )
-                .forward_loss(reference_batch)
-                .loss.detach()
-            )
+            # The optimizer-window report pools both accumulation microbatches.
+            losses = [
+                fx.forward_program(reference_model, batch).loss.detach()
+                for batch in reference_loader
+            ]
+            expected_loss = torch.stack(losses).mean()
         dist.all_reduce(expected_loss, op=dist.ReduceOp.SUM)
         expected_loss /= world_size
 
@@ -146,6 +133,7 @@ def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
             draft_model=usp_model,
             target_head=target_head,
             optimizer_factory=optimizer_factory,
+            runtime=fx.reference_runtime(torch.bfloat16),
             run_id="usp-parity",
             output_dir=os.path.join(workdir, "output"),
             ttt_length=3,
@@ -156,9 +144,7 @@ def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
             accumulation_steps=2,
             num_epochs=1,
             max_steps=1,
-            tp_size=1,
-            sp_ulysses_size=2,
-            sp_ring_size=1,
+            topology=topology,
             use_usp_preprocess=True,
             seed=0,
             logger=lambda metrics, step: logged.append((step, dict(metrics))),
@@ -168,15 +154,14 @@ def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
         if len(logged) != 1:
             raise AssertionError(f"rank {rank} expected one logged step, got {logged}")
 
-        topology = trainer.backend.parallel_config
         result = {
             "rank": rank,
             "step": step,
-            "world_size": topology.world_size,
+            "world_size": trainer.backend.parallel_config.world_size,
             "tp_size": topology.tp_size,
             "sp_size": topology.sp_size,
-            "tp_group_size": dist.get_world_size(get_tp_group()),
-            "draft_sp_group_size": dist.get_world_size(get_draft_sp_group()),
+            "tp_group_size": dist.get_world_size(topology.tp_group),
+            "draft_sp_group_size": dist.get_world_size(topology.draft_sp_group),
             "reference_loss": float(expected_loss.item()),
             "usp_loss": float(logged[0][1]["loss"]),
             "grad_norm": float(logged[0][1]["grad_norm"]),
@@ -186,7 +171,7 @@ def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
     finally:
         from specforge.distributed import destroy_distributed
 
-        destroy_distributed()
+        destroy_distributed(topology)
 
 
 @unittest.skipUnless(

@@ -1,28 +1,32 @@
 """Full DSpark composition preserves head math and recurrent block boundaries."""
 
 import copy
+import json
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
-from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+from safetensors.torch import load_file, save_file
 
 from specforge.config.draft.architecture.block import DraftOnlyBlockSpec
 from specforge.config.draft.architecture.dspark import (
     ConfidenceHeadSpec,
     MarkovHeadSpec,
 )
+from specforge.config.draft.layer import LayerSpec
+from specforge.config.draft.mlp import DenseFFNSpec
+from specforge.loading import load_draft
 from specforge.modeling import build_draft_model
-from specforge.modeling.draft.dspark import DSparkDraftModel as LegacyDSparkDraftModel
 from specforge.modeling.draft.layers.inputs import LayerInputs
+from specforge.modeling.draft.layers.mlp import MoEFFN
+from specforge.modeling.draft.layers.mlp.moe import TopKRouter
 from specforge.modeling.draft.models import DSparkDraftModel
 from tests.test_config.draft_fixtures import draft_config
 from tests.test_config.test_draft_dspark_spec import dspark_spec
-from tests.test_modeling.legacy_fixtures import legacy_dflash_config
-from tests.test_modeling.legacy_rope_reference import legacy_fp32_rope
-from tests.test_modeling.test_canonical_dflash import legacy_name
 from tests.test_modeling.test_draft_gqa import layout_for
+from tests.test_modeling.test_draft_moe_ffn import expert_spec, moe_spec, router_spec
 
 
 def model_config(kind="rnn", *, confidence=True, with_markov=True, bound=False):
@@ -50,112 +54,33 @@ def model_inputs(config, device="cpu", dtype=torch.float32):
     return (ids, features, entries), torch.randint(64, (2, 8), device=device)
 
 
+def moe_model_config(expert_bias=True):
+    """A dense layer followed by a MoE layer, as drafts of DeepSeek-style targets."""
+    node = moe_spec(
+        experts=expert_spec(16),
+        shared_expert=expert_spec(16),
+        shared_expert_gate=True,
+        router=router_spec(expert_bias=expert_bias),
+    )
+    return replace(
+        model_config(),
+        mlp_configs={
+            "dense": DenseFFNSpec(intermediate_size=64, hidden_act="silu"),
+            "moe": node,
+        },
+        layer_configs={
+            "full_dense": LayerSpec(attention="full", mlp="dense"),
+            "full_moe": LayerSpec(attention="full", mlp="moe"),
+        },
+        layer_types=("full_dense", "full_moe"),
+    )
+
+
+def moe_layers(model):
+    return [module for module in model.modules() if isinstance(module, MoEFFN)]
+
+
 class CanonicalDSparkTest(unittest.TestCase):
-    @legacy_fp32_rope()
-    def _parity(self, device, dtype):
-        # Canonical RoPE computes in FP32 before casting back to the model dtype.
-        tolerance = (
-            2e-2
-            if dtype == torch.bfloat16
-            else 1e-2 if dtype == torch.float16 else 1e-5
-        )
-        torch.manual_seed(0)
-        for kind, with_markov in (
-            (None, False),
-            ("vanilla", True),
-            ("gated", False),
-            ("rnn", True),
-        ):
-            with self.subTest(device=device, dtype=dtype, kind=kind):
-                config = model_config(kind, with_markov=with_markov)
-                actual = build_draft_model(config, device=device, dtype=dtype)
-                legacy = legacy_dflash_config(
-                    block_size=4,
-                    dflash_config={
-                        "target_layer_ids": [1, 3],
-                        "mask_token_id": 63,
-                        "markov_rank": 4 if kind else 0,
-                        "markov_head_type": kind,
-                        "enable_confidence_head": True,
-                        "confidence_head_with_markov": with_markov,
-                    },
-                )
-                reference = LegacyDSparkDraftModel(legacy).to(
-                    device=device, dtype=dtype
-                )
-                reference.rotary_emb = Qwen3RotaryEmbedding(legacy).to(device)
-                reference.load_state_dict(
-                    {
-                        legacy_name(n) or n: v
-                        for n, v in actual.state_dict().items()
-                        if n not in ("embed_tokens.weight", "lm_head.weight")
-                    },
-                    strict=True,
-                )
-                embedding, head = copy.deepcopy(actual.embed_tokens), copy.deepcopy(
-                    actual.lm_head
-                )
-                (ids, features, entries), previous = model_inputs(config, device, dtype)
-                other = features.detach().clone().requires_grad_()
-                output = actual(ids, features, entries, predecessor_ids=previous)
-                hidden = reference(
-                    entries[0].position_ids,
-                    noise_embedding=embedding(ids),
-                    target_hidden=other,
-                )
-                base = head(hidden)
-                logits = reference.apply_logits_head(
-                    base.reshape(2, 2, 4, 64),
-                    prev_token_ids=previous.reshape(2, 2, 4),
-                    hidden_states=hidden.reshape(2, 2, 4, 32),
-                ).reshape(2, 8, 64)
-                confidence = reference.predict_confidence(
-                    hidden, prev_token_ids=previous
-                )
-                torch.testing.assert_close(
-                    (output.hidden_states, output.logits, output.confidence_scores),
-                    (hidden, logits, confidence),
-                    rtol=tolerance,
-                    atol=tolerance,
-                )
-                grad, confidence_grad = torch.randn_like(logits), torch.randn_like(
-                    confidence
-                )
-                (
-                    output.logits.mul(grad).sum()
-                    + output.confidence_scores.mul(confidence_grad).sum()
-                ).backward()
-                (
-                    logits.mul(grad).sum() + confidence.mul(confidence_grad).sum()
-                ).backward()
-                torch.testing.assert_close(
-                    features.grad, other.grad, rtol=tolerance, atol=tolerance
-                )
-                for name, parameter in actual.named_parameters():
-                    ref = (
-                        embedding.weight
-                        if name == "embed_tokens.weight"
-                        else (
-                            head.weight
-                            if name == "lm_head.weight"
-                            else dict(reference.named_parameters())[
-                                legacy_name(name) or name
-                            ]
-                        )
-                    )
-                    self.assertIsNotNone(parameter.grad, name)
-                    torch.testing.assert_close(
-                        parameter.grad, ref.grad, rtol=tolerance, atol=tolerance
-                    )
-
-    def test_cpu_legacy_composition(self):
-        for dtype in (torch.float32, torch.bfloat16):
-            self._parity("cpu", dtype)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
-    def test_cuda_legacy_composition(self):
-        for dtype in (torch.float32, torch.float16, torch.bfloat16):
-            self._parity("cuda", dtype)
 
     def test_recurrence_resets_at_block_boundaries(self):
         actual = build_draft_model(model_config())
@@ -245,6 +170,113 @@ class CanonicalDSparkTest(unittest.TestCase):
         )
         tied = build_draft_model(replace(config, tie_word_embeddings=True))
         self.assertIs(tied.embed_tokens.weight, tied.lm_head.weight)
+
+    def test_moe_layer_build_forward_backward_and_activation_checkpointing(self):
+        config = moe_model_config()
+        model = build_draft_model(config)
+        (layer,) = moe_layers(model)
+        self.assertIs(layer.config, config.mlp_configs["moe"])
+        checkpointed = copy.deepcopy(model)
+        checkpointed.gradient_checkpointing_enable()
+        args, previous = model_inputs(config)
+        output = model(*args, predecessor_ids=previous)
+        expected = checkpointed(*args, predecessor_ids=previous)
+        torch.testing.assert_close(
+            (expected.logits, expected.confidence_scores),
+            (output.logits, output.confidence_scores),
+            rtol=0,
+            atol=0,
+        )
+        # The MoE layer's routing travels out as a typed output; dense layers add none.
+        (routing,) = output.expert_routing
+        (expected_routing,) = expected.expert_routing
+        self.assertEqual(tuple(routing.expert_ids.shape), (16, 2))
+        self.assertEqual(tuple(routing.scores.shape), (16, 4))
+        self.assertTrue(routing.scores.requires_grad)
+        self.assertTrue(torch.equal(routing.expert_ids, expected_routing.expert_ids))
+        torch.testing.assert_close(
+            routing.scores, expected_routing.scores, rtol=0, atol=0
+        )
+        # Backprop through routing.scores too so checkpointing covers aux-loss gradients.
+        (
+            output.logits.sum()
+            + output.confidence_scores.sum()
+            + routing.scores.square().sum()
+        ).backward()
+        (
+            expected.logits.sum()
+            + expected.confidence_scores.sum()
+            + expected_routing.scores.square().sum()
+        ).backward()
+        dense = build_draft_model(model_config())
+        self.assertEqual(dense(*args, predecessor_ids=previous).expert_routing, ())
+        others = dict(checkpointed.named_parameters())
+        for name, parameter in model.named_parameters():
+            if not parameter.requires_grad:
+                continue
+            self.assertIsNotNone(parameter.grad, name)
+            torch.testing.assert_close(
+                parameter.grad, others[name].grad, rtol=0, atol=0
+            )
+
+    def test_moe_restore_keeps_the_fp32_expert_bias_and_checks_the_node(self):
+        config = moe_model_config()
+        model = build_draft_model(config)
+        (layer,) = moe_layers(model)
+        with torch.no_grad():
+            # Non-bf16-exact values verify fp32 precision survives a bf16 restore.
+            layer.gate.expert_bias.copy_(
+                torch.tensor([0.001, -0.002, 0.1234567, -0.0001])
+            )
+        args, previous = model_inputs(config)
+        output = model(*args, predecessor_ids=previous).logits
+        with TemporaryDirectory() as path:
+            model.save_pretrained(path)
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(dtype=dtype):
+                    restored = DSparkDraftModel.from_pretrained(path, dtype=dtype)
+                    (restored_layer,) = moe_layers(restored)
+                    self.assertEqual(restored_layer.gate.weight.dtype, dtype)
+                    self.assertEqual(
+                        restored_layer.gate.expert_bias.dtype, torch.float32
+                    )
+                    torch.testing.assert_close(
+                        restored_layer.gate.expert_bias,
+                        layer.gate.expert_bias,
+                        rtol=0,
+                        atol=0,
+                    )
+                    if dtype == torch.float32:
+                        result = restored(*args, predecessor_ids=previous).logits
+                        torch.testing.assert_close(result, output, rtol=0, atol=0)
+            # A node without the bias rejects a checkpoint that carries one.
+            config_path = Path(path, "config.json")
+            payload = json.loads(config_path.read_text())
+            payload["mlp_configs"]["moe"]["router"]["expert_bias"] = False
+            config_path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "unexpected_keys"):
+                DSparkDraftModel.from_pretrained(path)
+
+    def test_moe_load_infers_the_dtype_past_the_fixed_fp32_expert_bias(self):
+        self.assertEqual(TopKRouter.fixed_dtype_buffers, ("expert_bias",))
+        model = build_draft_model(moe_model_config(), dtype=torch.bfloat16)
+        with TemporaryDirectory() as path:
+            model.save_pretrained(path)
+            restored = load_draft(path)
+            (layer,) = moe_layers(restored)
+            self.assertEqual(layer.gate.weight.dtype, torch.bfloat16)
+            self.assertEqual(layer.gate.expert_bias.dtype, torch.float32)
+            self.assertEqual({p.dtype for p in restored.parameters()}, {torch.bfloat16})
+            # One bf16 weight rewritten as fp16 leaves no single dtype to follow.
+            (file,) = Path(path).glob("*.safetensors")
+            tensors = load_file(file)
+            name = next(k for k, t in tensors.items() if t.dtype == torch.bfloat16)
+            tensors[name] = tensors[name].half()
+            save_file(tensors, file, metadata={"format": "pt"})
+            with self.assertRaisesRegex(ValueError, "pass dtype explicitly"):
+                load_draft(path)
+            explicit = load_draft(path, dtype=torch.bfloat16)
+            self.assertEqual(explicit.state_dict()[name].dtype, torch.bfloat16)
 
 
 if __name__ == "__main__":

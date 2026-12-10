@@ -17,13 +17,14 @@ from unittest import mock
 import torch
 from torch import nn
 
+from specforge.algorithms.objectives.base import ObjectiveModel, ObjectiveResult
 from specforge.runtime.contracts import TrainBatch
-from specforge.training.strategies.base import (
-    DFlashTrainStrategy,
-    DominoTrainStrategy,
-    DSparkTrainStrategy,
-    StepContext,
-    StepOutput,
+from specforge.training.contracts import StepContext
+from tests.test_runtime._fixtures import (
+    FakeProgram,
+    fake_spec,
+    forward_program,
+    train_window,
 )
 
 CUDA = torch.cuda.is_available()
@@ -31,49 +32,37 @@ _CTX = StepContext(global_step=5, total_steps=100, collect_detailed_metrics=Fals
 
 
 def _tiny_dflash2(attention_backend, *, sliding):
-    from transformers import Qwen3Config
+    from dataclasses import replace
 
-    from specforge.algorithms.common.dflash_family_model import OnlineDFlashModel
-    from specforge.modeling.draft.dflash2 import DFlash2DraftModel
+    from specforge.algorithms.objectives import build_objective_model
+    from specforge.modeling import build_draft_model
+    from tests.test_modeling.test_canonical_dflash2 import dflash2_config
 
-    config = Qwen3Config(
-        architectures=["DFlash2DraftModel"],
+    config = dflash2_config()
+    config = replace(
+        config,
         hidden_size=64,
-        intermediate_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        num_hidden_layers=2,
-        num_target_layers=4,
-        head_dim=16,
-        max_position_embeddings=512,
-        vocab_size=64,
-        layer_types=["sliding_attention" if sliding else "full_attention"] * 2,
-        sliding_window=32 if sliding else None,
-        use_sliding_window=sliding,
-        dflash_config={
-            "block_size": 4,
-            "conv_group_size": 4,
-            "conv_kernel_size": 2,
-            "mask_token_id": 63,
-            "selector_rank": 4,
-            "selector_top_k": 3,
-            "target_layer_ids": [1, 2],
+        attention_configs={
+            "full": replace(
+                config.attention_configs["full"],
+                head_dim=16,
+                is_causal=sliding,
+                sliding_window=32 if sliding else None,
+            )
         },
+        mlp_configs={
+            "dense": replace(config.mlp_configs["dense"], intermediate_size=128)
+        },
+        spec_config=replace(
+            config.spec_config,
+            target_features=replace(config.spec_config.target_features, hidden_size=64),
+            block=replace(config.spec_config.block, block_size=4),
+        ),
     )
-    config._attn_implementation = attention_backend
-    device = torch.device("cuda")
-    draft = DFlash2DraftModel(config).to(device, torch.bfloat16)
-    return OnlineDFlashModel(
-        draft_model=draft,
-        target_lm_head=nn.Linear(64, 64, bias=False).to(device, torch.bfloat16),
-        target_embed_tokens=nn.Embedding(64, 64).to(device, torch.bfloat16),
-        mask_token_id=63,
-        block_size=4,
-        attention_backend=attention_backend,
-        num_anchors=16,
-        loss_decay_gamma=7.0,
-        selector_loss_alpha=1.0,
-    ).to(device)
+    draft = build_draft_model(
+        config, backend=attention_backend, device="cuda", dtype=torch.bfloat16
+    )
+    return build_objective_model(draft, options=dict(num_anchors=16))
 
 
 def _features(seq_len=256, seed=0):
@@ -99,8 +88,8 @@ def _batch(loss_mask_device):
     )
 
 
-def _micro_step(strategy, batch):
-    strategy.forward_loss(batch, _CTX).loss.backward()
+def _micro_step(model, batch):
+    forward_program(model, batch, _CTX).loss.backward()
 
 
 class _CountSyncs:
@@ -126,52 +115,49 @@ class _CountSyncs:
         )
 
 
-class _RecordingModel(nn.Module):
-    """Captures what a DFlash-family strategy hands its model."""
+class _RecordingModel(ObjectiveModel):
+    """Captures the batch a DFlash-family objective model is handed."""
 
     def __init__(self):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(()))
+        from types import SimpleNamespace
+
+        from specforge.algorithms.objectives.inputs import prepare_anchor_capacity
+        from specforge.algorithms.objectives.registry import TrainingRequirements
+        from tests.test_config.draft_fixtures import draft_config
+
+        draft = nn.Linear(4, 4)
+        draft.config = SimpleNamespace(draft=draft_config())
+        draft._no_split_modules = []
+        super().__init__(
+            draft,
+            objective=None,
+            registration=SimpleNamespace(
+                inputs=("input_ids", "loss_mask", "hidden_states"),
+                training=TrainingRequirements(host_inputs=prepare_anchor_capacity),
+            ),
+            name="dflash",
+            loss_configuration=None,
+        )
         self.kwargs = None
 
-    def forward(self, **kwargs):
-        self.kwargs = kwargs
-        loss = self.weight * kwargs["hidden_states"].float().sum()
-        return loss, torch.zeros(()), {}
+    def forward(self, batch, **kwargs):
+        self.kwargs = batch
+        loss = self.draft_model(batch["hidden_states"]).sum()
+        return ObjectiveResult(loss, loss.new_ones(()))
 
 
 class TestHostAnchorSizing(unittest.TestCase):
-    """CPU: every DFlash-family strategy sizes anchors from a host loss mask."""
-
-    def test_strategies_pass_host_anchor_width_with_device_hidden_states(self):
+    def test_host_anchor_width_includes_padding(self):
         device = "cuda" if CUDA else "cpu"
-        loss_mask = torch.tensor([[1, 1, 0, 1, 1, 1], [1, 0, 1, 0, 1, 1]])
-        tensors = {
-            "input_ids": torch.zeros(2, 6, dtype=torch.long),
-            "loss_mask": loss_mask,
-            "hidden_states": torch.randn(2, 6, 4, device=device),
-            "target_last_hidden_states": torch.randn(2, 6, 4, device=device),
-        }
-        for strategy_type in (
-            DFlashTrainStrategy,
-            DSparkTrainStrategy,
-            DominoTrainStrategy,
-        ):
-            with self.subTest(strategy=strategy_type.name):
-                model = _RecordingModel().to(device)
-                strategy = strategy_type(model)
-                strategy.forward_loss(
-                    TrainBatch(
-                        sample_ids=["a", "b"],
-                        strategy=strategy.name,
-                        tensors=tensors,
-                        metadata={},
-                    ),
-                    _CTX,
-                )
-                # Row 0 has anchors at 0, 3, 4; row 1 only at 4.
-                self.assertEqual(model.kwargs["max_valid_anchors"], 3)
-                self.assertEqual(model.kwargs["loss_mask"].device.type, device)
+        tensors = dict(
+            input_ids=torch.zeros(2, 6, dtype=torch.long),
+            loss_mask=torch.tensor([[1, 1, 0, 1, 1, 1], [1, 0, 1, 0, 1, 1]]),
+            hidden_states=torch.randn(2, 6, 4, device=device),
+        )
+        model = _RecordingModel().to(device)
+        forward_program(model, TrainBatch(["a", "b"], "dflash", tensors), _CTX)
+        self.assertEqual(model.kwargs["anchor_capacity"].numel(), 3)
+        self.assertEqual(model.kwargs["loss_mask"].device.type, device)
 
 
 @unittest.skipUnless(CUDA, "requires CUDA")
@@ -179,33 +165,33 @@ class TestDFlashMicroStepSyncs(unittest.TestCase):
     def test_micro_step_is_sync_free_with_host_loss_mask(self):
         for backend, sliding in (("sdpa", False), ("flex_attention", True)):
             with self.subTest(backend=backend, sliding=sliding):
-                strategy = DFlashTrainStrategy(_tiny_dflash2(backend, sliding=sliding))
+                model = _tiny_dflash2(backend, sliding=sliding)
                 for _ in range(2):  # compile / allocator warm-up
-                    _micro_step(strategy, _batch("cpu"))
+                    _micro_step(model, _batch("cpu"))
                 batch = _batch("cpu")
                 torch.cuda.synchronize()
                 torch.cuda.set_sync_debug_mode("error")
                 try:
-                    _micro_step(strategy, batch)
+                    _micro_step(model, batch)
                 finally:
                     torch.cuda.set_sync_debug_mode("default")
 
     def test_device_loss_mask_still_falls_back_to_a_detected_sync(self):
-        strategy = DFlashTrainStrategy(_tiny_dflash2("sdpa", sliding=False))
-        _micro_step(strategy, _batch("cpu"))
+        model = _tiny_dflash2("sdpa", sliding=False)
+        _micro_step(model, _batch("cpu"))
         batch = _batch("cuda")
         torch.cuda.synchronize()
         torch.cuda.set_sync_debug_mode("error")
         try:
             with self.assertRaisesRegex(RuntimeError, "synchronizing"):
-                strategy.forward_loss(batch, _CTX)
+                forward_program(model, batch, _CTX)
         finally:
             torch.cuda.set_sync_debug_mode("default")
 
     def test_pinned_mooncake_batches_feed_a_sync_free_micro_step(self):
-        from specforge.algorithms.common.hidden_states_data import build_collator
         from specforge.runtime.data_plane.feature_dataloader import FeatureDataLoader
         from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
+        from specforge.training.canonical_data import build_collator
         from tests.test_runtime.test_mooncake_store import _FakeMooncakeStore, _meta
 
         store = MooncakeFeatureStore(
@@ -225,7 +211,7 @@ class TestDFlashMicroStepSyncs(unittest.TestCase):
             store,
             refs=refs,
             batch_size=2,
-            collate_fn=build_collator(),
+            collate_fn=build_collator(keys=("input_ids", "hidden_states", "loss_mask")),
             device=store.consumer_device(),
             num_workers=1,
             pin_memory=True,
@@ -252,57 +238,58 @@ class TestDFlashMicroStepSyncs(unittest.TestCase):
                 atol=0,
             )
 
-        strategy = DFlashTrainStrategy(_tiny_dflash2("sdpa", sliding=False))
-        _micro_step(strategy, _batch("cpu"))
+        model = _tiny_dflash2("sdpa", sliding=False)
+        _micro_step(model, _batch("cpu"))
         torch.cuda.synchronize()
         torch.cuda.set_sync_debug_mode("error")
         try:
-            _micro_step(strategy, batch)
+            _micro_step(model, batch)
         finally:
             torch.cuda.set_sync_debug_mode("default")
 
 
-class _WeightedStrategy:
-    """Scalar-loss strategy with ``loss_terms`` and a host schedule metric."""
+class _WeightedProgram(FakeProgram):
+    """Loss terms with their own denominator and a host schedule value.
 
-    name = "weighted"
+    The schedule value is reported as a ratio over the loss denominator, so it
+    is formed on the device.
+    """
 
-    def __init__(self, model, denominator):
-        self.model = model
+    def __init__(self, denominator):
+        super().__init__()
+        self.layers = nn.Sequential(nn.Linear(16, 32), nn.GELU(), nn.Linear(32, 8))
         self.denominator = denominator
 
-    def trainable_module(self):
-        return self.model
-
-    def forward_loss(self, batch, ctx=None):
-        numerator = self.model(batch.tensors["x"]).float().square().sum()
+    def forward(
+        self, tensors, *, step, total_steps, collect_detailed_metrics, **replay
+    ):
+        numerator = self.layers(tensors["x"]).float().square().sum()
         denominator = torch.full_like(numerator, self.denominator).detach()
-        return StepOutput(
-            loss=numerator / denominator,
-            metrics={"lambda_base": 0.25},
-            ratio_metrics={"acc": (numerator.detach(), denominator)},
-            loss_terms=(numerator, denominator),
+        return ObjectiveResult(
+            numerator,
+            denominator,
+            ratios={
+                "acc": (numerator.detach(), denominator),
+                "lambda_base": (0.25 * denominator, denominator),
+            },
         )
 
 
-def _boundary_core(*, denominator=4.0, accumulation_steps=2):
+def _boundary_runner(*, denominator=4.0):
     from specforge.optimizer import BF16Optimizer
     from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
-    from specforge.training.controller import TrainerCore
+    from specforge.training.runner import DataParallelRunner
 
     torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(16, 32), nn.GELU(), nn.Linear(32, 8)).to(
-        "cuda", torch.bfloat16
-    )
+    program = _WeightedProgram(denominator).to("cuda", torch.bfloat16)
     backend = FSDPTrainingBackend(
         ParallelConfig(),
         optimizer_factory=lambda module: BF16Optimizer(
             module, lr=1e-3, max_grad_norm=0.05, total_steps=10, warmup_ratio=0.0
         ),
     )
-    backend.prepare_model(model, wrap=False)
-    strategy = _WeightedStrategy(model, denominator)
-    return TrainerCore(strategy, backend, accumulation_steps=accumulation_steps)
+    backend.prepare_model(program, wrap=False)
+    return DataParallelRunner(program, backend, fake_spec("x", name="weighted"))
 
 
 def _x_batch():
@@ -316,42 +303,45 @@ def _x_batch():
 
 @unittest.skipUnless(CUDA, "requires CUDA")
 class TestOptimizerBoundarySyncs(unittest.TestCase):
-    def _boundary_syncs(self, core):
+    def _boundary_syncs(self, runner):
+        """Count the synchronizations inside a window and at its boundary."""
+        ctx = StepContext(accumulation_steps=2)
         for _ in range(2):  # warm up fused AdamW state and the allocator
-            for _ in range(core.accumulation_steps):
-                core.train_step(_x_batch())
-        batches = [_x_batch() for _ in range(core.accumulation_steps)]
+            train_window(runner, [_x_batch(), _x_batch()])
+        batches = [_x_batch(), _x_batch()]
         with _CountSyncs() as micro:
-            core.train_step(batches[0])
+            inside = runner.forward_backward(batches[0], ctx, is_boundary=False)
         with _CountSyncs() as boundary:
-            result = core.train_step(batches[1])
-        self.assertTrue(result.optimizer_stepped)
+            pending = runner.forward_backward(batches[1], ctx, is_boundary=True)
+            runner.apply_step(pending)
+        self.assertIsNone(inside)
+        self.assertIsNotNone(pending)
         return micro.count, boundary.count
 
     def test_optimizer_step_synchronizes_the_host_once(self):
-        core = _boundary_core()
-        self.assertTrue(core.backend.checks_loss_denominator)
-        self.assertEqual(self._boundary_syncs(core), (0, 1))
+        runner = _boundary_runner()
+        self.assertTrue(runner.backend.checks_loss_denominator)
+        self.assertEqual(self._boundary_syncs(runner), (0, 1))
 
-    def test_dp_boundary_reduces_host_scalars_without_extra_syncs(self):
-        core = _boundary_core()
+    def test_dp_boundary_reduces_device_metrics_without_extra_syncs(self):
+        runner = _boundary_runner()
         with (
             mock.patch("torch.distributed.is_available", return_value=True),
             mock.patch("torch.distributed.is_initialized", return_value=True),
             mock.patch("torch.distributed.get_world_size", return_value=2),
             mock.patch("torch.distributed.all_reduce"),
         ):
-            self.assertEqual(self._boundary_syncs(core), (0, 1))
+            self.assertEqual(self._boundary_syncs(runner), (0, 1))
 
     def test_invalid_denominator_still_refuses_to_step(self):
         for denominator in (0.0, -1.0, float("nan"), float("inf")):
             with self.subTest(denominator=denominator):
-                core = _boundary_core(denominator=denominator, accumulation_steps=1)
-                optimizer = core.backend.optimizer
+                runner = _boundary_runner(denominator=denominator)
+                optimizer = runner.backend.optimizer
                 weights = [p.detach().clone() for p in optimizer.model_params]
                 scheduler_epoch = optimizer.scheduler.last_epoch
                 with self.assertRaisesRegex(ValueError, "finite and positive"):
-                    core.train_step(_x_batch())
+                    train_window(runner, [_x_batch()])
                 self.assertFalse(optimizer.optimizer.state)
                 self.assertEqual(optimizer.scheduler.last_epoch, scheduler_epoch)
                 for before, param in zip(weights, optimizer.model_params):

@@ -9,7 +9,6 @@ import torch
 from specforge.config.draft.architecture.domino import GRUHeadSpec
 from specforge.modeling.draft.heads import DominoGRUHead
 from specforge.modeling.draft.pretrained import DraftPreTrainedModel
-from tests.test_modeling.test_domino_model import _bare_domino
 from tests.test_modeling.test_draft_pretrained import model_config
 
 
@@ -23,7 +22,42 @@ class DFlashDraftModel(DraftPreTrainedModel):
 
 
 class DominoGRUTest(unittest.TestCase):
-    def test_aligned_head_matches_legacy_interface_for_both_label_conventions(self):
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.backends.cudnn.is_available(),
+        "requires cuDNN",
+    )
+    def test_gru_preserves_flat_parameter_views(self):
+        gru = DominoGRUHead(
+            GRUHeadSpec(hidden_size=3, projection_size=2),
+            hidden_size=4,
+            vocab_size=7,
+            device="cuda",
+        ).prefix_gru
+        params = dict(gru.named_parameters())
+        flat = torch.cat(
+            [p.detach().flatten() for p in params.values()]
+        ).requires_grad_()
+        views = {
+            name: chunk.view_as(p)
+            for (name, p), chunk in zip(
+                params.items(), flat.split([p.numel() for p in params.values()])
+            )
+        }
+        inputs = torch.randn(2, 5, 4, device="cuda")
+        expected, _ = gru(inputs)
+        actual, _ = torch.func.functional_call(gru, views, (inputs,))
+        for view in views.values():
+            self.assertEqual(
+                view.untyped_storage().data_ptr(), flat.untyped_storage().data_ptr()
+            )
+        torch.testing.assert_close(actual, expected)
+        expected_grads = torch.autograd.grad(expected.sum(), tuple(params.values()))
+        (grad,) = torch.autograd.grad(actual.sum(), flat)
+        torch.testing.assert_close(
+            grad, torch.cat([g.flatten() for g in expected_grads])
+        )
+
+    def test_aligned_head_matches_explicit_gru_for_both_label_conventions(self):
         cases = [("cpu", torch.float32), ("cpu", torch.bfloat16)]
         if torch.cuda.is_available():
             cases.extend(
@@ -36,11 +70,25 @@ class DominoGRUTest(unittest.TestCase):
                     with self.subTest(
                         device=device, dtype=dtype, shifted=shifted, prefix=prefix
                     ):
-                        legacy = _bare_domino().to(device=device, dtype=dtype)
-                        legacy.shift_label, legacy.pure_draft_prefix_len = (
-                            shifted,
-                            prefix,
+                        legacy = torch.nn.Module()
+                        legacy.prefix_gru = torch.nn.GRU(
+                            4,
+                            3,
+                            batch_first=True,
+                            bias=False,
+                            device=device,
+                            dtype=dtype,
                         )
+                        legacy.embed_proj = torch.nn.Sequential(
+                            torch.nn.Linear(
+                                7, 2, bias=False, device=device, dtype=dtype
+                            ),
+                            torch.nn.SiLU(),
+                            torch.nn.Linear(
+                                2, 7, bias=False, device=device, dtype=dtype
+                            ),
+                        )
+                        legacy.suffix_start = prefix + (0 if shifted else 1)
                         head = DominoGRUHead(
                             GRUHeadSpec(hidden_size=3, projection_size=2),
                             hidden_size=4,
@@ -72,14 +120,6 @@ class DominoGRUTest(unittest.TestCase):
                                 ),
                                 -1,
                             )
-                        )
-                        torch.testing.assert_close(
-                            legacy.compute_correction_logits(
-                                prev_token_embeddings=embeddings, hidden_states=hidden
-                            ),
-                            expected,
-                            rtol=0,
-                            atol=0,
                         )
                         actual = head(
                             other_hidden[:, :, legacy.suffix_start :],
@@ -129,14 +169,14 @@ class DominoGRUTest(unittest.TestCase):
             device="meta",
         )
         head.to_empty(device="cpu")
-        head.prefix_gru.reset_draft_parameters()
+        head.prefix_gru.reset_draft_parameters(initializer_range=0.02)
         for parameter in head.prefix_gru.parameters():
             self.assertTrue(torch.isfinite(parameter).all())
             self.assertLessEqual(parameter.abs().max().item(), 3**-0.5)
             with torch.no_grad():
                 parameter.fill_(7)
             parameter._is_hf_initialized = True
-        head.prefix_gru.reset_draft_parameters()
+        head.prefix_gru.reset_draft_parameters(initializer_range=0.02)
         for parameter in head.prefix_gru.parameters():
             torch.testing.assert_close(parameter, torch.full_like(parameter, 7))
 

@@ -23,7 +23,7 @@ class TestCliConfigBuild(unittest.TestCase):
         torch.manual_seed(0)
         from tests.test_runtime import _fixtures as fx
 
-        fx.build_single_rank_distributed(port="29582")
+        topology = fx.build_single_rank_distributed(port="29582")
 
         import yaml
 
@@ -38,9 +38,9 @@ class TestCliConfigBuild(unittest.TestCase):
         feat_dir = fx.write_offline_files(os.path.join(workdir, "features"), n=4)
 
         run_config = {
+            "draft": cfg_path,
             "model": {
                 "target_model_path": target_dir,
-                "draft_model_config": cfg_path,
                 "vocab_mapping_path": vocab_path,
                 # fixture target dir holds only the lm_head, not an embedding
                 "load_target_embedding": False,
@@ -49,7 +49,7 @@ class TestCliConfigBuild(unittest.TestCase):
             "training": {
                 "batch_size": 2,
                 "accumulation_steps": 1,
-                "ttt_length": 3,
+                "objective_options": {"ttt_length": 3},
                 "max_steps": 4,
                 "max_checkpoints": 2,
                 "log_interval": 1,
@@ -62,7 +62,7 @@ class TestCliConfigBuild(unittest.TestCase):
             yaml.safe_dump(run_config, f)
 
         cfg = load_config(yaml_path, ["training.max_steps=2"])  # override applies
-        run = build_application_run(resolve_run(cfg))
+        run = build_application_run(resolve_run(cfg), topology=topology)
         trainer = run.trainer
 
         # package-level assembly is the single wiring the CLI executes
@@ -72,8 +72,8 @@ class TestCliConfigBuild(unittest.TestCase):
         self.assertEqual(trainer.max_checkpoints, 2)
         self.assertEqual(trainer.output_dir, run_config["output_dir"])
         self.assertEqual(trainer.batch_size, 2)
-        self.assertEqual(trainer.core.accumulation_steps, 1)
-        self.assertEqual(trainer.core.strategy.name, "eagle3")
+        self.assertEqual(trainer.accumulation_steps, 1)
+        self.assertEqual(trainer.runner.spec.name, "eagle3")
 
         # and it actually trains to the configured step cap
         step = run.run()
@@ -88,16 +88,23 @@ class TestCliDispatch(unittest.TestCase):
         from specforge.application import ResolvedRun
         from specforge.cli import main
         from specforge.config import Config
+        from specforge.config.draft.codec import encode_config
+        from tests.test_config.draft_fixtures import draft_config
 
         cfg = Config.model_validate(
             {
-                "model": {"target_model_path": "t", "draft_model_config": "d"},
+                "draft": encode_config(draft_config()),
+                "model": {"target_model_path": "t"},
                 "data": {"hidden_states_path": "/features"},
-                "training": {"strategy": "dflash"},
+                "training": {"objective": "dflash"},
             }
         )
         with (
             mock.patch("specforge.cli.load_config", return_value=cfg) as load,
+            mock.patch(
+                "specforge.training.model_loading.training_target_config",
+                return_value=None,
+            ),
             mock.patch("specforge.cli._train", return_value=3) as train,
         ):
             self.assertEqual(main(["train", "--config", "run.yaml"]), 0)
@@ -105,7 +112,7 @@ class TestCliDispatch(unittest.TestCase):
         train.assert_called_once()
         resolved = train.call_args.args[0]
         self.assertIsInstance(resolved, ResolvedRun)
-        self.assertEqual(resolved.config, cfg)
+        self.assertEqual(resolved.config.draft, cfg.draft)
         self.assertEqual(resolved.algorithm.name, "dflash")
 
 

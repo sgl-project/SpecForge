@@ -27,9 +27,14 @@ from .conv import ConvSpec, GroupedCausalConvSpec
 from .conv.constraints import validate_grouped_causal
 from .layer import KIND_BY_REFERENCE_FIELD
 from .logits import MuPLogitTransformSpec, NoLogitTransformSpec, TargetLogitSpec
-from .mlp import DenseFFNSpec, FFNSpec
+from .mlp import DenseFFNSpec, FFNSpec, MoEFFNSpec
 from .norm import NormSpec, RMSNormSpec
-from .residual import ResidualSpec, StandardResidualSpec
+from .residual import (
+    GatedHCResidualSpec,
+    MHCResidualSpec,
+    ResidualSpec,
+    StandardResidualSpec,
+)
 from .rope import (
     DefaultRoPESpec,
     DynamicNTKRoPESpec,
@@ -226,8 +231,11 @@ for _kind, _schema in (
     ("attention", MHASpec),
     ("attention", MLASpec),
     ("mlp", DenseFFNSpec),
+    ("mlp", MoEFFNSpec),
     ("norm", RMSNormSpec),
     ("residual", StandardResidualSpec),
+    ("residual", MHCResidualSpec),
+    ("residual", GatedHCResidualSpec),
     ("rope", DefaultRoPESpec),
     ("rope", LinearRoPESpec),
     ("rope", NoRoPESpec),

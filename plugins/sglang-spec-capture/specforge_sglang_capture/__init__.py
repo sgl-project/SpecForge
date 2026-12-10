@@ -12,8 +12,9 @@ Installed into the SGLang environment, SGLang's ``load_plugins()`` calls
 :func:`register` in every process (entry point group ``sglang.srt.plugins``).
 Capture is enabled only when ``SPECFORGE_SPEC_CAPTURE=1``; the server must also
 run with ``--enable-return-aux-hidden-states`` (plus ``--speculative-algorithm``
-naming the capture convention), ``--return-hidden-states-mode full``
-and ``--chunked-prefill-size -1`` (checked when the scheduler starts).
+naming the capture convention) and ``--return-hidden-states-mode full``
+(checked when the scheduler starts). Both unchunked (``--chunked-prefill-size -1``)
+and chunked prefills are supported.
 """
 
 from __future__ import annotations
@@ -69,6 +70,12 @@ def _capture_internal_state(result, scheduler, *args, **kwargs):
         result.internal_state["spec_capture_backend"] = "plugin"
         result.internal_state["spec_capture_method"] = runtime.capture_method
         result.internal_state["spec_capture_aux_layer_ids"] = runtime.sink.aux_layer_ids
+        if runtime.sink.aux_hidden_source is not None:
+            result.internal_state["spec_capture_aux_hidden_source"] = (
+                runtime.sink.aux_hidden_source
+            )
+        if runtime.mtp_hidden_enabled:
+            result.internal_state["spec_capture_mtp_hidden"] = True
         if runtime.is_writer:
             control = runtime.sink.control_endpoint()
             if control is not None:

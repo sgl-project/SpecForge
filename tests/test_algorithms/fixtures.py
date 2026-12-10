@@ -1,0 +1,43 @@
+"""Resolved canonical capture contracts for runtime tests."""
+
+from pathlib import Path
+
+from specforge.algorithms.registry import AlgorithmRegistry
+from specforge.config import Config
+from specforge.config.draft.codec import encode_config
+from specforge.training.canonical import resolve_run
+from tests.test_config.test_draft_mtp_spec import mtp_config
+
+PRESETS = Path(__file__).resolve().parents[2] / "specforge/config/draft/presets"
+
+
+def builtin_algorithm_registry(*, teacher_metrics=False, ttt_length=7):
+    registrations = []
+    for name in ("eagle3", "peagle", "dflash", "domino", "dspark", "dspine", "mtp"):
+        if name == "mtp":
+            draft = encode_config(mtp_config())
+        elif name == "dspine":
+            from tests.test_modeling.dspine_fixtures import model_config
+
+            draft = encode_config(model_config())
+        else:
+            draft = str(PRESETS / f"qwen3-8b-{name}.yaml")
+        cfg = Config.model_validate(
+            dict(
+                draft=draft,
+                model=dict(target_model_path="target"),
+                data=dict(hidden_states_path="features"),
+                training=dict(
+                    objective_options=(
+                        {"ttt_length": ttt_length} if name == "eagle3" else {}
+                    ),
+                    loss=(
+                        {"terms": {"token": {"kind": "lk"}}}
+                        if teacher_metrics and name == "dflash"
+                        else {}
+                    ),
+                ),
+            )
+        )
+        registrations.append(resolve_run(cfg)[1])
+    return AlgorithmRegistry(registrations)

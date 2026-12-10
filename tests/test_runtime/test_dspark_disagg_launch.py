@@ -4,7 +4,7 @@
 The real DSpark producer requires SGLang server capture. This test starts at the
 same Mooncake ``SampleRef`` boundary with shape-real synthetic server features,
 then exercises the production ref distributor, durable acknowledgements,
-DSpark strategy, FSDP forward/backward, and BF16 optimizer step. No network or
+DSpark objective, FSDP forward/backward, and BF16 optimizer step. No network or
 external model is required.
 """
 
@@ -14,7 +14,7 @@ import unittest
 
 import torch
 
-from specforge.algorithms.builtin import builtin_algorithm_registry
+from tests.test_algorithms.fixtures import builtin_algorithm_registry
 from tests.test_runtime.test_mooncake_store import _FakeMooncakeStore
 
 CUDA = torch.cuda.is_available()
@@ -26,7 +26,7 @@ class TestDSparkDisaggregatedLaunch(unittest.TestCase):
     def test_synthetic_server_features_train_through_canonical_consumer(self):
         from tests.test_runtime import _fixtures as fx
 
-        fx.build_single_rank_distributed(port="29579")
+        topology = fx.build_single_rank_distributed(port="29579")
 
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
@@ -36,7 +36,7 @@ class TestDSparkDisaggregatedLaunch(unittest.TestCase):
         from specforge.runtime.data_plane.streaming_ref_channel import (
             StreamingRefChannel,
         )
-        from specforge.training.strategies.base import DSparkTrainStrategy
+        from specforge.training.program import program_spec
 
         torch.manual_seed(17)
         torch.cuda.manual_seed_all(17)
@@ -63,6 +63,7 @@ class TestDSparkDisaggregatedLaunch(unittest.TestCase):
         logged_metrics = []
 
         trainer = build_disagg_online_consumer(
+            topology=topology,
             algorithm=ALGORITHM,
             feature_store=consumer_store,
             channel=channel,
@@ -74,6 +75,7 @@ class TestDSparkDisaggregatedLaunch(unittest.TestCase):
                 warmup_ratio=0.0,
                 total_steps=1,
             ),
+            runtime=fx.reference_runtime(torch.bfloat16),
             run_id="dspark-e2e",
             output_dir=os.path.join(workdir, "out"),
             batch_size=1,
@@ -85,12 +87,13 @@ class TestDSparkDisaggregatedLaunch(unittest.TestCase):
             log_interval=1,
         )
 
-        strategy = trainer.core.strategy
-        self.assertIsInstance(strategy, DSparkTrainStrategy)
-        self.assertIsInstance(strategy.trainable_module(), FSDP)
+        program = trainer.runner.program
+        self.assertIsInstance(program, FSDP)
+        self.assertIs(program.module, model)
+        self.assertEqual(trainer.runner.spec, program_spec(model))
         self.assertEqual(
             {cls.__name__ for cls in trainer.backend.auto_wrap_block_classes},
-            {"Qwen3DFlashDecoderLayer"},
+            {"DecoderLayer"},
         )
         before = [
             parameter.detach().float().clone()
@@ -153,7 +156,13 @@ class TestDSparkDisaggregatedLaunch(unittest.TestCase):
         for name in ("loss", "ce_loss", "l1_loss", "confidence_loss"):
             self.assertIn(name, logged_metrics[-1])
             self.assertTrue(torch.isfinite(torch.tensor(logged_metrics[-1][name])))
-        marker = trainer.dataflow_controller.store.durable_marker()
+        from specforge.runtime.control_plane.metadata_store import SQLiteMetadataStore
+
+        reopened_store = SQLiteMetadataStore(os.path.join(workdir, "consumer.sqlite"))
+        try:
+            marker = reopened_store.durable_marker()
+        finally:
+            reopened_store.close()
         self.assertEqual(marker["global_step"], 1)
         self.assertEqual(
             marker["acked"],

@@ -12,7 +12,12 @@ from specforge.config.draft.architecture.domino import GRUHeadSpec
 
 
 class _PrefixGRU(nn.GRU):
-    def reset_draft_parameters(self):
+    def flatten_parameters(self):
+        # cuDNN packing rebinds each weight to a private buffer; a sharding
+        # runtime lends views of its own storage, which would then go stale
+        return
+
+    def reset_draft_parameters(self, *, initializer_range: float) -> None:
         # Match nn.GRU's uniform initialization while respecting HF load flags.
         bound = 1 / math.sqrt(self.hidden_size)
         for parameter in self.parameters():
