@@ -60,8 +60,11 @@ spec_config:
     block_size: 7
   target_features:
     hidden_size: 6144
-    # 154856 is an unused padded row in the GLM tokenizer; use a live token id.
-    mask_token_id: 154852
+    # GLM-5.2 tokenizer: 154856 is outside len(tokenizer)=154856.  Both
+    # [MASK]=154821 and <|begin_of_box|>=154852 are near-zero padded rows
+    # (embedding norm ~3e-3), so [MASK] is not usable either.  [gMASK]=154822
+    # is a live mask token (embedding norm ~0.56).
+    mask_token_id: 154822
     target_layer_ids:
     - 1
     - 19
