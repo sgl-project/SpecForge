@@ -3,6 +3,7 @@
 import io
 import os
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -60,6 +61,28 @@ class DistributedTeardownTest(unittest.TestCase):
             clean = destroy_distributed(topology, abort=True, timeout=0.05)
             self.assertTrue(entered.is_set())
             self.assertFalse(clean)
+        finally:
+            release.set()
+
+    def test_abort_teardown_shares_deadline_across_multiple_groups(self):
+        release = threading.Event()
+
+        class _HangingGroup:
+            def abort(self):
+                release.wait(timeout=5.0)
+
+        topology = Topology(
+            tp_group=_HangingGroup(),
+            dp_group=_HangingGroup(),
+            world_group=_HangingGroup(),
+        )
+        started = time.monotonic()
+        try:
+            clean = destroy_distributed(topology, abort=True, timeout=0.1)
+            elapsed = time.monotonic() - started
+            self.assertFalse(clean)
+            # Total wait is bounded by one shared budget, not 3x per-group.
+            self.assertLess(elapsed, 0.25)
         finally:
             release.set()
 

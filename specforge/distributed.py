@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -165,6 +166,9 @@ def init_distributed(
         timeout(int): Timeout for collective communication in minutes
         tp_size(int): The degree of tensor parallelism
     """
+    # Validate teardown timeout at startup so a bad env value cannot interrupt
+    # failure teardown later.
+    _teardown_timeout_s()
     device_type = get_device_type()
     backend = _distributed_backend(device_type)
     # HCCL requires the process to bind its local NPU before process-group
@@ -329,6 +333,7 @@ def destroy_distributed(
     Returns ``False`` when an abort teardown did not complete in time.
     """
     limit = (_teardown_timeout_s() if timeout is None else timeout) if abort else None
+    deadline = None if limit is None else time.monotonic() + limit
     clean = True
     seen = set()
     for group in (
@@ -357,10 +362,11 @@ def destroy_distributed(
         if not abort:
             _teardown()
             continue
-        if not _run_teardown_bounded(_teardown, limit):
+        remaining = max(0.0, deadline - time.monotonic())
+        if not _run_teardown_bounded(_teardown, remaining):
             clean = False
             print_with_rank(
                 f"destroy_distributed: group teardown exceeded "
-                f"{limit}s, abandoning it"
+                f"{limit}s budget, abandoning it"
             )
     return clean
