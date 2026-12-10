@@ -193,6 +193,50 @@ class CheckpointLayoutTest(unittest.TestCase):
             ):
                 TensorStore(snapshot)
 
+    def test_weight_map_accepts_huggingface_shared_blob_store(self):
+        # huggingface_hub 2.5+: snapshot -> repo blobs/<etag> -> <cache>/blobs/<xx>/<hash>.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "hub"
+            repo = cache / "models--org--name"
+            snapshot = repo / "snapshots" / "9f1c0b7"
+            repo_blobs = repo / "blobs"
+            store = cache / "blobs"
+            snapshot.mkdir(parents=True)
+            repo_blobs.mkdir()
+            (store / "ab").mkdir(parents=True)
+            marker = store / ".huggingface-shared-blobs"
+            marker.write_text("1")
+
+            shard = "model-00001-of-00001.safetensors"
+            payload = {"model.embed_tokens.weight": torch.full((2, 2), 2.25)}
+            stored = store / "ab" / ("ab" + "c" * 62)
+            save_file(payload, str(stored))
+            self._symlink(
+                os.path.join("..", "..", "blobs", "ab", stored.name),
+                repo_blobs / ("d" * 64),
+            )
+            self._symlink(os.path.join("..", "..", "blobs", "d" * 64), snapshot / shard)
+            index_blob = repo_blobs / ("e" * 40)
+            index_blob.write_text(
+                json.dumps({"weight_map": {"model.embed_tokens.weight": shard}})
+            )
+            self._symlink(
+                os.path.join("..", "..", "blobs", index_blob.name),
+                snapshot / "model.safetensors.index.json",
+            )
+
+            torch.testing.assert_close(
+                TensorStore(snapshot).read("model.embed_tokens.weight"),
+                payload["model.embed_tokens.weight"],
+            )
+
+            # Without the store marker the same layout is refused.
+            marker.unlink()
+            with self.assertRaisesRegex(
+                ValueError, "weight_map values must be shard file names"
+            ):
+                TensorStore(snapshot)
+
     def test_glob_metacharacters_in_checkpoint_dir_stay_isolated(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
