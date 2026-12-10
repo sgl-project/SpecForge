@@ -289,31 +289,46 @@ def _build_topology(
     )
 
 
-_TEARDOWN_TIMEOUT_S = float(os.environ.get("SPECFORGE_TEARDOWN_TIMEOUT_S", "30"))
+_DEFAULT_TEARDOWN_TIMEOUT_S = 30.0
 
 
-def _run_teardown_bounded(fn, timeout: float | None = None) -> bool:
+def _teardown_timeout_s() -> float:
+    raw = os.environ.get("SPECFORGE_TEARDOWN_TIMEOUT_S")
+    if raw is None or not raw.strip():
+        return _DEFAULT_TEARDOWN_TIMEOUT_S
+    timeout = float(raw)
+    if timeout <= 0:
+        raise ValueError(f"SPECFORGE_TEARDOWN_TIMEOUT_S must be positive, got {raw!r}")
+    return timeout
+
+
+def _run_teardown_bounded(fn, timeout: float) -> bool:
     """Run ``fn`` on a daemon thread; return False if it is still blocked.
 
-    Only used while tearing down after a failure, so a leaked thread is
-    preferable to a hung job: the process is about to exit anyway.
+    Only used while aborting after a failure, so a leaked thread is preferable
+    to a hung job: the process is about to exit anyway.
     """
-    timeout = _TEARDOWN_TIMEOUT_S if timeout is None else timeout
     worker = threading.Thread(target=fn, name="teardown", daemon=True)
     worker.start()
     worker.join(timeout)
     return not worker.is_alive()
 
 
-def destroy_distributed(topology: Topology, *, abort: bool = False) -> bool:
+def destroy_distributed(
+    topology: Topology, *, abort: bool = False, timeout: float | None = None
+) -> bool:
     """Tear down every process group ``topology`` holds.
 
-    ``abort=True`` (rank-local failure path) aborts communicators instead of the
-    collective destroy, so this rank exits with its traceback instead of hanging
-    behind peers stuck in a collective; torchrun then terminates the peers.
+    ``abort=True`` (rank-local failure path) aborts communicators on a daemon
+    thread bounded by ``SPECFORGE_TEARDOWN_TIMEOUT_S`` (default 30s) instead of
+    the collective destroy, so this rank exits with its traceback instead of
+    hanging behind peers stuck in a collective; torchrun then terminates the
+    peers. The normal ``abort=False`` path runs synchronously on the calling
+    thread.
 
-    Returns ``False`` when some group could not be torn down in time.
+    Returns ``False`` when an abort teardown did not complete in time.
     """
+    limit = (_teardown_timeout_s() if timeout is None else timeout) if abort else None
     clean = True
     seen = set()
     for group in (
@@ -330,19 +345,22 @@ def destroy_distributed(topology: Topology, *, abort: bool = False) -> bool:
         seen.add(id(group))
         abort_group = getattr(group, "abort", None)
 
-        def _teardown(g=group, a=abort and callable(abort_group)):
+        def _teardown(g=group, use_abort=abort and callable(abort_group)):
             try:
-                if a:
+                if use_abort:
                     g.abort()
                 else:
                     dist.destroy_process_group(g)
             except Exception:
                 pass
 
-        if not _run_teardown_bounded(_teardown):
+        if not abort:
+            _teardown()
+            continue
+        if not _run_teardown_bounded(_teardown, limit):
             clean = False
             print_with_rank(
                 f"destroy_distributed: group teardown exceeded "
-                f"{_TEARDOWN_TIMEOUT_S}s, abandoning it"
+                f"{limit}s, abandoning it"
             )
     return clean
