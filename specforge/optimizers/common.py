@@ -10,6 +10,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+from torch.distributed.tensor import DTensor
+
+
+def local_tensor(tensor: Any) -> Any:
+    """Return this rank's local shard of a DTensor, or ``tensor`` itself otherwise."""
+    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
 
 def is_no_decay_1d(name: str, ndim: int) -> bool:
     """Return True for ``<2-D`` tensors and bias parameters."""
