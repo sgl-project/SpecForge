@@ -1170,6 +1170,13 @@ class TrainingConfig(StrictConfigModel):
                 "training.sp_ulysses_size/sp_ring_size require "
                 "training.attention_backend=usp"
             )
+        from specforge.optimizer import optimizer_requires_fsdp2
+
+        if optimizer_requires_fsdp2(self.optimizer) and self.runtime_name != "fsdp2":
+            raise ValueError(
+                f"training.optimizer={self.optimizer!r} is fsdp2-only and "
+                "requires training.runtime='fsdp2'"
+            )
         if self.runtime_name == "fsdp2" and self.optimizer_cpu_offload:
             raise ValueError(
                 "training.runtime=fsdp2 keeps the fp32 masters in the "
