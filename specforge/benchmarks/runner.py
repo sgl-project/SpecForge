@@ -155,16 +155,23 @@ class TaskRunner:
             )
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
-            for turn in sample.turns:
+            for turn_index, turn in enumerate(sample.turns):
                 if stop_event is not None and stop_event.is_set():
                     return outcome
                 messages.append({"role": "user", "content": turn})
+                prompt = self.renderer.render(messages)
                 generation = self.client.generate(
-                    self.renderer.render(messages),
+                    prompt,
                     self.sampling_params,
                     image_path=sample.image,
                 )
-                messages.append({"role": "assistant", "content": generation.text})
+                if turn_index + 1 < len(sample.turns):
+                    build_message = getattr(self.renderer, "assistant_message", None)
+                    messages.append(
+                        build_message(prompt, generation)
+                        if callable(build_message)
+                        else {"role": "assistant", "content": generation.text}
+                    )
                 outcome.final_output = generation.text
                 outcome.requests.append(
                     RequestStats(

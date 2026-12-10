@@ -891,6 +891,372 @@ class PromptRendererBosTest(unittest.TestCase):
         self.assertEqual(self._render(tokenizer), "<|begin_of_text|>x")
 
 
+class _FakeQwen4Tokenizer:
+    """Minimal Qwen4-protocol tokenizer with distinct control token IDs."""
+
+    bos_token = None
+    bos_token_id = None
+    _CONTROLS = {
+        "<think>": 1000,
+        "</think>": 1001,
+        "<tool_call>": 1002,
+        "</tool_call>": 1003,
+        "<|im_end|>": 1004,
+    }
+    _ID_TO_CONTROL = {token_id: tag for tag, token_id in _CONTROLS.items()}
+
+    def tokenize_segment(self, text: str, *, allow_special: bool = False):
+        if allow_special and text in self._CONTROLS:
+            return [self._CONTROLS[text]]
+        return [ord(ch) for ch in text]
+
+    def decode(self, token_ids):
+        parts = []
+        for token_id in token_ids:
+            if token_id in self._ID_TO_CONTROL:
+                parts.append(self._ID_TO_CONTROL[token_id])
+            else:
+                parts.append(chr(token_id))
+        return "".join(parts)
+
+    def apply_chat_template(self, messages, *, enable_thinking=False, **kwargs):
+        out = []
+        for msg in messages:
+            role = msg["role"]
+            if role in ("system", "user"):
+                out.append(f"<|im_start|>{role}\n{msg['content']}<|im_end|>\n")
+            elif role == "assistant":
+                reasoning = (msg.get("reasoning_content") or "").strip()
+                content = (msg.get("content") or "").strip()
+                out.append(
+                    f"<|im_start|>assistant\n<think>{reasoning}</think>"
+                    f"{content}<|im_end|>\n"
+                )
+        if kwargs.get("add_generation_prompt"):
+            out.append("<|im_start|>assistant\n<think>")
+            if not enable_thinking:
+                out.append("</think>")
+        return "".join(out)
+
+    @staticmethod
+    def parse_assistant_response_ids(token_ids, tokenizer):
+        think_o = tokenizer.tokenize_segment("<think>", allow_special=True)[0]
+        think_c = tokenizer.tokenize_segment("</think>", allow_special=True)[0]
+        tc_o = tokenizer.tokenize_segment("<tool_call>", allow_special=True)[0]
+        tc_c = tokenizer.tokenize_segment("</tool_call>", allow_special=True)[0]
+        im_end = tokenizer.tokenize_segment("<|im_end|>", allow_special=True)[0]
+
+        ids = list(token_ids)
+        if im_end in ids:
+            ids = ids[: ids.index(im_end)]
+
+        reasoning = None
+        start = 0
+        if ids and ids[0] == think_o:
+            if think_c not in ids[1:]:
+                raise ValueError("incomplete assistant block: missing </think>")
+            close = ids.index(think_c, 1)
+            reasoning = tokenizer.decode(ids[1:close])
+            start = close + 1
+
+        first_tc = next((i for i in range(start, len(ids)) if ids[i] == tc_o), len(ids))
+        content = tokenizer.decode(ids[start:first_tc]) or None
+        if first_tc < len(ids) and tc_c not in ids[first_tc + 1 :]:
+            raise ValueError("incomplete assistant block: missing </tool_call>")
+        return {
+            "reasoning_content": reasoning,
+            "content": content,
+            "tool_calls": [],
+        }
+
+
+class PromptRendererAssistantMessageTest(unittest.TestCase):
+    def _renderer(self, tokenizer=None, enable_thinking=True):
+        tok = tokenizer if tokenizer is not None else _FakeQwen4Tokenizer()
+        with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=tok):
+            return PromptRenderer("fake-qwen4", enable_thinking=enable_thinking), tok
+
+    def test_generation_from_response_captures_output_ids_and_preserves_missing_spec_fields(
+        self,
+    ):
+        gen = Generation.from_response(
+            {
+                "text": "123",
+                "output_ids": [49, 1001, 50, 51, 1004],
+                "meta_info": {"completion_tokens": 5},
+            }
+        )
+        self.assertEqual(gen.output_ids, [49, 1001, 50, 51, 1004])
+        self.assertIsNone(gen.spec_verify_count)
+        self.assertIsNone(gen.spec_accept_length)
+
+        without_ids = Generation.from_response(
+            {"text": "hi", "meta_info": {"completion_tokens": 1}}
+        )
+        self.assertIsNone(without_ids.output_ids)
+
+    def test_parses_all_think_boundary_placements_from_output_ids(self):
+        renderer, tok = self._renderer(enable_thinking=True)
+        think_c = tok._CONTROLS["</think>"]
+        im_end = tok._CONTROLS["<|im_end|>"]
+        turn1 = [{"role": "user", "content": "q1"}]
+        prompt1 = renderer.render(turn1)
+
+        for split in range(1, 9):
+            with self.subTest(split=split):
+                reasoning = "123456789"[:split]
+                answer = "123456789"[split:]
+                out_ids = (
+                    tok.tokenize_segment(reasoning, allow_special=False)
+                    + [think_c]
+                    + tok.tokenize_segment(answer, allow_special=False)
+                    + [im_end]
+                )
+                # /generate text with special tokens stripped is identical across all 8 splits.
+                gen = Generation(
+                    text="123456789",
+                    completion_tokens=len(out_ids),
+                    output_ids=out_ids,
+                )
+                msg = renderer.assistant_message(prompt1, gen)
+                self.assertEqual(
+                    msg,
+                    {
+                        "role": "assistant",
+                        "content": answer,
+                        "reasoning_content": reasoning,
+                    },
+                )
+                prompt2 = renderer.render(
+                    turn1 + [msg, {"role": "user", "content": "q2"}]
+                )
+                self.assertIn(
+                    f"<|im_start|>assistant\n<think>{reasoning}</think>{answer}<|im_end|>\n",
+                    prompt2,
+                )
+
+    def test_distinguishes_literal_think_text_from_control_token_id(self):
+        renderer, tok = self._renderer(enable_thinking=True)
+        think_c = tok._CONTROLS["</think>"]
+        im_end = tok._CONTROLS["<|im_end|>"]
+        prompt1 = renderer.render([{"role": "user", "content": "q1"}])
+        reasoning = "mention </think> literally"
+        answer = "done"
+        out_ids = (
+            tok.tokenize_segment(reasoning, allow_special=False)
+            + [think_c]
+            + tok.tokenize_segment(answer, allow_special=False)
+            + [im_end]
+        )
+        gen = Generation(
+            text=reasoning + answer,
+            completion_tokens=len(out_ids),
+            output_ids=out_ids,
+        )
+        self.assertEqual(
+            renderer.assistant_message(prompt1, gen),
+            {
+                "role": "assistant",
+                "content": answer,
+                "reasoning_content": reasoning,
+            },
+        )
+
+    def test_adaptive_empty_thinking_and_thinking_off(self):
+        renderer_on, tok = self._renderer(enable_thinking=True)
+        think_c = tok._CONTROLS["</think>"]
+        im_end = tok._CONTROLS["<|im_end|>"]
+        prompt_on = renderer_on.render([{"role": "user", "content": "q1"}])
+        out_ids = (
+            [think_c] + tok.tokenize_segment("direct", allow_special=False) + [im_end]
+        )
+        self.assertEqual(
+            renderer_on.assistant_message(
+                prompt_on,
+                Generation(
+                    text="direct", completion_tokens=len(out_ids), output_ids=out_ids
+                ),
+            ),
+            {"role": "assistant", "content": "direct", "reasoning_content": ""},
+        )
+
+        renderer_off, _ = self._renderer(enable_thinking=False)
+        prompt_off = renderer_off.render([{"role": "user", "content": "q1"}])
+        out_ids_off = tok.tokenize_segment("plain", allow_special=False) + [im_end]
+        self.assertEqual(
+            renderer_off.assistant_message(
+                prompt_off,
+                Generation(
+                    text="plain",
+                    completion_tokens=len(out_ids_off),
+                    output_ids=out_ids_off,
+                ),
+            ),
+            {"role": "assistant", "content": "plain"},
+        )
+
+    def test_truncated_before_closing_think_keeps_tokens_in_reasoning_content(self):
+        renderer, tok = self._renderer(enable_thinking=True)
+        prompt1 = renderer.render([{"role": "user", "content": "q1"}])
+        partial = "step 1 </think> still thinking"
+        out_ids = tok.tokenize_segment(partial, allow_special=False)
+        gen = Generation(
+            text=partial, completion_tokens=len(out_ids), output_ids=out_ids
+        )
+        msg = renderer.assistant_message(prompt1, gen)
+        self.assertEqual(
+            msg,
+            {"role": "assistant", "reasoning_content": partial, "content": ""},
+        )
+        prompt2 = renderer.render(
+            [{"role": "user", "content": "q1"}, msg, {"role": "user", "content": "q2"}]
+        )
+        self.assertIn(
+            f"<|im_start|>assistant\n<think>{partial}</think><|im_end|>\n", prompt2
+        )
+
+    def test_truncated_tool_call_after_think_preserves_completed_reasoning(self):
+        renderer, tok = self._renderer(enable_thinking=True)
+        think_c = tok._CONTROLS["</think>"]
+        tc_o = tok._CONTROLS["<tool_call>"]
+        prompt1 = renderer.render([{"role": "user", "content": "q1"}])
+        out_ids = (
+            tok.tokenize_segment("plan", allow_special=False)
+            + [think_c]
+            + tok.tokenize_segment("calling ", allow_special=False)
+            + [tc_o]
+            + tok.tokenize_segment("fn", allow_special=False)
+        )
+        gen = Generation(
+            text="plancalling fn", completion_tokens=len(out_ids), output_ids=out_ids
+        )
+        msg = renderer.assistant_message(prompt1, gen)
+        self.assertEqual(msg["reasoning_content"], "plan")
+        self.assertEqual(msg["content"], "calling <tool_call>fn")
+
+    def test_resolves_parser_from_sibling_encoding_module(self):
+        import types
+
+        enc_mod = types.ModuleType("_fake_qwen4_pkg.encoding_qwen4")
+        enc_mod.Qwen4ChatEncoder = type(
+            "Qwen4ChatEncoder", (), {"__module__": enc_mod.__name__}
+        )
+        enc_mod.parse_assistant_response_ids = (
+            _FakeQwen4Tokenizer.parse_assistant_response_ids
+        )
+        tok_mod = types.ModuleType("_fake_qwen4_pkg.tokenization_qwen4")
+        tok_mod.Qwen4ChatEncoder = enc_mod.Qwen4ChatEncoder
+
+        class _ModuleBackedTokenizer:
+            bos_token = None
+            bos_token_id = None
+            _CONTROLS = _FakeQwen4Tokenizer._CONTROLS
+            _ID_TO_CONTROL = _FakeQwen4Tokenizer._ID_TO_CONTROL
+            tokenize_segment = _FakeQwen4Tokenizer.tokenize_segment
+            decode = _FakeQwen4Tokenizer.decode
+            apply_chat_template = _FakeQwen4Tokenizer.apply_chat_template
+
+        _ModuleBackedTokenizer.__module__ = tok_mod.__name__
+        tok = _ModuleBackedTokenizer()
+
+        with mock.patch.dict(
+            sys.modules,
+            {enc_mod.__name__: enc_mod, tok_mod.__name__: tok_mod},
+        ):
+            renderer, _ = self._renderer(tokenizer=tok, enable_thinking=True)
+            prompt1 = renderer.render([{"role": "user", "content": "q1"}])
+            out_ids = (
+                tok.tokenize_segment("r", allow_special=False)
+                + [tok._CONTROLS["</think>"]]
+                + tok.tokenize_segment("a", allow_special=False)
+            )
+            self.assertEqual(
+                renderer.assistant_message(
+                    prompt1,
+                    Generation(
+                        text="ra", completion_tokens=len(out_ids), output_ids=out_ids
+                    ),
+                ),
+                {"role": "assistant", "reasoning_content": "r", "content": "a"},
+            )
+
+    def test_falls_back_to_plain_content_without_output_ids_or_id_parser(self):
+        renderer, _ = self._renderer(enable_thinking=True)
+        prompt1 = renderer.render([{"role": "user", "content": "q1"}])
+        self.assertEqual(
+            renderer.assistant_message(
+                prompt1, Generation(text="plain", completion_tokens=1, output_ids=None)
+            ),
+            {"role": "assistant", "content": "plain"},
+        )
+
+        # Plain mock tokenizer without an ID parser must not trigger false positives.
+        plain_tok = mock.Mock(bos_token=None)
+        plain_tok.apply_chat_template.return_value = "<user>q1<assistant>"
+        with mock.patch(
+            "transformers.AutoTokenizer.from_pretrained", return_value=plain_tok
+        ):
+            plain_renderer = PromptRenderer("plain-model")
+        self.assertEqual(
+            plain_renderer.assistant_message(
+                "<user>q1<assistant>",
+                Generation(text="plain", completion_tokens=2, output_ids=[1, 2]),
+            ),
+            {"role": "assistant", "content": "plain"},
+        )
+
+    def test_live_multi_turn_runner_passes_structured_assistant_history_to_next_turn(
+        self,
+    ):
+        renderer, tok = self._renderer(enable_thinking=True)
+        think_c = tok._CONTROLS["</think>"]
+        im_end = tok._CONTROLS["<|im_end|>"]
+        out_ids_1 = (
+            tok.tokenize_segment("reason1", allow_special=False)
+            + [think_c]
+            + tok.tokenize_segment("ans1", allow_special=False)
+            + [im_end]
+        )
+        out_ids_2 = (
+            tok.tokenize_segment("reason2", allow_special=False)
+            + [think_c]
+            + tok.tokenize_segment("ans2", allow_special=False)
+            + [im_end]
+        )
+        client = FakeClient(
+            responses=[
+                Generation(
+                    text="reason1ans1",
+                    completion_tokens=len(out_ids_1),
+                    spec_verify_count=2,
+                    output_ids=out_ids_1,
+                ),
+                Generation(
+                    text="reason2ans2",
+                    completion_tokens=len(out_ids_2),
+                    spec_verify_count=3,
+                    output_ids=out_ids_2,
+                ),
+            ]
+        )
+        runner = TaskRunner(
+            task=ChatTask(),
+            client=client,
+            renderer=renderer,
+            sampling_params={"max_new_tokens": 16},
+            concurrency=1,
+            warmup=False,
+            progress=False,
+        )
+        metrics = runner.run()
+        self.assertEqual(metrics.num_requests, 2)
+        self.assertIn(
+            "<|im_start|>assistant\n<think>reason1</think>ans1<|im_end|>\n",
+            client.prompts[1],
+        )
+        self.assertNotIn("<think></think>reason1ans1", client.prompts[1])
+
+
 class ReportTest(unittest.TestCase):
     def test_summary_table_and_json_round_trip(self):
         report = BenchmarkReport(
