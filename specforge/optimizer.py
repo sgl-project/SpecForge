@@ -320,6 +320,7 @@ _OPTIMIZERS: Dict[str, _OptimizerEntry] = {
     "adamw": _OptimizerEntry(builder=_build_adamw, validator=_validate_adamw_spec),
     "moonlight": _matrix_optimizer_entry(),
     "muon": _matrix_optimizer_entry(),
+    "muonh": _matrix_optimizer_entry(),
 }
 
 
