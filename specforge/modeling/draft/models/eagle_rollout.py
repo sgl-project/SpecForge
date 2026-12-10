@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
 from specforge.modeling.draft.layers.attention.backends import (

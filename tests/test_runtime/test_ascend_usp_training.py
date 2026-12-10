@@ -15,13 +15,11 @@ import torch
 import torch.distributed as dist
 
 from specforge.algorithms.objectives import build_objective_model
+from specforge.algorithms.objectives.base import SequenceParallelGroups
 from specforge.distributed import destroy_distributed, init_distributed
 from specforge.modeling import build_draft_model
-from specforge.runtime.contracts import TrainBatch
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
 from specforge.training.canonical_data import build_normalizer, collate
-from specforge.training.sequence_parallel import configure_sequence_parallel
-from specforge.training.strategies.canonical import CanonicalTrainStrategy
 from tests.test_modeling.test_canonical_eagle3 import install_mapping, model_config
 
 
@@ -32,15 +30,15 @@ class AscendTrainingParityTest(unittest.TestCase):
         ulysses = int(os.environ["SPECFORGE_TEST_ULYSSES"])
         self.assertEqual(world % ulysses, 0)
         ring = world // ulysses
-        init_distributed(sp_ulysses_size=ulysses, sp_ring_size=ring)
+        topology = init_distributed(sp_ulysses_size=ulysses, sp_ring_size=ring)
         try:
-            self.compare_step(ulysses, ring)
+            self.compare_step(topology, ulysses, ring)
         finally:
-            destroy_distributed()
+            destroy_distributed(topology)
 
-    def compare_step(self, ulysses, ring):
+    def compare_step(self, topology, ulysses, ring):
         torch.manual_seed(821)
-        device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
+        device = torch.device("npu", topology.local_rank)
         config = model_config(normalize=True, norm_output=True, target_width=32)
         config = replace(
             config,
@@ -64,20 +62,11 @@ class AscendTrainingParityTest(unittest.TestCase):
         reference.attention_backend = "eager"
         runtime = runtime.to(device).train()
         runtime.attention_backend = "usp"
-        configure_sequence_parallel(runtime)
-        pc = ParallelConfig.from_distributed(
-            sp_ulysses_size=ulysses,
-            sp_ring_size=ring,
-            sharding_strategy="NO_SHARD",
-        )
+        runtime.sequence_parallel = SequenceParallelGroups.from_topology(topology)
+        pc = ParallelConfig.from_topology(topology, sharding_strategy="NO_SHARD")
         backend = FSDPTrainingBackend(pc)
         distributed = backend.prepare_model(runtime)
         keys = ("input_ids", "loss_mask", "hidden_states", "target_last_hidden_states")
-
-        def strategy(model):
-            return CanonicalTrainStrategy(
-                model, name="eagle3", objective="eagle3", required_features=keys
-            )
 
         # Real context has right padding. Uneven shards own distinct amounts of
         # supervision, including labels which are a neighbour's depth-3 lookahead.
@@ -95,15 +84,20 @@ class AscendTrainingParityTest(unittest.TestCase):
             "target_last_hidden_states": torch.randn(length, 32),
         }
 
-        def batch(use_usp):
+        def batch_tensors(use_usp):
             sample = build_normalizer(
-                length, keys=keys, overlap=3, use_usp_preprocess=use_usp
+                length,
+                keys=keys,
+                overlap=3,
+                use_usp_preprocess=use_usp,
+                sp_rank=topology.sp_rank if use_usp else 0,
+                sp_size=topology.sp_size if use_usp else 1,
             )(raw)
-            return TrainBatch(["parity"], "eagle3", collate([sample], keys=keys))
+            return {k: v.to(device) for k, v in collate([sample], keys=keys).items()}
 
         with torch.autocast(device_type="npu", dtype=torch.bfloat16):
-            expected = strategy(reference).forward_loss(batch(False))
-            actual = strategy(distributed).forward_loss(batch(True))
+            expected = reference(batch_tensors(False), training=True)
+            actual = distributed(batch_tensors(True), training=True)
         expected.loss.backward()
         backend.backward(actual.loss)
 
@@ -115,9 +109,9 @@ class AscendTrainingParityTest(unittest.TestCase):
         for depth in range(3):
             for prefix in ("ploss", "acceptance_rate"):
                 key = f"{prefix}_{depth}"
-                pair = torch.stack(actual.ratio_metrics[key])
+                pair = torch.stack(actual.ratios[key])
                 dist.all_reduce(pair)
-                num, den = expected.ratio_metrics[key]
+                num, den = expected.ratios[key]
                 torch.testing.assert_close(
                     pair[0] / pair[1], num / den, rtol=3e-3, atol=1e-5
                 )
