@@ -335,12 +335,11 @@ def _bind_worker_context(device: Optional[torch.device]) -> None:
 
     Ascend's transport calls ``aclrtGetDevice`` during ``setup()`` and
     fails with ``ACL_ERROR_RT_CONTEXT_NULL`` when the calling thread has
-    no device context. No-op on CUDA, where the transport lazily defaults
-    to device 0.
+    no device context. Other device types keep their existing behavior.
     """
-    if device is None or device.type in ("cpu", "cuda"):
+    if device is None or device.type != "npu":
         return
-    module = getattr(torch, device.type, None)  # torch.npu, via torch_npu
+    module = getattr(torch, "npu", None)  # provided by torch_npu
     set_device = getattr(module, "set_device", None)
     if set_device is None:
         logger.warning(
@@ -379,11 +378,9 @@ class SpecCaptureSink:
         self._lock = threading.Lock()
         # One writer is enough: Mooncake stripes a batched transfer itself.
         # The thread only decouples that transfer from the scheduler.
+        self._worker_device_bound = False
         self._executor = ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="spec-capture-batch-put",
-            initializer=_bind_worker_context,
-            initargs=(device,),
+            max_workers=1, thread_name_prefix="spec-capture-batch-put"
         )
 
     def _needs_cpu_mount(self) -> bool:
@@ -572,6 +569,9 @@ class SpecCaptureSink:
         return self._executor.submit(self._put_ready_samples, samples, ready_event)
 
     def _put_ready_samples(self, samples, ready_event):
+        if not self._worker_device_bound:
+            _bind_worker_context(self.device)
+            self._worker_device_bound = True
         if ready_event is not None:
             ready_event.synchronize()
         return self.put_samples(samples)

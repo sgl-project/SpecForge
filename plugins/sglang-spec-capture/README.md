@@ -155,7 +155,7 @@ or `{sample_id, error}`. Objects are stored at
 
 The plugin follows the model runner's actual device instead of CUDA-only
 detection; see the
-[Ascend NPU tutorial](https://github.com/sgl-project/SpecForge/blob/main/docs/sections/basic_usage/Ascend/ascend_npu.md#native-plugin-capture-route-patch-free)
+[Ascend NPU tutorial](https://github.com/sgl-project/SpecForge/blob/main/docs/sections/basic_usage/Ascend/ascend_npu.md#3-online-training-external-capture-server)
 for a complete launch recipe.
 
 - Publication on NPU uses host staging in auto mode. Only TCP has been

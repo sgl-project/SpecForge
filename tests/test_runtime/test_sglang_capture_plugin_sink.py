@@ -650,32 +650,58 @@ class AscendHostPublicationTest(unittest.TestCase):
         with mock.patch.object(torch, "npu", npu_module, create=True):
             capture_sink = sink.SpecCaptureSink(device=device)
             self.addCleanup(capture_sink._executor.shutdown)
-            future = capture_sink._executor.submit(
-                lambda: threading.current_thread().name
-            )
-            self.assertIn("spec-capture-batch-put", future.result(timeout=10))
+            capture_sink.submit_samples([]).result(timeout=10)
         npu_module.set_device.assert_called_once_with(device)
 
-    def test_sink_worker_defaults_to_index_zero_when_the_device_has_none(self):
-        # Generic fallback on a device type every torch build knows.
-        device = SimpleNamespace(type="meta", index=None)
-        meta_module = mock.Mock()
-        with mock.patch.object(torch, "meta", meta_module, create=True):
+    def test_bind_failure_is_a_task_error_and_the_writer_can_retry(self):
+        device = SimpleNamespace(type="npu", index=1)
+        npu_module = mock.Mock()
+        npu_module.set_device.side_effect = [RuntimeError("bind failed"), None]
+        with mock.patch.object(torch, "npu", npu_module, create=True):
             capture_sink = sink.SpecCaptureSink(device=device)
             self.addCleanup(capture_sink._executor.shutdown)
-            capture_sink._executor.submit(lambda: None).result(timeout=10)
-        meta_module.set_device.assert_called_once_with(torch.device("meta", 0))
+            first = capture_sink.submit_samples([])
+            with self.assertRaisesRegex(RuntimeError, "bind failed"):
+                first.result(timeout=10)
+            second = capture_sink.submit_samples([])
+            self.assertEqual(second.result(timeout=10), [])
+            capture_sink.submit_samples([]).result(timeout=10)
+        self.assertEqual(npu_module.set_device.call_count, 2)
 
-    def test_sink_worker_skips_context_binding_on_cpu_and_cuda(self):
-        for device in (None, torch.device("cpu"), torch.device("cuda", 0)):
+    def test_sink_worker_defaults_to_index_zero_when_the_device_has_none(self):
+        device = SimpleNamespace(type="npu", index=None)
+        npu_module = mock.Mock()
+        fallback = mock.sentinel.npu_zero
+        with (
+            mock.patch.object(torch, "npu", npu_module, create=True),
+            mock.patch.object(sink.torch, "device", return_value=fallback) as factory,
+        ):
+            capture_sink = sink.SpecCaptureSink(device=device)
+            self.addCleanup(capture_sink._executor.shutdown)
+            capture_sink.submit_samples([]).result(timeout=10)
+        factory.assert_called_once_with("npu", 0)
+        npu_module.set_device.assert_called_once_with(fallback)
+
+    def test_sink_worker_skips_context_binding_on_non_npu_devices(self):
+        devices = (
+            None,
+            torch.device("cpu"),
+            torch.device("cuda", 0),
+            SimpleNamespace(type="xpu", index=0),
+        )
+        for device in devices:
             with self.subTest(device=device):
                 npu_module = mock.Mock()
-                with mock.patch.object(torch, "npu", npu_module, create=True):
+                xpu_module = mock.Mock()
+                with (
+                    mock.patch.object(torch, "npu", npu_module, create=True),
+                    mock.patch.object(torch, "xpu", xpu_module, create=True),
+                ):
                     capture_sink = sink.SpecCaptureSink(device=device)
                     self.addCleanup(capture_sink._executor.shutdown)
-                    future = capture_sink._executor.submit(lambda: None)
-                    future.result(timeout=10)
+                    capture_sink.submit_samples([]).result(timeout=10)
                 npu_module.set_device.assert_not_called()
+                xpu_module.set_device.assert_not_called()
 
     def test_gpu_put_follows_the_model_device(self):
         env = {"MOONCAKE_PROTOCOL": "rdma", "SGLANG_SPEC_CAPTURE_GPU_PUT": "1"}
