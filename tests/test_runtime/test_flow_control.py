@@ -37,6 +37,29 @@ class FlowControlTest(unittest.TestCase):
         self.assertEqual(policy.prompt_lease(8), 3)
         self.assertEqual(policy.prompt_lease(2), 2)
 
+    def test_equal_watermarks_stay_paused_at_high_threshold(self):
+        ref_policy = ProducerFlowControl(FlowControlLimits(high_watermark_refs=10))
+        self.assertTrue(ref_policy.should_pause(in_flight_refs=10))
+        self.assertTrue(ref_policy.should_pause(in_flight_refs=10))
+        self.assertFalse(ref_policy.should_pause(in_flight_refs=9))
+        ref_snapshot = ref_policy.snapshot(in_flight_refs=9)
+        self.assertEqual(ref_snapshot["pause_transitions"], 1)
+        self.assertEqual(ref_snapshot["resume_transitions"], 1)
+
+        byte_policy = ProducerFlowControl(
+            FlowControlLimits(
+                high_watermark_refs=10,
+                low_watermark_refs=4,
+                high_watermark_bytes=100,
+            )
+        )
+        self.assertTrue(byte_policy.should_pause(in_flight_refs=1, resident_bytes=100))
+        self.assertTrue(byte_policy.should_pause(in_flight_refs=1, resident_bytes=100))
+        self.assertFalse(byte_policy.should_pause(in_flight_refs=1, resident_bytes=99))
+        byte_snapshot = byte_policy.snapshot(in_flight_refs=1, resident_bytes=99)
+        self.assertEqual(byte_snapshot["pause_transitions"], 1)
+        self.assertEqual(byte_snapshot["resume_transitions"], 1)
+
     def test_invalid_watermarks_are_rejected(self):
         with self.assertRaises(ValueError):
             FlowControlLimits(high_watermark_refs=4, low_watermark_refs=5)
