@@ -183,6 +183,7 @@ def _training_runtime(cfg: Config) -> TrainingRuntime:
         sharding_strategy=cfg.training.fsdp_sharding,
         gradient_dtype=gradient_dtype,
         named=cfg.training.runtime is not None,
+        replica_check_interval=cfg.training.replica_check_interval,
     )
 
 

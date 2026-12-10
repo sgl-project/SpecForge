@@ -1557,6 +1557,8 @@ def _distributed_parity_worker(
             scheduler_spec=sched_spec,
             max_grad_norm=max_grad_norm,
             precision=precision,
+            # The replicas each run their own Newton-Schulz: hold them to it.
+            replica_check_interval=1 if sharding == "NO_SHARD" else 0,
         )
         backend.prepare_model(model)
         for step in range(num_steps):
