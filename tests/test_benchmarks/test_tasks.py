@@ -63,6 +63,30 @@ class AnswerHelpersTest(unittest.TestCase):
             with self.subTest(prediction=prediction, label=label):
                 self.assertFalse(answers.math_answers_equal(prediction, label))
 
+    def test_math_answers_equal_drops_dollar_and_degree_markers(self):
+        # MATH-500 labels write money as \$36 and angles as 90^\circ, while a
+        # model often boxes the bare value or a differently escaped marker.
+        for prediction, label in [
+            ("36", r"\$36"),
+            ("$36", r"\$36"),
+            ("18.90", r"\$18.90"),
+            (r"\$18.90", r"\$18.90"),
+            ("32348", r"\$32,\!348"),
+            ("32,348", r"\$32,\!348"),
+            ("90", r"90^\circ"),
+            (r"90^{\circ}", r"90^\circ"),
+            (r"1,080^\circ", "1080"),
+        ]:
+            with self.subTest(prediction=prediction, label=label):
+                self.assertTrue(answers.math_answers_equal(prediction, label))
+        for prediction, label in [
+            ("37", r"\$36"),
+            ("91", r"90^\circ"),
+            (r"f \circ g", "fg"),
+        ]:
+            with self.subTest(prediction=prediction, label=label):
+                self.assertFalse(answers.math_answers_equal(prediction, label))
+
     def test_choice_prefers_explicit_markers(self):
         self.assertEqual(answers.extract_choice("A and B... Answer: C"), "C")
         self.assertEqual(answers.extract_choice("Option B fails.\n**Answer:** C"), "C")

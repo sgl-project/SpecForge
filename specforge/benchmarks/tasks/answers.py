@@ -100,7 +100,10 @@ def normalize_math(answer: str) -> str:
     text = re.sub(r"\\text\{([^}]*)\}", r"\1", text)
     text = text.replace("\\left", "").replace("\\right", "")
     text = text.replace("\\!", "").replace("\\,", "").replace("\\;", "")
-    text = text.replace("$", "").replace(" ", "")
+    # Drop an escaped dollar sign whole; removing only "$" leaves a backslash.
+    text = text.replace("\\$", "").replace("$", "").replace(" ", "")
+    # Degree markers, as in the reference MATH answer normalization.
+    text = re.sub(r"\^\{\\circ\}|\^\\circ", "", text)
     text = re.sub(r"\\dfrac|\\tfrac", r"\\frac", text)
     text = _normalize_number(text)
     return text.lower()
