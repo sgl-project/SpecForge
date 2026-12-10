@@ -6,9 +6,9 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""FSDP2-native hybrid matrix optimizer family: Muon and Moonlight.
+"""FSDP2-native hybrid matrix optimizer family: Muon, Moonlight, and MuonH.
 
-Both presets share a single :class:`torch.optim.Optimizer` subclass
+All three presets share a single :class:`torch.optim.Optimizer` subclass
 (:class:`HybridMatrixOptimizer`) with matrix and auxiliary AdamW parameter
 groups and strict FP32/BF16 numerical stratification. It runs on a single
 device and under ``NO_SHARD`` replicated FSDP2; a matrix whose rows FSDP2
@@ -19,6 +19,9 @@ splits across ranks is refused:
   ``matrix_weight_decay`` is 0 unless set.
 * ``moonlight``: Moonshot's RMS-matched scaling, defaulting ``matrix_lr`` and
   ``matrix_weight_decay`` to the AdamW values.
+* ``muonh``: MuonH, Muon with the Hyperball Frobenius-sphere pullback,
+  persisting each matrix's initial Frobenius radius ``R = ||W0||_F`` in
+  ``state[param]["sphere_radius"]``.
 
 Boundary component placement for the ``muon_matrix`` partition (explicit
 contract):
@@ -80,6 +83,10 @@ _MATRIX_PRESETS: Dict[str, _MatrixPreset] = {
     "muon": _MatrixPreset(
         require_matrix_lr=True,
         adjust_lr_fn="original",
+    ),
+    "muonh": _MatrixPreset(
+        require_matrix_lr=True,
+        allow_matrix_weight_decay=False,
     ),
 }
 
@@ -624,13 +631,14 @@ def _reject_sharded_placement(param: torch.Tensor, name: str) -> None:
 
 
 class HybridMatrixOptimizer(torch.optim.Optimizer):
-    """Unified FSDP2 matrix optimizer supporting Muon and Moonlight.
+    """Unified FSDP2 matrix optimizer supporting Muon, Moonlight, and MuonH.
 
     Each param group carries ``is_matrix: bool``:
     * Matrix groups (``is_matrix=True``) update 2-D hidden weights with FP32
       master weights, FP32 gradients, FP32 momentum/Nesterov blending,
       configurable-dtype Newton-Schulz orthogonalization (BF16 default,
-      ``ns_dtype="float32"`` optional), and FP32 decoupled weight decay / writeback.
+      ``ns_dtype="float32"`` optional), FP32 decoupled weight decay / writeback,
+      and (for ``muonh``) FP32 Hyperball Frobenius-sphere pullback.
     * Auxiliary groups (``is_matrix=False``) update all remaining trainable
       parameters with FP32 AdamW (using fused CUDA kernels on CUDA tensors).
 
@@ -737,8 +745,8 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         """Re-apply device-appropriate aux AdamW ``fused`` flag and scalar devices.
 
         Called after ``load_state_dict`` so a checkpoint written on CUDA can be
-        resumed on CPU (and vice versa) and the 0-D ``step`` scalars live on
-        the device their kernel expects.
+        resumed on CPU (and vice versa) and 0-D ``sphere_radius`` / ``step``
+        scalars live on the device their kernels expect.
         """
         aux_params = [
             p
@@ -755,18 +763,25 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
 
         for group in self.param_groups:
             if group["is_matrix"]:
-                continue
-            group["fused"] = resolved_fused
-            for p in group["params"]:
-                state = self.state.get(p)
-                if state and isinstance(state.get("step"), torch.Tensor):
-                    state["step"] = (
-                        state["step"].to(
-                            device=local_tensor(p).device, dtype=torch.float32
+                for p in group["params"]:
+                    state = self.state.get(p)
+                    if state and isinstance(state.get("sphere_radius"), torch.Tensor):
+                        state["sphere_radius"] = state["sphere_radius"].to(
+                            device=local_tensor(p).device,
+                            dtype=torch.float32,
                         )
-                        if resolved_fused
-                        else state["step"].to(device="cpu", dtype=torch.float32)
-                    )
+            else:
+                group["fused"] = resolved_fused
+                for p in group["params"]:
+                    state = self.state.get(p)
+                    if state and isinstance(state.get("step"), torch.Tensor):
+                        state["step"] = (
+                            state["step"].to(
+                                device=local_tensor(p).device, dtype=torch.float32
+                            )
+                            if resolved_fused
+                            else state["step"].to(device="cpu", dtype=torch.float32)
+                        )
 
     def group_learning_rates(self) -> Dict[str, float]:
         """Return current ``lr_matrix`` and ``lr_adamw`` when present."""
@@ -783,6 +798,45 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         if not self._emit_group_lrs:
             return {}
         return self.group_learning_rates()
+
+    def _ensure_sphere_radii(
+        self,
+        params: Sequence[torch.Tensor],
+    ) -> List[torch.Tensor]:
+        """Return FP32 0-D ``sphere_radius`` tensors, initializing any missing ones."""
+        missing_indices = [
+            idx for idx, p in enumerate(params) if "sphere_radius" not in self.state[p]
+        ]
+        if missing_indices:
+            device = local_tensor(params[missing_indices[0]]).device
+            local_sqs = [
+                local_tensor(params[idx]).float().square().sum().to(device)
+                for idx in missing_indices
+            ]
+            init_norms = torch.stack(local_sqs).sqrt()
+
+            # One host check on step 0 initialization only: never silently freeze
+            # a zero-initialized parameter under muonh.
+            valid_mask = (init_norms > 0.0) & torch.isfinite(init_norms)
+            if not bool(valid_mask.all().item()):
+                bad_pos = (~valid_mask).nonzero(as_tuple=False).reshape(-1).tolist()
+                bad_details = [
+                    f"{self._param_name(params[missing_indices[pos]])!r} "
+                    f"(||W0||={float(init_norms[pos].item()):.6g})"
+                    for pos in bad_pos
+                ]
+                raise ValueError(
+                    "muonh requires strictly positive finite initial norm; "
+                    f"invalid parameters: {', '.join(bad_details)}"
+                )
+
+            for pos, idx in enumerate(missing_indices):
+                p = params[idx]
+                p_local = local_tensor(p)
+                radius = init_norms[pos].to(device=p_local.device, dtype=torch.float32)
+                self.state[p]["sphere_radius"] = radius.clone()
+
+        return [self.state[p]["sphere_radius"] for p in params]
 
     def _momentum_update(
         self, group: Dict[str, Any], param: torch.Tensor
@@ -827,10 +881,26 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
         adjusted_lr = adjust_matrix_lr(lr, adjust_lr_fn, param.shape)
         p_local.add_(ortho.to(torch.float32), alpha=-adjusted_lr)
 
+    @staticmethod
+    def _unit_direction(group: Dict[str, Any], update: torch.Tensor) -> torch.Tensor:
+        """The orthogonalized update scaled to unit Frobenius norm, in FP32."""
+        ortho = HybridMatrixOptimizer._orthogonalize(group, update).to(torch.float32)
+        return ortho / ortho.norm().clamp(min=DEFAULT_NS_EPS)
+
     def _step_whole_matrices(
         self, group: Dict[str, Any], params: Sequence[torch.Tensor]
     ) -> None:
         """Update matrices this rank holds whole: orthogonalize and apply locally."""
+        if group["kind"] == "muonh":
+            lr = float(group["lr"])
+            radii = self._ensure_sphere_radii(params)
+            for p, radius in zip(params, radii):
+                direction = self._unit_direction(group, self._momentum_update(group, p))
+                p_local = local_tensor(p)
+                direction.mul_(-lr * radius)
+                p_local.add_(direction)
+                p_local.mul_(radius / p_local.norm().clamp(min=DEFAULT_NS_EPS))
+            return
         for p in params:
             update = self._momentum_update(group, p)
             self._apply_orthogonal_update(group, p, self._orthogonalize(group, update))
@@ -952,5 +1022,5 @@ class HybridMatrixOptimizer(torch.optim.Optimizer):
 def build_matrix_optimizer(
     param_groups: List[Dict[str, Any]], spec: OptimizerSpec
 ) -> HybridMatrixOptimizer:
-    """Registry builder for ``muon`` and ``moonlight``."""
+    """Registry builder for ``muon``, ``moonlight``, and ``muonh``."""
     return HybridMatrixOptimizer(param_groups, resolve_matrix_optimizer_config(spec))
