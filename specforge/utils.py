@@ -179,7 +179,7 @@ def print_with_rank(message):
 
 
 def print_args_with_dots(args):
-    if dist.get_rank() == 0:
+    if not dist.is_initialized() or dist.get_rank() == 0:
         args_dict = vars(args)
         max_key_length = max(len(key) for key in args_dict.keys())
         total_width = 50
@@ -194,7 +194,7 @@ def print_args_with_dots(args):
 
 
 def print_on_rank0(message):
-    if dist.get_rank() == 0:
+    if not dist.is_initialized() or dist.get_rank() == 0:
         logger.info(message)
 
 
