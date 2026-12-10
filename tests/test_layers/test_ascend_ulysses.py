@@ -11,7 +11,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from specforge.modeling.draft.layers.attention.backends.cached_usp import (
+from specforge.modeling.draft.layers.attention.backends.usp_kernels import (
     _RING_BACKENDS,
     register_usp_ring_backend,
     resolve_usp_ring_backend,
@@ -20,11 +20,11 @@ from tests.test_layers.test_ascend_ring import fake_npu_kernels
 
 
 def _check_ulysses(rank, world_size, store):
-    from specforge.modeling.draft.layers.attention.backends.ascend_ring import (
-        ring_cached_attention,
-    )
-    from specforge.modeling.draft.layers.attention.backends.cached_usp import (
+    from specforge.modeling.draft.layers.attention.backends.usp_kernels import (
         usp_cached_attention,
+    )
+    from specforge.modeling.draft.layers.attention.backends.usp_kernels.ascend import (
+        ring_cached_attention,
     )
 
     dist.init_process_group(
@@ -103,7 +103,7 @@ def _check_ulysses(rank, world_size, store):
 
 
 def _check_cuda_ulysses(rank, world_size, store):
-    from specforge.modeling.draft.layers.attention.backends.cached_usp import (
+    from specforge.modeling.draft.layers.attention.backends.usp_kernels import (
         usp_cached_attention,
     )
 

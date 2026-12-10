@@ -169,7 +169,7 @@ class EagleCachedStep:
 
     def _flash(self, query, key, value, keys, values, padding, depth):
         if self.backend == "usp":
-            from specforge.modeling.draft.layers.attention.backends.cached_usp import (
+            from specforge.modeling.draft.layers.attention.backends.usp_kernels import (
                 usp_cached_attention,
             )
 

@@ -85,7 +85,7 @@ def fake_npu_kernels():
 
 
 def _compare(group, *, kv_heads, depth, device="cpu"):
-    from specforge.modeling.draft.layers.attention.backends.ascend_ring import (
+    from specforge.modeling.draft.layers.attention.backends.usp_kernels.ascend import (
         ring_cached_attention,
     )
 

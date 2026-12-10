@@ -1,9 +1,9 @@
-"""Device-agnostic Ulysses + Ring cached attention for EAGLE rollout.
+"""Device-agnostic Ulysses + Ring cached attention and per-accelerator kernels.
 
 Sequence/head all-to-all exchanges and minimal GQA KV replication use pure
 ``torch.distributed`` primitives shared across CUDA, Ascend NPU, ROCm, and CPU.
-Device-specific cached ring attention kernels register by ``device.type`` via
-:func:`register_usp_ring_backend`.
+Accelerator-specific cached ring kernels live in this package (``cuda.py``,
+``ascend.py``, etc.) and can be registered via :func:`register_usp_ring_backend`.
 """
 
 from collections.abc import Callable
@@ -33,26 +33,10 @@ def register_usp_ring_backend(device_type: str, fn: RingAttentionFn) -> None:
     _RING_BACKENDS[device_type] = fn
 
 
-def _cuda_ring_cached_attention(query, keys, values, ring_group, scale):
-    from .cached_flash import (
-        _FlashCachedMergeFunc,
-        _raise_standard_flash_attn_unavailable,
-        _std_flash_attn_varlen_func,
-        _USPRingFlashCachedMergeFunc,
-    )
-
-    if _std_flash_attn_varlen_func is None:
-        _raise_standard_flash_attn_unavailable()
-    all_keys = torch.stack(keys, 1)
-    all_values = torch.stack(values, 1)
-    if dist.get_world_size(ring_group) > 1:
-        return _USPRingFlashCachedMergeFunc.apply(
-            query, all_keys, all_values, ring_group, scale
-        )
-    lengths = torch.full(
-        (query.shape[0],), query.shape[1], device=query.device, dtype=torch.long
-    )
-    return _FlashCachedMergeFunc.apply(query, all_keys, all_values, lengths, scale)
+def _backend_key(device: torch.device) -> str:
+    if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
+        return "rocm"
+    return device.type
 
 
 def resolve_usp_ring_backend(device_type: str) -> RingAttentionFn:
@@ -60,10 +44,12 @@ def resolve_usp_ring_backend(device_type: str) -> RingAttentionFn:
     backend = _RING_BACKENDS.get(device_type)
     if backend is not None:
         return backend
-    if device_type == "cuda":
-        return _cuda_ring_cached_attention
+    if device_type in ("cuda", "rocm"):
+        from .cuda import ring_cached_attention
+
+        return ring_cached_attention
     if device_type == "npu":
-        from .ascend_ring import ring_cached_attention
+        from .ascend import ring_cached_attention
 
         return ring_cached_attention
     raise ValueError(
@@ -145,10 +131,18 @@ def usp_cached_attention(
     kernel = (
         ring_backend
         if ring_backend is not None
-        else resolve_usp_ring_backend(query.device.type)
+        else resolve_usp_ring_backend(_backend_key(query.device))
     )
     output = kernel(
         query, (*keys, key), (*values, value), ring_group, query.shape[-1] ** -0.5
     )
     output = _UlyssesExchange.apply(output, ulysses_group, 1, 2)
     return output.transpose(1, 2), key, value
+
+
+__all__ = [
+    "RingAttentionFn",
+    "register_usp_ring_backend",
+    "resolve_usp_ring_backend",
+    "usp_cached_attention",
+]
