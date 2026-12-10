@@ -31,6 +31,19 @@ def dpace_weights(
     """
     smooth = (1.0 - alpha) * target_probability + alpha
     smooth = torch.where(mask > 0, smooth, torch.ones_like(smooth))
+    if mode == "dpace-continuation-value-only":
+        # Cancel the prefix analytically before computing the suffix value.
+        # This avoids dividing by an accumulated probability that underflowed.
+        values = torch.empty_like(
+            smooth, dtype=torch.promote_types(smooth.dtype, mask.dtype)
+        )
+        future = values.new_zeros(values.shape[:-1])
+        for position in reversed(range(smooth.shape[-1])):
+            value = mask[..., position] + future
+            values[..., position] = value
+            future = smooth[..., position] * value
+        return values.masked_fill((smooth == 0).cumsum(-1) > 0, 0)
+
     prefix = torch.cumprod(smooth, dim=-1)
 
     if mode == "dpace-cumulative-confidence-only":
@@ -41,6 +54,4 @@ def dpace_weights(
     )
     if mode == "dpace":
         return suffix
-    if mode == "dpace-continuation-value-only":
-        return suffix / prefix.clamp_min(torch.finfo(prefix.dtype).tiny)
     raise ValueError(f"unknown D-PACE mode {mode!r}")
