@@ -339,20 +339,8 @@ def _bind_worker_context(device: Optional[torch.device]) -> None:
     """
     if device is None or device.type != "npu":
         return
-    module = getattr(torch, "npu", None)  # provided by torch_npu
-    set_device = getattr(module, "set_device", None)
-    if set_device is None:
-        logger.warning(
-            "spec-capture cannot bind the sink worker to %s: torch.%s is "
-            "unavailable; Mooncake setup may fail without a device context",
-            device,
-            device.type,
-        )
-        return
-    if device.index is not None:
-        set_device(device)
-    else:
-        set_device(torch.device(device.type, 0))
+    target = device if device.index is not None else torch.device(device.type, 0)
+    torch.npu.set_device(target)
 
 
 class SpecCaptureSink:

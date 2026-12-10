@@ -479,9 +479,10 @@ def _fake_npu_device_parse():
 
 
 class TestModelDevice(unittest.TestCase):
-    def test_missing_or_unparsable_devices_yield_none(self):
+    def test_missing_device_yields_none_and_invalid_device_raises(self):
         self.assertIsNone(capture._model_device(SimpleNamespace()))
-        self.assertIsNone(capture._model_device(SimpleNamespace(device=object())))
+        with self.assertRaises(RuntimeError):
+            capture._model_device(SimpleNamespace(device="not-a-device"))
 
     def test_explicit_index_wins_over_gpu_id(self):
         runner = SimpleNamespace(device=torch.device("cuda", 2), gpu_id=1)
@@ -628,13 +629,9 @@ class TestInstall(unittest.TestCase):
     def test_npu_rejects_nvlink_at_install(self):
         scheduler = _scheduler()
         scheduler.tp_worker.model_runner.device = "npu:0"
-        env = {
-            "MOONCAKE_PROTOCOL": "nvlink",
-            "SGLANG_SPEC_CAPTURE_ARENA_BYTES": str(1 << 30),
-        }
         with _fake_npu_device_parse():
             with self.assertRaisesRegex(ValueError, "nvlink"):
-                self._install(scheduler, env=env)
+                self._install(scheduler, env={"MOONCAKE_PROTOCOL": "nvlink"})
 
     def test_cuda_server_keeps_device_publication(self):
         scheduler = _scheduler()

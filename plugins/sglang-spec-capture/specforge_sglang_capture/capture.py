@@ -711,23 +711,16 @@ def _model_device(model_runner) -> Optional[torch.device]:
     raw = getattr(model_runner, "device", None)
     if raw is None:
         return None
-    if isinstance(raw, str):
-        try:
-            raw = torch.device(raw)
-        except (TypeError, RuntimeError):
-            return None
-    device_type = getattr(raw, "type", None)
-    if device_type is None:
-        return None
-    if getattr(raw, "index", None) is not None:
-        return raw
+    device = torch.device(raw) if isinstance(raw, str) else raw
+    if device.index is not None:
+        return device
     # Some runners keep the device type and the logical card apart (the NPU
     # fork: device="npu", gpu_id=1). Fill the index from the runner so the
     # sink worker binds the right card instead of defaulting to index 0.
     gpu_id = getattr(model_runner, "gpu_id", None)
-    if isinstance(gpu_id, int) and gpu_id >= 0:
-        return torch.device(device_type, gpu_id)
-    return raw
+    if isinstance(gpu_id, int) and not isinstance(gpu_id, bool) and gpu_id >= 0:
+        return torch.device(device.type, gpu_id)
+    return device
 
 
 def install(scheduler) -> CaptureRuntime:
@@ -761,16 +754,16 @@ def install(scheduler) -> CaptureRuntime:
             "prefill captures all hidden-state rows"
         )
     chunked_prefill_size = get_schedule().chunked_prefill_size
+    # Resolve publication against the model's actual device at startup: an
+    # unsupported combination (GPU_PUT=1 or nvlink on non-CUDA) fails here,
+    # not inside the first capture's sink thread or after an arena_bytes error.
+    device = _model_device(model_runner)
+    gpu_put = gpu_put_enabled(device)
     nvlink = nvlink_enabled()
     if nvlink:
         # The sink allocates the arena on the first capture; reject a missing
         # size now rather than failing every capture batch.
         arena_bytes()
-    # Resolve publication against the model's actual device at startup: an
-    # unsupported combination (GPU_PUT=1 or nvlink on non-CUDA) fails here,
-    # not inside the first capture's sink thread.
-    device = _model_device(model_runner)
-    gpu_put = gpu_put_enabled(device)
 
     aux_hidden_source = getattr(features, "return_aux_hidden_state_source", None)
     runtime = CaptureRuntime(
