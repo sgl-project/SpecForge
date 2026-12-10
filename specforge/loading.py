@@ -17,6 +17,8 @@ from specforge.checkpoint.resolve import (
 from specforge.checkpoint.target import TargetWeights
 from specforge.checkpoint.tensors import TensorStore
 from specforge.config.draft import DraftConfig
+from specforge.config.draft.architecture import PEagleSpec
+from specforge.config.draft.architecture.features import TargetFeatureSpec
 from specforge.config.draft.codec.target import validate_target
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.models.vocabulary import DraftVocabulary
@@ -25,7 +27,17 @@ from specforge.modeling.draft.models.vocabulary import DraftVocabulary
 logger = logging.getLogger(__name__)
 
 _MASK_TOKEN_MIN_REFERENCE_RATIO = 1e-2
-_EMBEDDING_WEIGHT_NDIM = 2
+
+
+def _mask_token_id(config: DraftConfig) -> int | None:
+    """Return the mask token id for specs that define one."""
+    spec = config.spec_config
+    target_features = getattr(spec, "target_features", None)
+    if isinstance(target_features, TargetFeatureSpec):
+        return target_features.mask_token_id
+    if isinstance(spec, PEagleSpec):
+        return spec.mask_token_id
+    return None
 
 
 def _warn_if_mask_token_weight_is_dead(
@@ -35,15 +47,6 @@ def _warn_if_mask_token_weight_is_dead(
     sample_size: int = 1024,
 ) -> bool:
     """Warn when a mask token row is near-zero relative to sampled live rows."""
-    if embedding_weight.ndim != _EMBEDDING_WEIGHT_NDIM:
-        raise ValueError(
-            f"embedding_weight must be 2-D, got {tuple(embedding_weight.shape)}"
-        )
-    if not 0 <= mask_token_id < embedding_weight.shape[0]:
-        raise ValueError(
-            "mask_token_id must be within the embedding vocabulary: "
-            f"got {mask_token_id}, expected 0 <= id < {embedding_weight.shape[0]}"
-        )
     if embedding_weight.device.type == "meta":
         return False
 
@@ -82,12 +85,12 @@ def _warn_if_mask_token_weight_is_dead(
 
 
 def _check_mask_token_embedding(model, config: DraftConfig) -> None:
-    mask_token_id = config.draft.spec_config.target_features.mask_token_id
+    mask_token_id = _mask_token_id(config)
     if mask_token_id is None:
         return
     embedding = getattr(model, "embed_tokens", None)
     weight = getattr(embedding, "weight", None)
-    if weight is None or weight.device.type == "meta":
+    if weight is None:
         return
     if getattr(embedding, "_bound", True) is False:
         return
