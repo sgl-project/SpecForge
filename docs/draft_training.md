@@ -37,9 +37,10 @@ Weighting accepts `uniform`, `exponential` (gamma), `geometric` (factor),
 (alpha, default 0.5), [D-PAL](/concepts/dpal) (`kind: dpal`,
 alpha default 0.3, requiring `acceptance_chain` and `teacher_logits`, validated
 on DFlash), or end-to-end TV weighting (`kind: e2e_tv`, alpha default 0.0,
-requiring `acceptance_chain` and `teacher_logits`; pairs with linear `tv` /
-`lk_tv` to match the exact first-order gradient of negative expected accepted
-length).
+requiring `acceptance_chain` and `teacher_logits`; pairs with linear `tv` or
+`lk_tv` (`target: teacher`) for the exact first-order gradient of negative
+expected accepted length, or with teacher-overlap hybrids `lk`, `lk_lambda`
+(`target: teacher`), or `ce_l1` for cold-start bootstrapping).
 Omitting it preserves block loss decay and EAGLE's geometric factor of 0.8.
 An explicit weighting replaces that default; EAGLE does not apply another depth
 factor, and `loss_decay_gamma` or `depth_decay` given with it is rejected, rather than silently ignored. EAGLE/P-EAGLE apply weighting to rollout depth; MTP proposes one token per

@@ -627,13 +627,15 @@ def _overlap_probability(logits, labels, teacher):
 class ChainWeightingSpec:
     """Declarative specification for a complete-chain position weighting rule.
 
-    Decouples the three orthogonal dimensions of chain-level weighting:
+    Decouples chain-level weighting into orthogonal, extensible parts:
     - ``probability``: per-slot acceptance estimator (hard token probability or
       teacher–draft distribution overlap).
     - ``credit``: callable ``(probability, mask, *, alpha) -> Tensor`` computing
       detached per-slot credit weights along each chain.
     - ``extra_requires``: additional supervision capabilities needed by
       ``probability`` (e.g. ``{"teacher_logits"}``).
+    - ``compatible_losses`` / ``required_loss_capabilities``: optional token-loss
+      pairing constraints enforced during objective resolution.
     """
 
     display_name: str
