@@ -76,19 +76,21 @@ def e2e_tv_weights(
         E[L] = sum_{k=0}^{K-1} m_k * prod_{i=0}^{k} a_i
 
     Differentiating the end-to-end TV objective ``-E[L]`` with respect to
-    ``TV_j = 1 - a_j`` yields:
+    ``TV_j = 1 - a_j`` yields the pre-mask marginal credit:
 
-        d(-E[L]) / d(TV_j) = (prod_{i < j} a_i) * (1 + sum_{k > j} m_k * prod_{j < i <= k} a_i)
+        d(-E[L]) / d(TV_j) = (prod_{i < j} a_i) * (m_j + sum_{k > j} m_k * prod_{j < i <= k} a_i)
 
     Unlike ``dpace_weights`` (whose suffix includes ``a_j`` and pairs with
     log-acceptance losses), this weight omits ``a_j`` so that pairing it with a
-    linear per-slot TV loss (``tv`` / ``lk_tv``) reproduces the exact
-    first-order gradient of ``-E[L]`` when ``alpha == 0.0``.
+    linear teacher-overlap TV loss (``tv`` or ``lk_tv`` with ``target="teacher"``)
+    reproduces the exact first-order gradient of ``-E[L]`` when ``alpha == 0.0``.
 
     Computed via an exclusive prefix product and a backward continuation
     recurrence without dividing by ``a_j``, so zero-acceptance slots produce
     exact finite gradients without NaNs or epsilon clamps. Optional ``alpha`` in
-    (0, 1] floors transition probabilities for cold-start protection.
+    (0, 1] floors transition probabilities for cold-start protection. Returned
+    weights are detached and are not finally masked or normalized across
+    anchors, sequences, or workers (matching ``dpace_weights``).
     """
     smooth = _smooth_probabilities(acceptance_probability, mask, alpha)
     active = (mask > 0).to(smooth.dtype)
@@ -102,7 +104,9 @@ def e2e_tv_weights(
     # Backward recurrence for expected accepted tokens strictly after slot j:
     #   S[K - 1] = 0
     #   S[j]     = smooth[j + 1] * (active[j + 1] + S[j + 1])
-    # Total leverage of supervised slot j is (1 + S[j]).
+    # A flip+cumsum form (as in dpace_weights) would require dividing suffix[j]
+    # by smooth[j], which produces 0/0 NaNs when a_j == 0. Iterating over chain
+    # length K (typically 3-16 draft slots) is exact, division-free, and cheap.
     post_expected = torch.zeros_like(smooth)
     k = smooth.shape[-1]
     if k > 1:
@@ -111,4 +115,4 @@ def e2e_tv_weights(
             running = smooth[..., j + 1] * (active[..., j + 1] + running)
             post_expected[..., j] = running
 
-    return exclusive_prefix * (1.0 + post_expected)
+    return exclusive_prefix * (active + post_expected)

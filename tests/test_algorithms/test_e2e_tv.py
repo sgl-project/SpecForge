@@ -78,7 +78,17 @@ class E2ETVTest(unittest.TestCase):
                 (actual_grad,) = torch.autograd.grad(actual.loss, logits)
                 torch.testing.assert_close(actual_grad, direct_grad)
 
-        # Cross-check: D-PAL(alpha=0) + neg_log_overlap has the same first-order gradient.
+        # Cross-check: lk_tv(target="teacher") + e2e_tv and
+        # D-PAL(alpha=0) + neg_log_overlap have the same first-order gradient.
+        lk_tv_out = execute_batch(
+            PredictionBatch([prediction]),
+            TokenLoss("lk_tv", {"target": "teacher"}),
+            PositionWeighting("e2e_tv"),
+            training=False,
+        )
+        (lk_tv_grad,) = torch.autograd.grad(lk_tv_out.loss, logits)
+        torch.testing.assert_close(lk_tv_grad, direct_grad)
+
         dpal_la = execute_batch(
             PredictionBatch([prediction]),
             TokenLoss("neg_log_overlap"),
@@ -132,12 +142,19 @@ class E2ETVTest(unittest.TestCase):
         probs = torch.tensor([[0.0, 0.8, 0.5], [0.4, 0.7, 0.9]])
         mask = torch.tensor([[1.0, 1.0, 1.0], [1.0, 0.0, 1.0]])
         alpha = 0.3
-        actual = e2e_tv_weights(probs, mask, alpha=alpha) * mask
+        actual = e2e_tv_weights(probs, mask, alpha=alpha)
         smooth = torch.where(mask > 0, (1.0 - alpha) * probs + alpha, 1.0)
-        expected = (dpace_weights(probs, mask, alpha=alpha) / smooth) * mask
+        # Pre-mask weights match dpace_weights / smooth on every slot (including mask == 0).
+        expected = dpace_weights(probs, mask, alpha=alpha) / smooth
         torch.testing.assert_close(actual, expected)
         # Smoothing keeps deep slots active even when slot 0 has zero overlap.
         self.assertTrue((actual[0] > 0).all())
+
+        # Verify masked slot omits +1.0 even before final masking.
+        unmasked = e2e_tv_weights(
+            torch.tensor([[0.5, 0.9, 0.8]]), torch.tensor([[1, 0, 1]]), alpha=0.0
+        )
+        torch.testing.assert_close(unmasked, torch.tensor([[1.8, 0.4, 0.5]]))
 
     def test_single_slot_and_shuffled_positions(self):
         single = e2e_tv_weights(torch.tensor([[0.3]]), torch.tensor([[1]]))
@@ -247,12 +264,28 @@ class E2ETVTest(unittest.TestCase):
                         weighting={"kind": "e2e_tv"},
                     )
 
-        # Accept TV and TV-hybrid token losses.
-        for ok_loss in ("tv", "lk_tv", "lk", "lk_lambda", "ce_l1"):
-            with self.subTest(accepted_loss=ok_loss):
+        # Reject label-targeted lk_tv / lk_lambda (default target="labels").
+        for lk_kind in ("lk_tv", "lk_lambda"):
+            with self.subTest(rejected_label_lk=lk_kind):
+                with self.assertRaisesRegex(ValueError, "target='teacher'"):
+                    resolve_objective(
+                        "DFlashDraftModel",
+                        loss={"terms": {"token": {"kind": lk_kind}}},
+                        weighting={"kind": "e2e_tv"},
+                    )
+
+        # Accept teacher-overlap TV and TV-hybrid token losses.
+        for token_cfg in (
+            {"kind": "tv"},
+            {"kind": "lk_tv", "options": {"target": "teacher"}},
+            {"kind": "lk"},
+            {"kind": "lk_lambda", "options": {"target": "teacher"}},
+            {"kind": "ce_l1"},
+        ):
+            with self.subTest(accepted_loss=token_cfg):
                 resolved = resolve_objective(
                     "DFlashDraftModel",
-                    loss={"terms": {"token": {"kind": ok_loss}}},
+                    loss={"terms": {"token": token_cfg}},
                     weighting={"kind": "e2e_tv"},
                 )
                 self.assertEqual(resolved.weighting.kind, "e2e_tv")

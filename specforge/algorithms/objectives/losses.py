@@ -642,6 +642,7 @@ class ChainWeightingSpec:
     probability: Callable
     extra_requires: frozenset[str] = frozenset()
     compatible_losses: frozenset[str] | None = None
+    required_loss_capabilities: frozenset[str] = frozenset()
     incompatibility_hint: str = ""
 
 
@@ -688,13 +689,17 @@ register_chain_weighting(
     ),
 )
 
-# E2E-TV is a chain weighting (not a standalone token loss): pair it with a
-# linear per-slot TV loss (token.kind = "tv" or "lk_tv"). Its credit omits a_j
-# so the detached surrogate sum_j sg[w_j] * TV_j reproduces the exact
-# first-order gradient of -E[L] = -sum_k m_k * prod_{i <= k} (1 - TV_i) when
-# alpha == 0.0. Because weights are detached, the logged tv_loss scalar is a
-# surrogate value rather than -E[L]; monitor accepted-length metrics for true
-# chain progress.
+# E2E-TV is a chain weighting (not a standalone token loss) whose credit omits
+# current-slot a_j. Exactness with respect to -E[L] = -sum_k m_k prod_{i<=k}(1 - TV_i)
+# holds for linear teacher-overlap TV losses ("tv", and "lk_tv" with
+# target="teacher") at alpha == 0.0. Cold-start hybrid losses ("lk", "lk_lambda"
+# with target="teacher", and "ce_l1") are also permitted: they add KL/CE terms
+# to bootstrap low-overlap training and are therefore approximate rather than
+# exact -E[L] gradients. At alpha == 0.0, a slot whose overlap rounds to 0 (for
+# example early in BF16 training) zeroes downstream weights; set alpha > 0
+# (e.g. 0.3) or pair with a hybrid loss for cold-start protection. Because
+# weights are detached, the logged tv_loss scalar is a surrogate value rather
+# than -E[L]; monitor accepted-length metrics for true chain progress.
 register_chain_weighting(
     "e2e_tv",
     ChainWeightingSpec(
@@ -704,6 +709,7 @@ register_chain_weighting(
         _overlap_probability,
         extra_requires=frozenset({"teacher_logits"}),
         compatible_losses=frozenset({"tv", "lk_tv", "lk", "lk_lambda", "ce_l1"}),
+        required_loss_capabilities=frozenset({"teacher_logits"}),
         incompatibility_hint=(
             "use 'dpal' or 'dpace' weighting for log-acceptance losses"
         ),
@@ -770,23 +776,46 @@ class PositionWeighting:
     def validate_losses(self, loss_configuration) -> None:
         """Verify that active categorical plan terms match this weighting's contract."""
         spec = self.chain_spec
-        if spec is None or spec.compatible_losses is None:
+        if spec is None:
             return
-        incompatible = [
-            f"{name}={term.loss.kind!r}"
+        active_categorical = [
+            (name, term)
             for name, term in loss_configuration.terms.items()
             if term.in_plan
             and term.coefficient != 0
             and term.loss.registration.input_kind == "categorical"
-            and term.loss.kind not in spec.compatible_losses
         ]
-        if incompatible:
-            allowed = ", ".join(sorted(spec.compatible_losses))
-            hint = f"; {spec.incompatibility_hint}" if spec.incompatibility_hint else ""
-            raise ValueError(
-                f"{spec.display_name} weighting is only compatible with token losses "
-                f"({allowed}), got {', '.join(incompatible)}{hint}"
-            )
+        if spec.compatible_losses is not None:
+            incompatible = [
+                f"{name}={term.loss.kind!r}"
+                for name, term in active_categorical
+                if term.loss.kind not in spec.compatible_losses
+            ]
+            if incompatible:
+                allowed = ", ".join(sorted(spec.compatible_losses))
+                hint = (
+                    f"; {spec.incompatibility_hint}"
+                    if spec.incompatibility_hint
+                    else ""
+                )
+                raise ValueError(
+                    f"{spec.display_name} weighting is only compatible with token "
+                    f"losses ({allowed}), got {', '.join(incompatible)}{hint}"
+                )
+        if spec.required_loss_capabilities:
+            missing_caps = [
+                f"{name}={term.loss.kind!r} (missing "
+                f"{sorted(spec.required_loss_capabilities - term.loss.requires)})"
+                for name, term in active_categorical
+                if not spec.required_loss_capabilities <= term.loss.requires
+            ]
+            if missing_caps:
+                raise ValueError(
+                    f"{spec.display_name} weighting requires token losses providing "
+                    f"{sorted(spec.required_loss_capabilities)}, got "
+                    f"{', '.join(missing_caps)} "
+                    "(for LK losses, set options.target='teacher')"
+                )
 
     def __call__(self, weights, positions):
         if self.is_chain:
