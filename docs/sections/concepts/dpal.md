@@ -32,3 +32,17 @@ For offline training, use the same edited DFlash training YAML for [capture](/ba
 - **`neg_log_overlap` vs `nla`**: `nla` clamps `Σ min(p, q)` from below at `1e-5`, so at large vocabularies with a peaked teacher and near-uniform draft it saturates at `−log(1e-5) ≈ 11.51` with zero gradient. Use `neg_log_overlap` for D-PAL[LA] to keep gradients live in log space.
 
 [Wu et al., Beyond the Point Mass](https://arxiv.org/abs/2610.28355).
+
+## End-to-end TV weighting (`e2e_tv`)
+
+D-PAL's suffix weight retains a factor of the current slot's overlap `a_j`, which cancels the `1 / a_j` gradient factor of log-acceptance losses (`neg_log_overlap`, `kl`, `renyi_half`). When training with the linear per-position TV loss (`kind: tv`, whose gradient has no `1 / a_j` factor), select `weighting: {kind: e2e_tv}` instead:
+
+```yaml
+training:
+  loss:
+    terms:
+      token: {kind: tv}
+  weighting: {kind: e2e_tv}
+```
+
+`e2e_tv` computes the exact marginal accepted-length credit `P_excl[j] * (1 + S[j])` (omitting `a_j`), so with the default `alpha: 0.0` its gradient matches direct differentiation of `-E[L] = -sum_k prod_{i <= k} (1 - TV_i)` exactly while preserving chunked execution and fused TV kernels. Set `alpha > 0` (for example `alpha: 0.3`) to add cold-start smoothing for deep slots.

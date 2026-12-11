@@ -3,12 +3,17 @@
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 
 import torch
 import torch.nn.functional as F
 
 from specforge.losses import fused as fused_loss
-from specforge.losses.position_weights import DPACE_LOSS_TYPES
+from specforge.losses.position_weights import (
+    DPACE_LOSS_TYPES,
+    dpace_weights,
+    e2e_tv_weights,
+)
 
 from .base import check_options
 
@@ -620,26 +625,75 @@ def _overlap_probability(logits, labels, teacher):
 
 @dataclass(frozen=True)
 class ChainWeightingSpec:
+    """Declarative specification for a complete-chain position weighting rule.
+
+    Decouples the three orthogonal dimensions of chain-level weighting:
+    - ``probability``: per-slot acceptance estimator (hard token probability or
+      teacher–draft distribution overlap).
+    - ``credit``: callable ``(probability, mask, *, alpha) -> Tensor`` computing
+      detached per-slot credit weights along each chain.
+    - ``extra_requires``: additional supervision capabilities needed by
+      ``probability`` (e.g. ``{"teacher_logits"}``).
+    """
+
     display_name: str
     default_alpha: float
-    credit_mode: str
+    credit: Callable[..., torch.Tensor]
     probability: Callable
     extra_requires: frozenset[str] = frozenset()
 
 
-_CHAIN_SPECS = {
-    **{
-        kind: ChainWeightingSpec("D-PACE", 0.5, kind, _hard_token_probability)
-        for kind in DPACE_LOSS_TYPES
-    },
-    "dpal": ChainWeightingSpec(
+_STATIC_WEIGHTINGS = frozenset({"uniform", "exponential", "geometric"})
+_CHAIN_SPECS: dict[str, ChainWeightingSpec] = {}
+
+
+def chain_weighting_registrations() -> dict[str, ChainWeightingSpec]:
+    """Return registered complete-chain position weighting specifications."""
+    return dict(_CHAIN_SPECS)
+
+
+def register_chain_weighting(kind: str, spec: ChainWeightingSpec) -> ChainWeightingSpec:
+    """Register a declarative complete-chain position weighting rule."""
+    if kind in _STATIC_WEIGHTINGS:
+        raise ValueError(f"cannot shadow built-in static weighting: {kind!r}")
+    if kind in _CHAIN_SPECS:
+        raise ValueError(f"chain weighting already registered: {kind!r}")
+    _CHAIN_SPECS[kind] = spec
+    return spec
+
+
+for _dpace_kind in sorted(DPACE_LOSS_TYPES):
+    register_chain_weighting(
+        _dpace_kind,
+        ChainWeightingSpec(
+            "D-PACE",
+            0.5,
+            partial(dpace_weights, mode=_dpace_kind),
+            _hard_token_probability,
+        ),
+    )
+
+register_chain_weighting(
+    "dpal",
+    ChainWeightingSpec(
         "D-PAL",
         0.3,
-        "dpace",
+        dpace_weights,
         _overlap_probability,
         extra_requires=frozenset({"teacher_logits"}),
     ),
-}
+)
+
+register_chain_weighting(
+    "e2e_tv",
+    ChainWeightingSpec(
+        "E2E-TV",
+        0.0,
+        e2e_tv_weights,
+        _overlap_probability,
+        extra_requires=frozenset({"teacher_logits"}),
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -668,10 +722,7 @@ class PositionWeighting:
         return frozenset(flags)
 
     def __post_init__(self):
-        if (
-            self.kind
-            not in {"uniform", "exponential", "geometric"} | _CHAIN_SPECS.keys()
-        ):
+        if self.kind not in _STATIC_WEIGHTINGS | _CHAIN_SPECS.keys():
             raise ValueError(f"unknown position weighting: {self.kind!r}")
         check_options(
             positive={"gamma": self.gamma},
@@ -689,7 +740,7 @@ class PositionWeighting:
                 object.__setattr__(self, "alpha", spec.default_alpha)
         elif self.alpha is not None:
             raise ValueError(
-                "alpha is only valid for chain weightings (D-PACE / D-PAL)"
+                "alpha is only valid for chain weightings (D-PACE / D-PAL / E2E-TV)"
             )
 
     @property

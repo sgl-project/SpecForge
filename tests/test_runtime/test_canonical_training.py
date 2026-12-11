@@ -453,6 +453,8 @@ class CanonicalTrainingTest(unittest.TestCase):
                 ("lk_lambda", "dpace"),
                 ("ce", "dpal"),
                 ("renyi_half", "dpal"),
+                ("ce", "e2e_tv"),
+                ("tv", "e2e_tv"),
             ):
                 with self.subTest(loss=kind, weighting=weighting):
                     loss = {"kind": kind}
@@ -473,7 +475,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                         algorithm=resolved.algorithm,
                         topology=Topology(),
                     )
-                    needs_teacher = kind != "ce" or weighting == "dpal"
+                    needs_teacher = kind != "ce" or weighting in ("dpal", "e2e_tv")
                     layout = resolved.algorithm.providers.offline_for(
                         "text"
                     ).capture_layout
