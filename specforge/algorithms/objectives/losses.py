@@ -673,6 +673,8 @@ for _dpace_kind in sorted(DPACE_LOSS_TYPES):
         ),
     )
 
+# D-PAL retains the current-slot overlap factor a_j in its suffix weight, which
+# cancels the 1 / a_j derivative of log-acceptance losses (e.g. neg_log_overlap).
 register_chain_weighting(
     "dpal",
     ChainWeightingSpec(
@@ -684,6 +686,13 @@ register_chain_weighting(
     ),
 )
 
+# E2E-TV is a chain weighting (not a standalone token loss): pair it with a
+# linear per-slot TV loss (token.kind = "tv" or "lk_tv"). Its credit omits a_j
+# so the detached surrogate sum_j sg[w_j] * TV_j reproduces the exact
+# first-order gradient of -E[L] = -sum_k m_k * prod_{i <= k} (1 - TV_i) when
+# alpha == 0.0. Because weights are detached, the logged tv_loss scalar is a
+# surrogate value rather than -E[L]; monitor accepted-length metrics for true
+# chain progress.
 register_chain_weighting(
     "e2e_tv",
     ChainWeightingSpec(
@@ -739,9 +748,10 @@ class PositionWeighting:
             if self.alpha is None:
                 object.__setattr__(self, "alpha", spec.default_alpha)
         elif self.alpha is not None:
-            raise ValueError(
-                "alpha is only valid for chain weightings (D-PACE / D-PAL / E2E-TV)"
+            names = " / ".join(
+                dict.fromkeys(s.display_name for s in _CHAIN_SPECS.values())
             )
+            raise ValueError(f"alpha is only valid for chain weightings ({names})")
 
     @property
     def chain_name(self) -> str:

@@ -211,6 +211,8 @@ class E2ETVTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             PositionWeighting("e2e_tv", alpha=-0.1)
+        with self.assertRaisesRegex(ValueError, "D-PACE / D-PAL / E2E-TV"):
+            PositionWeighting("uniform", alpha=0.1)
         with self.assertRaisesRegex(ValueError, "lacks required capabilities"):
             resolve_objective("MTPDraftModel", weighting={"kind": "e2e_tv"})
         for arch in ("Eagle3DraftModel", "PEagleDraftModel"):
