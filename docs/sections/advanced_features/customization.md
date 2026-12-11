@@ -128,6 +128,9 @@ score the backbone's output before the final norm instead of after it (running t
 confidence projection in FP32), and
 `confidence.bias: false` drops that head's bias. The SGLang converter targets SGLang's
 generic DSpark draft, which has none of the three, and refuses a draft that sets them.
+The preset `specforge/config/draft/presets/deepseek-v4.1-flash-dspark.yaml` uses all of
+the above; its [recipe](../../recipes/deepseek-v4.1-flash-dspark-disaggregated.md)
+starts from the official weights.
 
 `residual_config` sets the residual layout of the whole model. `standard` is one
 stream. `mhc` is DeepSeek's manifold-constrained hyper-connections: every sublayer
