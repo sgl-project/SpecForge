@@ -20,8 +20,8 @@ training:
 
 Left unset, the execution settings resolve to what the recipes were tuned with:
 fused loss kernels and, for DFlash2, the fused convolution on a CUDA/ROCm
-trainer (the reference elsewhere), Liger for DFlash/DFlash2, and for the block
-objectives 128 blocks per batch row per checkpointed loss chunk.
+trainer (the reference elsewhere), Liger for DFlash/DFlash2, and for the
+block objectives 128 blocks per batch row per checkpointed loss chunk.
 
 The architecture selects its default objective. Set `training.objective` to
 choose another registered objective compatible with that architecture.
@@ -119,9 +119,9 @@ the capture server.
 | Field | Default | What to write |
 | --- | --- | --- |
 | `training.objective` | `null` | Canonical objective registration; omission uses the architecture's default. |
-| `training.objective_options` | `{}` | Options for the selected canonical objective, such as `num_anchors` or `ttt_length`. Unknown options fail validation. |
+| `training.objective_options` | `{}` | Options for the selected canonical objective, such as `num_anchors` or `ttt_length`. Unknown options fail validation. For MoE drafts, DFlash and DSpark take `bias_update_rate` (`0`): the step every router's fp32 `expert_bias` moves per optimizer step toward the under-loaded experts, from token counts pooled over micro-batches and ranks; `0` keeps the bias fixed. |
 | `training.frozen` | `[]` | Canonical module or parameter paths excluded from training; persisted in the resume contract. |
-| `training.loss` | `{}` | Named loss terms, for example `{terms: {token: {kind: kl}}}`; `{}` keeps the objective's default loss. A loss that needs teacher logits also adds `target_last_hidden_states` to the required features. Persisted in the resume contract. |
+| `training.loss` | `{}` | Named loss terms, for example `{terms: {token: {kind: kl}}}`; `{}` keeps the objective's default loss. A loss that needs teacher logits also adds `target_last_hidden_states` to the required features. For MoE drafts, DFlash and DSpark also expose `moe_balance` (`coefficient: 0.0` by default; omitted from the resume contract while `0`). Persisted in the resume contract. |
 | `training.loss.fused` | `null` (auto) | Auto uses optimized loss implementations where they apply (CUDA/ROCm, FP16/BF16/FP32, Triton installed) and the reference formulas elsewhere. `true` requires them and fails where they cannot run; `false` forces the reference. Retained EAGLE3/P-EAGLE wrappers require their fused kernel and reject `false`. |
 | `training.loss.execution` | `{}` | `chunk_size`, `checkpoint`, `trim`, and offline `teacher_chunk_size`; see [loss execution](../../docs/draft_training.md#loss-execution). |
 | `training.weighting` | `null` | Canonical position weighting, for example `{kind: exponential, gamma: 7.0}`; `null` keeps the objective's default. Persisted in the resume contract. |
@@ -132,11 +132,18 @@ the capture server.
 | `training.accumulation_steps` | `1` | Positive microbatches per optimizer update. |
 | `training.fsdp_sharding` | `SHARD_GRAD_OP` | Trainer FSDP mode: `SHARD_GRAD_OP`, `FULL_SHARD`, or `NO_SHARD`. |
 | `training.ddp_bucket_cap_mb` | unset | Optional DDP bucket target in MiB for `NO_SHARD`; unset keeps PyTorch's default. Benchmark changes because larger buckets trade launch overhead for later overlap. |
+| `training.replica_check_interval` | `0` | `fsdp2` with `NO_SHARD` only: every that many optimizer steps, stop the run when the ranks' copies of a trainable parameter differ. `NO_SHARD` never resynchronizes the copies, so they stay equal only while every rank computes bit-identical updates. `0` never checks. |
+| `training.optimizer` | `adamw` | Registered optimizer name (built-in: `adamw`, plus `fsdp2`-only matrix optimizers `muon`, `moonlight`, `muonh`; extensions register via `specforge.optimizer.register_optimizer`). |
+| `training.optimizer_options` | `{}` | Extra keyword options forwarded to the registered optimizer builder. For `muon`/`moonlight`/`muonh`: `matrix_lr` (required for `muon` and `muonh`; defaults to `learning_rate` for `moonlight`), `matrix_weight_decay` (`0.0` for `muon`; defaults to `weight_decay` for `moonlight`; disallowed for `muonh` because Hyperball has no weight-decay term), `momentum` (`0.95`), `nesterov` (`true`), `ns_steps` (`5`), `ns_dtype` (`bfloat16` or `float32`). For matrix optimizers, the logged primary `lr` scalar reports the matrix group (`matrix_lr`), and step metrics also emit `lr_matrix` and `lr_adamw` when the two rates differ. |
+| `training.param_group_policy` | `default` | Registered parameter-grouping policy (`default`, `no_decay_1d`, or `muon_matrix`; matrix optimizers default to `muon_matrix`, which places decoder hidden linear weights in the matrix group, except any whose longer side is more than 128 times its shorter one, and applies `no_decay_1d` to auxiliary AdamW parameters; extensions register via `specforge.optimizer.register_param_group_policy`). |
 | `training.learning_rate` | `1e-4` | Positive peak learning rate. |
-| `training.lr_scheduler` | `cosine` | Learning-rate schedule after warmup: `cosine` or `constant`. |
+| `training.weight_decay` | `0.0` | Non-negative decoupled weight decay. |
+| `training.lr_scheduler` | `cosine` | Registered learning-rate schedule (`cosine`, `constant`, `linear`, `wsd`, or a custom registered scheduler/curve). |
+| `training.lr_scheduler_options` | `{}` | Extra options forwarded to the registered LR scheduler (for `wsd`: `decay_ratio` and `decay_style`). |
 | `training.warmup_ratio` | `0.015` | Fraction in `[0, 1]` used for scheduler warmup. |
+| `training.min_lr_ratio` | `0.0` | Minimum learning-rate floor as a fraction in `[0, 1]` of `learning_rate` (used by decaying schedules). |
 | `training.max_grad_norm` | `0.5` | Positive gradient-clipping norm. |
-| `training.optimizer_cpu_offload` | `false` | Keep the optimizer's FP32 master parameters and Adam state on CPU. |
+| `training.optimizer_cpu_offload` | `false` | Keep the optimizer's FP32 master parameters and Adam state on CPU. Requires `training.runtime: fsdp`. |
 | `training.attention_backend` | `flex_attention` | `eager`, `sdpa`, `flex_attention`, `fa`, or `usp`; the selected strategy must support it. Canonical objectives accept `eager` (EAGLE3 also `sdpa`), so a canonical YAML must set it. |
 | `training.tp_size` | `1` | Online disaggregated consumers must keep it at 1; configure target TP on capture servers. Offline non-USP ranks consume disjoint data. |
 | `training.sp_ulysses_size` | `1` | Ulysses sequence-parallel factor for offline EAGLE3 USP. |
@@ -149,6 +156,9 @@ the capture server.
 | `training.resume_from` | `null` | Alias for `resume`. Restores a canonical full training checkpoint and excludes `initialization`. If both aliases are set they must agree. |
 | `training.role` | `all` | Use `all` for offline colocated training; disaggregated entrypoints select `auto`, `producer`, or `consumer`. |
 | `training.seed` | `42` | Run and per-rank RNG seed. |
+| `training.runtime` | `null` | Data-parallel runtime; `null` takes the default, `fsdp2`. `fsdp2`: the draft stored in fp32 (the masters), computed in `model.torch_dtype`, gradients accumulated and reduced in fp32 by default (or `model.torch_dtype` via `training.gradient_dtype`); drives registry-built optimizers directly and resumes both its own checkpoints and the `fsdp` runtime's (same world size and module structure). Not with `optimizer_cpu_offload`. `fsdp`: the previous runtime, DDP (`NO_SHARD`) or FSDP1, the draft stored and gradients accumulated and reduced in `model.torch_dtype`, fp32 masters in the optimizer; kept for platforms where `fsdp2` is not validated yet (TPU, Ascend NPU, ROCm) and for `optimizer_cpu_offload`. A run that resumes an `fsdp` checkpoint must name one of the two: `fsdp` continues on it, `fsdp2` migrates it one way. |
+| `training.gradient_dtype` | `null` | Optional gradient accumulation and reduction dtype override (`bfloat16`, `float16`, `float32`). `null` uses the runtime default (`model.torch_dtype` for `fsdp`, `float32` for `fsdp2`). Setting `bfloat16` under `fsdp2` halves unsharded accumulation-buffer memory for `accumulation_steps > 1` and matches FSDP1's bf16 gradient reduction. |
+| `training.anchor_sampling` | `device` | Where block objectives (DFlash, DFlash2, Domino, DSpark, DSpine) draw anchors. `device` samples in the forward from the global generator. `host` samples before placement from `training.seed`, the sample id and the epoch: a sample's anchors do not depend on its rank, padding or the data-parallel size (a batch with no row of `num_anchors` valid positions still gives every row fewer slots). Same law, other draws; a resume must keep the mode and seed. Reproducible across launches only where sample ids are (single-epoch online prompts get fresh ids per launch); a padded repeat of a sample in one epoch repeats its draw. |
 | `training.prompt_seed` | `null` | Optional online prompt-shuffle seed. `null` preserves the historical behavior of using `training.seed`. |
 | Strategy | Fields and defaults |
 | --- | --- |

@@ -32,7 +32,6 @@ class LossExecutionTest(unittest.TestCase):
             "Eagle3DraftModel",
             "PEagleDraftModel",
             "MTPDraftModel",
-            "DMTPDraftModel",
         ):
             options = (
                 {"num_anchors": 3}
@@ -185,6 +184,8 @@ class LossExecutionTest(unittest.TestCase):
                 "js",
                 "tv",
                 "nla",
+                "renyi_half",
+                "neg_log_overlap",
                 "lk",
                 "lk_lambda",
             ):
@@ -322,12 +323,18 @@ class LossExecutionTest(unittest.TestCase):
                     if not fused:
                         expected = actual
                     else:
-                        if architecture in ("DFlash2DraftModel", "DSpineDraftModel"):
+                        single_pass = {
+                            "DFlash2DraftModel": "token_ce",
+                            "DSpineDraftModel": "token_ce_l1",
+                        }
+                        if architecture in single_pass:
                             self.assertEqual(
-                                runtime.loss_implementations.names[
-                                    "0/compute/candidates:0"
-                                ],
-                                "token_ce",
+                                runtime.loss_implementations.names["0:0"],
+                                single_pass[architecture],
+                            )
+                            self.assertNotIn(
+                                "0/compute/candidates:0",
+                                runtime.loss_implementations.names,
                             )
                         torch.testing.assert_close(
                             actual, expected, rtol=8e-4, atol=3e-5
@@ -336,7 +343,7 @@ class LossExecutionTest(unittest.TestCase):
                             self.assertGreater(kernel.call_count, 0)
                         if architecture == "DFlash2DraftModel":
                             saved = dict(runtime.loss_implementations.names)
-                            saved["0/compute/candidates:0"] = "reference"
+                            saved["0:0"] = "reference"
                             runtime.loss_implementations.restore(saved)
                             with self.assertRaisesRegex(
                                 ValueError, "changed on resume"
@@ -344,9 +351,8 @@ class LossExecutionTest(unittest.TestCase):
                                 runtime(batch, step=1, total_steps=10)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_fused_soft_ce_matches_legacy_real_vocabulary(self):
+    def test_fused_soft_ce_matches_eager_real_vocabulary(self):
         from specforge.losses.fused import fused_soft_ce_loss
-        from specforge.losses.soft_cross_entropy import LogSoftmaxLoss
 
         torch.manual_seed(1175)
         logits = torch.randn(2, 3, 128256, device="cuda", dtype=torch.bfloat16)
@@ -354,9 +360,12 @@ class LossExecutionTest(unittest.TestCase):
         mask = torch.tensor([[1, 0, 1], [0, 1, 1]], device="cuda")
         expected_input = logits.clone().requires_grad_()
         actual_input = logits.clone().requires_grad_()
-        expected = LogSoftmaxLoss.apply(
-            expected_input, teacher.float().softmax(-1), mask[..., None]
-        )
+        expected = (
+            -(teacher.float().softmax(-1) * expected_input.float().log_softmax(-1)).sum(
+                -1
+            )
+            * mask
+        ).mean()
         actual = (fused_soft_ce_loss(actual_input, teacher) * mask).mean()
         (expected_grad,) = torch.autograd.grad(expected, expected_input)
         (actual_grad,) = torch.autograd.grad(actual, actual_input)
@@ -463,13 +472,13 @@ class LossExecutionTest(unittest.TestCase):
             labels=torch.zeros(3, 1, device="cuda", dtype=torch.long),
         )
 
-        def run(selection, p=prediction):
+        def run(selection, p=prediction, *, fused=True):
             return execute_batch(
                 PredictionBatch((p,)),
                 TokenLoss(kind="ce"),
                 PositionWeighting(),
                 training=True,
-                execution=LossExecution(fused=True),
+                execution=LossExecution(fused=fused),
                 selection=selection,
             )
 
@@ -488,23 +497,20 @@ class LossExecutionTest(unittest.TestCase):
         restored.restore({"0:0": "linear_ce"})
         with self.assertRaisesRegex(ValueError, "changed on resume"):
             run(restored)
-        # An unsupported loss contract is a visible reference fallback.
-        with (
-            patch.dict(
-                _IMPLEMENTATIONS,
-                {
-                    k: v
-                    for k, v in _IMPLEMENTATIONS.items()
-                    if v.category == "reference"
-                },
-                clear=True,
-            ),
-            self.assertLogs(
-                "specforge.algorithms.objectives.implementations.registry", level="INFO"
-            ) as logs,
+        # An unsupported loss contract raises under fused=True and is a visible
+        # reference fallback under fused=None.
+        with patch.dict(
+            _IMPLEMENTATIONS,
+            {k: v for k, v in _IMPLEMENTATIONS.items() if v.category == "reference"},
+            clear=True,
         ):
-            fallback = ExecutionSelection()
-            torch.testing.assert_close(run(fallback).loss, expected)
+            with self.assertRaisesRegex(ValueError, "No fused implementation supports"):
+                run(ExecutionSelection(), fused=True)
+            with self.assertLogs(
+                "specforge.algorithms.objectives.implementations.registry", level="INFO"
+            ) as logs:
+                fallback = ExecutionSelection()
+                torch.testing.assert_close(run(fallback, fused=None).loss, expected)
         self.assertEqual(fallback.names, {"0:0": "reference"})
         self.assertIn("reference", logs.output[0])
 
@@ -517,3 +523,292 @@ class LossExecutionTest(unittest.TestCase):
         ):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 LossExecution(**values)
+
+    def test_chunked_dpace_forks_rng_with_device_type(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        hidden = torch.randn(4, 2, 5, requires_grad=True)
+        labels = torch.zeros(4, 2, dtype=torch.long)
+        draws = {False: [], True: []}
+
+        def stochastic_project(x):
+            raw = x._tensor if hasattr(x, "_tensor") else x
+            noise = torch.randn_like(raw)
+            draws[torch.is_grad_enabled()].append(noise.detach().clone())
+            return {"logits": raw + 0.1 * noise}
+
+        base = Predictions(
+            hidden=hidden,
+            projection=Projection(stochastic_project),
+            mask=torch.ones(4, 2),
+            positions=torch.arange(2).expand(4, 2),
+            chain_ids=torch.arange(4)[:, None].expand(4, 2),
+            sequence_ids=torch.zeros(4, 2, dtype=torch.long),
+            labels=labels,
+        )
+
+        def run_dpace(pred):
+            execute_batch(
+                PredictionBatch((pred,)),
+                TokenLoss(kind="ce"),
+                PositionWeighting(kind="dpace"),
+                training=True,
+                execution=LossExecution(chunk_size=2, checkpoint=False, fused=False),
+            )
+
+        torch.manual_seed(77)
+        run_dpace(base)
+        self.assertEqual(len(draws[False]), 2)
+        for stats_draw, grad_draw in zip(draws[False], draws[True]):
+            self.assertTrue(torch.equal(stats_draw, grad_draw))
+
+        class _DeviceHidden:
+            def __init__(self, tensor, device):
+                self._tensor, self.device = tensor, device
+                self.shape, self.ndim = tensor.shape, tensor.ndim
+
+            def __getitem__(self, item):
+                return _DeviceHidden(self._tensor[item], self.device)
+
+            def __getattr__(self, name):
+                return getattr(self._tensor, name)
+
+        npu_pred = replace(
+            base, hidden=_DeviceHidden(hidden, SimpleNamespace(type="npu", index=2))
+        )
+        with patch("torch.random.fork_rng", return_value=nullcontext()) as fork_rng:
+            run_dpace(npu_pred)
+        fork_rng.assert_called_once_with(devices=[2], device_type="npu")
+
+
+class AcceptedDraftTokensTest(unittest.TestCase):
+    def test_chain_stops_at_a_miss_or_an_unsupervised_slot(self):
+        from specforge.algorithms.objectives.execution import accepted_draft_tokens
+
+        # Slot 0 is the anchor: outside the chain, whatever it holds.
+        slots = torch.tensor([False, True, True, True])
+        hit = torch.tensor(
+            [
+                [False, True, True, False],  # two, then a miss
+                [False, True, True, True],  # three, but the last is unsupervised
+                [True, False, True, True],  # a miss first
+                [True, True, True, True],  # no supervised chain slot: not a chain
+            ]
+        )
+        supervised = torch.tensor(
+            [
+                [False, True, True, True],
+                [False, True, True, False],
+                [False, True, True, True],
+                [True, False, False, False],
+            ]
+        )
+        accepted, chains = accepted_draft_tokens(hit, supervised, slots)
+        self.assertEqual((accepted.item(), chains.item()), (4.0, 3.0))
+
+    def test_chain_requires_first_slot_to_be_supervised(self):
+        from specforge.algorithms.objectives.execution import accepted_draft_tokens
+
+        # DMTP can leave the first draft slot unsupervised while later slots
+        # carry supervision; that unit must not count as a zero-accepted chain.
+        slots = torch.tensor([False, True, True, True])
+        hit = torch.tensor(
+            [
+                [False, True, True, True],
+                [False, True, True, True],
+            ]
+        )
+        supervised = torch.tensor(
+            [
+                [False, True, True, False],
+                [False, False, True, True],
+            ]
+        )
+        accepted, chains = accepted_draft_tokens(hit, supervised, slots)
+        self.assertEqual((accepted.item(), chains.item()), (2.0, 1.0))
+
+    def test_predictions_rejects_acceptance_slots_on_wrong_device(self):
+        from types import SimpleNamespace
+
+        class _FakeDeviceTensor:
+            def __init__(self, tensor, device):
+                self._tensor = tensor
+                self.device = device
+                self.shape = tensor.shape
+                self.ndim = tensor.ndim
+                self.dtype = tensor.dtype
+
+        hidden = _FakeDeviceTensor(torch.zeros(2, 3, 4), SimpleNamespace(type="cuda"))
+        with self.assertRaisesRegex(ValueError, "hidden states' device"):
+            Predictions(
+                hidden=hidden,
+                projection=Projection(lambda h: {"logits": h}),
+                mask=torch.ones(2, 3),
+                positions=torch.zeros(2, 3, dtype=torch.long),
+                acceptance_slots=torch.ones(3, dtype=torch.bool),
+            )
+
+    def test_shifted_domino_caps_accepted_draft_tokens_at_num_draft_tokens(self):
+        from tests.test_algorithms.test_objective_goldens import block_runtime
+
+        runtime = block_runtime("domino", shifted=True)
+        config = runtime.draft_model.config.draft
+        protocol = config.spec_config.protocol
+        batch = training_batch(config)
+        # Force every prediction to match its target label so the accepted
+        # prefix hits the serving cap (num_draft_tokens = block_size - 1).
+        original = runtime.block_predictions
+
+        def perfect_predictions(output, blocks, batch_in, **options):
+            pred = original(output, blocks, batch_in, **options)
+            expected = torch.zeros(protocol.num_model_slots, dtype=torch.bool)
+            expected[list(protocol.candidate_positions)] = True
+            self.assertTrue(torch.equal(pred.acceptance_slots, expected))
+            vocab = config.vocab_size
+            labels = pred.labels
+            logits = torch.full((*labels.shape, vocab), -10.0)
+            logits.scatter_(-1, labels[..., None], 10.0)
+            return replace(
+                pred,
+                mask=torch.ones_like(pred.mask),
+                projection=Projection(
+                    lambda h, **kw: {"base_logits": logits, "logits": logits}
+                ),
+            )
+
+        with patch.object(
+            runtime, "block_predictions", side_effect=perfect_predictions
+        ):
+            result = runtime(
+                batch, step=1, total_steps=10, collect_detailed_metrics=False
+            )
+        accepted, chains = result.ratios["accepted_draft_tokens"]
+        self.assertGreater(chains.item(), 0.0)
+        self.assertAlmostEqual(
+            (accepted / chains).item(), float(protocol.num_draft_tokens), places=5
+        )
+
+    def test_dflash2_accepted_draft_tokens_reflects_candidate_selector(self):
+        config, runtime = build_runtime("DFlash2DraftModel", options={"num_anchors": 2})
+        batch = training_batch(config)
+        runtime.eval()
+
+        # Make the unary head rank the wrong token 1st and the true label 2nd
+        # (inside top_k), while the selector prefers the true label.
+        def controlled_score(
+            *, candidate_ids, unary_logits, hidden_states, predecessor_ids
+        ):
+            return torch.where(
+                candidate_ids == true_labels[..., None],
+                torch.full_like(unary_logits, 10.0),
+                torch.full_like(unary_logits, -10.0),
+            )
+
+        original = runtime.block_predictions
+        true_labels = None
+
+        def inject_unary(output, blocks, batch_in, **options):
+            nonlocal true_labels
+            pred = original(output, blocks, batch_in, **options)
+            true_labels = pred.labels
+            vocab = config.vocab_size
+            wrong = (true_labels + 1) % vocab
+            logits = torch.full((*true_labels.shape, vocab), -10.0)
+            logits.scatter_(-1, true_labels[..., None], 1.0)
+            logits.scatter_(-1, wrong[..., None], 5.0)
+            return replace(
+                pred,
+                projection=Projection(lambda h: {"logits": logits}),
+            )
+
+        with (
+            patch.object(runtime, "block_predictions", side_effect=inject_unary),
+            patch.object(
+                runtime.draft_model.candidate_selector,
+                "score_candidates",
+                side_effect=controlled_score,
+            ),
+        ):
+            result = runtime(
+                batch, step=1, total_steps=10, collect_detailed_metrics=False
+            )
+        # Unary argmax missed every slot, while the selector accepted the chain.
+        self.assertEqual(result.ratios["acc"][0].item(), 0.0)
+        accepted, chains = result.ratios["accepted_draft_tokens"]
+        self.assertGreater(chains.item(), 0.0)
+        self.assertGreater(accepted.item(), 0.0)
+
+    def test_dspine_accepted_draft_tokens_reflects_refinement_head(self):
+        config, runtime = build_runtime("DSpineDraftModel", options={"num_anchors": 2})
+        batch = training_batch(config)
+        runtime.eval()
+
+        # Backbone puts the wrong token 1st and the true label 2nd (in top_k);
+        # refinement aligns with the true label's candidate weight row.
+        original = runtime.block_predictions
+        true_labels = None
+
+        def inject_backbone(output, blocks, batch_in, **options):
+            nonlocal true_labels
+            pred = original(output, blocks, batch_in, **options)
+            true_labels = pred.labels
+            vocab = config.vocab_size
+            wrong = (true_labels + 1) % vocab
+            logits = torch.full((*true_labels.shape, vocab), -10.0)
+            logits.scatter_(-1, true_labels[..., None], 1.0)
+            logits.scatter_(-1, wrong[..., None], 5.0)
+            return replace(
+                pred,
+                projection=Projection(lambda h: {"logits": logits}),
+            )
+
+        def perfect_refine(pre_injection, predecessors):
+            weights = runtime.draft_model.lm_head.bound_weight()
+            return weights[true_labels] * 10.0
+
+        with (
+            patch.object(runtime, "block_predictions", side_effect=inject_backbone),
+            patch.object(runtime.draft_model, "refine", side_effect=perfect_refine),
+        ):
+            result = runtime(batch, step=1, total_steps=10)
+        self.assertEqual(result.ratios["acc"][0].item(), 0.0)
+        accepted, chains = result.ratios["accepted_draft_tokens"]
+        self.assertGreater(chains.item(), 0.0)
+        self.assertGreater(accepted.item(), 0.0)
+
+    def test_peagle_emits_per_depth_accuracy_and_simulated_acc_len(self):
+        from specforge.eval import Evaluator
+        from specforge.runtime.contracts import TrainBatch
+        from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+        from specforge.training.contracts import StepContext
+        from specforge.training.program import program_spec
+        from specforge.training.runner import DataParallelRunner
+
+        config, runtime = build_runtime("PEagleDraftModel", options={"num_depths": 3})
+        batch = training_batch(config)
+        runtime.eval()
+        result = runtime(batch, step=0, total_steps=1, collect_detailed_metrics=False)
+        for depth in range(3):
+            self.assertIn(f"acc_{depth}", result.ratios)
+        self.assertAlmostEqual(
+            sum(result.ratios[f"acc_{d}"][0].item() for d in range(3)),
+            result.ratios["acc"][0].item(),
+            places=5,
+        )
+        self.assertAlmostEqual(
+            sum(result.ratios[f"acc_{d}"][1].item() for d in range(3)),
+            result.ratios["acc"][1].item(),
+            places=5,
+        )
+        runner = DataParallelRunner(
+            runtime, FSDPTrainingBackend(ParallelConfig()), program_spec(runtime)
+        )
+        metrics = Evaluator().run(
+            runner,
+            [TrainBatch(sample_ids=["s0"], strategy="peagle", tensors=batch)],
+            StepContext(global_step=0, total_steps=1),
+        )
+        self.assertIn("eval/per_position_acc", metrics)
+        self.assertEqual(len(metrics["eval/per_position_acc"]), 3)
+        self.assertIn("eval/simulated_acc_len", metrics)

@@ -9,12 +9,12 @@ prefixes it trains. A trainable parameter outside that coverage fails constructi
 explicitly frozen parameters and target bindings are excluded.
 
 The default objectives cover EAGLE3, P-EAGLE, DFlash, DFlash2, DSpark, Domino,
-DSpine, MTP and DMTP. They reuse explicit-label CE/L1 loss primitives and functional
+DSpine and MTP. They reuse explicit-label CE/L1 loss primitives and functional
 sampling/mask construction. EAGLE3 runs each TTT depth once over a differentiable
 KV prefix with explicit dense visibility; it does not add algorithm hooks or mutable
 KV caches to the backbone.
 Reference and optimized loss implementations share the same executor.
-MTP/DMTP CE is evaluated in FP32 for stable log-softmax; it need not match the
+MTP CE is evaluated in FP32 for stable log-softmax; it need not match the
 legacy BF16 reduction bitwise.
 
 Loss and position weighting can be selected independently of the architecture:
@@ -29,12 +29,14 @@ result = runtime(batch, step=optimizer_step, total_steps=total_optimizer_steps)
 `loss.terms.<name>.kind` accepts `ce` (the protocol's labels: data tokens for block and
 MTP protocols, the teacher's top-1 within the draft vocabulary for EAGLE3/P-EAGLE),
 `soft_ce`, `kl`, `reverse_kl`,
-`js`, `tv`, `nla`, `lk`, `lk_alpha`, `lk_tv`, `lk_lambda` and `ce_l1`. Distillation needs aligned teacher logits or final states
+`js`, `tv`, `nla`, `renyi_half`, `neg_log_overlap`, `lk`, `lk_alpha`, `lk_tv`, `lk_lambda` and `ce_l1`. Distillation needs aligned teacher logits or final states
 plus a frozen head. Omitting a term preserves its algorithm default. Selector,
 confidence, refinement and alignment supervision remain owned by the algorithm.
 Weighting accepts `uniform`, `exponential` (gamma), `geometric` (factor),
-`dpace`, `dpace-cumulative-confidence-only` or `dpace-continuation-value-only`
-(alpha, default 0.5).
+`dpace`, `dpace-cumulative-confidence-only`, `dpace-continuation-value-only`
+(alpha, default 0.5), or [D-PAL](/concepts/dpal) (`kind: dpal`,
+alpha default 0.3, requiring `acceptance_chain` and `teacher_logits`, validated
+on DFlash).
 Omitting it preserves block loss decay and EAGLE's geometric factor of 0.8.
 An explicit weighting replaces that default; EAGLE does not apply another depth
 factor, and `loss_decay_gamma` or `depth_decay` given with it is rejected, rather than silently ignored. EAGLE/P-EAGLE apply weighting to rollout depth; MTP proposes one token per
@@ -45,17 +47,24 @@ Input batches use **unshifted** `input_ids`, `loss_mask` and teacher features at
 same original sequence positions. Teacher tensors are detached at the boundary.
 Auxiliary features are `hidden_states`; final normalized target states are
 `target_last_hidden_states`, or callers can supply preprojected `target_logits`.
-DMTP additionally requires `mtp_hidden_states` from a frozen MTP provider: state at
-anchor A fuses with token A+1, and the objective supervises A+2 onward. Objectives
+A block draft with `spec_config.mtp` (DMTP conditioning on DFlash, DFlash2, DSpark
+or Domino) additionally requires `mtp_hidden_states` from a frozen MTP provider: state
+at anchor A fuses with token A+1, and the objective supervises A+2 onward. Objectives
 never run the target or frozen MTP themselves. P-EAGLE additionally needs an
 `PEagleSpec.mask_token_id` configuration and currently requires batch size one.
 
 `ObjectiveResult` exposes an additive numerator, denominator and metric ratios.
-EAGLE/P-EAGLE return each microbatch mean with denominator one. DSpark likewise
-returns a microbatch mean, using a global token denominator and DDP gradient
-averaging during training. Other objectives return token-weighted sums. Pooling
-these pairs preserves each method's existing accumulation semantics. Evaluation
-performs no objective-level collectives, so ranks may have unequal batch counts.
+EAGLE/P-EAGLE return each microbatch mean with denominator one. Other objectives
+return token-weighted sums. Pooling these pairs preserves each method's existing
+accumulation semantics. DSpark is the exception in training: its microbatch mean
+normalizes each loss term over all ranks, so a training call also returns
+`ObjectiveResult.terms` (coefficient, numerator, this rank's denominator: a token
+count, or a sum of weights under D-PACE) and the step runner pools the
+denominators before the backward; the numerator and denominator of that result
+hold the loss normalized on this rank alone, which is the training loss only on
+one rank and is what evaluation reports. No objective issues a collective across
+samples. Ranks may have unequal evaluation batch counts unless the wrapper's
+forward is itself a collective (FSDP) or the objective runs sequence-parallel.
 All objectives expose accuracy under the `acc` ratio key; EAGLE uses rollout depth
 zero and compares mapped draft predictions against the full target vocabulary.
 DSpine's
@@ -186,9 +195,11 @@ training, and is part of the resume contract.
 Canonical records use the tensor names listed above; EAGLE records using legacy
 `hidden_state` / `aux_hidden_state` names must be regenerated with the canonical
 capture layout or explicitly converted. The generic offline preparation and
-server capture adapters now supply unshifted canonical records. DMTP currently
-accepts offline records with `mtp_hidden_states`; the generic capture service
-cannot produce frozen-MTP features and DMTP streaming fails validation.
+server capture adapters now supply unshifted canonical records. MTP-conditioned (DMTP) drafts support both offline `.ckpt` records and disaggregated server capture
+(online streaming or offline preparation via `scripts/prepare_hidden_states.py`)
+when the SGLang capture server runs with `--enable-return-mtp-hidden-states`
+and `--disable-radix-cache` alongside the capture plugin to produce
+`mtp_hidden_states` and `hidden_states`.
 
 Training supports the attention backends declared by each objective, DDP/FSDP,
 and USP for objectives that declare sequence-parallel support. Frozen target
@@ -221,6 +232,51 @@ activations retain their PyTorch implementation. Its default depends on the
 objective and is described under Loss execution. This option does not change
 parameter names or canonical configuration and is recorded in the training resume
 contract.
+
+MoE drafts run their routed experts with one `F.grouped_mm` call per projection,
+which torch accepts only when `hidden_size` and the expert `intermediate_size`
+are multiples of 8 for bf16/fp16 or 4 for fp32. Startup probes every MoE layer
+and fails with that rule rather than falling back.
+
+A draft's FFN may be a mixture of experts. The `mlp_configs` node `type: moe`
+holds the expert count, top-k, an `experts` sub-node (per-expert
+`intermediate_size`, `hidden_act`, `gated`), an optional `shared_expert` sub-node
+of the same shape (gated as in Qwen and DeepSeek, or Nemotron's non-gated `relu2`
+MLP) with an optional sigmoid `shared_expert_gate`, and a `router` sub-node: `softmax` or
+`sigmoid` scoring, top-k renormalization (rejected with top-1, where it would fix
+every weight at 1 and leave the router no task-loss gradient), `route_scale`, and
+a fp32 `expert_bias` that shifts the choice only. Experts are stored and exported fused (`experts.gate_up_proj`,
+`experts.down_proj`).
+The preset `specforge/config/draft/presets/qwen3-8b-moe-dspark.yaml` with its
+recipe trains a DSpark draft whose every FFN is a MoE of 8 experts with top-1
+routing.
+
+Load balancing offers two independent knobs on DFlash and DSpark MoE drafts,
+both off (`0`) by default and both issuing no objective collectives:
+
+- **Aux-loss-free bias update** (`training.objective_options.bias_update_rate`,
+  recipe `0.001`): requires `router.expert_bias: true` and unfrozen routers.
+  Every training forward counts kept-block tokens routed to each expert per MoE
+  layer and emits `moe_expert_counts` as an after-step statistic; the step
+  runner sums counts across micro-batches and ranks and, after the optimizer
+  step, moves each router's fp32 `expert_bias` toward under-loaded experts with
+  a zero-mean sign step. The bias shifts expert selection only, not weights.
+- **Auxiliary load-balance loss** (`training.loss.terms.moe_balance.coefficient`,
+  recipe `0.005`): DeepSeek-V3's sequence/forward-local balance loss
+  `E * sum_e share_e * P_e` averaged across MoE layers (1 when uniform), using
+  L1-normalized router scores over kept tokens so `sigmoid` and `softmax`
+  routers normalize identically. Works with or without `expert_bias` and
+  composes with `bias_update_rate`. Folded once per forward at the tail of
+  `execute_batch` so chunking, trimming, and D-PACE stay intact: under `window`
+  reduction (DFlash) each micro-batch's scalar is weighted by the batch
+  denominator; under `microbatch` reduction (DSpark) it joins `result.terms`
+  with denominator 1. Logged as `moe_balance`.
+
+While either balancer is enabled, `moe/step_balance` reports the dispatch's
+pooled balance (1 when uniform, `E / K` when collapsed). Each knob joins the
+resume contract only while non-zero (`bias_update_rate` in
+`canonical_objective_options`, `moe_balance` in `canonical_loss`), leaving
+dense and disabled runs unchanged.
 
 ### Loss execution
 
@@ -256,8 +312,9 @@ CE/L1 components. Omitted terms retain algorithm defaults.
 
 | Algorithm | Terms |
 | --- | --- |
-| DFlash, EAGLE3, P-EAGLE, MTP, DMTP | token |
-| DSpark | token, confidence |
+| DFlash | token, moe_balance |
+| EAGLE3, P-EAGLE, MTP | token |
+| DSpark | token, confidence, moe_balance |
 | DFlash2 | token, selector |
 | DSpine | token, refinement, alignment |
 | Domino | base, final |
@@ -391,7 +448,10 @@ is selected. The selected path is logged during setup and recorded for resume.
 `model.use_liger_kernel` follows the same three settings. Unset enables Liger
 RMSNorm/SwiGLU on a CUDA/ROCm trainer for the objectives that declare it as
 their default (DFlash and DFlash2) when the draft's FFNs use `silu`/`swish`;
-`true` enables it for any objective and fails where it cannot run.
+`true` enables it for any objective and fails where it cannot run. Liger's
+SwiGLU never covers a MoE draft's routed experts, only dense FFNs and gated
+shared experts; on a draft without those, such as the bundled MoE preset
+(`shared_expert: null`), `use_liger_kernel` means Liger RMSNorm only.
 
 The block objectives (DFlash, DFlash2, Domino, DSpark, DSpine) project and
 checkpoint 128 blocks per batch row at a time unless
@@ -466,9 +526,9 @@ entry chooses how to evaluate them:
 
 | Mode | Configuration | Selection |
 | --- | --- | --- |
-| Default | fused unset | A default-enabled optimization where one applies, otherwise the reference formula; nothing raises for an unsupported device, dtype or missing kernel package |
+| Default | fused unset | A default-enabled optimization where one applies (CUDA/ROCm, plus Ascend NPU for Triton distillation kernels), otherwise the reference formula. Unsupported devices, dtypes, or missing kernel packages fall back silently. |
 | Reference | fused: false | Registered mathematical formulas |
-| Required | fused: true | Compatible joint or per-term optimization, including opt-in ones such as `linear_ce`. A categorical loss raises off CUDA/ROCm or outside FP16/BF16/FP32; a loss kind with no optimized implementation uses its reference formula |
+| Required | fused: true | Compatible joint or per-term optimization, including opt-in kernels such as `linear_ce`. Categorical losses require an optimized kernel on a supported device and FP16/BF16/FP32 dtype and raise otherwise; non-categorical losses fall back to their reference implementations. |
 
 Both generic kernels and projection-specific kernels participate in automatic
 selection. Matching checks the mathematical loss, projection, requested outputs,
@@ -494,7 +554,9 @@ and fallback reasons, and distributed/resume validation retains the actual name.
 
 Term statistics are combined across chunks before normalization. Independent
 masks/denominators require `sum_means` (normalize each prediction set) or
-`global_microbatch` (normalize each term across ranks during training). The existing
+`global_microbatch` (normalize each term across ranks during training; the protocol
+declares `TrainingRequirements(reduction="microbatch")` and the step runner pools the
+denominators, so the forward issues no collective). The existing
 `tokens` contract and D-PACE require shared term reduction. Differentiable
 denominators and arbitrary accumulation-window normalization are not implemented.
 Existing trainer accumulation and protocol semantics are unchanged.
@@ -516,9 +578,15 @@ whole-set count only to rescale to a fixed denominator. A prediction set with a
 registered formula.
 
 
-All objective terms live in `LossPlan.terms`. By default the executor runs its
-groups directly. Algorithms with dependent computations supply
-`Predictions.compute(calc)`, executed inside each chunk and checkpoint replay:
+Per-position objective terms live in `LossPlan.terms` (`in_plan=True`).
+Pre-computed forward-level scalar terms (`in_plan=False`, such as `moe_balance`)
+travel in `PredictionBatch.aux_losses` as `AuxLoss(value, coefficient)` and are
+folded into `ObjectiveResult` once at the end of `execute_batch` after chunk
+reduction, keeping projection chunking, trimming, and chain weighting intact;
+`ObjectiveModel.forward` verifies that `aux_losses` matches the configured
+active non-plan terms. By default the executor runs `LossPlan` groups directly.
+Algorithms with dependent computations supply `Predictions.compute(calc)`,
+executed inside each chunk and checkpoint replay:
 
 - `calc.run((0,))` executes a declared term (or a joint group).
 - `calc.evaluate(key, loss, logits, labels, teacher=...)` requests per-position
@@ -571,7 +639,7 @@ calls as well as final terms. Checkpoints using the previous auxiliary primitive
 identities fail the existing resume check rather than silently changing execution.
 
 The fused soft CE kernel implements the same mathematical formula as the reference.
-Its BF16 loss and gradients are checked against the legacy `LogSoftmaxLoss`
+Its BF16 loss and gradients are checked against the eager soft cross-entropy reference
 on a 128,256-token vocabulary.
 
 Functionality and optimization support are separate: a method can use its ordinary

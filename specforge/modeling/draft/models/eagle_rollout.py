@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
 from specforge.modeling.draft.layers.attention.backends import (
@@ -13,55 +12,6 @@ from specforge.modeling.draft.layers.attention.backends import (
 )
 from specforge.modeling.draft.layers.attention.masks import AttentionLayout
 from specforge.modeling.draft.layers.rope import apply_rotary
-
-
-class FullEagleRollout:
-    """General recurrent execution for components without a projected KV cache."""
-
-    def __init__(self, model):
-        self.model = model
-        self.tokens, self.features, self.positions = [], [], []
-
-    def step(self, input_ids, features, padding, positions):
-        from ..layers.inputs import LayerInputs
-
-        depth, length = len(self.tokens), input_ids.shape[1]
-        self.tokens.append(input_ids)
-        self.features.append(features)
-        self.positions.append(positions + depth)
-        all_positions = torch.cat(self.positions, dim=-1)
-        logical = all_positions[0] if all_positions.ndim == 3 else all_positions
-        valid_length = padding.sum(-1)
-
-        def visible(b, h, q, k):
-            qa, ka = q % length, k % length
-            qd, kd = q // length, k // length
-            return (
-                (((kd == 0) & (ka <= qa)) | ((ka == qa) & (kd <= qd)))
-                & (qa + qd < valid_length[b])
-                & (ka + kd < valid_length[b])
-            )
-
-        layout = AttentionLayout(
-            query_positions=logical,
-            key_positions=logical,
-            visibility=visible,
-            active_queries=(
-                torch.arange(all_positions.shape[-1], device=padding.device)[None]
-                % length
-                + torch.arange(all_positions.shape[-1], device=padding.device)[None]
-                // length
-                < valid_length[:, None]
-            ),
-        )
-        output = self.model(
-            torch.cat(self.tokens, dim=1),
-            None,
-            (LayerInputs(position_ids=all_positions, attention_layout=layout),),
-            recurrent_hidden=torch.cat(self.features, dim=1),
-            output_logits=False,
-        )
-        return output.hidden_states[:, -length:]
 
 
 class EagleRollout:
@@ -97,7 +47,12 @@ class EagleRollout:
                 hidden = self.model.backbone.final_norm(hidden)
             return hidden, key, value
 
-        if self.model.is_gradient_checkpointing and torch.is_grad_enabled():
+        backbone = self.model.backbone
+        if (
+            backbone.gradient_checkpointing
+            and backbone.training
+            and torch.is_grad_enabled()
+        ):
             output, key, value = checkpoint(
                 run, input_embeds, hidden_states, use_reentrant=False
             )
@@ -129,9 +84,7 @@ class EagleCachedStep:
             self.values,
         )
         attention, node = stage.self_attn, stage.self_attn.config
-        hidden = torch.cat(
-            (stage.input_layernorm(embeds), stage.hidden_norm(features)), -1
-        )
+        hidden, residual = stage.prepare_fusion(embeds, features)
         batch, length = hidden.shape[:2]
         query, gate = attention.project_query(hidden)
         key = (
@@ -210,61 +163,40 @@ class EagleCachedStep:
             )
             output, active = result.output, result.active_queries
         output = attention.project_output(output, gate, active)
-        residual = (
-            stage.hidden_norm(features) if stage.norm_before_residual else features
-        )
         hidden = residual + output
         hidden = hidden + stage.mlp(stage.post_attention_layernorm(hidden))
         return hidden, key, value
 
     def _flash(self, query, key, value, keys, values, padding, depth):
+        if self.backend == "usp":
+            from specforge.modeling.draft.layers.attention.backends.usp_kernels import (
+                usp_cached_attention,
+            )
+
+            return usp_cached_attention(
+                query,
+                key,
+                value,
+                keys,
+                values,
+                ulysses_group=self.ulysses_group,
+                ring_group=self.ring_group,
+            )
+
         from specforge.modeling.draft.layers.attention.backends.cached_flash import (
             _FlashCachedMergeFunc,
             _raise_standard_flash_attn_unavailable,
             _std_flash_attn_varlen_func,
-            _USPRingFlashCachedMergeFunc,
         )
 
         if _std_flash_attn_varlen_func is None:
             _raise_standard_flash_attn_unavailable()
         query, key, value = [tensor.transpose(1, 2) for tensor in (query, key, value)]
-        ring = ulysses = None
-        if self.backend == "usp":
-            try:
-                from yunchang.comm import SeqAllToAll4D
-            except ImportError as exc:
-                raise ImportError("USP attention requires yunchang") from exc
-
-            ring, ulysses = self.ring_group, self.ulysses_group
-            if ring is None or ulysses is None:
-                raise ValueError(
-                    "USP requires explicit ring and Ulysses process groups"
-                )
-            query, key, value = [
-                SeqAllToAll4D.apply(ulysses, tensor, 2, 1, False)
-                for tensor in (query, key, value)
-            ]
         all_keys = torch.stack((*keys, key), 1)
         all_values = torch.stack((*values, value), 1)
         scale = query.shape[-1] ** -0.5
-        if ring is not None and dist.get_world_size(ring) > 1:
-            output = _USPRingFlashCachedMergeFunc.apply(
-                query, all_keys, all_values, ring, scale
-            )
-        else:
-            lengths = (
-                (padding.sum(-1) - depth).clamp(0, query.shape[1])
-                if ulysses is None
-                else torch.full(
-                    (query.shape[0],),
-                    query.shape[1],
-                    device=query.device,
-                    dtype=torch.long,
-                )
-            )
-            output = _FlashCachedMergeFunc.apply(
-                query, all_keys, all_values, lengths, scale
-            )
-        if ulysses is not None:
-            output = SeqAllToAll4D.apply(ulysses, output, 1, 2, False)
+        lengths = (padding.sum(-1) - depth).clamp(0, query.shape[1])
+        output = _FlashCachedMergeFunc.apply(
+            query, all_keys, all_values, lengths, scale
+        )
         return output.transpose(1, 2), key, value

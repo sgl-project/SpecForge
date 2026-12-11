@@ -84,6 +84,8 @@ def ring_flash_attn_backward(
     alibi_slopes=None,
     deterministic=False,
     attn_type: AttnType = AttnType.FA,
+    *,
+    return_fp32_dq: bool = False,
 ):
     kv_comm = RingComm(process_group)
     d_kv_comm = RingComm(process_group)
@@ -150,7 +152,11 @@ def ring_flash_attn_backward(
 
     d_kv_comm.wait()
 
-    return dq.to(torch.bfloat16), next_dk.to(q.dtype), next_dv.to(q.dtype)
+    return (
+        dq if return_fp32_dq else dq.to(q.dtype),
+        next_dk.to(q.dtype),
+        next_dv.to(q.dtype),
+    )
 
 
 class RingFlashAttnFunc(torch.autograd.Function):
@@ -243,67 +249,6 @@ class RingFlashAttnFunc(torch.autograd.Function):
             None,
             None,
         )
-
-
-def ring_flash_attn_qkvpacked_func(
-    qkv,
-    dropout_p=0.0,
-    softmax_scale=None,
-    causal=False,
-    window_size=(-1, -1),
-    softcap=0.0,
-    alibi_slopes=None,
-    deterministic=False,
-    return_attn_probs=False,
-    group=None,
-    attn_type: AttnType = AttnType.FA,
-):
-    return RingFlashAttnFunc.apply(
-        qkv[:, :, 0],
-        qkv[:, :, 1],
-        qkv[:, :, 2],
-        dropout_p,
-        softmax_scale,
-        causal,
-        window_size,
-        softcap,
-        alibi_slopes,
-        deterministic,
-        return_attn_probs,
-        group,
-        attn_type,
-    )
-
-
-def ring_flash_attn_kvpacked_func(
-    q,
-    kv,
-    dropout_p=0.0,
-    softmax_scale=None,
-    causal=False,
-    window_size=(-1, -1),
-    softcap=0.0,
-    alibi_slopes=None,
-    deterministic=False,
-    return_attn_probs=False,
-    group=None,
-    attn_type: AttnType = AttnType.FA,
-):
-    return RingFlashAttnFunc.apply(
-        q,
-        kv[:, :, 0],
-        kv[:, :, 1],
-        dropout_p,
-        softmax_scale,
-        causal,
-        window_size,
-        softcap,
-        alibi_slopes,
-        deterministic,
-        return_attn_probs,
-        group,
-        attn_type,
-    )
 
 
 def ring_flash_attn_func(

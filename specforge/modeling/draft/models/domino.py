@@ -14,6 +14,7 @@ from ..pretrained import DraftPreTrainedModel
 from .assembly import build_target_context_modules
 from .context import prepare_context_inputs
 from .registry import register_draft_model
+from .token_feature_fusion import apply_mtp_conditioning, build_mtp_conditioner
 
 
 @dataclass
@@ -46,6 +47,9 @@ class DominoDraftModel(DraftPreTrainedModel):
                 draft, spec.target_features, backend=backend, device=device, dtype=dtype
             )
         )
+        self.mtp_fusion = build_mtp_conditioner(
+            draft, spec.mtp, device=device, dtype=dtype
+        )
         self.gru_head = DominoGRUHead(
             spec.gru,
             hidden_size=draft.hidden_size,
@@ -62,6 +66,7 @@ class DominoDraftModel(DraftPreTrainedModel):
         layer_inputs: Sequence[LayerInputs],
         *,
         predecessor_ids: Tensor | None = None,
+        mtp_features: Tensor | None = None,
         output_logits: bool = True,
         output_correction_logits: bool = False,
     ) -> DominoOutput:
@@ -88,7 +93,14 @@ class DominoDraftModel(DraftPreTrainedModel):
             layer_inputs,
             num_layers=self.backbone.num_layers,
         )
-        hidden = self.backbone(self.embed_tokens(input_ids), prepared)
+        embeddings = apply_mtp_conditioning(
+            self.embed_tokens(input_ids),
+            self.mtp_fusion,
+            mtp_features,
+            slots=slots,
+            t1_slot=spec.protocol.t1_input_slot,
+        )
+        hidden = self.backbone(embeddings, prepared)
         if not output_logits:
             return DominoOutput(hidden_states=hidden)
         return DominoOutput(
@@ -109,8 +121,8 @@ class DominoDraftModel(DraftPreTrainedModel):
         shape = (hidden.shape[0], hidden.shape[1] // slots, slots)
         states = hidden.reshape(*shape, hidden.shape[-1])
         previous = self.embed_tokens(predecessor_ids).reshape_as(states)
-        # Unshifted slot zero is the committed anchor, not a GRU prediction.
-        prefix = previous if spec.block.shift_label else previous[..., 1:, :]
+        # Leading non-predicted slots precede the GRU prefix.
+        prefix = previous[..., spec.protocol.prediction_start :, :]
         correction = self.gru_head(states[..., spec.suffix_start :, :], prefix)
         base = self.lm_head(hidden)
         return base, correction

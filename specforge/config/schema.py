@@ -46,6 +46,8 @@ SGLANG_LAUNCHER_OWNED_FLAGS: Mapping[str, str] = {
     "--speculative-algorithm": "the algorithm's capture contract (plugin backend)",
     "--enable-return-aux-hidden-states": "the algorithm's capture contract",
     "--return-aux-hidden-state-layer-ids": "the algorithm's capture contract",
+    "--return-aux-hidden-state-source": "the algorithm's capture contract",
+    "--enable-return-mtp-hidden-states": "the algorithm's capture contract",
     "--return-hidden-states-mode": "the capture launcher (full prefill capture)",
     "--enable-return-hidden-states": "the capture launcher (full prefill capture)",
     "--host": "the capture launcher (loopback)",
@@ -80,7 +82,10 @@ _SGLANG_FLAG_ALIASES: Mapping[str, tuple] = {
     "--moe-dp-size": ("--moe-data-parallel-size",),
     "--dcp-replicate-q-proj": ("--no-dcp-replicate-q-proj",),
     "--enable-tp-lm-head-all-to-all": ("--no-enable-tp-lm-head-all-to-all",),
-    "--smg-http-sidecar-port": ("--grpc-http-sidecar-port",),
+    "--enable-flashmla-prefill-token-packing": (
+        "--no-enable-flashmla-prefill-token-packing",
+    ),
+    "--allow-local-media-files": ("--no-allow-local-media-files",),
     "--speculative-draft-model-path": ("--speculative-draft-model",),
     "--hisparse-config": ("--hierarchical-sparse-attention-extra-config",),
     "--experts-shared-outer-loras": ("--no-experts-shared-outer-loras",),
@@ -470,10 +475,13 @@ class ProfilingConfig(StrictConfigModel):
     record_shapes: bool = False
 
 
-def resolve_ref_watermarks(high: int, low: Optional[int]) -> tuple[int, Optional[int]]:
+def resolve_ref_watermarks(
+    high: int, low: Optional[int], *, env: Optional[Mapping[str, str]] = None
+) -> tuple[int, Optional[int]]:
     """Apply producer environment overrides before validating ref watermarks."""
-    high_override = os.environ.get("DISAGG_IN_FLIGHT_HIGH_WATERMARK")
-    low_override = os.environ.get("DISAGG_IN_FLIGHT_LOW_WATERMARK")
+    env = os.environ if env is None else env
+    high_override = env.get("DISAGG_IN_FLIGHT_HIGH_WATERMARK")
+    low_override = env.get("DISAGG_IN_FLIGHT_LOW_WATERMARK")
     high = int(high_override) if high_override is not None else high
     # The legacy high-only override resumes at the same threshold.
     low = (
@@ -486,6 +494,31 @@ def resolve_ref_watermarks(high: int, low: Optional[int]) -> tuple[int, Optional
         raise ValueError(
             "effective ref watermarks require high >= 1 and 0 <= low <= high"
         )
+    return high, low
+
+
+def resolve_dispatch_watermarks(
+    cfg: Config, *, env: Optional[Mapping[str, str]] = None
+) -> tuple[int, Optional[int]]:
+    """Resolve producer watermarks that can hold a full consumer dispatch."""
+    runtime = cfg.runtime
+    high, low = resolve_ref_watermarks(
+        runtime.in_flight_high_watermark, runtime.in_flight_low_watermark, env=env
+    )
+    trainer = cfg.deployment.trainer
+    window = (
+        trainer.nnodes
+        * trainer.nproc_per_node
+        * cfg.training.batch_size
+        * cfg.training.accumulation_steps
+    )
+    required = consumer_dispatch_quantum(runtime.consumer_dispatch, window)
+    for level, value in (("high", high), ("low", high if low is None else low)):
+        if value < required:
+            raise ValueError(
+                f"{runtime.consumer_dispatch} {level} watermark {value} must cover "
+                f"at least {required} samples per dispatch"
+            )
     return high, low
 
 
@@ -1044,10 +1077,37 @@ class TrainingConfig(StrictConfigModel):
     batch_size: int = Field(default=1, gt=0)
     accumulation_steps: int = Field(default=1, gt=0)
     fsdp_sharding: Literal["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"] = "SHARD_GRAD_OP"
+    #: The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which
+    #: stores the trainable draft in fp32 (the masters), computes in
+    #: ``model.torch_dtype``, and accumulates and reduces gradients in fp32 by
+    #: default (or ``model.torch_dtype`` via ``training.gradient_dtype``),
+    #: driving registry-built optimizers directly. ``fsdp`` (DDP for
+    #: ``NO_SHARD``, FSDP1 otherwise) is the previous runtime: it stores the
+    #: trainable draft in ``model.torch_dtype``, accumulates and reduces
+    #: gradients in it, and keeps fp32 masters in the optimizer. A run that
+    #: resumes an ``fsdp`` checkpoint has to name one of the two.
+    runtime: Optional[Literal["fsdp", "fsdp2"]] = None
+    #: Optional gradient accumulation and reduction dtype override. ``None``
+    #: follows the runtime default (``model.torch_dtype`` for ``fsdp``,
+    #: ``float32`` for ``fsdp2``). Under ``fsdp2``, setting this to
+    #: ``model.torch_dtype`` (e.g. ``bfloat16``) avoids 2x unsharded fp32
+    #: gradient buffers across micro-batches and gives FSDP1 parity.
+    gradient_dtype: Optional[Literal["bfloat16", "float16", "float32"]] = None
     ddp_bucket_cap_mb: Optional[float] = Field(default=None, gt=0)
+    #: ``fsdp2`` with ``NO_SHARD`` only: every that many optimizer steps, stop
+    #: the run when the ranks' copies of a trainable parameter differ. ``NO_SHARD``
+    #: never resynchronizes the copies, so they stay equal only while every rank
+    #: computes bit-identical updates. 0 never checks.
+    replica_check_interval: int = Field(default=0, ge=0)
+    optimizer: str = Field(default="adamw", min_length=1)
+    optimizer_options: dict = Field(default_factory=dict)
+    param_group_policy: str = Field(default="default", min_length=1)
     learning_rate: float = Field(default=1e-4, gt=0.0)
-    lr_scheduler: Literal["cosine", "constant"] = "cosine"
+    weight_decay: float = Field(default=0.0, ge=0.0)
+    lr_scheduler: str = Field(default="cosine", min_length=1)
+    lr_scheduler_options: dict = Field(default_factory=dict)
     warmup_ratio: float = Field(default=0.015, ge=0.0, le=1.0)
+    min_lr_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     max_grad_norm: float = Field(default=0.5, gt=0.0)
     #: Keep FP32 Adam masters and moments on CPU while the trainable draft
     #: remains on the accelerator.
@@ -1074,6 +1134,15 @@ class TrainingConfig(StrictConfigModel):
     #: and different roles.
     role: Literal["auto", "all", "producer", "consumer"] = "all"
     seed: int = 42
+    #: Where block objectives (DFlash, DFlash2, Domino, DSpark, DSpine)
+    #: draw their anchors. ``device`` samples in the forward from the global
+    #: generator. ``host`` samples before the batch is placed, from ``seed``,
+    #: the sample's id and the epoch, so a sample's anchors do not depend on its
+    #: rank, its padding or the data-parallel size. Same sampling law; other
+    #: draws, so switching changes a run's trajectory, and a resume must keep
+    #: the mode and the seed (the checkpoint records both). Reproducible across
+    #: launches only where sample ids are.
+    anchor_sampling: Literal["device", "host"] = "device"
     #: Deterministic online prompt ordering. ``None`` preserves the historical
     #: behavior of using the run RNG seed for both model and prompt sampling.
     prompt_seed: Optional[int] = None
@@ -1108,7 +1177,33 @@ class TrainingConfig(StrictConfigModel):
                 "training.sp_ulysses_size/sp_ring_size require "
                 "training.attention_backend=usp"
             )
+        from specforge.optimizer import optimizer_requires_fsdp2
+
+        if optimizer_requires_fsdp2(self.optimizer) and self.runtime_name != "fsdp2":
+            raise ValueError(
+                f"training.optimizer={self.optimizer!r} is fsdp2-only and "
+                "requires training.runtime='fsdp2'"
+            )
+        if self.runtime_name == "fsdp2" and self.optimizer_cpu_offload:
+            raise ValueError(
+                "training.runtime=fsdp2 keeps the fp32 masters in the "
+                "parameters; training.optimizer_cpu_offload has no copy to "
+                "move to the host. Set training.runtime=fsdp to keep the offload."
+            )
+        if self.replica_check_interval and not (
+            self.runtime_name == "fsdp2" and self.fsdp_sharding == "NO_SHARD"
+        ):
+            raise ValueError(
+                "training.replica_check_interval compares the copies that "
+                "training.runtime=fsdp2 keeps on every rank under "
+                "training.fsdp_sharding=NO_SHARD; this run keeps none to compare"
+            )
         return self
+
+    @property
+    def runtime_name(self) -> str:
+        """The runtime in effect: the one named, else the default."""
+        return self.runtime or "fsdp2"
 
 
 class Config(StrictConfigModel):
@@ -1165,24 +1260,7 @@ class Config(StrictConfigModel):
             "two_window_bucketed",
             "two_window_joint_balanced",
         ):
-            dispatch = self.runtime.consumer_dispatch
-            window = (
-                self.deployment.trainer.nnodes
-                * self.deployment.trainer.nproc_per_node
-                * self.training.batch_size
-                * self.training.accumulation_steps
-            )
-            required = consumer_dispatch_quantum(dispatch, window)
-            high, low = resolve_ref_watermarks(
-                self.runtime.in_flight_high_watermark,
-                self.runtime.in_flight_low_watermark,
-            )
-            for level, value in (("high", high), ("low", high if low is None else low)):
-                if value < required:
-                    raise ValueError(
-                        f"{dispatch} requires a {level} watermark of at least two "
-                        f"global batches (dispatch quantum {required})"
-                    )
+            resolve_dispatch_watermarks(self)
 
         if mode == "online" and deployment != "disaggregated":
             raise ValueError(
@@ -1210,6 +1288,26 @@ class Config(StrictConfigModel):
                 "profiling.enabled applies to trainer roles, not a capture-only "
                 "producer"
             )
+        if self.training.gradient_dtype is not None:
+            if (
+                self.training.runtime_name == "fsdp"
+                and self.training.gradient_dtype != self.model.torch_dtype
+            ):
+                raise ValueError(
+                    "training.runtime=fsdp accumulates and reduces gradients in "
+                    f"model.torch_dtype ({self.model.torch_dtype}); got "
+                    f"training.gradient_dtype={self.training.gradient_dtype}"
+                )
+            if (
+                self.training.runtime_name == "fsdp2"
+                and self.training.gradient_dtype
+                not in ("float32", self.model.torch_dtype)
+            ):
+                raise ValueError(
+                    "training.runtime=fsdp2 supports training.gradient_dtype in "
+                    f"('float32', {self.model.torch_dtype!r}); got "
+                    f"{self.training.gradient_dtype!r}"
+                )
         if self.data.eval_data_path:
             raise ValueError(
                 "data.eval_data_path is unsupported; online evaluation is not "
@@ -1430,7 +1528,8 @@ def apply_overrides(config: Config, overrides: List[str]) -> Config:
 
     Only the file's own fields and the overridden ones count as set afterwards.
     Keys under an untyped mapping (``training.objective_options`` and the like)
-    may be new, and their values are parsed as YAML. ``null`` clears a section.
+    may be new, and their values are parsed as YAML. ``null`` (or ``~``) clears
+    an optional field or section; a required field rejects it.
     """
     import yaml
 
@@ -1459,13 +1558,9 @@ def apply_overrides(config: Config, overrides: List[str]) -> Config:
         current = _override_field(owner, keys[-1], path)
         untyped = isinstance(owner, dict)
         structured = isinstance(current, (BaseModel, dict, list)) or current is None
-        # null clears a section, e.g. a recipe's initialization when resuming
-        if untyped or (
-            structured
-            and (
-                value.lstrip().startswith(("[", "{")) or value.strip() in ("null", "~")
-            )
-        ):
+        if value.strip() in ("null", "~"):
+            value = None
+        elif untyped or (structured and value.lstrip().startswith(("[", "{"))):
             try:
                 value = yaml.safe_load(value)
             except yaml.YAMLError as exc:

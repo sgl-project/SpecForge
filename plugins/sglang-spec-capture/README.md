@@ -25,8 +25,9 @@ This version requires SGLang's [aux-capture changes in PR #43449](https://github
 and the completion-based `defer_response` revision of
 [PR #43450](https://github.com/sgl-project/sglang/pull/43450), or a branch containing
 both. Install SGLang manually at commit
-`c757c4bb7c55d1eb69fdb2bdc6e6fb8507acb7a0`; the released 0.5.23 wheel still lacks the forward
-observer, completion and auxiliary-capture APIs required here.
+`c19e9c7d19a873498c4fee1d789596c1a2b6e6f0` on the `release/v1.0.0` branch; the released
+0.5.23 wheel still lacks the forward observer, completion and auxiliary-capture
+APIs required here.
 
 The aux-capture API returns `last_hidden_states` after the final norm and
 before LM-head-only scaling, including Inkling's muP division. The plugin
@@ -38,8 +39,11 @@ The supported capture setup uses this SGLang revision with
 Torch 2.14.1 and Transformers 5.19.0. SpecForge does not install SGLang as a
 package dependency. They can run in the same environment;
 the server remains a separate process. Separate environments are also supported
-through `capture_servers[].python_executable`. The plugin itself does not import
-the main SpecForge package. CI uses a separate `sf-capture` environment for
+through `capture_servers[].python_executable`. The plugin itself does not import the main SpecForge package. Optional
+`mtp_hidden` capture consumes SGLang's native
+`--enable-return-mtp-hidden-states` output (`LogitsProcessorOutput.mtp_hidden_states`)
+directly. See [DMTP training](../../docs/sections/concepts/DMTP.md#training)
+for setup and the shifted `mtp_hidden` tensor contract. CI uses a separate `sf-capture` environment for
 the live server. Both CI environments install the revision specified by
 `SGLANG_COMMIT` in `.github/workflows/test.yaml`.
 
@@ -69,7 +73,7 @@ uv pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
 uv pip install wheel setuptools setuptools-rust setuptools-scm
 uv pip install --no-build-isolation --prerelease=allow -e .
 uv pip install --no-build-isolation --prerelease=allow \
-  "sglang @ git+https://github.com/sgl-project/sglang.git@c757c4bb7c55d1eb69fdb2bdc6e6fb8507acb7a0#subdirectory=python"
+  "sglang @ git+https://github.com/sgl-project/sglang.git@c19e9c7d19a873498c4fee1d789596c1a2b6e6f0#subdirectory=python"
 uv pip install --no-deps plugins/sglang-spec-capture
 uv pip install mooncake-transfer-engine-cuda13
 ```
@@ -93,7 +97,14 @@ python -m sglang.launch_server --model-path <target> --skip-tokenizer-init \
   --return-hidden-states-mode full
 ```
 
-The scheduler refuses to start if capture is enabled without these flags.
+The scheduler refuses to start if capture is enabled without
+`--speculative-algorithm`, `--enable-return-aux-hidden-states`, and
+`--return-hidden-states-mode full`. Chunked prefill (a positive
+`--chunked-prefill-size`) is also supported: contiguous prefill chunks are
+assembled per request on the writer rank before publication to Mooncake. For
+long sequences on TCP/RDMA, prefer host staging
+(`SGLANG_SPEC_CAPTURE_GPU_PUT=0`) so full assembled features live in host RAM
+instead of GPU HBM (NVLink always stages on device).
 
 SpecForge selects the plugin with `deployment.disaggregated.server_capture`.
 The default, `auto`, finds it without configuration:
@@ -142,7 +153,7 @@ or `{sample_id, error}`. Objects are stored at
 
 ## Prefix reuse
 
-For a fixed text target,
+For a fixed text target with unchunked prefill,
 `deployment.disaggregated.server_capture_prefix_cache` defaults to `auto`.
 Set it to `true` to enable reuse on supported servers or `false` to force
 full prefill. Give each capture writer a positive
@@ -166,8 +177,9 @@ tensors, and an unexpected missing hidden prefix still triggers one cold retry.
 
 Servers without a supported on-device unified cache or enough budget use full
 prefill. Host/external KV tiers, recurrent-state caches, pipeline parallelism,
-and multimodal or custom-input captures use the full-prefill path. Lease
-retries also use full prefill.
+and multimodal or custom-input captures use the full-prefill path. Chunked
+prefill and native MTP hidden capture use the existing capture path without
+prefix reuse. Lease retries also use full prefill.
 
 ## Multi-node NVLink
 
@@ -202,7 +214,7 @@ with RDMA NICs. Without it, Mooncake installs its RDMA transport instead.
 
 | Variable | Meaning |
 |---|---|
-| `SPECFORGE_SPEC_CAPTURE=1` | Enable the plugin (otherwise it does nothing). |
+| `SPECFORGE_SPEC_CAPTURE=1` | Enable the plugin (otherwise it does nothing). Native `mtp_hidden` capture is controlled by SGLang's `--enable-return-mtp-hidden-states` flag (with `--disable-radix-cache`). |
 | `SGLANG_SPEC_CAPTURE_GPU_PUT` | `1`: publish device tensors (needs RDMA). `0`: publish from pinned host memory. Unset: device on RDMA+CUDA or NVLink, host otherwise. |
 | `SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES` | Scheduler batches the writer may hold (default 2). |
 | `SGLANG_SPEC_CAPTURE_TIMING=1` | Log per-batch publish timings. |

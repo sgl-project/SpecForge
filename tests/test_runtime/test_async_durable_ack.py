@@ -30,6 +30,8 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from specforge.algorithms.objectives.base import ObjectiveResult
+from specforge.distributed import Topology
 from specforge.runtime.contracts import FeatureSpec, SampleRef, TrainBatch
 from specforge.runtime.control_plane.controller import DataFlowController
 from specforge.runtime.control_plane.dp_ack import (
@@ -42,44 +44,35 @@ from specforge.runtime.control_plane.metadata_store import (
 )
 from specforge.training.backend import TrainingBackend
 from specforge.training.checkpoint import STATE_FILE, CheckpointManager
-from specforge.training.controller import (
-    TrainerController,
-    TrainerCore,
-    _AsyncAckRunner,
-)
-from specforge.training.strategies.base import DraftTrainStrategy, StepOutput
+from specforge.training.controller import TrainerController, _AsyncAckRunner
+from specforge.training.runner import DataParallelRunner
+from tests.test_runtime._fixtures import FakeProgram, fake_spec, reference_runtime
 
 WORLD_SIZE = 2
 ACK_THREAD = "specforge-durable-ack"
 _GLOO_AVAILABLE = dist.is_available() and dist.is_gloo_available()
 
 
-class _TinyModel(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.w = nn.Parameter(torch.ones(1))
-
-
-class _Strategy(DraftTrainStrategy):
-    name = "fake"
-    required_features = {"x"}
+class _Program(FakeProgram):
+    """Calls ``on_forward`` with the completed step count on each training forward."""
 
     def __init__(self, on_forward=None):
-        self.model = _TinyModel()
+        super().__init__()
+        self.w = nn.Parameter(torch.ones(1))
         self.on_forward = on_forward
 
-    def trainable_module(self):
-        return self.model
-
-    def forward_loss(self, batch: TrainBatch, ctx=None) -> StepOutput:
-        self.validate_batch(batch)
-        if self.on_forward is not None and self.model.training:
-            self.on_forward(batch, ctx)
-        loss = (self.model.w * batch.tensors["x"].sum()).abs()
-        return StepOutput(loss=loss, metrics={"accuracy": torch.tensor(0.5)})
+    def forward(
+        self, tensors, *, step, total_steps, collect_detailed_metrics, **replay
+    ) -> ObjectiveResult:
+        if self.on_forward is not None and self.training:
+            self.on_forward(step)
+        loss = (self.w * tensors["x"].sum()).abs()
+        one = torch.ones(())
+        return ObjectiveResult(loss, one, ratios={"accuracy": (torch.tensor(0.5), one)})
 
 
 class _Backend(TrainingBackend):
+    process_group = None
     name = "fake"
 
     def __init__(self, model, on_step=None):
@@ -150,10 +143,21 @@ def _ref(sample_id: str) -> SampleRef:
     )
 
 
-def _controller(output_dir, *, on_forward=None, on_step=None, **kwargs):
-    strategy = _Strategy(on_forward)
-    core = TrainerCore(strategy, _Backend(strategy.model, on_step))
-    return TrainerController(core, run_id="run0", output_dir=output_dir, **kwargs)
+def _controller(
+    output_dir, *, on_forward=None, on_step=None, rank=0, world_size=1, **kwargs
+):
+    program = _Program(on_forward)
+    backend = _Backend(program, on_step)
+    spec = fake_spec("x", name="fake")
+    return TrainerController(
+        DataParallelRunner(program, backend, spec),
+        strategy_name=spec.name,
+        rank=rank,
+        world_size=world_size,
+        run_id="run0",
+        output_dir=output_dir,
+        **kwargs,
+    )
 
 
 class TestAsyncDurableAck(unittest.TestCase):
@@ -178,7 +182,7 @@ class TestAsyncDurableAck(unittest.TestCase):
         return ack_fn
 
     def test_ack_overlaps_next_step_in_optimizer_step_order(self):
-        # ctx.global_step is the last COMPLETED step while step N computes.
+        # A forward is given the last COMPLETED step while step N computes.
         computing = {step: threading.Event() for step in range(1, 5)}
         calls = []
 
@@ -189,7 +193,7 @@ class TestAsyncDurableAck(unittest.TestCase):
 
         ctrl = _controller(
             self.work,
-            on_forward=lambda _batch, ctx: computing[ctx.global_step + 1].set(),
+            on_forward=lambda step: computing[step + 1].set(),
             max_steps=4,
             ack_fn=ack_fn,
             async_ack=True,
@@ -321,8 +325,8 @@ class TestAsyncDurableAck(unittest.TestCase):
             ack_finished.set()
             raise ValueError("ack also failed")
 
-        def on_forward(_batch, ctx):
-            if ctx.global_step == 1:
+        def on_forward(step):
+            if step == 1:
                 raise RuntimeError("forward failed on step 2")
 
         ctrl = _controller(
@@ -347,7 +351,7 @@ class TestAsyncDurableAck(unittest.TestCase):
             logged = []
             ctrl = _controller(
                 self.work,
-                on_forward=lambda _batch, _ctx: time.sleep(0.1),
+                on_forward=lambda _step: time.sleep(0.1),
                 max_steps=4,
                 log_interval=4,
                 logger=lambda metrics, _step: logged.append(dict(metrics)),
@@ -424,11 +428,13 @@ class _FakeDistributor:
         pass
 
 
-def _build_consumer(work, *, resume_from=None, env=None, dist_patches=None):
+def _build_consumer(
+    work, *, resume_from=None, env=None, topology=Topology(), dist_patches=()
+):
     """Enter the real online-consumer builder below model/FSDP assembly.
 
-    ``dist_patches`` replaces the default single-process ``torch.distributed``
-    view (``is_initialized() -> False``) with a scripted one.
+    ``topology`` is the job the consumer is a rank of, one process by default;
+    ``dist_patches`` script the collectives of a larger one.
     """
     from contextlib import ExitStack
 
@@ -441,10 +447,6 @@ def _build_consumer(work, *, resume_from=None, env=None, dist_patches=None):
     if resume_from is not None and channel.consumer_quantum() is None:
         channel.publish_consumer_quantum(1)
     features = _RetainingFeatureStore()
-    if dist_patches is None:
-        dist_patches = [
-            mock.patch("torch.distributed.is_initialized", return_value=False)
-        ]
     with ExitStack() as stack:
         stack.enter_context(mock.patch.dict(os.environ, env or {}))
         for patcher in dist_patches:
@@ -468,12 +470,14 @@ def _build_consumer(work, *, resume_from=None, env=None, dist_patches=None):
             channel=channel,
             draft_model=object(),
             optimizer_factory=object(),
+            runtime=reference_runtime(),
             run_id="run0",
             output_dir=os.path.join(work, "output"),
             collate_fn=lambda features: {},
             metadata_db_path=os.path.join(work, "ledger.sqlite"),
             inbox_dir=os.path.join(work, "inboxes"),
             resume_from=resume_from,
+            topology=topology,
         )
     return captured, _FakeDistributor.latest, features
 
@@ -514,12 +518,8 @@ class TestConsumerAsyncAckSwitch(unittest.TestCase):
                 captured, _distributor, _features = _build_consumer(
                     work,
                     env={"DISAGG_ASYNC_ACK": "1" if local else "0"},
+                    topology=Topology(rank=0, world_size=2),
                     dist_patches=[
-                        mock.patch(
-                            "torch.distributed.is_initialized", return_value=True
-                        ),
-                        mock.patch("torch.distributed.get_world_size", return_value=2),
-                        mock.patch("torch.distributed.get_rank", return_value=0),
                         mock.patch(
                             "torch.distributed.all_gather_object", side_effect=gather
                         ),
@@ -586,8 +586,8 @@ def _crash_mid_ack_worker(work: str) -> None:
     dfc.commit_samples("producer", [_ref(f"s{i}") for i in range(1, 5)])
     step4_computing = threading.Event()
 
-    def on_forward(_batch, ctx):
-        if ctx.global_step == 3:
+    def on_forward(step):
+        if step == 3:
             step4_computing.set()
 
     def ack_fn(ids, step):
@@ -742,6 +742,8 @@ def _two_rank_async_ack_worker(
         ctrl = _controller(
             os.path.join(work, "output"),
             on_step=training_collective,
+            rank=rank,
+            world_size=WORLD_SIZE,
             max_steps=8,
             save_interval=3,
             ack_fn=ack_fn,

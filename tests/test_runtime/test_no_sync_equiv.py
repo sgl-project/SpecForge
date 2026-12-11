@@ -2,7 +2,7 @@
 """Gate: grad-accumulation no_sync() is math-equivalent to reducing every micro-step.
 
 2-rank FSDP DP group with DISTINCT per-rank micro-batches, so a skipped or wrong
-cross-rank reduction shows up as a weight diff between path A (TrainerCore,
+cross-rank reduction shows up as a weight diff between path A (the step runner,
 no_sync off the boundary) and path B (reduce on every micro-step). Reusing one
 batch per rank keeps the check exact: power-of-two loss scaling commutes with
 rounding. GPU-only (>=2 GPUs, flex_attention); run on the H200 box via rcli."""
@@ -24,13 +24,10 @@ BS_FIXTURE = WORLD * BS  # distinct samples for every rank
 def _worker(rank, world_size, workdir, results_dir):
     from tests.test_runtime import _fixtures as fx
 
-    fx.init_rank_distributed(rank, world_size, port="29581")
+    topology = fx.init_rank_distributed(rank, world_size, port="29581")
 
-    from specforge.modeling.target.target_head import TargetHead
     from specforge.optimizer import BF16Optimizer
     from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
-    from specforge.training.controller import TrainerCore
-    from tests.test_runtime._fixtures import build_strategy
 
     torch.manual_seed(0)
     torch.use_deterministic_algorithms(True, warn_only=True)
@@ -49,7 +46,6 @@ def _worker(rank, world_size, workdir, results_dir):
     model_a = build_model()
     model_b = build_model()
     model_b.draft_model.load_state_dict(model_a.draft_model.state_dict())  # identical
-    head = TargetHead.from_pretrained(target_dir, lm_head_key="lm_head.weight")
 
     # DISTINCT shard per rank — with identical shards a broken (skipped/no-op)
     # cross-rank reduction would be invisible.
@@ -68,10 +64,14 @@ def _worker(rank, world_size, workdir, results_dir):
             m, lr=1e-3, max_grad_norm=0.5, warmup_ratio=0.0, total_steps=10
         )
 
-    pc = ParallelConfig.from_distributed()
+    pc = ParallelConfig.from_topology(topology)
+    precision = fx.reference_runtime(torch.bfloat16).precision
 
-    # Path A: no_sync via TrainerCore accumulation (reduce once, on the boundary).
-    backend_a = FSDPTrainingBackend(pc, optimizer_factory=opt_factory)
+    # Path A: no_sync via the runner's accumulation window (reduce once, on the
+    # boundary).
+    backend_a = FSDPTrainingBackend(
+        pc, optimizer_factory=opt_factory, precision=precision
+    )
     backend_a.prepare_model(model_a, wrap=True, optimizer_target=model_a.draft_model)
     # Count deferrals: every NON-boundary micro-step must enter no_sync(), so
     # the boundary backward is the single reduction per optimizer step.
@@ -83,17 +83,16 @@ def _worker(rank, world_size, workdir, results_dir):
         return _orig_no_sync(*args, **kwargs)
 
     backend_a.module.no_sync = _counting_no_sync
-    strat_a = build_strategy(backend_a.module, target_head=head)
-    core_a = TrainerCore(strat_a, backend_a, accumulation_steps=ACC)
-    for _ in range(ACC):
-        rep_a = core_a.train_step(batch)
+    runner_a = fx.build_runner(backend_a.module, backend_a)
+    rep_a = fx.train_window(runner_a, [batch] * ACC)
 
     # Path B: force the reduction on every micro-step (is_boundary=True), same math.
-    backend_b = FSDPTrainingBackend(pc, optimizer_factory=opt_factory)
+    backend_b = FSDPTrainingBackend(
+        pc, optimizer_factory=opt_factory, precision=precision
+    )
     backend_b.prepare_model(model_b, wrap=True, optimizer_target=model_b.draft_model)
-    strat_b = build_strategy(backend_b.module, target_head=head)
     for _ in range(ACC):
-        out = strat_b.forward_loss(batch)
+        out = fx.forward_program(backend_b.module, batch)
         backend_b.backward(out.loss / ACC, is_boundary=True)
     gn_b = backend_b.step()
 
@@ -103,8 +102,8 @@ def _worker(rank, world_size, workdir, results_dir):
     full_b = backend_b.state_dict()["model"]
     max_diff = None
     if full_a:
-        sd_a = strat_a.checkpoint_state_filter(full_a)
-        sd_b = strat_b.checkpoint_state_filter(full_b)
+        sd_a = model_a.draft_state(full_a)
+        sd_b = model_b.draft_state(full_b)
         max_diff = max(
             float((sd_a[k].float() - sd_b[k].float()).abs().max()) for k in sd_a
         )

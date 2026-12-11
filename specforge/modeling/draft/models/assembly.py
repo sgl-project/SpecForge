@@ -6,11 +6,10 @@ from torch import nn
 
 from specforge.config.draft import DraftConfig
 from specforge.config.draft.architecture.features import TargetFeatureSpec
-from specforge.config.draft.residual import StandardResidualSpec
 
 from ..backbone import DraftBackbone
 from ..layers import DecoderLayer, build_component, component_builder
-from ..layers.attention.backends import AttentionPreparationScope
+from ..layers.attention.backends import AttentionBackend, AttentionPreparationScope
 from ..layers.rope import build_rotary
 from .target_features import TargetFeatureFusion
 from .tokens import build_token_modules
@@ -41,9 +40,9 @@ class DecoderBackbone(DraftBackbone):
 
 
 def build_decoder_backbone(
-    config: DraftConfig, *, backend: str, device=None, dtype=None
+    config: DraftConfig, *, backend: str | AttentionBackend, device=None, dtype=None
 ) -> DraftBackbone:
-    """Build an H→H, single-stream stack with independent parameters per layer.
+    """Build an H→H stack with independent parameters per layer.
 
     Algorithm models still own fusion, inter-layer execution, and heads. Models
     whose attention input width differs from H must assemble that stage explicitly.
@@ -51,8 +50,6 @@ def build_decoder_backbone(
     """
     if type(config) is not DraftConfig:
         raise TypeError("decoder assembly requires a resolved DraftConfig")
-    if type(config.residual_config) is not StandardResidualSpec:
-        raise ValueError("decoder assembly currently requires standard residuals")
     if any(
         config.spec_config.attention_input_width(config.hidden_size, index)
         != config.hidden_size
@@ -85,7 +82,7 @@ def build_decoder_backbone(
     protocol = config.spec_config.protocol
     block_size = None if protocol is None else protocol.num_model_slots
     options = dict(hidden_size=config.hidden_size, device=device, dtype=dtype)
-    residual = build_component("residual", config.residual_config)
+    residual = build_component("residual", config.residual_config, **options)
     layers = []
     for index, (layer, attention, rope) in enumerate(
         zip(definitions, attentions, ropes)
@@ -121,12 +118,17 @@ def build_decoder_backbone(
                     layer_index=index, sublayer="mlp", **options
                 ),
                 sublayer_conv=conv,
+                mlp_output_clip=layer.mlp_output_clip,
                 **options,
             )
         )
     return DecoderBackbone(
         layers,
-        final_norm=build_component("norm", config.norm_config, **options),
+        final_norm=(
+            None
+            if residual.skips_final_norm
+            else build_component("norm", config.norm_config, **options)
+        ),
         rotary=rotary,
         residual=residual,
     )
@@ -136,7 +138,7 @@ def build_target_context_modules(
     config: DraftConfig,
     target_features: TargetFeatureSpec,
     *,
-    backend: str,
+    backend: str | AttentionBackend,
     device=None,
     dtype=None,
 ) -> tuple[DraftBackbone, TargetFeatureFusion, nn.Module, nn.Module]:

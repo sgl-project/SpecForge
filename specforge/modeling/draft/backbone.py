@@ -7,7 +7,8 @@ import torch
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from .layers.inputs import LayerInputs, LayerOutput
+from .layers.decoder import DecoderLayer
+from .layers.inputs import ExpertRouting, LayerInputs, LayerOutput, MoELayerOutput
 from .layers.residual import ResidualStreams
 from .layers.rope import NODE_DETERMINED_ROTARY_TYPES
 
@@ -51,13 +52,17 @@ class DraftBackbone(nn.Module):
         self,
         layers: Sequence[nn.Module],
         *,
-        final_norm: nn.Module,
+        final_norm: nn.Module | None,
         rotary: Sequence[nn.Module | None],
         residual: ResidualStreams,
     ):
         super().__init__()
         if not layers or len(rotary) != len(layers):
             raise ValueError("backbone requires layers and one rotary entry per layer")
+        if final_norm is None and not residual.skips_final_norm:
+            raise ValueError(
+                "backbone requires final_norm unless residual skips final norm"
+            )
         self.layers = nn.ModuleList(layers)
         self.final_norm = final_norm
         self.rotary = nn.ModuleList(rotary)
@@ -139,10 +144,26 @@ class DraftBackbone(nn.Module):
         self._check_state(state)
         if state.next_layer != self.num_layers:
             raise ValueError("finalize requires every layer to have run")
-        return self.final_norm(self.residual.reduce(state.hidden))
+        reduced = self.residual.reduce(state.hidden)
+        return reduced if self.final_norm is None else self.final_norm(reduced)
 
-    def forward(self, hidden: Tensor, layer_inputs: Sequence[LayerInputs]) -> Tensor:
+    def forward(
+        self,
+        hidden: Tensor,
+        layer_inputs: Sequence[LayerInputs],
+        *,
+        return_routing: bool = False,
+    ) -> Tensor | tuple[Tensor, tuple[ExpertRouting, ...]]:
         state = self.begin(hidden, layer_inputs)
-        for _ in self.layers:
-            state = self.run_next_layer(state)
-        return self.finalize(state)
+        routing: list[ExpertRouting] = []
+        for layer in self.layers:
+            layer_kwargs = (
+                {"return_routing": True}
+                if return_routing and isinstance(layer, DecoderLayer)
+                else {}
+            )
+            state = self.run_next_layer(state, **layer_kwargs)
+            if return_routing and isinstance(state.layer_output, MoELayerOutput):
+                routing.append(state.layer_output.routing)
+        output = self.finalize(state)
+        return (output, tuple(routing)) if return_routing else output

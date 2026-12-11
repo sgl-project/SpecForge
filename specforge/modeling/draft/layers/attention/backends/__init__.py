@@ -11,6 +11,12 @@ from .dense import EagerAttentionBackend, SDPAAttentionBackend
 from .eager import eager_attention
 from .flash import FlashAttentionBackend
 from .flex import FlexAttentionBackend
+from .usp import (
+    LocalSequenceExecutor,
+    SequenceAttentionExecutor,
+    UnimplementedRingExecutor,
+    USPAttentionBackend,
+)
 
 _BACKENDS = {
     "eager": EagerAttentionBackend(),
@@ -24,7 +30,10 @@ def resolve_attention_backend(backend: str | AttentionBackend) -> AttentionBacke
     if isinstance(backend, AttentionBackend):
         return backend
     if backend == "usp":
-        raise NotImplementedError("USP is not implemented for canonical attention")
+        raise NotImplementedError(
+            "USP canonical attention requires an explicit USPAttentionBackend "
+            "constructed with sequence_parallel groups"
+        )
     if not isinstance(backend, str) or backend not in _BACKENDS:
         raise ValueError(f"unsupported attention backend {backend!r}")
     return _BACKENDS[backend]
@@ -39,6 +48,10 @@ __all__ = [
     "SDPAAttentionBackend",
     "FlexAttentionBackend",
     "FlashAttentionBackend",
+    "LocalSequenceExecutor",
+    "SequenceAttentionExecutor",
+    "UnimplementedRingExecutor",
+    "USPAttentionBackend",
     "PaddingMask",
     "resolve_attention_backend",
     "eager_attention",

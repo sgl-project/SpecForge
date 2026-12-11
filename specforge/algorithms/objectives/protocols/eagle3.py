@@ -22,6 +22,7 @@ from ..registry import TrainingRequirements, register_protocol
         supports_vocab_mapping=True,
         attention_backends=frozenset({"eager", "sdpa", "flex_attention", "fa", "usp"}),
         supports_sequence_parallel=True,
+        supports_ring_sequence_parallel=True,
         # evaluation reports the expected acceptance of every depth
         evaluation_diagnostics=True,
     ),
@@ -79,7 +80,7 @@ class Eagle3Objective:
         valid = valid_tokens(batch)
         if "lengths" in batch and batch["lengths"].numel() > ids.shape[0]:
             raise ValueError("EAGLE requires unpacked sequences")
-        backend = getattr(runtime, "attention_backend", None)
+        backend, groups = runtime.attention_backend, runtime.sequence_parallel
         parallel = backend == "usp"
         length = ids.shape[1] - (self.ttt_length if parallel else 0)
         if length < 1:
@@ -87,14 +88,18 @@ class Eagle3Objective:
         cached = (
             model.new_rollout(
                 backend,
-                ring_group=getattr(runtime, "ring_group", None),
-                ulysses_group=getattr(runtime, "ulysses_group", None),
+                ring_group=groups.ring_group if groups else None,
+                ulysses_group=groups.ulysses_group if groups else None,
             )
             if backend in ("fa", "usp", "flex_attention")
             else None
         )
         anchor = torch.arange(length, device=ids.device)
-        initial = model.fusion(batch["hidden_states"])[:, :length]
+        denominator = batch.get("shard_loss_denominator") if parallel else None
+        if denominator is None:
+            # Manually sharded batches from earlier callers carry owned width only.
+            denominator = torch.tensor(float(ids.shape[0] * length), device=ids.device)
+        initial = model.fusion(batch["hidden_states"][:, :length])
         hidden, prefix, positions = initial, None, []
         for depth in range(self.ttt_length):
             original = (anchor + depth + 1).expand(ids.shape[0], -1)
@@ -153,16 +158,15 @@ class Eagle3Objective:
                 draft_to_target=model.vocabulary.d2t,
                 requires=frozenset({"teacher_logits"}),
                 default_loss=self.default_loss,
-                denominator=torch.tensor(
-                    float(ids.shape[0] * length), device=ids.device
-                ),
+                denominator=denominator,
                 # every depth also counts toward the pooled ``acc``
                 accuracy_name=f"acc_{depth}",
-                reduce_statistics=getattr(runtime, "reduce_sequence_statistics", None),
+                reduce_statistics=groups.reduce_statistics if groups else None,
             )
             if deferred is not None:
                 deferred.append(build)
             yield build()
+            hidden = model.feedback_hidden(hidden)
 
 
 def depth_losses(runtime, results):
@@ -202,7 +206,15 @@ def depth_acceptance(runtime, deferred):
     for depth, build in enumerate(deferred):
         predictions = build()
         measured = measure_predictions(runtime, predictions, expected_acceptance)
-        rate = measured["accepted"] / measured["supervised"].clamp_min(1e-8)
+        accepted_sum, count = measured["accepted"], measured["supervised"]
+        if (
+            getattr(runtime, "attention_backend", None) == "usp"
+            and predictions.reduce_statistics is not None
+        ):
+            accepted_sum, count, _ = predictions.reduce_statistics(
+                accepted_sum, count, None
+            )
+        rate = accepted_sum / count.clamp_min(1e-8)
         pair = (rate * predictions.denominator, predictions.denominator)
         ratios[f"acceptance_rate_{depth}"] = ratios[f"expected_acceptance_{depth}"] = (
             pair

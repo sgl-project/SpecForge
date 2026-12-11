@@ -10,6 +10,7 @@ from specforge.lr_scheduler import warmup_steps_from_ratio
 
 from ..base import ObjectiveResult, check_options
 from ..configuration import LossDefinition
+from ..execution import accepted_draft_tokens
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import LossContext, TokenLoss, decay_weighting
 from ..plan import LossPlan, LossTerm
@@ -21,6 +22,8 @@ from ..registry import TrainingRequirements, WindowStatistic, register_protocol
     "dspine",
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
+        samples_anchors=True,
+        draws_per_anchor=1,
         capture_method="dspark",
         minimum_loss_tokens=2,
         loss_mask_filter=has_consecutive_supervised_tokens,
@@ -151,11 +154,15 @@ class DSpineObjective:
                 ),
                 1,
             )
-        replacement = (
-            (torch.rand_like(blocks.keep.float()) < probability) & blocks.keep
-            if probability
-            else torch.zeros_like(blocks.keep)
-        )
+        if not probability:
+            replacement = torch.zeros_like(blocks.keep)
+        else:
+            draws = (
+                batch["anchor_draws"][..., 0]
+                if "anchor_draws" in batch
+                else torch.rand_like(blocks.keep.float())
+            )
+            replacement = (draws < probability) & blocks.keep
         masks = tuple(
             replacement if index < self.replacement_layers else None
             for index in range(model.backbone.num_layers)
@@ -171,19 +178,39 @@ class DSpineObjective:
         beta = self.alignment_scale(step, total_steps)
 
         def compute(calc):
-            calc.run((0,))
             predictions, labels, teacher = calc.predictions, calc.labels, calc.teacher
-            terms = calc.evaluate(
-                "candidates",
-                TokenLoss(kind="ce"),
-                calc.outputs()["logits"],
-                labels,
-                teacher=teacher,
-                return_teacher_l1=True,
-                top_k=self.top_k,
-                term_index=0,
-            )
-            ids = terms.statistics["topk_ids"]
+            kind = calc.request.terms[0].loss.kind
+            if kind == "ce_l1":
+                calc.run((0,), top_k=self.top_k)
+                stats = calc.statistics[0]
+                ids, teacher_l1 = stats["topk_ids"], stats["teacher_l1"]
+                ce_num = (stats["cross_entropy"] * calc.weights).sum()
+            elif kind == "ce":
+                calc.run(
+                    (0,),
+                    top_k=self.top_k,
+                    return_teacher_l1=True,
+                    teacher_l1_grad=False,
+                )
+                stats = calc.statistics[0]
+                ids, teacher_l1 = stats["topk_ids"], stats["teacher_l1"]
+                ce_num = calc.numerators[0]
+            else:
+                calc.run((0,))
+                terms = calc.evaluate(
+                    "candidates",
+                    TokenLoss(kind="ce"),
+                    calc.outputs()["logits"],
+                    labels,
+                    teacher=teacher,
+                    return_teacher_l1=True,
+                    teacher_l1_grad=False,
+                    top_k=self.top_k,
+                    term_index=0,
+                )
+                ids = terms.statistics["topk_ids"]
+                teacher_l1 = terms.statistics["teacher_l1"]
+                ce_num = (terms.values * calc.weights).sum()
             refined = model.refine(
                 predictions.context_inputs["pre_injection"],
                 predictions.context_inputs["predecessors"],
@@ -213,7 +240,6 @@ class DSpineObjective:
                 ).values
                 / model.backbone.num_layers
             )
-            ce_num = (terms.values * calc.weights).sum()
             denominator = calc.weights.sum().detach()
             coefficient = alignment_ce
             if coefficient is None:
@@ -230,7 +256,7 @@ class DSpineObjective:
             calc.add(2, coefficient.detach() * alignment)
             calc.ratios["dspine/backbone_ce"] = (ce_num.detach(), denominator)
             for name, values in (
-                ("backbone_l1", terms.statistics["teacher_l1"]),
+                ("backbone_l1", teacher_l1),
                 ("alignment_loss", alignment),
             ):
                 calc.ratios[f"dspine/{name}"] = (
@@ -241,6 +267,18 @@ class DSpineObjective:
                 (covered.any(-1) * predictions.mask).sum().detach(),
                 predictions.mask.sum().detach(),
             )
+            if predictions.acceptance_slots is not None:
+                # Up to the first miss, autoregressive greedy refinement sees the
+                # same predecessors ``scores`` already conditioned on.
+                with torch.no_grad():
+                    selected = ids.gather(-1, scores.argmax(-1, keepdim=True)).squeeze(
+                        -1
+                    )
+                    calc.ratios["accepted_draft_tokens"] = accepted_draft_tokens(
+                        selected == labels,
+                        calc.request.terms[0].mask > 0,
+                        predictions.acceptance_slots,
+                    )
 
         def finalize(result):
             backbone, ce, alignment = result.terms

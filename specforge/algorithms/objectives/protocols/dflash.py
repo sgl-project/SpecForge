@@ -2,10 +2,14 @@
 
 from dataclasses import dataclass
 
-from specforge.data.loss_mask import has_consecutive_supervised_tokens
-
 from ..base import check_options
-from ..diagnostics import block_diagnostics, diagnostic_requirements, report_token_loss
+from ..configuration import LossDefinition
+from ..diagnostics import (
+    accepted_length_tag,
+    block_diagnostics,
+    diagnostic_requirements,
+    report_token_loss,
+)
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
 from ..predictions import PredictionBatch, block_chunk_size
@@ -20,9 +24,10 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
     resolve_requires=diagnostic_requirements,
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
+        samples_anchors=True,
+        supports_sequence_parallel=True,
+        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
         capture_method="dflash",
-        minimum_loss_tokens=2,
-        loss_mask_filter=has_consecutive_supervised_tokens,
         dataloader_workers=8,
         liger_by_default=True,
     ),
@@ -34,8 +39,9 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         "teacher_logits",
         "chain_positions",
         "acceptance_chain",
+        "expert_routing",
     ),
-    trains=COMMON_MODULES,
+    trains=COMMON_MODULES + ("mtp_fusion",),
 )
 @dataclass
 class DFlashObjective:
@@ -50,6 +56,15 @@ class DFlashObjective:
     default_weighting_options = ("loss_decay_gamma",)
 
     @property
+    def loss_terms(self):
+        return {
+            "token": LossDefinition(self.default_loss),
+            "moe_balance": LossDefinition(
+                TokenLoss("value"), coefficient=0.0, in_plan=False
+            ),
+        }
+
+    @property
     def default_weighting(self):
         return decay_weighting(self.loss_decay_gamma)
 
@@ -61,15 +76,18 @@ class DFlashObjective:
 
     def __call__(self, runtime, batch, **context):
         model = runtime.draft_model
+        protocol = model.config.draft.spec_config.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
+            sequence_parallel=runtime.sequence_parallel,
         )
         output = model(
             blocks.input_ids,
             batch["hidden_states"],
             blocks.layer_inputs,
+            mtp_features=blocks.mtp_features,
             output_logits=False,
         )
 
@@ -85,8 +103,11 @@ class DFlashObjective:
             projection=LinearProjection(model.project, model.lm_head),
         )
         chunk_size = block_chunk_size(batch)
+        aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)
         return PredictionBatch(
             (predictions,),
+            aux_losses=aux_losses,
+            statistics=statistics,
             diagnostics=block_diagnostics(
                 runtime,
                 predictions,
@@ -95,6 +116,9 @@ class DFlashObjective:
                 chunk_size=chunk_size,
                 teacher_metrics=self.teacher_metrics,
                 top_k=self.metric_top_k,
+                walk_step=protocol.step_offset,
+                prediction_start=protocol.prediction_start,
+                length_tag=accepted_length_tag(protocol),
             ),
             chunk_size=chunk_size,
         )

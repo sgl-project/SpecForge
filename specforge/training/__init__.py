@@ -9,7 +9,7 @@
 """Domain training layer (Phase B): the caller-facing lifecycle over the runtime.
 
 ``Trainer`` WRAPS — does not replace — the runtime training seam
-(``TrainerController`` / ``TrainerCore`` / ``DraftTrainStrategy`` /
+(``TrainerController`` / the step frame / ``DataParallelRunner`` /
 ``FSDPTrainingBackend``). ``CheckpointManager`` and the learning-rate schedule
 live here on top of the same seam.
 

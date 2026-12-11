@@ -13,7 +13,8 @@ from unittest import mock
 import torch
 import torch.nn as nn
 
-from specforge.algorithms.objectives.implementations.registry import ExecutionSelection
+from specforge.algorithms.objectives.base import ObjectiveModel, ObjectiveResult
+from specforge.distributed import Topology
 from specforge.runtime.contracts import SampleRef, TrainBatch
 from specforge.runtime.control_plane import DataFlowController, InMemoryMetadataStore
 from specforge.training.backend import (
@@ -21,8 +22,8 @@ from specforge.training.backend import (
     ParallelConfig,
     TrainingBackend,
 )
-from specforge.training.controller import TrainerController, TrainerCore
-from specforge.training.strategies.canonical import CanonicalTrainStrategy
+from specforge.training.controller import TrainerController
+from tests.test_runtime._fixtures import build_runner, forward_program, train_window
 
 
 def _ref(i):
@@ -74,39 +75,31 @@ class TestMetadataStore(unittest.TestCase):
 
 
 class TestParallelConfigHandles(unittest.TestCase):
-    def test_carries_target_and_draft_parallel_state(self):
-        pc = ParallelConfig(tp_size=2, sp_ulysses_size=2, sp_ring_size=2)
+    def test_defaults_to_one_process_on_the_default_group(self):
+        pc = ParallelConfig()
         self.assertIsNone(pc.fsdp_process_group)
         self.assertEqual(pc.sharding_strategy, "SHARD_GRAD_OP")
-        self.assertEqual(pc.tp_size, 2)
-        self.assertEqual(pc.sp_size, 4)
+        self.assertEqual(pc.world_size, 1)
 
-    def test_from_distributed_no_dist(self):
-        # Keep this test independent of process groups initialized by earlier
-        # GPU launcher tests in the same unittest process.
-        with mock.patch(
-            "specforge.training.backend.dist.is_initialized", return_value=False
-        ):
-            pc = ParallelConfig.from_distributed(tp_size=2, sp_ulysses_size=2)
+    def test_from_topology_wraps_over_the_world_group(self):
+        world = object()
+        with mock.patch.dict("os.environ", {}, clear=True):
+            pc = ParallelConfig.from_topology(
+                Topology(world_size=4, tp_size=2, sp_ulysses_size=2, world_group=world)
+            )
+        self.assertIs(pc.fsdp_process_group, world)
+        self.assertEqual(pc.world_size, 4)
+        self.assertEqual(pc.sharding_strategy, "SHARD_GRAD_OP")
+
+    def test_from_topology_of_one_process_names_no_group(self):
+        with mock.patch.dict("os.environ", {"FSDP_SHARDING": "FULL_SHARD"}):
+            pc = ParallelConfig.from_topology(
+                Topology(), sharding_strategy="NO_SHARD", ddp_bucket_cap_mb=64.0
+            )
         self.assertIsNone(pc.fsdp_process_group)
         self.assertEqual(pc.world_size, 1)
-        self.assertEqual(pc.tp_size, 2)
-        self.assertEqual(pc.sp_size, 2)
-
-    def test_frozen_target_tables_are_ignored_by_fsdp(self):
-        class Composite(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.lm_head = nn.Linear(4, 8, bias=False)
-                self.embed_tokens = nn.Embedding(8, 4)
-                self.draft = nn.Linear(4, 4, bias=False)
-                self.lm_head.requires_grad_(False)
-                self.embed_tokens.requires_grad_(False)
-
-        model = Composite()
-        ignored = FSDPTrainingBackend._frozen_target_modules(model)
-
-        self.assertEqual(ignored, (model.lm_head, model.embed_tokens))
+        self.assertEqual(pc.sharding_strategy, "NO_SHARD")
+        self.assertEqual(pc.ddp_bucket_cap_mb, 64.0)
 
     def test_backend_scales_gradients_before_optimizer_step(self):
         model = nn.Linear(2, 1, bias=False)
@@ -120,6 +113,7 @@ class TestParallelConfigHandles(unittest.TestCase):
 
 
 class _FakeBackend(TrainingBackend):
+    process_group = None
     name = "fake"
 
     def __init__(self, model):
@@ -153,62 +147,66 @@ class _FakeBackend(TrainingBackend):
         pass
 
 
-class _FakeDFlashModel(nn.Module):
+class _FakeDFlashModel(ObjectiveModel):
+    """An objective model declared as DFlash, with a one-parameter draft."""
+
     def __init__(self):
-        super().__init__()
-        # the strategy compares kernel selections across ranks before a checkpoint
-        self.loss_implementations = ExecutionSelection()
         from specforge.algorithms.objectives.registry import TrainingRequirements
 
-        self.draft_model = nn.Module()
-        self.draft_model.register_parameter("w", nn.Parameter(torch.ones(1)))
-        self.draft_model.config = SimpleNamespace(draft=None)
-        self.registration = SimpleNamespace(training=TrainingRequirements())
+        draft = nn.Module()
+        draft.register_parameter("w", nn.Parameter(torch.ones(1)))
+        draft.config = SimpleNamespace(draft=None)
+        draft._no_split_modules = []
+        super().__init__(
+            draft,
+            objective=None,
+            registration=SimpleNamespace(
+                inputs=("hidden_states",), training=TrainingRequirements()
+            ),
+            name="dflash",
+            loss_configuration=None,
+        )
 
     @property
     def w(self):
         return self.draft_model.w
 
     def forward(self, batch, **context):
-        from specforge.algorithms.objectives.base import ObjectiveResult
-
         loss = (self.w * batch["hidden_states"].float().sum()).abs()
         return ObjectiveResult(loss, loss.new_ones(()))
 
 
-def strategy_for(model):
-    return CanonicalTrainStrategy(
-        model, name="dflash", objective="dflash", required_features={"hidden_states"}
-    )
-
-
 class TestDFlashSharesLifecycle(unittest.TestCase):
-    def test_canonical_strategy_uses_shared_trainer_lifecycle(self):
+    def test_objective_model_uses_shared_trainer_lifecycle(self):
         model = _FakeDFlashModel()
         backend = _FakeBackend(model)
-        core = TrainerCore(strategy_for(model), backend)
+        runner = build_runner(model, backend)
         batch = TrainBatch(["s0"], "dflash", {"hidden_states": torch.randn(1, 4, 8)})
-        report = core.train_step(batch)
-        self.assertTrue(report.optimizer_stepped)
+        metrics = train_window(runner, [batch])
+        self.assertIsNotNone(metrics.grad_norm)
         self.assertEqual(backend.steps, 1)
         self.assertIsNotNone(model.w.grad)
 
     def test_missing_required_feature_fails(self):
         with self.assertRaises(ValueError):
-            strategy_for(_FakeDFlashModel()).forward_loss(
-                TrainBatch(["s0"], "dflash", {})
-            )
+            forward_program(_FakeDFlashModel(), TrainBatch(["s0"], "dflash", {}))
 
 
 class TestCheckpointRecord(unittest.TestCase):
     def test_save_checkpoint_returns_plain_record(self):
         model = _FakeDFlashModel()
-        strat = strategy_for(model)
         backend = _FakeBackend(model)
         backend.prepare_model(model)
-        core = TrainerCore(strat, backend)
+        runner = build_runner(model, backend)
         with tempfile.TemporaryDirectory() as d:
-            ctrl = TrainerController(core, run_id="r", output_dir=d)
+            ctrl = TrainerController(
+                runner,
+                strategy_name=runner.spec.name,
+                rank=0,
+                world_size=1,
+                run_id="r",
+                output_dir=d,
+            )
             ckpt = ctrl.save_checkpoint(10)
         # weight-version/publish/serving-gate deferred to M7: just a checkpoint record
         self.assertTrue(ckpt.checkpoint_uri.startswith("file://"))

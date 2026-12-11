@@ -181,12 +181,12 @@ def _wants_prefix(req):
 
 def match_prefix(original, tree, params):
     req = params.req
-    if not _wants_prefix(req):
+    hidden = getattr(tree, "_spec_capture_hidden", None)
+    if hidden is None or not _wants_prefix(req):
         return original(tree, params)
 
     req._spec_capture_kv_page_heads = ()
-    hidden = getattr(tree, "_spec_capture_hidden", None)
-    if hidden is None or not hidden.slots:
+    if not hidden.slots:
         return original(tree, replace(params, key=params.key[:0]))
 
     match = original(tree, params)
@@ -208,13 +208,13 @@ def match_prefix(original, tree, params):
 
 
 def checkpoint(original, tree, req, *, up_to, **kwargs):
-    if not _wants_prefix(req):
+    hidden = getattr(tree, "_spec_capture_hidden", None)
+    if hidden is None or not _wants_prefix(req):
         return original(tree, req, up_to=up_to, **kwargs)
 
-    hidden = getattr(tree, "_spec_capture_hidden", None)
     pending = getattr(req, "_spec_capture_pending_hidden", None)
     req._spec_capture_pending_hidden = None
-    if hidden is None or pending is None or not req.finished():
+    if pending is None or not req.finished():
         return original(tree, req, up_to=0, **kwargs)
 
     from sglang.srt.mem_cache.base_prefix_cache import EvictParams
@@ -229,10 +229,9 @@ def checkpoint(original, tree, req, *, up_to, **kwargs):
     if requested > capacity - len(hidden.slots):
         # The native walk respects active KV locks. Stop as soon as its free
         # actions yield enough hidden slots, even if it also evicts KV-only pages.
-        tree.evict_for_alloc(
+        tree.evict_until(
             EvictParams(num_tokens=tree.full_evictable_size()),
-            allocation_reclaim_satisfied=lambda: requested
-            <= capacity - len(hidden.slots),
+            satisfied=lambda: requested <= capacity - len(hidden.slots),
         )
 
     admitted = min(requested, capacity - len(hidden.slots))

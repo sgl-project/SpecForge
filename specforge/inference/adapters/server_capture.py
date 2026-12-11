@@ -93,6 +93,7 @@ class ServerCaptureSchema:
     last_hidden_feature: Optional[str]
     passthrough: Tuple[Tuple[str, str, Tuple[int, ...]], ...]
     attention_mask_feature: Optional[str] = None
+    mtp_hidden_feature: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -172,11 +173,11 @@ def _capture_result_for_task(
 class SGLangServerCaptureAdapter:
     """RefSource over a live spec-capture SGLang server.
 
-    Implements ``produce_refs`` (not ``generate_features``): the returned
-    ``SampleRef``s point at tensors the SERVER already wrote to the Mooncake
-    store, so the RolloutWorker commits them without any local put. The refs
-    are verified against the :class:`CaptureConfig` from their FeatureSpecs
-    alone — same loud extraction-boundary guarantee, no tensor fetch.
+    Implements ``produce_refs``: the returned ``SampleRef``s point at tensors
+    the SERVER already wrote to the Mooncake store, so the RolloutWorker
+    commits them without any local put. The refs are verified against the
+    :class:`CaptureConfig` from their FeatureSpecs alone — same loud
+    extraction-boundary guarantee, no tensor fetch.
 
     ``store`` must be the run's :class:`MooncakeFeatureStore` (its ``store_id``
     namespaces the keys and ``adopt()`` registers each ref so a later
@@ -201,6 +202,9 @@ class SGLangServerCaptureAdapter:
         server_capture: str = "plugin",
         server_info_fn: Optional[Callable[[str, float], Mapping[str, Any]]] = None,
         prefix_cache: bool = False,
+        mtp_verified: bool = False,
+        target_hidden_source: Optional[str] = None,
+        aux_hidden_source_verified: bool = False,
     ) -> None:
         if server_capture not in ("auto", *SERVER_CAPTURE_BACKENDS):
             raise ValueError(
@@ -243,13 +247,23 @@ class SGLangServerCaptureAdapter:
         #: ``auto`` until the first request reads the server's backend.
         self.server_capture = server_capture
         self.server_info_fn = server_info_fn or _get_server_info
+        self._mtp_verified = (
+            bool(mtp_verified) or self.schema.mtp_hidden_feature is None
+        )
+        self.target_hidden_source = target_hidden_source
+        self._aux_hidden_source_verified = (
+            bool(aux_hidden_source_verified) or target_hidden_source is None
+        )
         self._server_capture_lock = threading.Lock()
         self._prefix_namespace = uuid.uuid4().hex if prefix_cache else None
         self._healthy = True
 
     def _resolve_server_capture(self) -> str:
         with self._server_capture_lock:
-            if self.server_capture == "auto":
+            needs_backend = self.server_capture == "auto"
+            needs_mtp = not self._mtp_verified
+            needs_hidden_source = not self._aux_hidden_source_verified
+            if needs_backend or needs_mtp or needs_hidden_source:
                 try:
                     info = self.server_info_fn(
                         f"{self.base_url}/server_info", _SERVER_INFO_TIMEOUT_S
@@ -261,14 +275,46 @@ class SGLangServerCaptureAdapter:
                         f"cannot read {self.base_url}/server_info to detect its "
                         f"spec-capture backend: {exc}"
                     ) from exc
-                self.server_capture = detect_server_capture(
-                    info, server_url=self.base_url
+                resolved = (
+                    detect_server_capture(info, server_url=self.base_url)
+                    if needs_backend
+                    else self.server_capture
                 )
-                logger.info(
-                    "%s runs spec capture via the %s",
-                    self.base_url,
-                    self.server_capture,
-                )
+                states = info.get("internal_states") or []
+                if needs_mtp:
+                    if not any(
+                        isinstance(state, Mapping)
+                        and state.get("spec_capture_mtp_hidden") is True
+                        for state in states
+                    ):
+                        raise RuntimeError(
+                            f"{self.base_url} does not advertise mtp_hidden capture "
+                            "in /server_info; launch the capture server with "
+                            "--enable-return-mtp-hidden-states and --disable-radix-cache"
+                        )
+                if needs_hidden_source:
+                    if not any(
+                        isinstance(state, Mapping)
+                        and state.get("spec_capture_aux_hidden_source")
+                        == self.target_hidden_source
+                        for state in states
+                    ):
+                        raise RuntimeError(
+                            f"{self.base_url} does not advertise "
+                            "spec_capture_aux_hidden_source="
+                            f"{self.target_hidden_source!r} in /server_info; "
+                            "launch the capture server with "
+                            "--return-aux-hidden-state-source to match the draft config"
+                        )
+                self.server_capture = resolved
+                self._mtp_verified = True
+                self._aux_hidden_source_verified = True
+                if needs_backend:
+                    logger.info(
+                        "%s runs spec capture via the %s",
+                        self.base_url,
+                        self.server_capture,
+                    )
             return self.server_capture
 
     # -- request construction -------------------------------------------------
@@ -306,6 +352,8 @@ class SGLangServerCaptureAdapter:
             features["aux"] = self.schema.aux_feature
         if self.schema.last_hidden_feature is not None:
             features["last_hidden"] = self.schema.last_hidden_feature
+        if self.schema.mtp_hidden_feature is not None:
+            features["mtp_hidden"] = self.schema.mtp_hidden_feature
         passthrough: List[Dict[str, Any]] = []
         for feature_name, payload_key, trailing in self.schema.passthrough:
             if payload_key == "input_ids":
@@ -488,7 +536,7 @@ class SGLangServerCaptureAdapter:
         Order-aligned with ``tasks``; a per-task server error becomes a
         :class:`ServerCaptureFailure` (the worker fails just that lease). Any
         transport-level error raises — the worker fails the whole lease batch
-        retryable, mirroring ``generate_features`` semantics.
+        as retryable.
         """
         server_capture = self._resolve_server_capture()
         body = self._request_inputs(tasks)
@@ -621,8 +669,10 @@ class SGLangServerCaptureAdapter:
                         if recorded_aux_layer_ids is not None
                         else None
                     ),
+                    recorded_hidden_source=result.get("aux_hidden_source"),
                     aux_feature_name=self.schema.aux_feature or "hidden_state",
                     target_feature_name=self.schema.last_hidden_feature or "target",
+                    mtp_feature_name=self.schema.mtp_hidden_feature,
                 )
             except CaptureMismatchError as exc:
                 # Loud boundary failure; free the server-written keys so a

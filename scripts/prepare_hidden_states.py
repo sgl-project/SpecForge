@@ -1,6 +1,6 @@
 """Prepare offline features using a SGLang capture plugin server and Mooncake.
 
-Start the capture service separately (see examples/offline/README.md), then:
+Start the capture service separately (see docs/sections/basic_usage/offline_capture.md), then:
 
     python scripts/prepare_hidden_states.py \
         --server-urls http://127.0.0.1:30000 \
@@ -311,12 +311,25 @@ def build_capture_client(args, model_config, plan):
         if isinstance(text_config, dict)
         else text_config.hidden_size
     )
+    mtp_hidden_size = None
+    if plan.layout.mtp_hidden_feature is not None:
+        from specforge.inference.capture import validate_mtp_hidden_size
+
+        mtp_hidden_size = validate_mtp_hidden_size(
+            plan.draft_config.spec_config.mtp_conditioning.hidden_size,
+            hidden_size,
+            context="offline capture",
+        )
+    target_features = getattr(plan.draft_config.spec_config, "target_features", None)
+    target_hidden_source = getattr(target_features, "hidden_source", None)
     return OfflineCaptureClient(
         args.server_urls,
         target_model_path=args.target_model_path,
         capture_layers=plan.capture_layers,
         layout=plan.layout,
         target_hidden_size=hidden_size,
+        mtp_hidden_size=mtp_hidden_size,
+        target_hidden_source=target_hidden_source,
         timeout_s=args.capture_timeout,
     )
 

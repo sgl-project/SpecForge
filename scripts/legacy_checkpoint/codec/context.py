@@ -197,6 +197,7 @@ def read_context(payload, method, target_config):
         hidden_size=target_config["hidden_size"],
         mask_token_id=method.get("mask_token_id"),
         target_layer_ids=tuple(feature_ids),
+        hidden_source=None,
     )
     fields = dict(
         hidden_size=values["hidden_size"],

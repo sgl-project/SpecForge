@@ -21,7 +21,7 @@ verification procedure. [DFlash2](./DFlash2.md) describes one of the parallel
 draft architectures that can be used inside DMTP.
 
 [Method blog](https://sylvan820.github.io/D-MTP/) ·
-[Training implementation](https://github.com/sgl-project/SpecForge/tree/feat/dmtp-plugin) ·
+[Training implementation](#training) ·
 [Inference implementation](https://github.com/Sylvan820/sglang-dmtp/tree/dmtp-qsa-four-slot-20261113) ·
 [SGLang PR #50270](https://github.com/sgl-project/sglang/pull/50270)
 
@@ -77,15 +77,159 @@ The unknown continuation positions receive draft prediction supervision.
 The MTP predictor state is detached, so the draft loss does not fine-tune
 the target's MTP module.
 
-For DMTP training, use the SpecForge implementation
-[branch](https://github.com/sgl-project/SpecForge/tree/feat/dmtp-plugin).
-Follow its [training guide](https://github.com/sgl-project/SpecForge/blob/feat/dmtp-plugin/docs/sections/advanced_features/dmtp.md)
-for capture-plugin setup, MTP feature preparation, and online or offline
-training. A [Qwen3.6-27B example configuration](https://github.com/sgl-project/SpecForge/blob/feat/dmtp-plugin/examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml)
-is provided on that branch; update the model and dataset paths and server URL
-for your environment. The guide documents supported target architectures,
-dependencies, and feature-alignment requirements. Its example layout and
-fusion interface should be read alongside the checkpoint you intend to train.
+### Capture contract
+
+The optional `mtp_hidden` server artifact is stored under the canonical
+`mtp_hidden_states` feature key with shape `[1, sequence_length, hidden_size]`.
+Its shifted alignment is:
+
+```text
+mtp_hidden_states[a] = MTP(input_ids[a], target_last_hidden[a - 1], causal MTP history)
+T1                   = input_ids[a + 1]
+```
+
+- Captured tensors are taken after the native MTP final RMSNorm, before `lm_head`.
+- Row `0` is zero padding and is masked out of DMTP anchor selection (`min_anchor = 1`).
+- Target context visible to a block always ends strictly before anchor `a` (`input_offset + context_end_offset = 0`, i.e. `context_end_offset = 0` for dual-anchor and `-1` for dropped-anchor).
+- Native MTP uses SGLang's shifted-prefill positions (`0 .. L - 2` for rows `1 .. L - 1`)
+  and retains causal history across the entire single-document request.
+- Multimodal capture and packed multi-document requests are not supported.
+
+SGLang natively computes the shifted post-norm MTP states when launched with
+`--enable-return-mtp-hidden-states --disable-radix-cache` (via
+`sglang.srt.state_capturer.mtp_hidden.MTPHiddenCapturer`), reusing the target
+model's shared embeddings, `lm_head`, KV pool allocator, TP sharding, MoE, and
+quantization support without enabling speculative decoding. The
+`specforge-sglang-capture` plugin reads `logits_output.mtp_hidden_states`
+directly inside `CaptureObserver` with zero dependency on the main `specforge`
+package.
+
+### Capture server setup
+
+Install only the standalone capture plugin (`--no-deps`) in the SGLang capture
+environment so the server's Torch/SGLang pins remain intact:
+
+```bash
+pip install --no-deps plugins/sglang-spec-capture
+```
+
+Launch the target server with `SPECFORGE_SPEC_CAPTURE=1` and SGLang's
+`--enable-return-mtp-hidden-states --disable-radix-cache` flags (in
+`managed_local` mode, the SpecForge launcher passes these flags automatically):
+
+```bash
+export SGLANG_PLUGINS=specforge_spec_capture
+export SPECFORGE_SPEC_CAPTURE=1
+export MOONCAKE_MASTER_SERVER_ADDR=127.0.0.1:35551
+export MOONCAKE_METADATA_SERVER=http://127.0.0.1:35880/metadata
+export MOONCAKE_LOCAL_HOSTNAME=127.0.0.1
+export MOONCAKE_PROTOCOL=tcp
+
+python -m sglang.launch_server \
+  --model-path /path/to/Qwen3.6-27B \
+  --speculative-algorithm DFLASH \
+  --enable-return-aux-hidden-states \
+  --return-aux-hidden-state-layer-ids 1 16 31 46 61 \
+  --enable-return-mtp-hidden-states \
+  --return-hidden-states-mode full \
+  --disable-radix-cache \
+  --chunked-prefill-size -1 \
+  --mem-fraction-static 0.8 \
+  --port 30000
+```
+
+When enabled, `/server_info` advertises `spec_capture_mtp_hidden: true`.
+
+### Draft block layout & conditioning settings
+
+DMTP is not a separate draft architecture. Native-MTP conditioning is an
+optional `spec_config.mtp` node on the block-parallel drafts
+(`DFlashDraftModel`, `DFlash2DraftModel`, `DSparkDraftModel`,
+`DominoDraftModel`); the draft keeps its own heads, losses and metrics, and
+`spec_config.block` keeps its usual layout. Omitting `mtp` (or `mtp: null`)
+trains the plain draft.
+
+- `spec_config.mtp.drop_anchor` selects the block layout; the block protocol
+  derives the T1 slot, known prefix tokens, label offset and anchor eligibility:
+  - `drop_anchor: false` (`block_size: 8`): dual-anchor `[A, T1, MASK × 6]`
+    (T1 in slot 1, aligned with released DMTP 27B/120B checkpoints).
+  - `drop_anchor: true` (`block_size: 7`): dropped-anchor `[T1, MASK × 6]`
+    (T1 in slot 0).
+  - Either way anchors start at row 1 and need `[A, T1, T2]` supervised.
+- `spec_config.mtp.conditioning` selects the T1 adapter:
+  - `residual_lowrank` (with `residual_rank: 256`, `residual_eps: 1.0e-06`):
+    weightless RMSNorm on `h_MTP` followed by `up(silu(down(·)))` with
+    zero-initialized `up`, added as a residual to `e_T1` (Qwen3.6-27B style).
+  - `residual_lowrank_linear` (with `residual_rank`, `residual_eps`):
+    weightless RMSNorm on `h_MTP` followed by `up(down(·))` without SiLU and
+    zero-initialized `up`, added as a residual to `e_T1`.
+  - `residual_lowrank_linear_rmsnorm` (with `residual_rank`, `residual_eps`):
+    learnable RMSNorm (`weight_offset: 0`) on `h_MTP` followed by `up(down(·))`
+    without SiLU and zero-initialized `up`, added as a residual to `e_T1`
+    (Qwen4-35B-A3B style, see `specforge/config/draft/presets/qwen4-35b-a3b-dmtp.yaml`).
+  - `residual_fusion` (`residual_rank: null`, `residual_eps: null`): normalized
+    `[e_T1, h_MTP]` projection with zero-initialized `fc`, added as a residual
+    to `e_T1` (120B style).
+  - `replace` (`residual_rank: null`, `residual_eps: null`): normalized
+    `[e_T1, h_MTP]` projection replacing `e_T1`.
+- `spec_config.mtp.hidden_size` must equal the target hidden size.
+- Accepted-length metrics keep the draft's own prefix and add a
+  `t1_conditioned_` tag (for example `dflash/hard_label/t1_conditioned_walk_accepted_length`).
+
+```yaml
+architectures: [DFlash2DraftModel]
+spec_config:
+  block: {block_size: 8}
+  mtp:
+    hidden_size: 5120
+    conditioning: residual_lowrank
+    residual_rank: 256
+    residual_eps: 1.0e-06
+    drop_anchor: false
+```
+
+> [!NOTE]
+> The bundled `qwen4-35b-a3b-dmtp.yaml` and `qwen3.8-next-120b-dmtp.yaml` presets
+> train under SpecForge's unshifted (`label_offset=0`), shared-`mask_token_id`
+> DFlash2 + MTP protocol with strict `distance < sliding_window` attention
+> masks, rather than the shifted `sample_from_anchor` / consecutive-mask layout
+> used by external `Piggy12` serving checkpoints.
+>
+> SGLang serving export (`specforge export --format sglang`) rejects drafts with
+> `spec_config.mtp` until upstream DMTP serving support
+> ([SGLang PR #50270](https://github.com/sgl-project/sglang/pull/50270)) is
+> merged and pinned.
+
+### Online disaggregated training
+
+Run canonical `specforge train` against the capture server using the bundled
+dual-anchor DFlash2 DMTP preset (`specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml`)
+and example configuration (`examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml`):
+
+```bash
+specforge train -c examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml
+```
+
+### Offline preparation and training
+
+DMTP uses the standard `scripts/prepare_hidden_states.py` entrypoint with a
+DMTP draft preset. Each saved `.ckpt` record contains `input_ids`, `loss_mask`,
+`hidden_states`, and `mtp_hidden_states`:
+
+```bash
+python scripts/prepare_hidden_states.py \
+  --target-model-path /path/to/Qwen3.6-27B \
+  --draft specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml \
+  --data-path ./cache/dataset/nemotron_v2_train.jsonl \
+  --output-path ./cache/hidden_states/qwen3.6-27b-dmtp \
+  --chat-template qwen3.5 \
+  --max-length 4096 \
+  --server-urls http://127.0.0.1:30000
+```
+
+Then train offline with `specforge train` pointing `data.hidden_states_path` at
+`./cache/hidden_states/qwen3.6-27b-dmtp` and `draft` at
+`specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml`.
 
 ## Inference
 
@@ -103,8 +247,8 @@ native MTP implementation all affect the result.
 
 ## Using DMTP in SpecForge
 
-Use the training branch linked above for its supported training workflow,
-and a checkpoint-compatible serving implementation for inference. The
+Follow the training workflow above for online or offline DMTP training,
+and use a checkpoint-compatible serving implementation for inference. The
 following release details identify the two published drafts and their
 runtime requirements.
 

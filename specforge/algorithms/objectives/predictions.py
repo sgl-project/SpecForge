@@ -1,6 +1,7 @@
 """Deferred prediction heads and aligned targets, independent of loss execution."""
 
-from collections.abc import Callable, Iterable
+import math
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 
 import torch
@@ -84,6 +85,11 @@ class Predictions:
     computed terms. Every declared term must execute exactly once. Without a
     procedure, all plan groups execute directly. Statistics retain gradients;
     the algorithm decides where supervision must be detached.
+
+    ``acceptance_slots`` (bool over a unit's positions) marks the slots the
+    verifier accepts in order as one chain. Objectives whose chains span
+    prediction units (EAGLE3, P-EAGLE) leave it None and report per-depth
+    ``acc_<depth>`` pairs instead.
     """
 
     hidden: Tensor
@@ -104,11 +110,21 @@ class Predictions:
     draft_to_target: Tensor | None = None
     denominator: Tensor | None = None
     accuracy_name: str = "acc"
+    acceptance_slots: Tensor | None = None
     chunk_safe: bool = True
     reduce_statistics: Callable | None = None
 
     def __post_init__(self):
         shape = self.hidden.shape[:2]
+        if self.acceptance_slots is not None and (
+            self.acceptance_slots.dtype != torch.bool
+            or self.acceptance_slots.shape != shape[1:]
+            or self.acceptance_slots.device != self.hidden.device
+        ):
+            raise ValueError(
+                "acceptance_slots must be a bool vector over a unit's positions "
+                "on the hidden states' device"
+            )
         if (
             self.hidden.ndim != 3
             or self.mask.shape != shape
@@ -192,6 +208,36 @@ def block_chunk_size(batch):
 
 
 @dataclass(frozen=True)
+class AuxLoss:
+    """Pre-computed scalar loss term carried on a PredictionBatch.
+
+    Attributes:
+        value: Scalar tensor retaining gradients to the draft model.
+        coefficient: Finite positive multiplier bound from LossConfiguration.
+    """
+
+    value: Tensor
+    coefficient: float = 1.0
+
+    def __post_init__(self):
+        if self.value.ndim != 0:
+            raise ValueError(
+                "aux loss value must be a scalar tensor, "
+                f"got shape {tuple(self.value.shape)}"
+            )
+        if (
+            isinstance(self.coefficient, bool)
+            or not isinstance(self.coefficient, (int, float))
+            or not math.isfinite(self.coefficient)
+            or self.coefficient <= 0
+        ):
+            raise ValueError(
+                "aux loss coefficient must be a finite positive number, "
+                f"got {self.coefficient!r}"
+            )
+
+
+@dataclass(frozen=True)
 class PredictionBatch:
     """Protocol output consumed by the shared executor.
 
@@ -213,3 +259,7 @@ class PredictionBatch:
     set_metrics: Callable | None = None
     # Optional protocol reduction after all chunks of a microbatch are combined.
     finalize: Callable | None = None
+    #: Pre-computed forward-level scalar losses folded after chunk reduction.
+    aux_losses: Mapping[str, AuxLoss] = field(default_factory=dict)
+    # This forward's after-step statistics by name (ObjectiveModel.collect_balancing).
+    statistics: Mapping[str, Tensor] = field(default_factory=dict)

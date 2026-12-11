@@ -165,8 +165,8 @@ class SpecCaptureSinkTest(unittest.TestCase):
         ):
             future = self.sink.submit_samples(
                 [
-                    (spec, torch.ones(2, 4), None),
-                    (_spec("sibling"), torch.ones(2, 4), None),
+                    (spec, torch.ones(2, 4), None, None),
+                    (_spec("sibling"), torch.ones(2, 4), None, None),
                 ]
             )
             try:
@@ -220,7 +220,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
                     "SGLANG_SPEC_CAPTURE_GPU_PUT": "0",
                 }
                 with mock.patch.dict(os.environ, env, clear=True):
-                    (result,) = self.sink.put_samples([(_spec("a"), aux, None)])
+                    (result,) = self.sink.put_samples([(_spec("a"), aux, None, None)])
                 self.assertEqual(
                     store.values, {"test/a/g1/hidden_states": aux.numpy().tobytes()}
                 )
@@ -240,7 +240,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
             ),
         ):
             with self.assertRaisesRegex(RuntimeError, "needs CUDA captures"):
-                self.sink.put_samples([(_spec("a"), torch.ones(2, 2), None)])
+                self.sink.put_samples([(_spec("a"), torch.ones(2, 2), None, None)])
         self.assertIsNone(self.sink._nvlink)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -256,7 +256,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
         control = self.sink.control_endpoint()
         listener = self.sink._control_listener
         self.assertIsNone(self.sink._nvlink)
-        (result,) = self.sink.put_samples([(spec, aux, last)])
+        (result,) = self.sink.put_samples([(spec, aux, last, None)])
         arena = self._arena()
         self.assertIs(arena._listener, listener)
         self.assertEqual(result["arena"]["control"], control)
@@ -294,7 +294,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
             ready = torch.cuda.Event()
             ready.record()
         future = self.sink.submit_samples(
-            [(_spec("ev"), source, None)], ready_event=ready
+            [(_spec("ev"), source, None, None)], ready_event=ready
         )
         (result,) = future.result(timeout=30)
         self._arena()
@@ -308,16 +308,16 @@ class SpecCaptureSinkTest(unittest.TestCase):
         backing = torch.zeros(1 << 20, dtype=torch.uint8, device="cuda")
         self._nvlink(backing)
         first = torch.ones(2, 4, device="cuda")
-        self.sink.put_samples([(_spec("r", last_hidden="target"), None, first)])
+        self.sink.put_samples([(_spec("r", last_hidden="target"), None, first, None)])
         arena = self._arena()
         retry = _spec("r", aux="hidden_states", last_hidden="target")
         with self.assertRaisesRegex(RuntimeError, "already exists"):
             # aux is placed first; the clash on target releases it again.
-            self.sink.put_samples([(retry, first * 2, first * 3)])
+            self.sink.put_samples([(retry, first * 2, first * 3, None)])
         self.assertEqual(set(arena._objects), {"test/r/g1/target"})
         self.assertEqual(arena.health()["free_bytes"], arena.capacity - 512)
         retry["replace"] = True
-        (result,) = self.sink.put_samples([(retry, first * 2, first * 3)])
+        (result,) = self.sink.put_samples([(retry, first * 2, first * 3, None)])
         self.assertEqual(arena.health()["objects"], 2)
         for name, value in (("hidden_states", 2), ("target", 3)):
             published = _object_bytes(backing, result["features"][name], 32)
@@ -333,6 +333,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
                 sink=self.sink,
                 capture_method="eagle3",
                 prefix_capacity_tokens=0,
+                mtp_hidden_enabled=False,
             )
         )
         client = ArenaObjectClient(local_hostname="127.0.0.1")
@@ -372,7 +373,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
                 aux = torch.arange(len(ids) * 24, device="cuda", dtype=torch.float32)
                 aux = aux.view(len(ids), 24)
                 last = torch.full((len(ids), 8), 7.0, device="cuda")
-                (result,) = self.sink.put_samples([(spec, aux, last)])
+                (result,) = self.sink.put_samples([(spec, aux, last, None)])
                 expected[spec["features"]["aux"]] = aux[None].cpu()
                 expected[spec["features"]["last_hidden"]] = last[None].cpu()
                 for item in spec["passthrough"]:

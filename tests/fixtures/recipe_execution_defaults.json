@@ -9,6 +9,15 @@
    "loss_checkpoint": null,
    "loss_chunk": 0
   },
+  "offline/colocated/gpt-oss-120b-dspark-tpu.yaml": {
+   "attention_backend": "sdpa",
+   "dataloader_workers": 8,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": false,
+   "loss_checkpoint": true,
+   "loss_chunk": 128
+  },
   "offline/colocated/ling-3.0-tiny-dspark.yaml": {
    "attention_backend": "flex_attention",
    "dataloader_workers": 8,
@@ -53,6 +62,15 @@
    "liger": false,
    "loss_checkpoint": true,
    "loss_chunk": 128
+  },
+  "offline/colocated/qwen3-4b-eagle4.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 4,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": false,
+   "loss_checkpoint": true,
+   "loss_chunk": 0
   },
   "offline/colocated/qwen3-8b-dflash.yaml": {
    "attention_backend": "flex_attention",
@@ -125,6 +143,24 @@
    "liger": false,
    "loss_checkpoint": true,
    "loss_chunk": 4096
+  },
+  "offline/colocated/qwen3.8-27b-eagle4.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 4,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": false,
+   "loss_checkpoint": true,
+   "loss_chunk": 0
+  },
+  "offline/colocated/qwen4-35b-a3b-dmtp.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 8,
+   "fused_conv": true,
+   "fused_loss": true,
+   "liger": true,
+   "loss_checkpoint": true,
+   "loss_chunk": 128
   },
   "offline/disaggregated/qwen2.5-7b-eagle3.yaml": {
    "attention_backend": "flex_attention",
@@ -396,6 +432,15 @@
    "loss_checkpoint": null,
    "loss_chunk": 0
   },
+  "online/disaggregated/external/qwen3-4b-eagle4.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 4,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": false,
+   "loss_checkpoint": true,
+   "loss_chunk": 0
+  },
   "online/disaggregated/external/qwen3-8b-dflash-1server-dp4.yaml": {
    "attention_backend": "flex_attention",
    "dataloader_workers": 8,
@@ -585,6 +630,15 @@
    "loss_checkpoint": true,
    "loss_chunk": 128
   },
+  "online/disaggregated/external/qwen3.6-27b-dmtp.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 8,
+   "fused_conv": true,
+   "fused_loss": true,
+   "liger": true,
+   "loss_checkpoint": true,
+   "loss_chunk": 128
+  },
   "online/disaggregated/external/qwen3.6-27b-domino.yaml": {
    "attention_backend": "flex_attention",
    "dataloader_workers": 8,
@@ -645,6 +699,15 @@
    "fused_conv": false,
    "fused_loss": true,
    "liger": false,
+   "loss_checkpoint": true,
+   "loss_chunk": 256
+  },
+  "online/disaggregated/managed-local/qwen3-8b-moe-dspark.yaml": {
+   "attention_backend": "eager",
+   "dataloader_workers": 8,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": true,
    "loss_checkpoint": true,
    "loss_chunk": 256
   },

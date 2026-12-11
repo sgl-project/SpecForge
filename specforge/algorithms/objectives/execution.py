@@ -1,17 +1,17 @@
 """Shared eager and chunked loss execution over deferred predictions."""
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
-from specforge.losses.position_weights import DPACE_LOSS_TYPES, dpace_weights
+from specforge.losses.position_weights import dpace_weights
 
 from .base import ObjectiveResult
 from .computation import LossComputation
 from .execution_options import LossExecution
 from .implementations.registry import ExecutionRequest, ExecutionSelection, TermInputs
-from .losses import LossContext
+from .losses import LossContext, PositionWeighting
 from .reductions import PlanResult, combine_results
 
 
@@ -171,7 +171,9 @@ def evaluate_predictions(
     """
     p = predictions
     selection = selection or ExecutionSelection()
-    projected = projected or prepare_supervision(p, loss, weighting, execution)
+    projected = projected or prepare_supervision(
+        p, loss, weighting if weights is None else PositionWeighting(), execution
+    )
     losses = selected_losses(p, loss)
     default_weights = (
         weighting(projected.mask.float(), p.positions) if weights is None else weights
@@ -236,12 +238,17 @@ def evaluate_predictions(
     if p.draft_to_target is not None:
         prediction = prediction + p.draft_to_target[prediction]
         target, metric_weights = projected.teacher_ids, p.mask
+    hit = prediction == target
     accuracy = (
-        ((prediction == target) * metric_weights).sum().detach(),
+        (hit * metric_weights).sum().detach(),
         metric_weights.sum().detach(),
     )
     # a set under its own name also counts toward the pooled accuracy
     ratios[p.accuracy_name] = ratios["acc"] = accuracy
+    if p.acceptance_slots is not None and "accepted_draft_tokens" not in ratios:
+        ratios["accepted_draft_tokens"] = accepted_draft_tokens(
+            hit, metric_weights > 0, p.acceptance_slots
+        )
     terms = tuple(
         ObjectiveResult(numerators[i], item.denominator)
         for i, item in enumerate(inputs)
@@ -250,6 +257,31 @@ def evaluate_predictions(
     return PlanResult(
         terms, coefficients, p.plan.shared_reduction, ratios, computation.partials
     )
+
+
+@torch.no_grad()
+def accepted_draft_tokens(hit, supervised, slots):
+    """Greedy accepted draft tokens over chains that are one unit each.
+
+    A chain accepts its ``slots`` in order up to the first slot that is missed
+    or unsupervised; the unit's other slots are skipped. Only units whose first
+    chain slot is supervised count as a chain.
+
+    Args:
+        hit: Bool [units, positions], the draft's token equals the target.
+        supervised: Bool [units, positions], the position carries supervision.
+        slots: Bool [positions], the unit's chain slots.
+
+    Returns:
+        A ratio pair: the accepted tokens summed over the chains whose first
+        slot is supervised, and the number of those chains.
+    """
+    in_chain = slots.expand_as(hit)
+    alive = (hit & supervised) | ~in_chain
+    accepted = (alive.long().cumprod(-1) * in_chain).sum(-1)
+    first = slots & (slots.long().cumsum(-1) == 1)
+    chains = (supervised & first).any(-1)
+    return (accepted * chains).sum().float(), chains.sum().float()
 
 
 @dataclass
@@ -261,14 +293,10 @@ class ChainStatistics:
 
 
 @torch.no_grad()
-def chain_statistics(projected):
+def chain_statistics(projected, weighting):
     """Return detached chain masks/probabilities from resolved logits and labels."""
-    probability = (
-        projected.output["logits"]
-        .float()
-        .softmax(-1)
-        .gather(-1, projected.labels[..., None])
-        .squeeze(-1)
+    probability = weighting.chain_probability(
+        projected.output["logits"], projected.labels, projected.teacher
     )
     return ChainStatistics(projected.mask, probability)
 
@@ -280,7 +308,7 @@ def chain_weights(predictions, projected, weighting):
     Args:
         predictions: Aligned prediction sets with chain, sequence and position IDs.
         projected: Matching Projected objects or detached ChainStatistics.
-        weighting: D-PACE weighting configuration.
+        weighting: Complete-chain weighting configuration.
 
     Returns:
         One pair of flattened (weights, denominator contributions) per set.
@@ -290,7 +318,11 @@ def chain_weights(predictions, projected, weighting):
         ValueError: Chain positions repeat or a chain spans multiple sequences.
     """
     statistics = [
-        value if isinstance(value, ChainStatistics) else chain_statistics(value)
+        (
+            value
+            if isinstance(value, ChainStatistics)
+            else chain_statistics(value, weighting)
+        )
         for value in projected
     ]
     if not any(p.mask.numel() for p in predictions):
@@ -329,7 +361,7 @@ def chain_weights(predictions, projected, weighting):
         dense_probability,
         dense_supervised,
         alpha=weighting.alpha,
-        mode=weighting.kind,
+        mode=weighting.chain_spec.credit_mode,
     )
     valid = dense_mask.any(-1)
     _, sequence_index = chain_sequence.unique(return_inverse=True)
@@ -427,7 +459,7 @@ def evaluate_chunks(
     if (
         execution.trim
         and not reduced
-        and weighting.kind not in DPACE_LOSS_TYPES
+        and not weighting.is_chain
         and not whole_set
         and predictions.chunk_safe
         and predictions.projection.chunk_safe
@@ -530,8 +562,72 @@ def evaluate_chunks(
     return result
 
 
+def _apply_aux_losses(
+    result,
+    aux_losses,
+    *,
+    sequence_parallel=None,
+    pooled_eval=False,
+):
+    """Fold batch-level scalar losses into an ObjectiveResult after chunk reduction.
+
+    Under sequence parallelism, each rank's ``term.value`` is its additive share
+    of the sequence's scalar aux loss (summing over ``sequence_group`` to the
+    full-sequence value).
+    """
+    if not aux_losses:
+        return result
+    sp_active = sequence_parallel is not None and sequence_parallel.size > 1
+    for name, term in aux_losses.items():
+        if name == "loss" or name in result.ratios:
+            raise ValueError(f"aux loss {name!r} collides with an existing ratio")
+        value = term.value
+        if result.terms:
+            weight = (
+                torch.full(
+                    (),
+                    1.0 / sequence_parallel.size,
+                    device=value.device,
+                    dtype=torch.float32,
+                )
+                if sp_active
+                else torch.ones((), device=value.device, dtype=torch.float32)
+            )
+            result.ratios[name] = (value.detach(), weight)
+            result.numerator = result.numerator + term.coefficient * value
+            result.terms = result.terms + ((term.coefficient, value, weight),)
+        elif sp_active and pooled_eval:
+            # No-grad global_microbatch eval already pooled the primary loss over
+            # sequence_group with denominator 1; pool each aux loss the same way.
+            pooled_value = sequence_parallel.all_reduce_sum(value.detach())
+            denom = result.denominator.detach()
+            result.ratios[name] = (pooled_value * denom, denom)
+            result.numerator = (
+                result.numerator + term.coefficient * pooled_value * denom
+            )
+        elif sp_active:
+            local_denom = result.denominator.detach()
+            global_denom = sequence_parallel.all_reduce_sum(local_denom)
+            result.ratios[name] = (value.detach() * global_denom, local_denom)
+            result.numerator = (
+                result.numerator + term.coefficient * value * global_denom
+            )
+        else:
+            denom = result.denominator.detach()
+            result.ratios[name] = (value.detach() * denom, denom)
+            result.numerator = result.numerator + term.coefficient * value * denom
+    return result
+
+
 def execute_batch(
-    batch, loss, weighting, *, training, execution=LossExecution(), selection=None
+    batch,
+    loss,
+    weighting,
+    *,
+    training,
+    execution=LossExecution(),
+    selection=None,
+    sequence_parallel=None,
 ):
     """Execute a protocol's prediction batch under its reduction contract.
 
@@ -539,13 +635,14 @@ def execute_batch(
         batch: PredictionBatch with prediction sets, reduction and chunk default.
         loss: Runtime mathematical loss selection.
         weighting: Runtime position weights or complete-chain weighting policy.
-        training: Whether global_microbatch synchronizes denominators across ranks.
+        training: Whether a global_microbatch result carries its terms, for
+            the runner to pool each denominator over the ranks.
         execution: Overrides for chunking, checkpointing and optimized execution.
         selection: Persistent implementation choices; standalone calls use a local selection.
 
     Returns:
         ObjectiveResult containing the trainer loss numerator/denominator and
-        metric counts. D-PACE weights are prepared over complete chains.
+        metric counts. Acceptance weights are prepared over complete chains.
 
     Raises:
         ValueError: The batch is empty, its reduction is unknown, or independent
@@ -555,14 +652,15 @@ def execute_batch(
     chunk_size = (
         batch.chunk_size if execution.chunk_size is None else execution.chunk_size
     )
-    if weighting.kind in DPACE_LOSS_TYPES:
+    if weighting.is_chain:
+        method = weighting.chain_name
         predictions = list(batch.predictions)
         requested_split = any(0 < chunk_size < p.hidden.shape[0] for p in predictions)
         if not predictions:
             raise ValueError("protocol must produce at least one prediction set")
         if any(not p.plan.shared_reduction for p in predictions):
             raise ValueError(
-                "D-PACE currently requires shared loss masks and weighting"
+                f"{method} currently requires shared loss masks and weighting"
             )
         if any(
             not p.projection.chunk_safe or not p.projection.recompute_safe
@@ -570,7 +668,7 @@ def execute_batch(
         ):
             if chunk_size and execution.chunk_size is not None:
                 warnings.warn(
-                    "D-PACE loss chunking is disabled: the projection cannot "
+                    f"{method} loss chunking is disabled: the projection cannot "
                     "be safely chunked and replayed.",
                     RuntimeWarning,
                     stacklevel=2,
@@ -579,7 +677,7 @@ def execute_batch(
         if not chunk_size:
             if requested_split and execution.checkpoint:
                 warnings.warn(
-                    "Loss checkpointing is disabled for unchunked D-PACE: "
+                    f"Loss checkpointing is disabled for unchunked {method}: "
                     "chain weighting uses materialized predictions.",
                     RuntimeWarning,
                     stacklevel=2,
@@ -607,16 +705,20 @@ def execute_batch(
         else:
             statistics = []
             device = predictions[0].hidden.device
-            devices = [device.index] if device.type == "cuda" else []
+            devices = [] if device.type == "cpu" else [device.index]
             # This pass collects detached chain probabilities. Restore RNG so the
             # differentiable pass sees the same stochastic projector outputs.
-            with torch.random.fork_rng(devices=devices), torch.no_grad():
+            with (
+                torch.random.fork_rng(devices=devices, device_type=device.type),
+                torch.no_grad(),
+            ):
                 for prediction in predictions:
                     pieces = [
                         chain_statistics(
                             project_predictions(
                                 prediction.select(part), loss, weighting, execution
-                            )
+                            ),
+                            weighting,
                         )
                         for part in prediction_slices(prediction, chunk_size)
                     ]
@@ -657,8 +759,8 @@ def execute_batch(
     if not results:
         raise ValueError("protocol must produce at least one prediction set")
     if batch.finalize is not None:
-        return batch.finalize(combine_results(results))
-    if batch.reduction == "sum_means" and weighting.kind not in DPACE_LOSS_TYPES:
+        output = batch.finalize(combine_results(results))
+    elif batch.reduction == "sum_means" and not weighting.is_chain:
         # Prediction sets can have distinct plans; only their metrics are additive.
         ratios = {}
         for item in results:
@@ -670,18 +772,50 @@ def execute_batch(
                 )
         if batch.set_metrics is not None:
             ratios.update(batch.set_metrics(results))
-        return ObjectiveResult(
+        output = ObjectiveResult(
             sum(item.loss for item in results),
             results[0].terms[0].denominator.new_ones(()),
             ratios,
         )
-    result = combine_results(results)
-    if batch.reduction == "global_microbatch":
-        return result.objective_result(global_denominator=training, normalize=True)
-    if batch.reduction not in ("tokens", "sum_means"):
-        raise ValueError(f"unknown protocol reduction: {batch.reduction!r}")
-    if not result.shared_reduction:
-        raise ValueError(
-            "Independent term reductions require sum_means or global_microbatch"
-        )
-    return result.objective_result()
+    else:
+        result = combine_results(results)
+        if batch.reduction == "global_microbatch":
+            if (
+                not training
+                and sequence_parallel is not None
+                and sequence_parallel.size > 1
+            ):
+                # Eval has no runner term-pooling step; pool each term's (numerator,
+                # denominator) across SP ranks so every rank reports the full-sequence loss.
+                pooled = sequence_parallel.all_reduce_sum(
+                    torch.stack(
+                        [
+                            value.detach().to(torch.float64)
+                            for term in result.terms
+                            for value in (term.numerator, term.denominator)
+                        ]
+                    )
+                )
+                terms = tuple(
+                    ObjectiveResult(
+                        pooled[2 * i].to(term.numerator.dtype),
+                        pooled[2 * i + 1].to(term.denominator.dtype),
+                    )
+                    for i, term in enumerate(result.terms)
+                )
+                result = replace(result, terms=terms)
+            output = result.objective_result(normalize=True, with_terms=training)
+        elif batch.reduction not in ("tokens", "sum_means"):
+            raise ValueError(f"unknown protocol reduction: {batch.reduction!r}")
+        elif not result.shared_reduction:
+            raise ValueError(
+                "Independent term reductions require sum_means or global_microbatch"
+            )
+        else:
+            output = result.objective_result()
+    return _apply_aux_losses(
+        output,
+        batch.aux_losses,
+        sequence_parallel=sequence_parallel,
+        pooled_eval=(not training and batch.reduction == "global_microbatch"),
+    )

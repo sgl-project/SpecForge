@@ -2,13 +2,15 @@ import json
 import re
 import warnings
 from abc import ABC, abstractmethod
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
 
 from .encoders.deepseek_v4 import encode_messages as encode_deepseek_v4_messages
 from .template import ChatTemplate
+
+Conversation = List[Dict[str, Any]]
 
 __all__ = [
     "DeepSeekV4Parser",
@@ -17,16 +19,30 @@ __all__ = [
     "HarmonyParser",
     "MuseParser",
     "ThinkingParser",
+    "require_right_truncation",
 ]
 
 
+def require_right_truncation(tokenizer: PreTrainedTokenizer) -> None:
+    side = getattr(tokenizer, "truncation_side", None)
+    if side is None:
+        side = "right"
+    if side != "right":
+        raise ValueError(
+            f"Training preprocessing requires tokenizer.truncation_side='right', got {side!r}."
+        )
+
+
 class Parser(ABC):
+
+    accepted_dataset_columns: frozenset[str] = frozenset()
 
     def __init__(
         self,
         tokenizer: PreTrainedTokenizer,
         chat_template: ChatTemplate,
     ):
+        require_right_truncation(tokenizer)
         self.tokenizer = tokenizer
         self.chat_template = chat_template
         self.standard_keys = {"role", "content", "tool_calls"}
@@ -64,7 +80,7 @@ class Parser(ABC):
                     tool_calls = json.loads(tool_calls)
                 except json.JSONDecodeError:
                     warnings.warn(
-                        f"Failed to parse tool_calls JSON string, removing tool_calls"
+                        "Failed to parse tool_calls JSON string, removing tool_calls"
                     )
                     cleaned.pop("tool_calls", None)
                     return cleaned
@@ -125,12 +141,12 @@ class Parser(ABC):
         return normalized
 
 
-_harmony_encoding = None
-
-
 class GeneralParser(Parser):
 
     allow_chat_template_fallback = True
+    accepted_dataset_columns: frozenset[str] = frozenset(
+        {"enable_thinking", "reasoning_effort", "clear_thinking"}
+    )
 
     def __init__(
         self,
@@ -139,7 +155,6 @@ class GeneralParser(Parser):
     ):
         super().__init__(tokenizer, chat_template)
         self.system_prompt = chat_template.system_prompt
-        self.user_message_separator = f"{chat_template.end_of_turn_token}"
         self.assistant_message_separator = f"{chat_template.assistant_header}"
         self.set_assistant_pattern(chat_template)
 
@@ -216,13 +231,75 @@ class GeneralParser(Parser):
             )
         return end_of_turn_token
 
+    def _tokenizer_lacks_chat_template(self, **kwargs) -> bool:
+        if kwargs.get("chat_template") is not None:
+            return False
+        if getattr(self.tokenizer, "chat_template", None) is not None:
+            return False
+        apply_fn = getattr(self.tokenizer, "apply_chat_template", None)
+        if apply_fn is None:
+            return True
+        # Custom HF tokenizers can override or bind apply_chat_template or
+        # get_chat_template while leaving chat_template=None (e.g. XTML/Python).
+        if isinstance(self.tokenizer, PreTrainedTokenizerBase):
+            uses_base_apply = (
+                getattr(apply_fn, "__func__", None)
+                is PreTrainedTokenizerBase.apply_chat_template
+            )
+            get_template_fn = getattr(self.tokenizer, "get_chat_template", None)
+            uses_base_resolver = (
+                getattr(get_template_fn, "__func__", None)
+                is PreTrainedTokenizerBase.get_chat_template
+            )
+            return uses_base_apply and uses_base_resolver
+        return False
+
+    def _render_fallback_conversation(self, messages, tool, raw_messages) -> str:
+        prefix = (
+            "Tokenizer has no chat_template and fallback rendering does not support"
+        )
+        if tool:
+            raise ValueError(f"{prefix} tools.")
+        for msg, raw_msg in zip(messages, raw_messages):
+            role = msg["role"]
+            if role not in ("system", "user", "assistant"):
+                raise ValueError(f"{prefix} role {role!r}.")
+            for field, source in (
+                ("tools", raw_msg),
+                ("tool_calls", msg),
+                ("reasoning_content", raw_msg),
+            ):
+                if source.get(field):
+                    raise ValueError(f"{prefix} {field}.")
+
+        warnings.warn(
+            "Tokenizer does not have a chat_template, using fallback rendering."
+        )
+        parts = []
+        bos_token = getattr(self.tokenizer, "bos_token", None)
+        user_header = self.chat_template.user_header or ""
+        assistant_header = self.chat_template.assistant_header or ""
+        end_of_turn = self.chat_template.end_of_turn_token or ""
+
+        if bos_token:
+            parts.append(bos_token)
+
+        for msg in messages:
+            if msg["role"] == "system":
+                parts.append(msg["content"])
+            elif msg["role"] == "user":
+                parts.append(f"{user_header}{msg['content']}")
+            elif msg["role"] == "assistant":
+                parts.append(f"{assistant_header}{msg['content']}{end_of_turn}")
+        return "".join(parts)
+
     def parse(
         self,
         conversation: "Conversation",
         max_length: int,
         preformatted: bool = False,
         train_only_last_turn: bool = False,
-        tool: List[Dict] = [],
+        tool: Optional[List[Dict]] = None,
         **kwargs,
     ) -> Dict[str, List[torch.Tensor]]:
         if not preformatted:
@@ -230,16 +307,20 @@ class GeneralParser(Parser):
                 self._normalize_message(message) for message in conversation
             ]
             messages = []
+            raw_messages = []
 
-            if conversation[0]["role"] == "system":
+            if conversation and conversation[0]["role"] == "system":
                 warnings.warn(
-                    f"The first message is from system, we will use the system prompt from the data and ignore the system prompt from the template"
+                    "The first message is from system, we will use the system prompt from the data and ignore the system prompt from the template"
                 )
+                raw_messages.append(conversation[0])
                 messages.append(self._prepare_system_message(conversation[0]))
                 conversation = conversation[1:]
             else:
                 if self.system_prompt:
-                    messages.append({"role": "system", "content": self.system_prompt})
+                    system_message = {"role": "system", "content": self.system_prompt}
+                    raw_messages.append(system_message)
+                    messages.append(system_message)
 
             while conversation and conversation[0]["role"] != "user":
                 warnings.warn(
@@ -249,13 +330,7 @@ class GeneralParser(Parser):
 
             for j, sentence in enumerate(conversation):
                 role = sentence["role"]
-                if j == 0:
-                    if role != "user":
-                        warnings.warn(
-                            f"Conversation must start with a 'user' role, but found '{role}'. Conversation truncated."
-                        )
-                        break
-                else:
+                if j > 0:
                     prev_role = conversation[j - 1]["role"]
                     if role == "tool" and prev_role not in ["assistant", "tool"]:
                         warnings.warn(
@@ -267,125 +342,56 @@ class GeneralParser(Parser):
                             f"An 'assistant' message must follow a 'user' or 'tool' message, but was preceded by '{prev_role}'. Conversation truncated."
                         )
                         break
-                sentence = self._sanitize_message(sentence)
-                messages.append(sentence)
-            try:
-                conversation = self.apply_chat_template(messages, tool=tool, **kwargs)
-            except IndexError:
-                # HF chat templates index messages[0] and fail on an empty list,
-                # which happens when the conversation has no 'user' turn and the
-                # template has no default system prompt.
-                if messages:
-                    raise
+                raw_messages.append(sentence)
+                messages.append(self._sanitize_message(sentence))
+            if not messages:
                 warnings.warn(
                     "Skipping conversation with no 'user' turn: nothing to render."
                 )
                 return None
-            except (ValueError, TypeError):
-                if not self.allow_chat_template_fallback:
-                    raise
-                # Fallback rendering for tokenizers without built-in chat_template
-                warnings.warn(
-                    "Tokenizer does not have a chat_template, using fallback rendering."
+            if (
+                self.allow_chat_template_fallback
+                and self._tokenizer_lacks_chat_template(**kwargs)
+            ):
+                conversation = self._render_fallback_conversation(
+                    messages, tool=tool, raw_messages=raw_messages
                 )
-                parts = []
-                bos_token = getattr(self.tokenizer, "bos_token", None)
-                user_header = self.chat_template.user_header or ""
-                assistant_header = self.chat_template.assistant_header or ""
-                end_of_turn = self.chat_template.end_of_turn_token or ""
-
-                # Add BOS token at the start
-                if bos_token:
-                    parts.append(bos_token)
-
-                for msg in messages:
-                    if msg["role"] == "system":
-                        parts.append(msg["content"])
-                    elif msg["role"] == "user":
-                        parts.append(f"{user_header}{msg['content']}")
-                    elif msg["role"] == "assistant":
-                        parts.append(f"{assistant_header}{msg['content']}{end_of_turn}")
-                conversation = "".join(parts)
+            else:
+                conversation = self.apply_chat_template(messages, tool=tool, **kwargs)
 
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.tokenizer.unk_token_id
 
-        # get input_ids
-        encoding = self.tokenizer(
-            conversation,
-            max_length=max_length,
-            truncation=True,
-            return_tensors="pt",
-            add_special_tokens=False,
+        encode_kwargs = dict(
+            max_length=max_length, truncation=True, add_special_tokens=False
         )
-        input_ids = encoding.input_ids[0]
+        input_ids = self.tokenizer(
+            conversation, return_tensors="pt", **encode_kwargs
+        ).input_ids[0]
         loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
 
+        def set_loss_span(start_char, end_char, value):
+            start = len(
+                self.tokenizer.encode(conversation[:start_char], **encode_kwargs)
+            )
+            if start < len(input_ids):
+                end = len(
+                    self.tokenizer.encode(conversation[:end_char], **encode_kwargs)
+                )
+                loss_mask[start:end] = value
+
         matches = list(re.finditer(self.assistant_pattern, conversation, re.DOTALL))
-        matches = self._select_matches(matches, conversation, train_only_last_turn)
+        for match in self._select_matches(matches, conversation, train_only_last_turn):
+            set_loss_span(match.start(1), match.end(1), 1)
 
-        for match in matches:
-            content_start_char = match.start(1)
-            content_end_char = match.end(1)
-
-            # --- Core Alternative Operation: Calculate Token Index Based on Prefix String Length ---
-            # Encode the text "assistant start", the length of which is the position of the starting token.
-            prefix_ids = self.tokenizer.encode(
-                conversation[:content_start_char],
-                add_special_tokens=False,
-                truncation=True,
-                max_length=max_length,
-            )
-            # Encodes the text "assistant end", the length of which is the position of the end token.
-            full_ids = self.tokenizer.encode(
-                conversation[:content_end_char],
-                add_special_tokens=False,
-                truncation=True,
-                max_length=max_length,
-            )
-
-            start_token_idx = len(prefix_ids)
-            end_token_idx = len(full_ids)
-
-            # Handling out-of-bounds errors caused by truncation
-            actual_start = min(start_token_idx, len(input_ids))
-            actual_end = min(end_token_idx, len(input_ids))
-
-            if actual_start < actual_end:
-                loss_mask[actual_start:actual_end] = 1
-
-        # Zero out loss_mask for ignore_tokens
-        ignore_tokens = self.chat_template.ignore_token
-        if ignore_tokens:
-            for token_str in ignore_tokens:
-                start = 0
-                while True:
-                    idx = conversation.find(token_str, start)
-                    if idx == -1:
-                        break
-                    ignore_start_char = idx
-                    ignore_end_char = idx + len(token_str)
-
-                    prefix_ids = self.tokenizer.encode(
-                        conversation[:ignore_start_char],
-                        add_special_tokens=False,
-                        truncation=True,
-                        max_length=max_length,
-                    )
-                    full_ids = self.tokenizer.encode(
-                        conversation[:ignore_end_char],
-                        add_special_tokens=False,
-                        truncation=True,
-                        max_length=max_length,
-                    )
-
-                    start_token_idx = min(len(prefix_ids), len(input_ids))
-                    end_token_idx = min(len(full_ids), len(input_ids))
-
-                    if start_token_idx < end_token_idx:
-                        loss_mask[start_token_idx:end_token_idx] = 0
-
-                    start = ignore_end_char
+        for token in self.chat_template.ignore_token or []:
+            start = 0
+            while True:
+                idx = conversation.find(token, start)
+                if idx == -1:
+                    break
+                start = idx + len(token)
+                set_loss_span(idx, start, 0)
 
         return input_ids, loss_mask
 
@@ -393,7 +399,6 @@ class GeneralParser(Parser):
 class HarmonyParser(Parser):
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
         super().__init__(tokenizer, chat_template)
-        self.reasoning_levels = ["low", "medium", "high"]
         self.default_reasoning_level = "low"
 
     def build_single_turn_prompt(
@@ -431,7 +436,7 @@ class HarmonyParser(Parser):
         max_length: int,
         preformatted: bool = False,
         train_only_last_turn: bool = False,
-        tool: List[Dict] = [],
+        tool: Optional[List[Dict]] = None,
         **kwargs,
     ) -> List[torch.Tensor]:
         if not preformatted:
@@ -538,7 +543,7 @@ class ThinkingParser(GeneralParser):
         max_length: int,
         preformatted: bool = False,
         train_only_last_turn: bool = False,
-        tool: List[Dict] = [],
+        tool: Optional[List[Dict]] = None,
         **kwargs,
     ) -> Dict[str, List[torch.Tensor]]:
         """Parse conversation, processing all assistant turns for loss mask."""
@@ -553,6 +558,15 @@ class DeepSeekV4Parser(ThinkingParser):
     """Render DeepSeek-V4 conversations with its official Python encoder."""
 
     allow_chat_template_fallback = False
+    accepted_dataset_columns: frozenset[str] = frozenset(
+        {
+            "enable_thinking",
+            "context",
+            "drop_thinking",
+            "add_default_bos_token",
+            "reasoning_effort",
+        }
+    )
 
     def __init__(
         self,
@@ -646,7 +660,9 @@ class MuseParser(ThinkingParser):
     - ``to=<tool name>`` tool-call arguments, closed by ``<|eom|>`` or ``<|eot|>``
     - ``to=user`` final answer, closed by ``<|eot|>``
 
-    Each of those interiors is supervised, and so is its closing token. The
+    Each of those interiors is supervised, and so is its closing token. A
+    final span cut off by the generation length cap has no closing token; it
+    is supervised up to the end of the text, and no closer is added. The
     ``<|start|>assistant to=…<|message|>`` prefix is not. System, user, and
     tool-result turns stay unsupervised.
 
@@ -656,6 +672,9 @@ class MuseParser(ThinkingParser):
     """
 
     allow_chat_template_fallback = False
+    accepted_dataset_columns: frozenset[str] = frozenset(
+        {"reasoning_effort", "current_date", "cutoff_date"}
+    )
 
     def __init__(
         self,
@@ -663,9 +682,7 @@ class MuseParser(ThinkingParser):
         chat_template: ChatTemplate,
     ):
         super().__init__(tokenizer, chat_template)
-        self.standard_keys.update(
-            {"reasoning_content", "name", "tool_call_id", "recipient", "end_turn"}
-        )
+        self.standard_keys.update({"recipient", "end_turn"})
 
     def _sanitize_message(self, message: dict) -> dict:
         # Keep arguments as objects. The Muse Jinja rejects argument strings.
@@ -673,9 +690,7 @@ class MuseParser(ThinkingParser):
 
     def set_assistant_pattern(self, chat_template: ChatTemplate):
         del chat_template
-        self.assistant_pattern = (
-            r"<\|start\|>assistant to=.*?<\|message\|>([\s\S]*?(?:<\|eom\|>|<\|eot\|>))"
-        )
+        self.assistant_pattern = r"<\|start\|>assistant to=.*?<\|message\|>([\s\S]*?(?:<\|eom\|>|<\|eot\|>|$))"
 
     def _select_matches(self, matches, conversation, train_only_last_turn):
         if not train_only_last_turn or not matches:

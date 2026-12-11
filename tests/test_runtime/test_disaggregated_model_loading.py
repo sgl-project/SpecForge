@@ -110,7 +110,7 @@ class DisaggregatedModelLoadingTest(unittest.TestCase):
                 resolved.config,
                 resolved.algorithm,
             )
-        self.assertEqual(metadata, ([3, 7], 64, 128, 32))
+        self.assertEqual(metadata, ([3, 7], 64, 128, 32, None, None))
         resolve.assert_called_once_with(
             resolved.config,
             algorithm=resolved.algorithm,

@@ -84,7 +84,7 @@ Native merge-back requires explicit `--export-mode native`. The SGLang converter
 only writes standalone serving artifacts. The old merge CLI has been removed.
 
 The converter targets SGLang commit
-`c757c4bb7c55d1eb69fdb2bdc6e6fb8507acb7a0`, also pinned in CI. Each artifact records
+`c19e9c7d19a873498c4fee1d789596c1a2b6e6f0`, also pinned in CI. Each artifact records
 that revision and the converter version in `config.json`'s `specforge_artifact`
 field. Conversion needs neither SGLang nor a
 GPU. Load/re-export/continued training use the canonical checkpoint; public draft
@@ -98,7 +98,7 @@ loading rejects a serving artifact.
 | DSpark | `DSparkDraftModel`; Markov head required; confidence head optional in static mode |
 | EAGLE3 | `LlamaForCausalLMEagle3`; embedding bound, draft head owned |
 | MTP | No standalone SGLang converter; use explicit native export for dense Qwen3.5 merge-back |
-| DSpine, DMTP, P-EAGLE | Rejected: this pinned SGLang has no matching serving implementation |
+| DSpine, P-EAGLE, any draft with `spec_config.mtp` (DMTP) | Rejected: this pinned SGLang has no matching serving implementation |
 
 Supported DFlash-family layers use uniform dense SiLU MLPs, standard residuals,
 GQA/MHA or MLA, and explicit supported RoPE settings. Layer-specific values are

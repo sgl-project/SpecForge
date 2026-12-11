@@ -634,6 +634,8 @@ does not imply optimizer-state resharding.
 Training metrics are printed every `training.log_interval` steps and forwarded
 to the configured tracking backend.
 
+For DFlash with teacher-distribution supervision and acceptance-derived block weights, see the [D-PAL weighting](/concepts/dpal).
+
 ## Export a trained draft
 
 Runtime checkpoints contain training state and are not serving model
@@ -656,8 +658,8 @@ replace checkpoint tensors.
 
 SGLang conversion supports DFlash, DFlash2, Domino, DSpark, EAGLE3 and native
 dense Qwen3.5 MTP within the pinned serving format's representable structures.
-DSpine, DMTP and P-EAGLE require SGLang implementations before they can be
-exported. Mixed causality supports causal sliding layers with bidirectional full layers.
+DSpine, P-EAGLE and drafts with `spec_config.mtp` (DMTP) require SGLang
+implementations before they can be exported. Mixed causality supports causal sliding layers with bidirectional full layers.
 See [draft export](/draft_export.md) for restrictions and validation.
 
 Export preserves tensor values and dtypes. HF uses `dtype="auto"` to load the

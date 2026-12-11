@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.config import Config
+from specforge.inference.capture import validate_mtp_hidden_size
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,8 @@ class ServerCaptureContract:
     target_hidden_size: int
     target_vocab_size: int
     draft_vocab_size: int
+    mtp_hidden_size: int | None = None
+    target_hidden_source: str | None = None
 
 
 def resolve_server_capture_contract(
@@ -51,6 +54,19 @@ def resolve_server_capture_contract(
             f"resolved server capture layer ids must be unique, got {layers!r}"
         )
 
+    mtp_hidden_size = None
+    if streaming.layout.mtp_hidden_feature is not None:
+        mtp_hidden_size = validate_mtp_hidden_size(
+            draft_cfg["spec_config"]["mtp"]["hidden_size"],
+            hidden_size,
+            context="server capture",
+        )
+    target_features = draft_cfg.get("spec_config", {}).get("target_features")
+    target_hidden_source = (
+        target_features.get("hidden_source")
+        if isinstance(target_features, dict)
+        else None
+    )
     return ServerCaptureContract(
         method=streaming.capture_method,
         aux_layer_ids=tuple(layers),
@@ -59,7 +75,13 @@ def resolve_server_capture_contract(
         draft_vocab_size=int(
             draft_cfg.get("draft_vocab_size") or draft_cfg["vocab_size"]
         ),
+        mtp_hidden_size=mtp_hidden_size,
+        target_hidden_source=target_hidden_source,
     )
 
 
-__all__ = ["ServerCaptureContract", "resolve_server_capture_contract"]
+__all__ = [
+    "ServerCaptureContract",
+    "resolve_server_capture_contract",
+    "validate_mtp_hidden_size",
+]

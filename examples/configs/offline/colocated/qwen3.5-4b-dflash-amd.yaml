@@ -20,6 +20,8 @@ data:
   chat_template: "qwen3.5"
   cache_dir: "./cache"
 training:
+  # fsdp2 is not validated on ROCm yet
+  runtime: fsdp
   weighting:
     kind: exponential
     gamma: 7

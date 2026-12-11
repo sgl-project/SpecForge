@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
 
+import torch
 from pydantic import ValidationError
 
 from specforge.cli import _config_for_role, main
@@ -275,6 +276,31 @@ class LaunchPlanTest(unittest.TestCase):
                 return_value=None,
             )
         )
+
+    def test_online_producer_plan_checks_dispatch_watermarks(self):
+        for policy in ("round_robin", "cost_balanced"):
+            with self.subTest(policy=policy):
+                raw = _config(mode="disaggregated", nproc=7).model_dump()
+                raw["training"]["accumulation_steps"] = 5
+                raw["runtime"].update(
+                    consumer_dispatch=policy,
+                    in_flight_high_watermark=48,
+                    in_flight_low_watermark=32,
+                )
+                cfg = Config.model_validate(raw)
+                with self.assertRaisesRegex(ValueError, "low watermark 32.*35 samples"):
+                    build_launch_plan(cfg, config_path="run.yaml", env=MOONCAKE_ENV)
+                build_launch_plan(
+                    cfg,
+                    config_path="run.yaml",
+                    env={**MOONCAKE_ENV, "DISAGG_IN_FLIGHT_LOW_WATERMARK": "35"},
+                )
+                build_launch_plan(
+                    cfg,
+                    config_path="run.yaml",
+                    env=MOONCAKE_ENV,
+                    requested_role="consumer",
+                )
 
     def test_cuda_receive_buffers_validate_effective_external_protocol(self):
         for configured, override, valid in (
@@ -1765,10 +1791,6 @@ class LaunchPlanTest(unittest.TestCase):
 
     def test_passthrough_rejects_aliases_of_the_same_option(self):
         pairs = (
-            (
-                ("--smg-http-sidecar-port", "31000"),
-                ("--grpc-http-sidecar-port", "32000"),
-            ),
             (("--pp-size", "1"), ("--pipeline-parallel-size", "2")),
             (
                 ("--speculative-draft-model-path", "a"),
@@ -2176,6 +2198,38 @@ class LaunchPlanTest(unittest.TestCase):
                     requested_role="consumer",
                     env=MOONCAKE_ENV,
                 )
+
+    def test_unnamed_runtime_refuses_an_fsdp_checkpoint_before_a_worker_starts(self):
+        """A consumer that fails after it starts costs the attempt its captures."""
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = os.path.join(root, "run-step10")
+            os.makedirs(checkpoint)
+            state = os.path.join(checkpoint, "training_state.pt")
+            open(os.path.join(root, "consumer.sqlite"), "a", encoding="utf-8").close()
+            raw = _config(mode="disaggregated").model_dump()
+            raw["deployment"]["disaggregated"]["control_dir"] = root
+            raw["training"]["resume_from"] = checkpoint
+
+            def plan(runtime):
+                raw["training"]["runtime"] = runtime
+                return build_launch_plan(
+                    Config.model_validate(raw), config_path="run.yaml", env=MOONCAKE_ENV
+                )
+
+            # A plan renders on a host without the checkpoint: the trainer reads it.
+            raw["training"]["resume_from"] = os.path.join(root, "on-another-host")
+            self.assertEqual(plan(None).role, "consumer")
+            raw["training"]["resume_from"] = checkpoint
+
+            # {}: a checkpoint older than the recorded runtime
+            for recorded in ({"runtime": "fsdp"}, {}):
+                torch.save(recorded, state)
+                with self.assertRaisesRegex(ValueError, "runtime=fsdp to continue"):
+                    plan(None)
+                self.assertEqual(plan("fsdp").role, "consumer")
+                self.assertEqual(plan("fsdp2").role, "consumer")
+            torch.save({"runtime": "fsdp2"}, state)
+            self.assertEqual(plan(None).role, "consumer")
 
     def test_online_disaggregated_schema_rejects_shared_directory_store(self):
         raw = _config(mode="disaggregated").model_dump()

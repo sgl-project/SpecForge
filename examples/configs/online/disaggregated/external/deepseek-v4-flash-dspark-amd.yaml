@@ -33,6 +33,8 @@ data:
   dataloader_num_workers: 8
 
 training:
+  # fsdp2 is not validated on ROCm yet
+  runtime: fsdp
   loss:
     execution:
       chunk_size: 128

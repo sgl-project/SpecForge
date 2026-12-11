@@ -3,9 +3,23 @@
 import torch.nn.functional as F
 
 
-def measure(outputs, labels, mask, teacher, weights):
+def measure(
+    outputs,
+    labels,
+    mask,
+    teacher,
+    weights,
+    *,
+    pred_slice: slice = slice(None),
+    base_step: int = 1,
+    length_tag: str = "",
+):
     """Return additive per-position/teacher statistics and hard-label tokens."""
-    logits = outputs["logits"].float()
+    full_ids = outputs["logits"].argmax(-1)
+    logits = outputs["logits"][..., pred_slice, :].float()
+    labels = labels[..., pred_slice]
+    mask = mask[..., pred_slice]
+    weights = weights[..., pred_slice]
     probabilities = logits.softmax(-1)
     ids = logits.argmax(-1)
     valid = mask > 0
@@ -22,15 +36,16 @@ def measure(outputs, labels, mask, teacher, weights):
         ),
     }
     if teacher is not None:
-        target = teacher.float().softmax(-1)
+        target = teacher[..., pred_slice, :].float().softmax(-1)
         acceptance = (1 - (probabilities - target).abs().sum(-1) / 2).clamp(0, 1)
         distance = (probabilities - target).abs().sum(-1)
         ratios["l1_loss"] = ((distance * weights).sum(), weights.sum())
         confidence = outputs.get("confidence_scores")
         if confidence is not None:
-            error = (confidence.float().sigmoid() - acceptance).abs()
+            conf = confidence[..., pred_slice].float()
+            error = (conf.sigmoid() - acceptance).abs()
             loss = F.binary_cross_entropy_with_logits(
-                confidence.float(), acceptance, reduction="none"
+                conf, acceptance, reduction="none"
             )
             ratios["confidence_abs_error"] = ((error * weights).sum(), weights.sum())
             ratios["confidence_loss"] = ((loss * weights).sum(), weights.sum())
@@ -46,10 +61,12 @@ def measure(outputs, labels, mask, teacher, weights):
                     (probabilities.amax(-1) * valid).sum(),
                     denominator,
                 ),
-                "tau_probabilistic": (
-                    ((acceptance * valid).cumprod(-1).sum(-1) + 1).mul(blocks).sum(),
+                f"{length_tag}tau_probabilistic": (
+                    ((acceptance * valid).cumprod(-1).sum(-1) + base_step)
+                    .mul(blocks)
+                    .sum(),
                     blocks.sum().float(),
                 ),
             }
         )
-    return ratios, {"dspark/hard_label": ids}
+    return ratios, {"dspark/hard_label": full_ids}

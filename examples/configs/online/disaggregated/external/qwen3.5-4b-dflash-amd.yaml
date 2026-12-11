@@ -22,6 +22,8 @@ data:
   build_dataset_num_proc: 32
   cache_dir: "./cache"
 training:
+  # fsdp2 is not validated on ROCm yet
+  runtime: fsdp
   weighting:
     kind: exponential
     gamma: 7
