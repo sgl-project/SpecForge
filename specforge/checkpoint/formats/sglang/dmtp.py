@@ -49,6 +49,8 @@ _HC_SEGS = ((".attention_connection.", ".attn_hc."), (".mlp_connection.", ".mlp_
 def _check_supported(config: DraftConfig) -> DFlash2Spec:
     if not isinstance(config.spec_config, DFlash2Spec):
         raise ValueError(f"requires DFlash2DraftModel, got {config.architecture!r}")
+    if config.spec_config.block.shift_label:
+        raise ValueError("sglang-dmtp does not support shift_label=True")
     if type(config.residual_config) not in (StandardResidualSpec, GatedHCResidualSpec):
         raise ValueError(f"unsupported residual kind: {config.residual_config.type!r}")
     mtp = config.spec_config.mtp
@@ -344,6 +346,37 @@ def dmtp_config_to_draft_config(raw: Mapping[str, Any]) -> DraftConfig:
             drop_anchor=False,
         )
 
+    shift_label = _pick(("sample_from_anchor", "shift_label"), dc, raw, default=False)
+    if shift_label is not False:
+        raise ValueError(
+            f"sglang-dmtp does not support shift_label=True (got {shift_label!r})"
+        )
+    spec_config = DFlash2Spec(
+        block=AnchoredBlockSpec(block_size=block_size, shift_label=False),
+        target_features=TargetFeatureSpec(
+            hidden_size=dc.get("target_hidden_size") or hidden_size,
+            mask_token_id=dc["mask_token_id"],
+            target_layer_ids=tuple(dc["target_layer_ids"]),
+            hidden_source=_pick(("target_hidden_source", "feature_source"), dc),
+        ),
+        mtp=mtp,
+        selector_rank=dc["selector_rank"],
+        selector_top_k=dc["selector_top_k"],
+        output_multiplier=dc.get("output_multiplier", 1.0),
+        final_logit_softcapping=dc.get("final_logit_softcapping"),
+    )
+    protocol = spec_config.protocol
+    for key, expected in (
+        ("dflash_proposal_token_count", protocol.num_draft_tokens),
+        ("total_proposal_token_count", protocol.verify_window),
+        ("scored_query_slots", list(protocol.candidate_positions)),
+    ):
+        if dc.get(key) not in (None, expected):
+            raise ValueError(
+                f"dflash_config.{key}={dc.get(key)!r} does not match "
+                f"unshifted protocol ({expected!r})"
+            )
+
     return DraftConfig(
         architecture="DFlash2DraftModel",
         hidden_size=hidden_size,
@@ -366,25 +399,7 @@ def dmtp_config_to_draft_config(raw: Mapping[str, Any]) -> DraftConfig:
         ),
         residual_config=residual,
         rope_parameters=rope,
-        spec_config=DFlash2Spec(
-            block=AnchoredBlockSpec(
-                block_size=block_size,
-                shift_label=_pick(
-                    ("sample_from_anchor", "shift_label"), dc, default=False
-                ),
-            ),
-            target_features=TargetFeatureSpec(
-                hidden_size=dc.get("target_hidden_size") or hidden_size,
-                mask_token_id=dc["mask_token_id"],
-                target_layer_ids=tuple(dc["target_layer_ids"]),
-                hidden_source=_pick(("target_hidden_source", "feature_source"), dc),
-            ),
-            mtp=mtp,
-            selector_rank=dc["selector_rank"],
-            selector_top_k=dc["selector_top_k"],
-            output_multiplier=dc.get("output_multiplier", 1.0),
-            final_logit_softcapping=dc.get("final_logit_softcapping"),
-        ),
+        spec_config=spec_config,
         target_bindings=("embed_tokens", "lm_head"),
         target_logit_transform=NoLogitTransformSpec(),
     )
@@ -467,7 +482,6 @@ def draft_config_to_dmtp_config(
 
     dc: dict[str, Any] = {
         "block_size": block_size,
-        "sample_from_anchor": spec.block.shift_label,
         "mask_token_id": spec.target_features.mask_token_id,
         "is_causal": a.is_causal,
         "swa_window_size": None if top_sw is None else top_sw - 1,
@@ -521,14 +535,15 @@ def draft_config_to_dmtp_config(
             raise ValueError(
                 "Qwen4 MTP requires drop_anchor=False and matching hidden_size"
             )
+        protocol = spec.protocol
         dc.update(
             mtp=True,
             mtp_prefix=True,
             mtp_drop_anchor=False,
-            mtp_t1_input_slot=1,
-            known_prefix_tokens=2,
-            mtp_proposal_token_count=1,
-            input_layout=["A", "T1"] + ["MASK"] * (block_size - 2),
+            mtp_t1_input_slot=protocol.t1_input_slot,
+            known_prefix_tokens=protocol.known_prefix_tokens,
+            mtp_proposal_token_count=protocol.num_external_candidates,
+            input_layout=["A", "T1"] + ["MASK"] * protocol.num_draft_tokens,
             mtp_t1_fusion=False,
             mtp_t1_residual=True,
             mtp_t1_residual_type="frozen_t1_lowrank_rmsnorm",
@@ -536,9 +551,9 @@ def draft_config_to_dmtp_config(
             mtp_t1_residual_rank=spec.mtp.residual_rank,
             mtp_t1_residual_eps=spec.mtp.residual_eps,
             mtp_t1_residual_norm_zero_centered_gamma=False,
-            dflash_proposal_token_count=block_size - 2,
-            # Matches Qwen4-35B-A3B-dmtp convention: full block width including anchor A.
-            total_proposal_token_count=block_size,
+            dflash_proposal_token_count=protocol.num_draft_tokens,
+            # Matches Qwen4-35B-A3B-dmtp convention: full verify window including anchor A.
+            total_proposal_token_count=protocol.verify_window,
         )
 
     rope_scaling = None

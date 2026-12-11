@@ -139,7 +139,6 @@ def _qwen4_golden() -> dict:
         sliding_window=2049,
         dflash_config=dict(
             block_size=8,
-            sample_from_anchor=True,
             mask_token_id=248280,
             swa_window_size=2048,
             target_layer_ids=[0, 10, 20, 30, 39],
@@ -290,6 +289,8 @@ class SGLangDMTPConverterTest(unittest.TestCase):
             q4_cfg.attention_configs["sliding_attention"].sliding_window, 2049
         )
         q4_out = draft_config_to_dmtp_config(q4_cfg, num_target_layers=40)
+        q4_protocol = q4_cfg.spec_config.protocol
+        self.assertNotIn("sample_from_anchor", q4_out["dflash_config"])
         self.assertEqual(
             (
                 q4_out["architectures"],
@@ -297,9 +298,18 @@ class SGLangDMTPConverterTest(unittest.TestCase):
                 q4_out["rope_scaling"]["rope_type"],
                 q4_out["sliding_window"],
                 q4_out["dflash_config"]["swa_window_size"],
-                q4_out["dflash_config"]["sample_from_anchor"],
+                q4_out["dflash_config"]["dflash_proposal_token_count"],
+                q4_out["dflash_config"]["total_proposal_token_count"],
             ),
-            (["DFlash2DraftModel"], "qwen3", "default", 2049, 2048, True),
+            (
+                ["DFlash2DraftModel"],
+                "qwen3",
+                "default",
+                2049,
+                2048,
+                q4_protocol.num_draft_tokens,
+                q4_protocol.verify_window,
+            ),
         )
         self.assertEqual(dmtp_config_to_draft_config(q4_out), q4_cfg)
 
@@ -329,6 +339,23 @@ class SGLangDMTPConverterTest(unittest.TestCase):
             ("attention_bias=True", "attention_bias", True),
             ("tie_word_embeddings=True", "tie_word_embeddings", True),
             ("hidden_act='silu'", "hidden_act", "gelu"),
+            ("shift_label=True", "dflash_config.sample_from_anchor", True),
+            ("shift_label=True", "dflash_config.shift_label", True),
+            (
+                "dflash_proposal_token_count",
+                "dflash_config.dflash_proposal_token_count",
+                7,
+            ),
+            (
+                "total_proposal_token_count",
+                "dflash_config.total_proposal_token_count",
+                9,
+            ),
+            (
+                "scored_query_slots",
+                "dflash_config.scored_query_slots",
+                [1, 2, 3, 4, 5, 6],
+            ),
         ):
             with self.subTest(import_reject=pattern):
                 bad = copy.deepcopy(q4)
@@ -376,6 +403,28 @@ class SGLangDMTPConverterTest(unittest.TestCase):
                 "target_logit_transform",
                 replace(
                     cfg, target_logit_transform=MuPLogitTransformSpec(multiplier=2.0)
+                ),
+            ),
+            (
+                "shift_label=True",
+                replace(
+                    cfg,
+                    spec_config=replace(
+                        cfg.spec_config,
+                        block=replace(cfg.spec_config.block, shift_label=True),
+                    ),
+                ),
+            ),
+            (
+                "shift_label=True",
+                replace(
+                    _variant_config("plain"),
+                    spec_config=replace(
+                        _variant_config("plain").spec_config,
+                        block=replace(
+                            _variant_config("plain").spec_config.block, shift_label=True
+                        ),
+                    ),
                 ),
             ),
         ):

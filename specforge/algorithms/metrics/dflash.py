@@ -89,7 +89,7 @@ def dflash_greedy_diagnostics(
     unary: _DFlashUnaryDiagnostics,
     hidden: torch.Tensor,
     target_ids: torch.Tensor,
-    predecessor_ids: Optional[torch.Tensor],
+    predecessor_ids: torch.Tensor,
     weight_mask: torch.Tensor,
     position_den: torch.Tensor,
     prediction_start: int = 1,
