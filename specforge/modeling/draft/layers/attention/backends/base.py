@@ -30,6 +30,11 @@ class AttentionBackend(ABC):
         """Sequence-parallel shard factor expected on local Q/K/V inputs."""
         return 1
 
+    @property
+    def supports_lse_grad(self) -> bool:
+        """Whether ``attend(..., return_lse=True)`` exposes a differentiable LSE."""
+        return False
+
     def validate(self, *, head_dim: int, value_head_dim: int, dropout_p: float) -> None:
         """Check static execution limits before parameters are allocated.
 

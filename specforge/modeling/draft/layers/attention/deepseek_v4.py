@@ -9,20 +9,31 @@ from transformers import initialization as init
 from specforge.config.draft._validation import boolean, positive_int
 from specforge.config.draft.attention import DeepseekV4AttentionSpec
 from specforge.config.draft.norm import NormSpec, RMSNormSpec
-from specforge.config.draft.rope import RopeSpec, attention_rotary_dim
+from specforge.config.draft.rope import RopeSpec, YaRNSpec, attention_rotary_dim
 
 from ..registry import build_component, register_component_builder
 from ..rope import apply_rotary
 from .backends import (
     AttentionBackend,
     AttentionPreparationScope,
-    EagerAttentionBackend,
-    FlexAttentionBackend,
     PreparedAttention,
     resolve_attention_backend,
 )
 from .masks import AttentionLayout
 from .validation import validate_attention_inputs
+
+
+class _GroupedLinear(nn.Linear):
+    """Block-diagonal projection holding ``[groups * rank, width // groups]`` in ``.weight``."""
+
+    def __init__(self, groups: int, in_features: int, rank: int, **options):
+        super().__init__(in_features, groups * rank, bias=False, **options)
+        self.groups = groups
+        self.rank = rank
+
+    def forward(self, hidden: Tensor) -> Tensor:
+        weight = self.weight.view(self.groups, self.rank, -1)
+        return torch.einsum("blgd,grd->blgr", hidden, weight).flatten(2)
 
 
 class DeepseekV4Attention(nn.Module):
@@ -52,7 +63,21 @@ class DeepseekV4Attention(nn.Module):
             raise ValueError("rope must match the attention RoPE override")
         if config.q_head_norm and type(norm) is not RMSNormSpec:
             raise ValueError("q_head_norm requires an RMS model norm for its epsilon")
+        if isinstance(rope, YaRNSpec) and rope.attention_factor != 1.0:
+            raise ValueError(
+                "deepseek_v4 attention requires unit-amplitude RoPE (attention_factor=1.0)"
+            )
+        if rope.mla_qk_scale_multiplier != 1.0:
+            raise ValueError(
+                "deepseek_v4 attention uses head_dim**-0.5 scaling and does not support "
+                "YaRN mscale_all_dim != 0"
+            )
         rotary_dim = attention_rotary_dim(rope, config.rotary_input_dim)
+        if rotary_dim not in (0, config.qk_rope_head_dim):
+            raise ValueError(
+                "deepseek_v4 attention rotates the full qk_rope_head_dim; "
+                "set partial_rotary_factor=1.0 and adjust qk_rope_head_dim instead"
+            )
         self.backend = resolve_attention_backend(backend)
         self.rope = rope
         self.config = config
@@ -81,8 +106,9 @@ class DeepseekV4Attention(nn.Module):
         self.kv_norm = build_component(
             "norm", norm, hidden_size=config.head_dim, **options
         )
-        # Holds the block-diagonal weight [groups * rank, width / groups]; never called.
-        self.o_a_proj = nn.Linear(width // config.o_groups, rank, bias=False, **options)
+        self.o_a_proj = _GroupedLinear(
+            config.o_groups, width // config.o_groups, config.o_lora_rank, **options
+        )
         self.o_b_proj = nn.Linear(rank, hidden_size, bias=False, **options)
         self.sinks = nn.Parameter(torch.empty(config.num_attention_heads, **options))
         self._reset()
@@ -96,10 +122,10 @@ class DeepseekV4Attention(nn.Module):
 
     def train(self, mode: bool = True):
         boolean("training", mode)
-        if not isinstance(self.backend, (EagerAttentionBackend, FlexAttentionBackend)):
+        if not self.backend.supports_lse_grad:
             raise ValueError(
-                "deepseek_v4 attention requires the eager or flex_attention backend: "
-                "its sinks need the attention LSE"
+                "deepseek_v4 attention requires a backend with differentiable "
+                "attention LSE (eager, flex_attention, or Ulysses usp with ring_size=1)"
             )
         self.backend.validate(
             head_dim=self.config.head_dim,
@@ -168,7 +194,7 @@ class DeepseekV4Attention(nn.Module):
         kv = self.kv_norm(self.kv_proj(hidden))
         if target_context is not None:
             kv = torch.cat((self.kv_norm(self.kv_proj(target_context)), kv), dim=1)
-        kv = kv.unsqueeze(1)
+        kv = kv.to(query.dtype).unsqueeze(1)
         query_embeddings = None
         if position_embeddings is not None:
             cos, sin = position_embeddings
@@ -190,8 +216,7 @@ class DeepseekV4Attention(nn.Module):
         # V is K, so the output carries the keys' rotation; undo the query's to keep it relative.
         output = self._rotate(output, query_embeddings, inverse=True)
         output = output.transpose(1, 2).reshape(batch, length, node.o_groups, -1)
-        weight = self.o_a_proj.weight.view(node.o_groups, node.o_lora_rank, -1)
-        output = torch.einsum("blgd,grd->blgr", output, weight).flatten(2)
+        output = self.o_a_proj(output)
         return result.mask_output(self.o_b_proj(output))
 
 

@@ -117,8 +117,9 @@ attention_configs:
     attention_dropout: 0.0
 ```
 
-The sink needs the attention's log-sum-exp, so this node trains on `eager` or
-`flex_attention` and refuses `sdpa`.
+The sink needs a differentiable attention log-sum-exp, so this node trains on
+`eager`, `flex_attention`, or Ulysses `usp` (`sp_ring_size=1` with an LSE-capable
+local backend), and refuses `sdpa` and `fa`.
 
 DSpark has three options for DeepSeek's own drafts, all off unless set:
 `spec_config.context_window` lets every block read only the last that many context
