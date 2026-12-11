@@ -14,6 +14,7 @@ class TestTemplatePreprocessing(unittest.TestCase):
     # Configuration section
     SAVE_REFERENCE = False
     REF_DIR = os.path.join(os.path.dirname(__file__), "test_references")
+    DEEPSEEK_V41_REVISION = "314113f8a7dadb388215396ba5fbee2c610a04d6"
 
     @classmethod
     def setUpClass(cls):
@@ -207,6 +208,7 @@ class TestTemplatePreprocessing(unittest.TestCase):
         model_name: str,
         template_key: str,
         messages: Optional[List[List[Dict[str, str]]]] = None,
+        revision: Optional[str] = None,
     ):
         """Encapsulate common test and regression validation logic"""
 
@@ -228,7 +230,10 @@ class TestTemplatePreprocessing(unittest.TestCase):
         print(f"\n>>> Running: {template_key} ({model_name}) {message_label}")
 
         # 1. Initialize tokenizer and template
-        tokenizer = load_tokenizer(model_name, trust_remote_code=True)
+        load_kwargs = {"trust_remote_code": True}
+        if revision is not None:
+            load_kwargs["revision"] = revision
+        tokenizer = load_tokenizer(model_name, **load_kwargs)
         chat_template = TEMPLATE_REGISTRY.get(template_key)
 
         # 2. Preprocess conversations
@@ -284,18 +289,126 @@ class TestTemplatePreprocessing(unittest.TestCase):
         self._run_template_test("deepseek-ai/DeepSeek-V3.2", "deepseek-v32")
 
     def test_deepseek_v41(self):
-        self._run_template_test("deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-v4.1")
+        self._run_template_test(
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            "deepseek-v4.1",
+            revision=self.DEEPSEEK_V41_REVISION,
+        )
 
     def test_deepseek_v41_thinking(self):
         self._run_template_test(
             "deepseek-ai/DeepSeek-V4.1-Flash",
             "deepseek-v4.1-thinking",
             messages=self.reasoning_multi_turn_messages,
+            revision=self.DEEPSEEK_V41_REVISION,
+        )
+
+    def test_deepseek_v41_supervised_spans(self):
+        """Prompt-injected <think>/</think> transitions are masked; model output is supervised."""
+        tokenizer = load_tokenizer(
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            revision=self.DEEPSEEK_V41_REVISION,
+            trust_remote_code=True,
+        )
+
+        def loss_spans(template_name, conversation, tools=None):
+            res = preprocess_conversations(
+                tokenizer,
+                [conversation],
+                TEMPLATE_REGISTRY.get(template_name),
+                self.max_length,
+                tools=[tools] if tools is not None else None,
+            )
+            spans, current = [], []
+            for tid, keep in zip(
+                res["input_ids"][0][0].tolist(), res["loss_mask"][0][0].tolist()
+            ):
+                if keep:
+                    current.append(tid)
+                elif current:
+                    spans.append(tokenizer.decode(current, skip_special_tokens=False))
+                    current = []
+            if current:
+                spans.append(tokenizer.decode(current, skip_special_tokens=False))
+            return spans
+
+        # Chat mode: prompt-injected </think> sits in assistant_header and is masked.
+        self.assertEqual(
+            loss_spans("deepseek-v4.1", self.standard_messages[0]),
+            [
+                "My name is Qwen2.<｜end▁of▁sentence｜>",
+                "11 years old.<｜end▁of▁sentence｜>",
+            ],
+        )
+        # Multi-turn thinking without tools drops history thinking (emits </think>),
+        # so only the active final turn after <think> is supervised.
+        self.assertEqual(
+            loss_spans("deepseek-v4.1-thinking", self.reasoning_multi_turn_messages[0]),
+            [
+                "Let me think. The Peace Hotel is located at the intersection of "
+                "Nanjing East Road and the Bund.</think>"
+                "The Peace Hotel is located at the intersection of Nanjing East Road "
+                "and the Bund.<｜end▁of▁sentence｜>",
+            ],
+        )
+        # Thinking with tools sets effective_drop=False, keeping <think> on every turn
+        # so both tool-call and answer turns are supervised while prompt tags stay masked.
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ]
+        tool_conv = [
+            {"role": "user", "content": "Weather in Tokyo?"},
+            {
+                "role": "assistant",
+                "reasoning_content": "Call weather tool.",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": {"city": "Tokyo"},
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "content": "Sunny 22C"},
+            {
+                "role": "assistant",
+                "reasoning_content": "Report sunny.",
+                "content": "It is sunny and 22C in Tokyo.",
+            },
+        ]
+        self.assertEqual(
+            loss_spans("deepseek-v4.1-thinking", tool_conv, tools=tools),
+            [
+                "Call weather tool.</think>\n\n"
+                "<｜DSML｜ calls>\n"
+                '<｜DSML｜ invoke name="get_weather">\n'
+                '<｜DSML｜ parameter name="city" string="true">Tokyo</｜DSML｜ parameter>\n'
+                "</｜DSML｜ invoke>\n"
+                "</｜DSML｜ calls><｜end▁of▁sentence｜>",
+                "Report sunny.</think>It is sunny and 22C in Tokyo.<｜end▁of▁sentence｜>",
+            ],
         )
 
     def test_deepseek_v41_template_matches_the_official_encoder(self):
         """The repository's chat_template.jinja against its Python encoder's golden cases."""
-        tokenizer = load_tokenizer("deepseek-ai/DeepSeek-V4.1-Flash")
+        tokenizer = load_tokenizer(
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            revision=self.DEEPSEEK_V41_REVISION,
+        )
         path = os.path.join(self.REF_DIR, "deepseek-v4.1_official-encoding-cases.json")
         with open(path, encoding="utf-8") as f:
             cases = json.load(f)
