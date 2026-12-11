@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import io
 import json
 import os
@@ -66,6 +67,7 @@ class FakeClient:
         self._response_index = 0
         self.prompts = []
         self.image_paths = []
+        self.chat_requests = []
         self.flushes = 0
 
     def flush_cache(self):
@@ -75,6 +77,13 @@ class FakeClient:
     def generate(self, prompt, sampling_params, image_path=None):
         self.prompts.append(prompt)
         self.image_paths.append(image_path)
+        return self._next_generation()
+
+    def chat(self, messages, sampling_params, enable_thinking=False):
+        self.chat_requests.append((copy.deepcopy(messages), enable_thinking))
+        return self._next_generation()
+
+    def _next_generation(self):
         if self._responses is not None:
             response = self._responses[self._response_index]
             self._response_index += 1
@@ -163,12 +172,39 @@ class TaskRunnerTest(unittest.TestCase):
         metrics = _runner(ChatTask(), client, warmup=False).run()
         self.assertEqual(metrics.num_samples, 1)
         self.assertEqual(metrics.num_requests, 2)
+        self.assertEqual(client.prompts, [])
+        system = {"role": "system", "content": "be brief"}
         self.assertEqual(
-            client.prompts,
+            client.chat_requests,
             [
-                "system:be brief | user:hi",
-                "system:be brief | user:hi | assistant:ok | user:again",
+                ([system, {"role": "user", "content": "hi"}], False),
+                (
+                    [
+                        system,
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "ok"},
+                        {"role": "user", "content": "again"},
+                    ],
+                    False,
+                ),
             ],
+        )
+
+    def test_multi_turn_keeps_reasoning_out_of_the_assistant_content(self):
+        client = FakeClient(
+            responses=[
+                Generation(text="42", completion_tokens=9, reasoning="6 * 7"),
+                Generation(text="because 6 * 7 = 42", completion_tokens=7),
+            ]
+        )
+        runner = _runner(ChatTask(), client, concurrency=1, warmup=False)
+        runner.enable_thinking = True
+        runner.run()
+        history, enable_thinking = client.chat_requests[1]
+        self.assertTrue(enable_thinking)
+        self.assertEqual(
+            history[2],
+            {"role": "assistant", "content": "42", "reasoning_content": "6 * 7"},
         )
 
     def test_no_speculation_leaves_accept_length_unset(self):
@@ -309,6 +345,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "system:sys | user:u1 | assistant:recorded-a1 | tool:tool-out",
             ],
         )
+        self.assertEqual(client.chat_requests, [])
         self.assertEqual(metrics.num_samples, 1)
         self.assertEqual(metrics.num_requests, 2)
         self.assertAlmostEqual(metrics.accept_length_macro, 3.5)
@@ -434,6 +471,7 @@ class ServerArgsTest(unittest.TestCase):
                 "server": {
                     "launch": True,
                     "base_url": "http://0.0.0.0:31000",
+                    "reasoning_parser": "qwen3",
                     "args": ["--tp-size", "2"],
                 },
                 "matrix": [
@@ -452,6 +490,7 @@ class ServerArgsTest(unittest.TestCase):
         self.assertEqual(args[args.index("--max-running-requests") + 1], "4")
         self.assertNotIn("--speculative-algorithm", args)
         self.assertIn("--trust-remote-code", args)
+        self.assertEqual(args[args.index("--reasoning-parser") + 1], "qwen3")
         self.assertEqual(args[-2:], ["--tp-size", "2"])
 
         args = build_server_args(config, spec)
@@ -646,6 +685,111 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         return
+
+
+class _ChatHandler(BaseHTTPRequestHandler):
+    bodies: list = []
+    reply: dict = {}
+
+    def do_POST(self):
+        length = int(self.headers["Content-Length"])
+        type(self).bodies.append((self.path, json.loads(self.rfile.read(length))))
+        payload = json.dumps(type(self).reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        return
+
+
+class ChatClientTest(unittest.TestCase):
+    def _chat(self, reply, enable_thinking=False):
+        handler = type("Handler", (_ChatHandler,), {"bodies": [], "reply": reply})
+        httpd = HTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        client = SGLangClient(f"http://127.0.0.1:{httpd.server_address[1]}")
+        generation = client.chat(
+            [{"role": "user", "content": "hi"}],
+            {"temperature": 0.0, "max_new_tokens": 64, "stop": ["\n\n"]},
+            enable_thinking,
+        )
+        return generation, handler.bodies
+
+    def test_chat_requests_spec_details_and_keeps_reasoning(self):
+        generation, bodies = self._chat(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "hello",
+                            "reasoning_content": "greet back",
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 12},
+                "sglext": {
+                    "spec_tokens_details": {
+                        "spec_verify_ct": 4,
+                        "spec_accept_length": 3.0,
+                        "spec_accept_rate": 0.0,
+                    }
+                },
+            },
+            enable_thinking=True,
+        )
+        self.assertEqual(
+            bodies,
+            [
+                (
+                    "/v1/chat/completions",
+                    {
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "chat_template_kwargs": {"enable_thinking": True},
+                        "return_spec_tokens_details": True,
+                        "min_p": 0.0,
+                        "repetition_penalty": 1.0,
+                        "temperature": 0.0,
+                        "max_completion_tokens": 64,
+                        "stop": ["\n\n"],
+                    },
+                )
+            ],
+        )
+        self.assertEqual(
+            generation,
+            Generation(
+                text="hello",
+                completion_tokens=12,
+                spec_verify_count=4,
+                spec_accept_length=3.0,
+                reasoning="greet back",
+            ),
+        )
+
+    def test_chat_zero_filled_or_missing_spec_details_read_as_absent(self):
+        message = {"role": "assistant", "content": "ok"}
+        for sglext in (
+            {"spec_tokens_details": {"spec_verify_ct": 0, "spec_accept_length": 0.0}},
+            None,
+        ):
+            reply = {
+                "choices": [{"message": message}],
+                "usage": {"completion_tokens": 1},
+            }
+            if sglext is not None:
+                reply["sglext"] = sglext
+            generation, _ = self._chat(reply)
+            self.assertIsNone(generation.spec_verify_count)
+            self.assertIsNone(generation.spec_accept_length)
+            self.assertIsNone(generation.reasoning)
+            self.assertEqual(generation.assistant_message(), message)
 
 
 class ManagedServerLifecycleTest(unittest.TestCase):

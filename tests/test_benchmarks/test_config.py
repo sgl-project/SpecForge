@@ -109,9 +109,11 @@ class BenchmarkConfigValidationTest(unittest.TestCase):
         base.update(fields)
         return BenchmarkConfig.model_validate(base)
 
-    def test_matrix_requires_launch(self):
+    def test_launch_only_settings_require_launch(self):
         with self.assertRaisesRegex(ValueError, "server.launch"):
             self._config(matrix=[{}])
+        with self.assertRaisesRegex(ValueError, "server.launch"):
+            self._config(server={"reasoning_parser": "qwen3"})
 
     def test_launch_defaults_to_a_baseline_matrix(self):
         config = self._config(server={"launch": True})

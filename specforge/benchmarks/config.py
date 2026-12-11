@@ -178,6 +178,10 @@ class ServerConfig(StrictModel):
     launch_timeout_seconds: int = Field(default=600, gt=0)
     #: Per-request HTTP timeout.
     request_timeout_seconds: int = Field(default=3600, gt=0)
+    #: ``--reasoning-parser`` for a launched server (e.g. ``qwen3``). Reasoning
+    #: models need it so live multi-turn history keeps reasoning separate from
+    #: the answer; a running server needs the same flag at its own launch.
+    reasoning_parser: Optional[str] = None
     #: Extra ``sglang.launch_server`` arguments passed through verbatim, e.g.
     #: ``["--tp-size", "2", "--mem-fraction-static", "0.8"]``.
     args: List[str] = Field(default_factory=list)
@@ -337,12 +341,17 @@ class BenchmarkConfig(StrictModel):
     plugins: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _check_matrix(self) -> "BenchmarkConfig":
+    def _check_launch_settings(self) -> "BenchmarkConfig":
         if not self.server.launch:
             if self.matrix is not None:
                 raise ValueError(
                     "matrix is only used when server.launch is true; a running "
                     "server is measured with its current configuration"
+                )
+            if self.server.reasoning_parser is not None:
+                raise ValueError(
+                    "server.reasoning_parser is only used when server.launch is "
+                    "true; start a running server with --reasoning-parser instead"
                 )
             return self
         if self.matrix is None:
@@ -401,6 +410,7 @@ CLI_FIELD_PATHS = {
     "name": "output.name",
     "trust_remote_code": "trust_remote_code",
     "enable_thinking": "enable_thinking",
+    "reasoning_parser": "server.reasoning_parser",
 }
 
 

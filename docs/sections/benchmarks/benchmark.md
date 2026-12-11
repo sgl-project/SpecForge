@@ -79,7 +79,7 @@ output:
 | --- | --- |
 | top level | `model` (tokenizer, chat template, served model), `draft_model`, `concurrency`, `warmup`, `enable_thinking`, `trust_remote_code`, `seed`, `plugins` |
 | `tasks[]` | `name`, `num_samples`, `subset`, `max_new_tokens`, `path` (for `jsonl` / file-backed tasks), `options` (task-specific kwargs) |
-| `server` | `base_url`, `launch`, `launch_timeout_seconds`, `request_timeout_seconds`, `args` (verbatim `sglang.launch_server` flags), `env` |
+| `server` | `base_url`, `launch`, `launch_timeout_seconds`, `request_timeout_seconds`, `reasoning_parser` (`--reasoning-parser` for launched servers), `args` (verbatim `sglang.launch_server` flags), `env` |
 | `matrix[]` | `label`, `batch_size`, `algorithm` (`EAGLE`, `EAGLE3`, `DFLASH`, `DSPARK`), `draft_model` (per-entry override), `steps`, `topk`, `draft_tokens` (EAGLE-family), `block_size` (DFlash/DSpark), `args` (per-entry SGLang flags); an entry without `algorithm`/`steps` is the target-only baseline |
 | `sampling` | `temperature`, `top_p`, `top_k` (default `-1`, disabled; `1` is greedy at any temperature), `max_new_tokens` (global override replacing each task's default when set; per-task `tasks[].max_new_tokens` still wins) |
 | `output` | `dir`, `name` |
@@ -111,11 +111,26 @@ YAML entry above. `--list-tasks` prints the registry.
 | `livecodebench` | livecodebench/code_generation | no |
 | `jsonl` | local `.jsonl` file (`path`, single-turn or multi-turn) | no |
 
-Prompts are rendered client-side with the target tokenizer's chat template and
-sent to `/generate`, the endpoint that returns speculative-decoding telemetry.
-Multi-turn tasks replay each assistant reply into the next turn. `mmstar` emits
+Single-turn prompts and recorded message prefixes are rendered client-side with
+the target tokenizer's chat template and sent to `/generate`. `mmstar` emits
 multimodal `{"type": "image"}` content blocks for vision-language chat templates
 and passes the image path as `image_data`.
+
+Live multi-turn conversations (`mtbench`, and `jsonl` rows with several user
+turns) go through `/v1/chat/completions`, and each reply returns to the next
+turn as the server's structured assistant message. The server renders the chat
+template with `enable_thinking`. The client requests
+`return_spec_tokens_details` so speculative telemetry matches `/generate`, and
+sends `min_p: 0` and `repetition_penalty: 1` so the server does not fill them
+from the model's `generation_config` and both endpoints sample alike. For
+reasoning models, launch the server with `--reasoning-parser` (or set
+`server.reasoning_parser` / `--reasoning-parser` when the benchmark launches
+it). The reply's reasoning then stays in `reasoning_content` and the next turn
+renders it where the model's template expects. Without a parser the server
+returns the whole reply as `content`. The client sends each reply back in the
+fields the server's parser produced, including a reply cut off by
+`max_new_tokens` before its reasoning ends, so thinking runs need a
+`max_new_tokens` that covers the reasoning.
 
 ### Benchmarking a local JSONL file
 
@@ -173,7 +188,7 @@ tasks:
   With `warmup: true` (the default) one concurrency-sized batch runs first,
   untimed, and the prefix cache is flushed before measuring.
 - **accept_macro** is the request-level mean acceptance length: the unweighted
-  average of each `/generate` request's mean acceptance length (`mean_i(tau_i)`)
+  average of each request's mean acceptance length (`mean_i(tau_i)`)
   across requests that underwent at least one verification (for multi-turn
   tasks, each generation turn is one request).
 - **accept_micro** is the step-level mean acceptance length: total accepted

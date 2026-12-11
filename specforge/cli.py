@@ -370,6 +370,11 @@ def export(
 @click.option("--name", default=None, help="Report file name prefix.")
 @click.option("--trust-remote-code", is_flag=True, default=None)
 @click.option("--enable-thinking", is_flag=True, default=None)
+@click.option(
+    "--reasoning-parser",
+    default=None,
+    help="SGLang --reasoning-parser for launched servers (e.g. qwen3).",
+)
 @click.option("--list-tasks", is_flag=True, help="Print the available tasks and exit.")
 @click.argument("overrides", nargs=-1)
 def benchmark(
