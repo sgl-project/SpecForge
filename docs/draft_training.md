@@ -34,9 +34,13 @@ plus a frozen head. Omitting a term preserves its algorithm default. Selector,
 confidence, refinement and alignment supervision remain owned by the algorithm.
 Weighting accepts `uniform`, `exponential` (gamma), `geometric` (factor),
 `dpace`, `dpace-cumulative-confidence-only`, `dpace-continuation-value-only`
-(alpha, default 0.5), or [D-PAL](/concepts/dpal) (`kind: dpal`,
+(alpha, default 0.5), [D-PAL](/concepts/dpal) (`kind: dpal`,
 alpha default 0.3, requiring `acceptance_chain` and `teacher_logits`, validated
-on DFlash).
+on DFlash), or end-to-end TV weighting (`kind: e2e_tv`, alpha default 0.0,
+requiring `acceptance_chain` and `teacher_logits`; pairs with linear `tv` or
+`lk_tv` (`target: teacher`) for the exact first-order gradient of negative
+expected accepted length, or with teacher-overlap hybrids `lk`, `lk_lambda`
+(`target: teacher`), or `ce_l1` for cold-start bootstrapping).
 Omitting it preserves block loss decay and EAGLE's geometric factor of 0.8.
 An explicit weighting replaces that default; EAGLE does not apply another depth
 factor, and `loss_decay_gamma` or `depth_decay` given with it is rejected, rather than silently ignored. EAGLE/P-EAGLE apply weighting to rollout depth; MTP proposes one token per
@@ -251,18 +255,32 @@ The preset `specforge/config/draft/presets/qwen3-8b-moe-dspark.yaml` with its
 recipe trains a DSpark draft whose every FFN is a MoE of 8 experts with top-1
 routing.
 
-Load balancing is DeepSeek-V3's aux-loss-free bias update. The DFlash and DSpark
-objectives take `bias_update_rate` in `training.objective_options` (`0`, the
-default, keeps the bias fixed; the recipe uses `0.001`). Every training forward
-counts the tokens of kept blocks each MoE layer routed to each expert and returns
-them as the after-step statistic `moe_expert_counts`; the step runner sums the
-counts over the optimizer window and the ranks and, once the update is applied,
-moves every router's `expert_bias` by that rate toward the under-loaded experts
-with a zero-mean sign step. The bias shifts which experts are chosen, not their
-weights, and the objective issues no collective of its own. `moe/step_balance`
-reports the dispatch's balance: 1 when uniform, E / K when the same K experts
-take every token. While balancing is on, `bias_update_rate` is part of the
-resume contract.
+Load balancing offers two independent knobs on DFlash and DSpark MoE drafts,
+both off (`0`) by default and both issuing no objective collectives:
+
+- **Aux-loss-free bias update** (`training.objective_options.bias_update_rate`,
+  recipe `0.001`): requires `router.expert_bias: true` and unfrozen routers.
+  Every training forward counts kept-block tokens routed to each expert per MoE
+  layer and emits `moe_expert_counts` as an after-step statistic; the step
+  runner sums counts across micro-batches and ranks and, after the optimizer
+  step, moves each router's fp32 `expert_bias` toward under-loaded experts with
+  a zero-mean sign step. The bias shifts expert selection only, not weights.
+- **Auxiliary load-balance loss** (`training.loss.terms.moe_balance.coefficient`,
+  recipe `0.005`): DeepSeek-V3's sequence/forward-local balance loss
+  `E * sum_e share_e * P_e` averaged across MoE layers (1 when uniform), using
+  L1-normalized router scores over kept tokens so `sigmoid` and `softmax`
+  routers normalize identically. Works with or without `expert_bias` and
+  composes with `bias_update_rate`. Folded once per forward at the tail of
+  `execute_batch` so chunking, trimming, and D-PACE stay intact: under `window`
+  reduction (DFlash) each micro-batch's scalar is weighted by the batch
+  denominator; under `microbatch` reduction (DSpark) it joins `result.terms`
+  with denominator 1. Logged as `moe_balance`.
+
+While either balancer is enabled, `moe/step_balance` reports the dispatch's
+pooled balance (1 when uniform, `E / K` when collapsed). Each knob joins the
+resume contract only while non-zero (`bias_update_rate` in
+`canonical_objective_options`, `moe_balance` in `canonical_loss`), leaving
+dense and disabled runs unchanged.
 
 ### Loss execution
 
@@ -298,8 +316,9 @@ CE/L1 components. Omitted terms retain algorithm defaults.
 
 | Algorithm | Terms |
 | --- | --- |
-| DFlash, EAGLE3, P-EAGLE, MTP | token |
-| DSpark | token, confidence |
+| DFlash | token, moe_balance |
+| EAGLE3, P-EAGLE, MTP | token |
+| DSpark | token, confidence, moe_balance |
 | DFlash2 | token, selector |
 | DSpine | token, refinement, alignment |
 | Domino | base, final |
@@ -563,9 +582,15 @@ whole-set count only to rescale to a fixed denominator. A prediction set with a
 registered formula.
 
 
-All objective terms live in `LossPlan.terms`. By default the executor runs its
-groups directly. Algorithms with dependent computations supply
-`Predictions.compute(calc)`, executed inside each chunk and checkpoint replay:
+Per-position objective terms live in `LossPlan.terms` (`in_plan=True`).
+Pre-computed forward-level scalar terms (`in_plan=False`, such as `moe_balance`)
+travel in `PredictionBatch.aux_losses` as `AuxLoss(value, coefficient)` and are
+folded into `ObjectiveResult` once at the end of `execute_batch` after chunk
+reduction, keeping projection chunking, trimming, and chain weighting intact;
+`ObjectiveModel.forward` verifies that `aux_losses` matches the configured
+active non-plan terms. By default the executor runs `LossPlan` groups directly.
+Algorithms with dependent computations supply `Predictions.compute(calc)`,
+executed inside each chunk and checkpoint replay:
 
 - `calc.run((0,))` executes a declared term (or a joint group).
 - `calc.evaluate(key, loss, logits, labels, teacher=...)` requests per-position

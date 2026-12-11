@@ -150,6 +150,13 @@ def resolve_run(cfg, *, target_config=None):
         cfg.training.anchor_sampling,
         cfg.training.seed,
     )
+    from specforge.algorithms.objectives.moe_balance import validate_balancing_draft
+
+    validate_balancing_draft(
+        draft,
+        resolved.statistics_settings,
+        balance_term="moe_balance" in resolved.losses.aux_coefficients,
+    )
     from specforge.lr_scheduler import registered_lr_schedulers, validate_scheduler_spec
     from specforge.optimizer import (
         registered_optimizers,
@@ -224,6 +231,15 @@ def resolve_run(cfg, *, target_config=None):
         or cfg.training.attention_backend != "usp"
     ):
         raise ValueError("sequence parallelism requires an objective supporting USP")
+    if (
+        cfg.training.sp_ring_size > 1
+        and not requirements.supports_ring_sequence_parallel
+    ):
+        raise ValueError(
+            f"objective {objective!r} does not yet support ring sequence parallelism "
+            f"(training.sp_ring_size={cfg.training.sp_ring_size}); "
+            "set training.sp_ring_size=1 to use Ulysses SP"
+        )
     refuse_chain_weighting_over_sequence_shards(resolved.weighting, sp_size=sp_size)
     # Retain the established strategy name for data/rendezvous identifiers.
     options = asdict(resolved.objective)
@@ -256,7 +272,11 @@ def resolve_run(cfg, *, target_config=None):
             mode=FeatureMode.OFFLINE,
             modality="text",
             required_tensors=frozenset(keys),
-            optional_tensors=frozenset({"attention_mask"}),
+            optional_tensors=frozenset(
+                {"attention_mask", "position_ids"}
+                if family == "eagle3"
+                else {"attention_mask"}
+            ),
             allowed_target_representations=representations,
             default_target_representation=target_repr,
             storage=storage,
@@ -282,7 +302,15 @@ def resolve_run(cfg, *, target_config=None):
             canonical_data.build_normalizer,
             keys=keys,
             loss_mask_filter=loss_mask_filter,
-            overlap=getattr(resolved.objective, "ttt_length", 1),
+            overlap=(
+                0
+                if requirements.samples_anchors
+                else getattr(resolved.objective, "ttt_length", 1)
+            ),
+            require_right_padding=(
+                family == "eagle3"
+                and cfg.training.attention_backend in ("fa", "flex_attention")
+            ),
         ),
         build_collator=partial(canonical_data.build_collator, keys=keys),
         capture_layout=layout,
@@ -534,16 +562,39 @@ def build_bundle(cfg, algorithm, topology):
             if getattr(cfg.model, field) != ModelConfig.model_fields[field].default
         },
     )
+    sequence_parallel = None
+    model_backend = cfg.training.attention_backend
+    use_flex_recompile_limit = cfg.training.attention_backend == "flex_attention"
+    if cfg.training.attention_backend == "usp":
+        from .sequence_parallel import sequence_parallel_groups
+
+        sequence_parallel = sequence_parallel_groups(topology)
+        if draft.architecture == "Eagle3DraftModel":
+            model_backend = "eager"
+        else:
+            from specforge.modeling.draft.layers.attention.backends import (
+                EagerAttentionBackend,
+                FlexAttentionBackend,
+                USPAttentionBackend,
+            )
+
+            local_backend = (
+                FlexAttentionBackend()
+                if device.type != "cpu"
+                else EagerAttentionBackend()
+            )
+            model_backend = USPAttentionBackend(
+                sequence_parallel=sequence_parallel,
+                local_backend=local_backend,
+            )
+            use_flex_recompile_limit = isinstance(local_backend, FlexAttentionBackend)
+
     common = dict(
         target=target_weights,
         draft=draft,
         device=device,
         dtype=dtype,
-        backend=(
-            "eager"
-            if cfg.training.attention_backend == "usp"
-            else cfg.training.attention_backend
-        ),
+        backend=model_backend,
         cache_dir=cfg.model.cache_dir,
     )
     if source:
@@ -612,7 +663,7 @@ def build_bundle(cfg, algorithm, topology):
     use_fused_conv = configure_kernels(
         model, use_liger=use_liger, use_fused_conv=cfg.model.use_fused_conv
     )
-    if cfg.training.attention_backend == "flex_attention":
+    if use_flex_recompile_limit:
         _raise_flex_recompile_limit()
     if hasattr(model, "vocabulary") and cfg.model.vocab_mapping_path:
         mapping = torch.load(
@@ -627,11 +678,6 @@ def build_bundle(cfg, algorithm, topology):
                 "vocab_mapping_path disagrees with the loaded draft vocabulary"
             )
         model.vocabulary.load_mapping(t2d=mapping["t2d"], d2t=mapping["d2t"])
-    sequence_parallel = None
-    if cfg.training.attention_backend == "usp":
-        from .sequence_parallel import sequence_parallel_groups
-
-        sequence_parallel = sequence_parallel_groups(topology)
     runtime = build_objective_model(
         model,
         **_objective_settings(cfg),

@@ -9,7 +9,7 @@ from specforge.config.draft.architecture.features import TargetFeatureSpec
 
 from ..backbone import DraftBackbone
 from ..layers import DecoderLayer, build_component, component_builder
-from ..layers.attention.backends import AttentionPreparationScope
+from ..layers.attention.backends import AttentionBackend, AttentionPreparationScope
 from ..layers.rope import build_rotary
 from .target_features import TargetFeatureFusion
 from .tokens import build_token_modules
@@ -40,7 +40,7 @@ class DecoderBackbone(DraftBackbone):
 
 
 def build_decoder_backbone(
-    config: DraftConfig, *, backend: str, device=None, dtype=None
+    config: DraftConfig, *, backend: str | AttentionBackend, device=None, dtype=None
 ) -> DraftBackbone:
     """Build an H→H stack with independent parameters per layer.
 
@@ -118,12 +118,17 @@ def build_decoder_backbone(
                     layer_index=index, sublayer="mlp", **options
                 ),
                 sublayer_conv=conv,
+                mlp_output_clip=layer.mlp_output_clip,
                 **options,
             )
         )
     return DecoderBackbone(
         layers,
-        final_norm=build_component("norm", config.norm_config, **options),
+        final_norm=(
+            None
+            if residual.skips_final_norm
+            else build_component("norm", config.norm_config, **options)
+        ),
         rotary=rotary,
         residual=residual,
     )
@@ -133,7 +138,7 @@ def build_target_context_modules(
     config: DraftConfig,
     target_features: TargetFeatureSpec,
     *,
-    backend: str,
+    backend: str | AttentionBackend,
     device=None,
     dtype=None,
 ) -> tuple[DraftBackbone, TargetFeatureFusion, nn.Module, nn.Module]:

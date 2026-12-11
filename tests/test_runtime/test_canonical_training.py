@@ -85,12 +85,12 @@ def write_features(root, draft):
         )
 
 
-def moe_draft_config(intermediate_size=16):
+def moe_draft_config(intermediate_size=16, *, expert_bias=True):
     node = moe_spec(
         experts=expert_spec(intermediate_size),
         shared_expert=expert_spec(16),
         shared_expert_gate=True,
-        router=router_spec(expert_bias=True),
+        router=router_spec(expert_bias=expert_bias),
     )
     return draft_config(
         mlp_configs={
@@ -105,7 +105,20 @@ def moe_draft_config(intermediate_size=16):
     )
 
 
-def moe_run_config(target, draft, bias_update_rate=0.0):
+def moe_run_config(target, draft, bias_update_rate=0.0, aux_loss_coef=0.0):
+    training = {
+        "attention_backend": "eager",
+        "max_steps": 1,
+        "total_steps": 2,
+        "save_interval": 1,
+        "log_interval": 1,
+        "objective_options": {
+            "num_anchors": 2,
+            "bias_update_rate": bias_update_rate,
+        },
+    }
+    if aux_loss_coef:
+        training["loss"] = {"terms": {"moe_balance": {"coefficient": aux_loss_coef}}}
     return run_config(
         target,
         draft,
@@ -113,17 +126,7 @@ def moe_run_config(target, draft, bias_update_rate=0.0):
             "target_model_path": str(target),
             "torch_dtype": "float32",
         },
-        training={
-            "attention_backend": "eager",
-            "max_steps": 1,
-            "total_steps": 2,
-            "save_interval": 1,
-            "log_interval": 1,
-            "objective_options": {
-                "num_anchors": 2,
-                "bias_update_rate": bias_update_rate,
-            },
-        },
+        training=training,
     )
 
 
@@ -450,6 +453,8 @@ class CanonicalTrainingTest(unittest.TestCase):
                 ("lk_lambda", "dpace"),
                 ("ce", "dpal"),
                 ("renyi_half", "dpal"),
+                ("lk", "e2e_tv"),
+                ("tv", "e2e_tv"),
             ):
                 with self.subTest(loss=kind, weighting=weighting):
                     loss = {"kind": kind}
@@ -470,7 +475,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                         algorithm=resolved.algorithm,
                         topology=Topology(),
                     )
-                    needs_teacher = kind != "ce" or weighting == "dpal"
+                    needs_teacher = kind != "ce" or weighting in ("dpal", "e2e_tv")
                     layout = resolved.algorithm.providers.offline_for(
                         "text"
                     ).capture_layout
@@ -671,12 +676,12 @@ class CanonicalTrainingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly match"):
                 resolve_run(Config.model_validate(raw))
 
-    def _train_and_resume_moe(self, root, bias_update_rate=0.0):
+    def _train_and_resume_moe(self, root, bias_update_rate=0.0, aux_loss_coef=0.0):
         topology = self._init_group(root)
         target = target_directory(root)
         draft = moe_draft_config()
         write_features(root, draft)
-        cfg = moe_run_config(target, draft, bias_update_rate)
+        cfg = moe_run_config(target, draft, bias_update_rate, aux_loss_coef)
         build_application_run(cfg, topology=topology).run()
         checkpoint = root / "output" / "specforge-run-step1"
         model = load_draft(checkpoint, target=target, dtype=torch.float32)
@@ -719,20 +724,90 @@ class CanonicalTrainingTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "canonical_objective_options"):
             build_application_run(Config.model_validate(raw), topology=topology).run()
+        raw["training"]["objective_options"]["bias_update_rate"] = bias_update_rate
+        raw["training"]["loss"] = {
+            "terms": {"moe_balance": {"coefficient": 0.0 if aux_loss_coef else 0.01}}
+        }
+        with self.assertRaisesRegex(ValueError, "canonical_loss"):
+            build_application_run(Config.model_validate(raw), topology=topology).run()
 
     def test_resolve_run_keeps_balancing_options_out_of_dense_defaults(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             target = target_directory(root)
             dense_cfg = run_config(target, draft_config())
-            resolved_dense = resolve_run(dense_cfg).config
+            resolved_dense = resolve_run(dense_cfg)
             self.assertNotIn(
-                "bias_update_rate", resolved_dense.training.objective_options
+                "bias_update_rate", resolved_dense.config.training.objective_options
             )
-            moe_cfg = moe_run_config(target, moe_draft_config(), bias_update_rate=0.001)
-            resolved_moe = resolve_run(moe_cfg).config
+            dense_bundle = build_model_bundle(
+                resolved_dense.config,
+                algorithm=resolved_dense.algorithm,
+                topology=Topology(),
+            )
+            dense_contract = dense_bundle.strategy_kwargs.resume_contract
+            self.assertNotIn("moe_balance", dense_contract["canonical_loss"]["terms"])
+            self.assertNotIn(
+                "bias_update_rate", dense_contract["canonical_objective_options"]
+            )
+            # Early draft validation refuses incompatible balancing before startup.
+            for bad_cfg, pattern in (
+                (
+                    moe_run_config(target, draft_config(), bias_update_rate=0.001),
+                    "MoE layers",
+                ),
+                (
+                    moe_run_config(target, draft_config(), aux_loss_coef=0.01),
+                    "MoE layers",
+                ),
+                (
+                    moe_run_config(
+                        target,
+                        moe_draft_config(expert_bias=False),
+                        bias_update_rate=0.001,
+                    ),
+                    "expert_bias",
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    resolve_run(bad_cfg)
+            # Aux-only works without expert_bias and joins canonical_loss only.
+            aux_only = resolve_run(
+                moe_run_config(
+                    target, moe_draft_config(expert_bias=False), aux_loss_coef=0.01
+                )
+            )
+            aux_contract = build_model_bundle(
+                aux_only.config, algorithm=aux_only.algorithm, topology=Topology()
+            ).strategy_kwargs.resume_contract
             self.assertEqual(
-                resolved_moe.training.objective_options["bias_update_rate"], 0.001
+                aux_contract["canonical_loss"]["terms"]["moe_balance"]["coefficient"],
+                0.01,
+            )
+            self.assertNotIn(
+                "bias_update_rate", aux_contract["canonical_objective_options"]
+            )
+            # Both enabled: each records under its own resume-contract key.
+            both = resolve_run(
+                moe_run_config(
+                    target,
+                    moe_draft_config(),
+                    bias_update_rate=0.001,
+                    aux_loss_coef=0.01,
+                )
+            )
+            self.assertEqual(
+                both.config.training.objective_options["bias_update_rate"], 0.001
+            )
+            both_contract = build_model_bundle(
+                both.config, algorithm=both.algorithm, topology=Topology()
+            ).strategy_kwargs.resume_contract
+            self.assertEqual(
+                both_contract["canonical_objective_options"]["bias_update_rate"], 0.001
+            )
+            self.assertEqual(
+                both_contract["canonical_loss"]["terms"]["moe_balance"]["coefficient"],
+                0.01,
             )
 
     @unittest.skipUnless(torch.cuda.is_available(), "FSDP integration requires CUDA")
@@ -765,6 +840,7 @@ class CanonicalTrainingTest(unittest.TestCase):
             self.assertTrue(
                 set(BALANCING_OPTIONS).isdisjoint(state["canonical_objective_options"])
             )
+            self.assertNotIn("moe_balance", state["canonical_loss"]["terms"])
             raw = cfg.model_dump()
             raw.update(draft=None, resume=str(checkpoint))
             raw["training"]["max_steps"] = 2
@@ -779,9 +855,11 @@ class CanonicalTrainingTest(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "FSDP integration requires CUDA")
     def test_moe_draft_trains_saves_and_resumes(self):
-        # The bias moves, is saved and moves again after resume.
+        # The bias moves, aux loss trains the gate, and resume restores both contracts.
         with TemporaryDirectory() as temp:
-            self._train_and_resume_moe(Path(temp), bias_update_rate=0.001)
+            self._train_and_resume_moe(
+                Path(temp), bias_update_rate=0.001, aux_loss_coef=0.01
+            )
 
     def test_dspine_replay_uses_window_ce_and_restores_rng(self):
         from specforge.algorithms.objectives import build_objective_model

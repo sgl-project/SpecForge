@@ -46,6 +46,7 @@ SGLANG_LAUNCHER_OWNED_FLAGS: Mapping[str, str] = {
     "--speculative-algorithm": "the algorithm's capture contract (plugin backend)",
     "--enable-return-aux-hidden-states": "the algorithm's capture contract",
     "--return-aux-hidden-state-layer-ids": "the algorithm's capture contract",
+    "--return-aux-hidden-state-source": "the algorithm's capture contract",
     "--enable-return-mtp-hidden-states": "the algorithm's capture contract",
     "--return-hidden-states-mode": "the capture launcher (full prefill capture)",
     "--enable-return-hidden-states": "the capture launcher (full prefill capture)",
@@ -1091,6 +1092,11 @@ class TrainingConfig(StrictConfigModel):
     #: gradient buffers across micro-batches and gives FSDP1 parity.
     gradient_dtype: Optional[Literal["bfloat16", "float16", "float32"]] = None
     ddp_bucket_cap_mb: Optional[float] = Field(default=None, gt=0)
+    #: ``fsdp2`` with ``NO_SHARD`` only: every that many optimizer steps, stop
+    #: the run when the ranks' copies of a trainable parameter differ. ``NO_SHARD``
+    #: never resynchronizes the copies, so they stay equal only while every rank
+    #: computes bit-identical updates. 0 never checks.
+    replica_check_interval: int = Field(default=0, ge=0)
     optimizer: str = Field(default="adamw", min_length=1)
     optimizer_options: dict = Field(default_factory=dict)
     param_group_policy: str = Field(default="default", min_length=1)
@@ -1169,11 +1175,26 @@ class TrainingConfig(StrictConfigModel):
                 "training.sp_ulysses_size/sp_ring_size require "
                 "training.attention_backend=usp"
             )
+        from specforge.optimizer import optimizer_requires_fsdp2
+
+        if optimizer_requires_fsdp2(self.optimizer) and self.runtime_name != "fsdp2":
+            raise ValueError(
+                f"training.optimizer={self.optimizer!r} is fsdp2-only and "
+                "requires training.runtime='fsdp2'"
+            )
         if self.runtime_name == "fsdp2" and self.optimizer_cpu_offload:
             raise ValueError(
                 "training.runtime=fsdp2 keeps the fp32 masters in the "
                 "parameters; training.optimizer_cpu_offload has no copy to "
                 "move to the host. Set training.runtime=fsdp to keep the offload."
+            )
+        if self.replica_check_interval and not (
+            self.runtime_name == "fsdp2" and self.fsdp_sharding == "NO_SHARD"
+        ):
+            raise ValueError(
+                "training.replica_check_interval compares the copies that "
+                "training.runtime=fsdp2 keeps on every rank under "
+                "training.fsdp_sharding=NO_SHARD; this run keeps none to compare"
             )
         return self
 

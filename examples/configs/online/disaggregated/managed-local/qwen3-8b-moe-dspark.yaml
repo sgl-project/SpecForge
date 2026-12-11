@@ -43,6 +43,9 @@ training:
       # This preset has no confidence head: the term stays off.
       confidence:
         coefficient: 0.0
+      # Auxiliary load-balance loss paired with expert-bias balancing.
+      moe_balance:
+        coefficient: 0.005
   weighting:
     kind: exponential
     gamma: 7.0

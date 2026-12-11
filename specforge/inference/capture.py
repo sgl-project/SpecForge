@@ -42,6 +42,7 @@ class CaptureConfig:
     draft_vocab_size: Optional[int] = None
     vocab_map_version: Optional[str] = None
     mtp_hidden_size: Optional[int] = None
+    target_hidden_source: Optional[str] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -56,6 +57,7 @@ class CaptureConfig:
         draft_vocab_size: Optional[int] = None,
         vocab_map_version: Optional[str] = None,
         mtp_hidden_size: Optional[int] = None,
+        target_hidden_source: Optional[str] = None,
     ) -> "CaptureConfig":
         return cls(
             feature_names=frozenset(required_features),
@@ -66,6 +68,7 @@ class CaptureConfig:
             draft_vocab_size=draft_vocab_size,
             vocab_map_version=vocab_map_version,
             mtp_hidden_size=mtp_hidden_size,
+            target_hidden_source=target_hidden_source,
         )
 
     @property
@@ -88,6 +91,7 @@ def _verify_capture_shapes(
     *,
     sample_id: str,
     recorded_aux_layer_ids: Optional[Tuple[int, ...]] = None,
+    recorded_hidden_source: Optional[str] = None,
     aux_feature_name: str = "hidden_state",
     target_feature_name: str = "target",
     mtp_feature_name: Optional[str] = None,
@@ -100,7 +104,7 @@ def _verify_capture_shapes(
             f"got {sorted(shapes)}; requested {sorted(capture.feature_names)}"
         )
 
-    # (2) recorded aux-layer IDs == requested
+    # (2) recorded aux-layer IDs and hidden source == requested
     if recorded_aux_layer_ids is not None:
         if tuple(recorded_aux_layer_ids) != capture.aux_hidden_state_layer_ids:
             raise CaptureMismatchError(
@@ -108,6 +112,14 @@ def _verify_capture_shapes(
                 f"{tuple(recorded_aux_layer_ids)} != requested "
                 f"{capture.aux_hidden_state_layer_ids}"
             )
+    if (
+        capture.target_hidden_source is not None or recorded_hidden_source is not None
+    ) and recorded_hidden_source != capture.target_hidden_source:
+        raise CaptureMismatchError(
+            f"[{sample_id}] aux hidden source mismatch: recorded "
+            f"{recorded_hidden_source!r} != requested "
+            f"{capture.target_hidden_source!r}"
+        )
 
     # (3) aux width == len(aux_layer_ids) * target_hidden_size
     if aux_feature_name in shapes and capture.aux_hidden_state_layer_ids:
@@ -172,6 +184,7 @@ def verify_capture(
     *,
     sample_id: str,
     recorded_aux_layer_ids: Optional[Tuple[int, ...]] = None,
+    recorded_hidden_source: Optional[str] = None,
     aux_feature_name: str = "hidden_state",
     target_feature_name: str = "target",
     mtp_feature_name: Optional[str] = None,
@@ -186,6 +199,7 @@ def verify_capture(
         capture,
         sample_id=sample_id,
         recorded_aux_layer_ids=recorded_aux_layer_ids,
+        recorded_hidden_source=recorded_hidden_source,
         aux_feature_name=aux_feature_name,
         target_feature_name=target_feature_name,
         mtp_feature_name=mtp_feature_name,
@@ -198,6 +212,7 @@ def verify_capture_specs(
     *,
     sample_id: str,
     recorded_aux_layer_ids: Optional[Tuple[int, ...]] = None,
+    recorded_hidden_source: Optional[str] = None,
     aux_feature_name: str = "hidden_state",
     target_feature_name: str = "target",
     mtp_feature_name: Optional[str] = None,
@@ -208,6 +223,7 @@ def verify_capture_specs(
         capture,
         sample_id=sample_id,
         recorded_aux_layer_ids=recorded_aux_layer_ids,
+        recorded_hidden_source=recorded_hidden_source,
         aux_feature_name=aux_feature_name,
         target_feature_name=target_feature_name,
         mtp_feature_name=mtp_feature_name,

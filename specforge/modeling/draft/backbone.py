@@ -52,13 +52,17 @@ class DraftBackbone(nn.Module):
         self,
         layers: Sequence[nn.Module],
         *,
-        final_norm: nn.Module,
+        final_norm: nn.Module | None,
         rotary: Sequence[nn.Module | None],
         residual: ResidualStreams,
     ):
         super().__init__()
         if not layers or len(rotary) != len(layers):
             raise ValueError("backbone requires layers and one rotary entry per layer")
+        if final_norm is None and not residual.skips_final_norm:
+            raise ValueError(
+                "backbone requires final_norm unless residual skips final norm"
+            )
         self.layers = nn.ModuleList(layers)
         self.final_norm = final_norm
         self.rotary = nn.ModuleList(rotary)
@@ -140,7 +144,8 @@ class DraftBackbone(nn.Module):
         self._check_state(state)
         if state.next_layer != self.num_layers:
             raise ValueError("finalize requires every layer to have run")
-        return self.final_norm(self.residual.reduce(state.hidden))
+        reduced = self.residual.reduce(state.hidden)
+        return reduced if self.final_norm is None else self.final_norm(reduced)
 
     def forward(
         self,
