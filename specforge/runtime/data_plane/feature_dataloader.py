@@ -551,12 +551,23 @@ class FeatureDataLoader:
                 # An empty buffer means the worker is still leasing refs:
                 # producer-bound wait. Time spent resolving an already
                 # submitted future is transfer-bound wait.
-                wait_started = time.perf_counter()
                 try:
-                    item = state.buffer.get(timeout=_PREFETCH_POLL_S)
+                    item = state.buffer.get_nowait()
                 except queue_module.Empty:
-                    self._perf_add(wait_producer_s=time.perf_counter() - wait_started)
-                    continue
+                    wait_started = time.perf_counter()
+                    try:
+                        while not state.stop.is_set():
+                            try:
+                                item = state.buffer.get(timeout=_PREFETCH_POLL_S)
+                                break
+                            except queue_module.Empty:
+                                continue
+                        else:
+                            return
+                    finally:
+                        self._perf_add(
+                            wait_producer_s=time.perf_counter() - wait_started
+                        )
                 if item is eos:
                     return
                 if isinstance(item, BaseException):
