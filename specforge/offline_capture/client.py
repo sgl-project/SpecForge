@@ -15,6 +15,9 @@ from specforge.inference.adapters.server_capture import (
 )
 from specforge.inference.capture import CaptureConfig
 from specforge.runtime.contracts import PromptTask
+from specforge.runtime.data_plane.feature_store import (
+    retry_feature_store_sample_removals,
+)
 
 
 def _server_info(url, timeout):
@@ -183,14 +186,25 @@ class OfflineCaptureClient:
         ]
         adapter = self.adapters[self._next_server % len(self.adapters)]
         self._next_server += 1
+        sample_keys = [f"{self.run_id}:{task.task_id}" for task in tasks]
         with ExitStack() as cleanup:
             # Register cleanup before HTTP to cover lost responses and partial
             # adoption when validating a batched response raises midway.
+            # LIFO order: release -> abort -> discard_external_attempts ->
+            # force-remove -> gc.
+            cleanup.callback(self.store.gc)
+            # get() leaves each object under Mooncake's read lease, so plain
+            # removes in release()/abort() fail (-706) and gc() would spend its
+            # bounded retries inside that lease. The offline client is the sole
+            # reader, so force-remove once the batch exits (normal or error).
+            cleanup.callback(
+                retry_feature_store_sample_removals, self.store, sample_keys
+            )
             cleanup.callback(self.store.discard_external_attempts)
-            for task in tasks:
+            for key in sample_keys:
                 cleanup.callback(
                     self.store.abort,
-                    f"{self.run_id}:{task.task_id}",
+                    key,
                     reason="offline-finished",
                 )
             refs = adapter.produce_refs(tasks, capture=self.contract)
@@ -203,7 +217,6 @@ class OfflineCaptureClient:
                 cleanup.callback(self.store.release, handle, reason="offline-finished")
                 rows.append(tensors)
             yield rows
-        self.store.gc()
 
     def close(self):
         if self._closed:
