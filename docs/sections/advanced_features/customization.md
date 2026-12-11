@@ -117,8 +117,9 @@ attention_configs:
     attention_dropout: 0.0
 ```
 
-The sink needs the attention's log-sum-exp, so this node trains on `eager` or
-`flex_attention` and refuses `sdpa`.
+The sink needs a differentiable attention log-sum-exp, so this node trains on
+`eager`, `flex_attention`, or Ulysses `usp` (`sp_ring_size=1` with an LSE-capable
+local backend), and refuses `sdpa` and `fa`.
 
 `residual_config` sets the residual layout of the whole model. `standard` is one
 stream. `mhc` is DeepSeek's manifold-constrained hyper-connections: every sublayer

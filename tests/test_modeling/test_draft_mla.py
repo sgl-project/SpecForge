@@ -11,17 +11,38 @@ import torch
 
 from specforge.config.draft.attention import DeepseekV4AttentionSpec, MLASpec
 from specforge.config.draft.codec.components import decode_component
+from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.config.draft.registry import _SCHEMAS, register_component_schema
 from specforge.config.draft.residual import StandardResidualSpec
 from specforge.config.draft.rope import DefaultRoPESpec, NoRoPESpec, YaRNSpec
-from specforge.modeling.draft.layers import DecoderLayer, MLAAttention, build_component
-from specforge.modeling.draft.layers.attention.backends import AttentionPreparationScope
-from specforge.modeling.draft.layers.attention.masks import dense_attention_mask
+from specforge.modeling import build_draft_model
+from specforge.modeling.draft.layers import (
+    DecoderLayer,
+    DeepseekV4Attention,
+    MLAAttention,
+    build_component,
+)
+from specforge.modeling.draft.layers.attention.backends import (
+    AttentionPreparationScope,
+    EagerAttentionBackend,
+    FlashAttentionBackend,
+    FlexAttentionBackend,
+    SDPAAttentionBackend,
+    USPAttentionBackend,
+)
+from specforge.modeling.draft.layers.attention.backends.usp import (
+    SequenceAttentionExecutor,
+)
+from specforge.modeling.draft.layers.attention.masks import (
+    AttentionLayout,
+    ContextBlocks,
+    dense_attention_mask,
+)
 from specforge.modeling.draft.layers.inputs import LayerInputs
 from specforge.modeling.draft.layers.residual import StandardResidualConnection
 from specforge.modeling.draft.layers.rope import build_rotary
-from tests.test_config.draft_fixtures import UnpairedRoPESpec
+from tests.test_config.draft_fixtures import UnpairedRoPESpec, draft_config
 from tests.test_modeling.attention_reference import context_mla
 from tests.test_modeling.test_draft_gqa import layout_for
 
@@ -130,15 +151,295 @@ class DeepseekV4AttentionTest(unittest.TestCase):
     )
 
     def test_backends_without_lse_fail_before_allocation(self):
+        class _FakeGroup:
+            def __init__(self, size):
+                self._size = size
+
+            def size(self):
+                return self._size
+
+            def rank(self):
+                return 0
+
+        class _FakeSP:
+            def __init__(self, ulysses_size=1, ring_size=1):
+                self.ulysses_group = _FakeGroup(ulysses_size)
+                self.ring_group = _FakeGroup(ring_size)
+
+        class _DummyRingExecutor(SequenceAttentionExecutor):
+            def validate(self, **kwargs):
+                pass
+
+            def prepare(self, *args, **kwargs):
+                raise AssertionError("not called")
+
+            def attend(self, *args, **kwargs):
+                raise AssertionError("not called")
+
+        self.assertTrue(EagerAttentionBackend().supports_lse_grad)
+        self.assertTrue(FlexAttentionBackend().supports_lse_grad)
+        self.assertFalse(SDPAAttentionBackend().supports_lse_grad)
+        self.assertFalse(FlashAttentionBackend().supports_lse_grad)
+        usp_eager = USPAttentionBackend(
+            _FakeSP(ulysses_size=2, ring_size=1),
+            local_backend=EagerAttentionBackend(),
+        )
+        usp_sdpa = USPAttentionBackend(
+            _FakeSP(ulysses_size=2, ring_size=1),
+            local_backend=SDPAAttentionBackend(),
+        )
+        usp_ring = USPAttentionBackend(
+            _FakeSP(ulysses_size=1, ring_size=2),
+            local_backend=EagerAttentionBackend(),
+            ring_executor=_DummyRingExecutor(),
+        )
+        self.assertTrue(usp_eager.supports_lse_grad)
+        self.assertFalse(usp_sdpa.supports_lse_grad)
+        self.assertFalse(usp_ring.supports_lse_grad)
+        self.assertIsInstance(
+            build(deepseek_v4_node(), NoRoPESpec(), backend=usp_eager),
+            DeepseekV4Attention,
+        )
         for node, backend, message in (
-            (deepseek_v4_node(), "sdpa", "eager or flex_attention"),
-            (deepseek_v4_node(), "fa", "eager or flex_attention"),
+            (deepseek_v4_node(), "sdpa", "differentiable attention LSE"),
+            (deepseek_v4_node(), "fa", "differentiable attention LSE"),
+            (deepseek_v4_node(), usp_sdpa, "differentiable attention LSE"),
+            (deepseek_v4_node(), usp_ring, "differentiable attention LSE"),
             (deepseek_v4_node(attention_dropout=0.1), "flex_attention", "dropout"),
         ):
             with patch("torch.nn.Linear") as allocate:
                 with self.assertRaisesRegex(ValueError, message):
                     build(node, NoRoPESpec(), backend=backend)
                 allocate.assert_not_called()
+
+    def test_rope_restrictions_fail_before_allocation(self):
+        yarn_defaults = dict(
+            interleaved=True,
+            rope_theta=10000.0,
+            partial_rotary_factor=1.0,
+            factor=4.0,
+            original_max_position_embeddings=32,
+            attention_factor=1.0,
+            beta_fast=32.0,
+            beta_slow=1.0,
+            truncate=True,
+            mscale_all_dim=0.0,
+        )
+        # Unit-amplitude YaRN with no mscale_all_dim scaling is accepted.
+        self.assertIsInstance(
+            build(deepseek_v4_node(), YaRNSpec(**yarn_defaults)),
+            DeepseekV4Attention,
+        )
+        for rope, message in (
+            (
+                YaRNSpec(**(yarn_defaults | {"attention_factor": 1.277})),
+                "attention_factor=1.0",
+            ),
+            (
+                YaRNSpec(**(yarn_defaults | {"mscale_all_dim": 0.707})),
+                "mscale_all_dim",
+            ),
+            (
+                DefaultRoPESpec(
+                    interleaved=True, rope_theta=10000.0, partial_rotary_factor=0.5
+                ),
+                "partial_rotary_factor=1.0",
+            ),
+        ):
+            with self.subTest(rope=rope):
+                with patch("torch.nn.Linear") as allocate:
+                    with self.assertRaisesRegex(ValueError, message):
+                        build(deepseek_v4_node(), rope)
+                    allocate.assert_not_called()
+
+    def test_o_a_proj_runs_as_module_so_hooks_fire(self):
+        node = deepseek_v4_node()
+        module = build(node, self.ROPE)
+        called = []
+        handle = module.o_a_proj.register_forward_hook(
+            lambda mod, inp, out: called.append((inp[0].shape, out.shape))
+        )
+        try:
+            hidden = torch.randn(2, 4, 16)
+            layout = layout_for(hidden, 3)
+            embeddings = build_rotary(self.ROPE, head_dim=node.qk_rope_head_dim)(
+                hidden, layout.key_positions
+            )
+            module(
+                hidden,
+                attention=prepare(module, layout, 2),
+                position_embeddings=embeddings,
+                target_context=torch.randn(2, 3, 16),
+            )
+        finally:
+            handle.remove()
+        self.assertEqual(called, [((2, 4, 2, 32), (2, 4, 6))])
+
+    def _decoder_bf16_and_autocast(self, device):
+        node = deepseek_v4_node(is_causal=False, sliding_window=None)
+        norm = RMSNormSpec(has_weight=True, eps=1e-6, weight_offset=0)
+        for autocast in (False, True):
+            with self.subTest(device=device, autocast=autocast):
+                dtype = torch.float32 if autocast else torch.bfloat16
+                attn = build(node, self.ROPE, device=device, dtype=dtype)
+                self._randomize(attn)
+                layer = DecoderLayer(
+                    attn,
+                    torch.nn.Linear(16, 16, device=device, dtype=dtype),
+                    attention_connection=StandardResidualConnection(
+                        StandardResidualSpec()
+                    ),
+                    mlp_connection=StandardResidualConnection(StandardResidualSpec()),
+                    hidden_size=16,
+                    norm=norm,
+                    device=device,
+                    dtype=dtype,
+                )
+                hidden = torch.randn(
+                    1, 4, 16, device=device, dtype=dtype, requires_grad=True
+                )
+                context = torch.randn(
+                    1, 3, 16, device=device, dtype=torch.bfloat16, requires_grad=True
+                )
+                layout = layout_for(hidden, 3)
+                layout.visibility[:, :, -1] = False
+                embeddings = build_rotary(self.ROPE, head_dim=node.qk_rope_head_dim)(
+                    hidden, layout.key_positions
+                )
+                entry = LayerInputs(
+                    attention=prepare(layer.self_attn, layout, 1),
+                    target_context=context,
+                    position_embeddings=embeddings,
+                )
+                with torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
+                    output = layer(hidden, entry)
+                output.float().square().mean().backward()
+                self.assertEqual(
+                    output.dtype, torch.float32 if autocast else torch.bfloat16
+                )
+                self.assertTrue(torch.isfinite(output).all())
+                for name, parameter in layer.named_parameters():
+                    self.assertIsNotNone(parameter.grad, name)
+                    self.assertTrue(torch.isfinite(parameter.grad).all(), name)
+                # Direct attention parity under autocast/bf16 against fp32 reference.
+                mask = dense_attention_mask(
+                    layout,
+                    is_causal=node.is_causal,
+                    sliding_window=node.sliding_window,
+                )
+                with torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
+                    attn_out = attn(
+                        hidden.detach(),
+                        attention=prepare(attn, layout, 1),
+                        position_embeddings=embeddings,
+                        target_context=context.detach(),
+                    )
+                self.assertEqual(attn_out.dtype, torch.bfloat16)
+                with torch.no_grad():
+                    fp32_attn = copy.deepcopy(attn).float()
+                    ref_out = deepseek_v4_reference(
+                        fp32_attn,
+                        hidden.detach().float(),
+                        context.detach().float(),
+                        embeddings,
+                        mask,
+                    )
+                torch.testing.assert_close(
+                    attn_out.float(), ref_out, rtol=3e-2, atol=3e-2
+                )
+                if device == "cuda":
+                    flex = build(
+                        node,
+                        self.ROPE,
+                        backend="flex_attention",
+                        device=device,
+                        dtype=dtype,
+                    )
+                    flex.load_state_dict(attn.state_dict())
+                    flex_layout = replace(
+                        layout,
+                        active_queries=torch.ones(
+                            1, 4, device=device, dtype=torch.bool
+                        ),
+                    )
+                    x_eager = hidden.detach().clone().requires_grad_()
+                    x_flex = hidden.detach().clone().requires_grad_()
+                    c_eager = context.detach().clone().requires_grad_()
+                    c_flex = context.detach().clone().requires_grad_()
+                    attn.zero_grad()
+                    flex.zero_grad()
+                    with torch.autocast(device, dtype=torch.bfloat16, enabled=autocast):
+                        out_eager = attn(
+                            x_eager,
+                            attention=prepare(attn, flex_layout, 1),
+                            position_embeddings=embeddings,
+                            target_context=c_eager,
+                        )
+                        out_flex = flex(
+                            x_flex,
+                            attention=prepare(flex, flex_layout, 1),
+                            position_embeddings=embeddings,
+                            target_context=c_flex,
+                        )
+                    out_eager.float().square().sum().backward()
+                    out_flex.float().square().sum().backward()
+                    torch.testing.assert_close(
+                        out_eager, out_flex, rtol=2e-2, atol=2e-2
+                    )
+                    torch.testing.assert_close(
+                        x_eager.grad, x_flex.grad, rtol=3e-2, atol=3e-2
+                    )
+
+    def test_cpu_decoder_bf16_and_autocast(self):
+        self._decoder_bf16_and_autocast("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_cuda_decoder_bf16_and_autocast(self):
+        self._decoder_bf16_and_autocast("cuda")
+
+    def test_context_blocks_and_draft_model_wiring(self):
+        node = deepseek_v4_node(is_causal=False, sliding_window=None)
+        module = build(node, self.ROPE)
+        self._randomize(module)
+        blocks = ContextBlocks(
+            block_size=2,
+            context_lengths=torch.tensor([[2, 3]]),
+            context_valid=torch.tensor([[True, True, True]]),
+            active_blocks=torch.tensor([[True, False]]),
+        )
+        layout = AttentionLayout(
+            query_positions=torch.tensor([[2, 3, 3, 4]]),
+            key_positions=torch.tensor([[0, 1, 2, 2, 3, 3, 4]]),
+            visibility=blocks,
+            active_queries=blocks.compute_active_queries(),
+        )
+        hidden = torch.randn(1, 4, 16)
+        context = torch.randn(1, 3, 16)
+        embeddings = build_rotary(self.ROPE, head_dim=node.qk_rope_head_dim)(
+            hidden, layout.key_positions
+        )
+        mask = dense_attention_mask(
+            layout, is_causal=node.is_causal, sliding_window=node.sliding_window
+        )
+        actual = module(
+            hidden,
+            attention=prepare(module, layout, 1),
+            position_embeddings=embeddings,
+            target_context=context,
+        )
+        expected = deepseek_v4_reference(module, hidden, context, embeddings, mask)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+        self.assertEqual(actual[:, 2:].count_nonzero().item(), 0)
+
+        config = draft_config(
+            hidden_size=16,
+            attention_configs={"v4": node},
+            layer_configs={"v4": LayerSpec(attention="v4", mlp="dense")},
+            layer_types=("v4",),
+            rope_parameters=self.ROPE,
+        )
+        model = build_draft_model(config)
+        self.assertIsInstance(model.backbone.layers[0].self_attn, DeepseekV4Attention)
 
     @staticmethod
     def _randomize(module):
