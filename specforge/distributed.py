@@ -180,7 +180,7 @@ def init_distributed(
     # sizes exceed 1. For SP=1, the SP groups are the singleton DeviceMesh
     # group below; a None group would make torch.distributed operations
     # silently use the default WORLD group instead.
-    if sp_ulysses_size * sp_ring_size > 1:
+    if sp_ulysses_size * sp_ring_size > 1 and device_type != "npu":
         try:
             process_group, set_seq_parallel_pg = _load_yunchang_globals()
         except ImportError:

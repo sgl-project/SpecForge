@@ -246,11 +246,32 @@ class DataParallelRunner:
         return self._reduce(values, dist.ReduceOp.MAX)
 
     def _reduce(self, values: torch.Tensor, op: Any) -> torch.Tensor:
-        if self._world_size() > 1:
-            # The ranks exchange tensors of the training device; a rank with
-            # nothing to report built its own on the host.
-            values = values.to(self._device())
-            dist.all_reduce(values, op=op, group=self.backend.process_group)
+        world_size = self._world_size()
+        if world_size <= 1:
+            return values
+        device = self._device()
+        if (
+            device.type == "npu"
+            and values.dtype == torch.float64
+            and op == dist.ReduceOp.SUM
+        ):
+            # HCCL cannot reduce float64; gather the small metric buffers as
+            # bytes and sum their original float64 values on the host.
+            packed = values.contiguous().view(torch.uint8).flatten().to(device)
+            gathered = packed.new_empty(world_size * packed.numel())
+            dist.all_gather_into_tensor(
+                gathered, packed, group=self.backend.process_group
+            )
+            return (
+                gathered.cpu()
+                .view(torch.float64)
+                .reshape(world_size, *values.shape)
+                .sum(0)
+            )
+        # The ranks exchange tensors of the training device; a rank with
+        # nothing to report built its own on the host.
+        values = values.to(device)
+        dist.all_reduce(values, op=op, group=self.backend.process_group)
         return values
 
     def _device(self) -> torch.device:
