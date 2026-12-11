@@ -374,6 +374,12 @@ class CIDependencyTest(unittest.TestCase):
         self.assertIn("--no-deps", hit_calls[0])
         self.assertIn(".", hit_calls[0])
 
+    def test_cuda_image_installs_ci_sglang_pin(self):
+        dockerfile = (ROOT / "docker/Dockerfile").read_text().splitlines()
+        self.assertIn(
+            f"ARG SGLANG_COMMIT={self.job['env']['SGLANG_COMMIT']}", dockerfile
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
