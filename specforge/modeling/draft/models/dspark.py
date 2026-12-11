@@ -180,7 +180,7 @@ class DSparkDraftModel(DraftPreTrainedModel):
                 features = features[..., start:, :]
             if spec.confidence.with_markov:
                 embedded = self.markov_head.get_prev_embeddings(previous)
-                features = torch.cat((features, embedded.to(hidden.dtype)), dim=-1)
+                features = torch.cat((features, embedded.to(features.dtype)), dim=-1)
             scores = self.confidence_head(features).float()
             confidence = _after_known_slots(
                 scores.new_zeros(*scores.shape[:-1], start), scores, dim=-1

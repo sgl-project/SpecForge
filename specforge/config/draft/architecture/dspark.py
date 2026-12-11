@@ -34,7 +34,7 @@ class ConfidenceHeadSpec:
 
     def __post_init__(self):
         boolean("confidence.with_markov", self.with_markov)
-        if self.input not in ("post_norm", "pre_norm"):
+        if type(self.input) is not str or self.input not in ("post_norm", "pre_norm"):
             raise ValueError("confidence.input must be post_norm or pre_norm")
         boolean("confidence.bias", self.bias)
 

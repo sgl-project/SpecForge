@@ -135,6 +135,34 @@ class CanonicalDSparkTest(unittest.TestCase):
         meta = build_draft_model(replace(config, spec_config=spec), device="meta")
         empty = torch.empty(2, 8, meta.confidence_head.proj.in_features, device="meta")
         self.assertEqual(meta.confidence_head(empty).shape, (2, 8))
+        # Markov embeddings follow pre_norm_hidden's dtype, not post-norm hidden's dtype.
+        captured = []
+        hook = model.confidence_head.register_forward_pre_hook(
+            lambda mod, inp: captured.append(inp[0].dtype)
+        )
+        try:
+            model.project(
+                output.hidden_states.float(),
+                predecessor_ids=previous,
+                pre_norm_hidden=readout.bfloat16(),
+            )
+        finally:
+            hook.remove()
+        self.assertEqual(captured, [torch.bfloat16])
+        bf16_model = copy.deepcopy(model).bfloat16()
+        captured_bf16 = []
+        hook_bf16 = bf16_model.confidence_head.register_forward_pre_hook(
+            lambda mod, inp: captured_bf16.append(inp[0].dtype)
+        )
+        try:
+            bf16_model.project(
+                output.hidden_states.bfloat16(),
+                predecessor_ids=previous,
+                pre_norm_hidden=readout.float(),
+            )
+        finally:
+            hook_bf16.remove()
+        self.assertEqual(captured_bf16, [torch.float32])
 
     def test_binding_checkpoint_and_hf_restore(self):
         config = model_config(bound=True)

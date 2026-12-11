@@ -89,6 +89,14 @@ class ContextBlocks:
     def compute_active_queries(self) -> Tensor:
         return self.active_blocks.repeat_interleave(self.block_size, dim=1)
 
+    def _resolve_context_window(self) -> int | None:
+        """Drop a window wider than `context_lengths.dtype` can subtract without wrapping."""
+        if self.context_window is None:
+            return None
+        if self.context_window >= torch.iinfo(self.context_lengths.dtype).max:
+            return None
+        return self.context_window
+
     def __call__(self, b, h, q, k):
         block_id = q // self.block_size
         b_blocks = b % self.context_lengths.shape[0]
@@ -103,8 +111,9 @@ class ContextBlocks:
             context_visible = (k < lengths) & self.context_valid[
                 b % self.context_valid.shape[0], context_k
             ]
-            if self.context_window is not None:
-                context_visible = context_visible & (k >= lengths - self.context_window)
+            context_window = self._resolve_context_window()
+            if context_window is not None:
+                context_visible = context_visible & (k >= lengths - context_window)
             draft_visible = ((k - num_context) // self.block_size) == block_id
             visible = torch.where(is_context, context_visible, draft_visible)
         return visible & self.active_blocks[b_blocks, block_id]
@@ -116,8 +125,9 @@ class ContextBlocks:
         rows = torch.arange(self.num_context_rows, device=device)
         lengths = self.context_lengths[..., None]
         context_visible = (rows < lengths) & self.context_valid[:, None, :]
-        if self.context_window is not None:
-            context_visible &= rows >= lengths - self.context_window
+        context_window = self._resolve_context_window()
+        if context_window is not None:
+            context_visible &= rows >= lengths - context_window
         context_visible = context_visible.repeat_interleave(self.block_size, dim=1)
         block_ids = torch.arange(count, device=device).repeat_interleave(
             self.block_size

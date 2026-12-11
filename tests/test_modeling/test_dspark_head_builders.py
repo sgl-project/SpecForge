@@ -71,6 +71,15 @@ class DSparkHeadBuilderTest(unittest.TestCase):
         self.assertEqual(scores.dtype, torch.float32)
         expected = features.float() @ head.proj.weight.float().squeeze(0)
         torch.testing.assert_close(scores, expected, rtol=0, atol=0)
+        biased = AcceptRatePredictor(8, bias=True, fp32=True, dtype=torch.bfloat16)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            biased_scores = biased(features)
+        self.assertEqual(biased_scores.dtype, torch.float32)
+        expected_biased = (
+            features.float() @ biased.proj.weight.float().squeeze(0)
+            + biased.proj.bias.float()
+        )
+        torch.testing.assert_close(biased_scores, expected_biased, rtol=0, atol=0)
 
     def test_none_and_invalid_nodes(self):
         self.assertIsNone(build_markov_head(None, vocab_size=16, hidden_size=8))

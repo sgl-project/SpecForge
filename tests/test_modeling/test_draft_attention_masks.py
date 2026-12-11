@@ -358,6 +358,31 @@ class ContextBlocksTest(unittest.TestCase):
             windowed.compute_visibility()[0, 0, :, :4].int().tolist(),
             [[1, 0, 0, 0], [1, 0, 0, 0], [0, 1, 1, 0], [0, 1, 1, 0]],
         )
+        # A window at or beyond context_lengths.dtype's max must not wrap in int32.
+        int32_blocks = ContextBlocks(
+            block_size=2,
+            context_lengths=torch.tensor([[1, 3]], dtype=torch.int32),
+            context_valid=torch.tensor([[True, True, True, False]]),
+            active_blocks=torch.tensor([[True, True]]),
+        )
+        full = int32_blocks.compute_visibility()
+        for huge in (torch.iinfo(torch.int32).max, torch.iinfo(torch.int32).max + 10):
+            large = dataclasses.replace(int32_blocks, context_window=huge)
+            self.assertTrue(torch.equal(large.compute_visibility(), full))
+            queries = torch.arange(4, dtype=torch.int32)[None]
+            keys = torch.arange(8, dtype=torch.int32)[None]
+            layout = AttentionLayout(
+                query_positions=queries, key_positions=keys, context_blocks=large
+            )
+            mask = create_mask(
+                layout.mask_mod(is_causal=False, sliding_window=None),
+                1,
+                None,
+                4,
+                8,
+                device=queries.device,
+            )
+            self.assertTrue(torch.equal(mask, full))
 
     def test_context_blocks_stays_lazy_until_dense_materialization(self):
         blocks = ContextBlocks(

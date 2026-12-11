@@ -136,8 +136,12 @@ class DSparkSpecTest(unittest.TestCase):
         )
 
     def test_confidence_input_and_bias_default_to_the_normed_output_with_a_bias(self):
+        class _StrSub(str):
+            pass
+
         for changes, message in (
             ({"input": "normed"}, "confidence.input"),
+            ({"input": _StrSub("pre_norm")}, "confidence.input"),
             ({"bias": 1}, "confidence.bias"),
         ):
             with self.subTest(changes=changes):
