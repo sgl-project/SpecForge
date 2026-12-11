@@ -137,6 +137,10 @@ Start from the checked-in presets and recipes:
   and [managed-local recipe](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3-8b-moe-dspark.yaml)
 - [DeepSeek-V4-Flash DSpark recipe](/recipes/deepseek-v4-flash-dspark-disaggregated)
   and [Kimi-K3 DSpark recipe](/recipes/kimi-k3-dspark-disaggregated)
+- [DeepSeek-V4.1-Flash preset](https://github.com/sgl-project/SpecForge/blob/main/specforge/config/draft/presets/deepseek-v4.1-flash-dspark.yaml)
+  and [disaggregated recipe](/recipes/deepseek-v4.1-flash-dspark-disaggregated)
+  (uses `context_window`, `confidence.input: pre_norm`, `confidence.bias: false`,
+  and `mhc`, starting from the official weights)
 
 Launch training with:
 
