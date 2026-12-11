@@ -153,6 +153,21 @@ def _batch():
     )
 
 
+def _padded_batch():
+    # two rows padded to four positions: five real tokens, four supervised
+    return TrainBatch(
+        sample_ids=["a", "b"],
+        strategy="fake",
+        tensors={
+            "x": torch.ones(2),
+            "input_ids": torch.zeros(2, 4, dtype=torch.long),
+            "attention_mask": torch.tensor([[1, 1, 1, 1], [1, 0, 0, 0]]),
+            "loss_mask": torch.tensor([[0, 1, 1, 1], [1, 0, 1, 0]]),
+        },
+        metadata={},
+    )
+
+
 def _weighted_batch(coefficient, denominator, correct):
     return TrainBatch(
         sample_ids=["s"],
@@ -578,6 +593,131 @@ class TestTrainerController(unittest.TestCase):
         self.assertEqual(
             [context["collect_detailed_metrics"] for context in program.contexts],
             [False, True],
+        )
+
+    def test_training_log_reports_token_throughput_and_padding(self):
+        from specforge.training.controller import batch_token_counts
+
+        self.assertEqual(batch_token_counts(_padded_batch()), (5, 8, 4))
+        self.assertEqual(batch_token_counts(_batch()), (0, 0, 0))
+        unmasked = _padded_batch()
+        del unmasked.tensors["attention_mask"]
+        self.assertEqual(batch_token_counts(unmasked), (8, 8, 5))
+        del unmasked.tensors["loss_mask"]
+        self.assertEqual(batch_token_counts(unmasked), (8, 8, 0))
+        program = TinyProgram()
+        unlogged = _controller(
+            program, FakeBackend(program), run_id="r", max_steps=1, num_epochs=1
+        )
+        unlogged.fit([_padded_batch()])
+        self.assertEqual(unlogged._perf.positions, 0)
+        # batches without input_ids compute no positions: report no padding
+        no_ids = []
+        program = TinyProgram()
+        _controller(
+            program,
+            FakeBackend(program),
+            run_id="r",
+            max_steps=1,
+            num_epochs=1,
+            log_interval=1,
+            logger=lambda metrics, step: no_ids.append(dict(metrics)),
+        ).fit([_batch()])
+        self.assertEqual(no_ids[0]["perf/padding_fraction"], 0.0)
+        program = TinyProgram()
+        backend = FakeBackend(program)
+        logged = []
+        with tempfile.TemporaryDirectory() as d:
+            ctrl = _controller(
+                program,
+                backend,
+                run_id="r",
+                output_dir=d,
+                max_steps=2,
+                num_epochs=1,
+                log_interval=2,
+                logger=lambda metrics, step: logged.append(dict(metrics)),
+            )
+            ctrl.fit([_padded_batch(), _padded_batch()])
+        metrics = logged[0]
+        self.assertAlmostEqual(metrics["perf/padding_fraction"], 3 / 8)
+        elapsed = 2 * metrics["perf/optimizer_step_time_s"]
+        for name, count in (
+            ("perf/global_tokens_per_second", 10),
+            ("perf/global_positions_per_second", 16),
+            ("perf/global_supervised_tokens_per_second", 8),
+        ):
+            self.assertAlmostEqual(metrics[name] * elapsed, count, places=3)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_device_token_counts_stay_lazy_until_logged(self):
+        from specforge.training.controller import batch_token_counts
+
+        def device_batch():
+            batch = _padded_batch()
+            tensors = {
+                key: value if key == "x" else value.cuda()
+                for key, value in batch.tensors.items()
+            }
+            return replace(batch, tensors=tensors)
+
+        tokens, positions, supervised = batch_token_counts(device_batch())
+        self.assertEqual((tokens.device.type, supervised.device.type), ("cuda",) * 2)
+        self.assertEqual(positions, 8)
+        program = TinyProgram()
+        logged = []
+        with tempfile.TemporaryDirectory() as d:
+            ctrl = _controller(
+                program,
+                FakeBackend(program),
+                run_id="r",
+                output_dir=d,
+                max_steps=3,
+                num_epochs=1,
+                log_interval=2,
+                logger=lambda metrics, step: logged.append(dict(metrics)),
+            )
+            ctrl.fit([device_batch() for _ in range(3)])
+        self.assertEqual(len(logged), 1)
+        self.assertAlmostEqual(logged[0]["perf/padding_fraction"], 3 / 8)
+        window = ctrl._perf
+        for count, expected in ((window.tokens, 5), (window.supervised, 4)):
+            self.assertIsInstance(count, torch.Tensor)
+            self.assertEqual(count.device.type, "cuda")
+            self.assertEqual(int(count), expected)
+        self.assertEqual(window.positions, 8)
+
+    def test_peak_memory_metrics_need_an_accelerator(self):
+        from specforge.training.controller import _peak_memory_metrics
+
+        with mock.patch("torch.accelerator.current_accelerator", return_value=None):
+            self.assertEqual(_peak_memory_metrics(), {})
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_peak_memory_metrics_report_and_reset_each_window(self):
+        from specforge.training.controller import _peak_memory_metrics
+
+        gib = float(1 << 30)
+        block_bytes = 64 << 20
+        _peak_memory_metrics()
+        block = torch.empty(block_bytes, dtype=torch.uint8, device="cuda")
+        del block
+        first = _peak_memory_metrics()
+        self.assertEqual(
+            set(first),
+            {"perf/peak_memory_allocated_gib", "perf/peak_memory_reserved_gib"},
+        )
+        self.assertGreaterEqual(
+            first["perf/peak_memory_allocated_gib"], block_bytes / gib
+        )
+        self.assertGreaterEqual(
+            first["perf/peak_memory_reserved_gib"],
+            first["perf/peak_memory_allocated_gib"],
+        )
+        second = _peak_memory_metrics()
+        self.assertLess(
+            second["perf/peak_memory_allocated_gib"],
+            first["perf/peak_memory_allocated_gib"],
         )
 
     def test_loader_fetch_seconds_metric_is_per_sample(self):
