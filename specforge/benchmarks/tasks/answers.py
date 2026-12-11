@@ -112,9 +112,7 @@ def normalize_math(answer: str) -> str:
 def math_answers_equal(prediction: Optional[str], label: Optional[str]) -> bool:
     if prediction is None or label is None:
         return False
-    if numbers_equal(prediction, label):
-        return True
-    return normalize_math(prediction) == normalize_math(label)
+    return numbers_equal(normalize_math(prediction), normalize_math(label))
 
 
 def extract_choice(text: str, choices: str = "ABCD") -> Optional[str]:

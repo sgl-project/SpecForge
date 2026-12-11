@@ -69,11 +69,13 @@ class AnswerHelpersTest(unittest.TestCase):
         for prediction, label in [
             ("36", r"\$36"),
             ("$36", r"\$36"),
+            ("18.9", r"\$18.90"),
             ("18.90", r"\$18.90"),
             (r"\$18.90", r"\$18.90"),
             ("32348", r"\$32,\!348"),
             ("32,348", r"\$32,\!348"),
             ("90", r"90^\circ"),
+            ("90.0", r"90^\circ"),
             (r"90^{\circ}", r"90^\circ"),
             (r"1,080^\circ", "1080"),
         ]:
@@ -81,6 +83,7 @@ class AnswerHelpersTest(unittest.TestCase):
                 self.assertTrue(answers.math_answers_equal(prediction, label))
         for prediction, label in [
             ("37", r"\$36"),
+            ("18.95", r"\$18.90"),
             ("91", r"90^\circ"),
             (r"f \circ g", "fg"),
         ]:
