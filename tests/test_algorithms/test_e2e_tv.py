@@ -233,13 +233,30 @@ class E2ETVTest(unittest.TestCase):
                 ChainWeightingSpec("Bad", 0.0, e2e_tv_weights, spec.probability),
             )
 
-        resolved = resolve_objective(
-            "DFlashDraftModel",
-            loss={"terms": {"token": {"kind": "tv"}}},
-            weighting={"kind": "e2e_tv"},
-        )
-        self.assertEqual(resolved.weighting.kind, "e2e_tv")
-        self.assertIn("target_last_hidden_states", resolved.registration.inputs)
+        # Reject mismatched log-acceptance losses (including omitted default CE).
+        with self.assertRaisesRegex(ValueError, "only compatible with token losses"):
+            resolve_objective("DFlashDraftModel", weighting={"kind": "e2e_tv"})
+        for bad_loss in ("ce", "kl", "neg_log_overlap", "renyi_half", "lk_alpha"):
+            with self.subTest(rejected_loss=bad_loss):
+                with self.assertRaisesRegex(
+                    ValueError, "only compatible with token losses"
+                ):
+                    resolve_objective(
+                        "DFlashDraftModel",
+                        loss={"terms": {"token": {"kind": bad_loss}}},
+                        weighting={"kind": "e2e_tv"},
+                    )
+
+        # Accept TV and TV-hybrid token losses.
+        for ok_loss in ("tv", "lk_tv", "lk", "lk_lambda", "ce_l1"):
+            with self.subTest(accepted_loss=ok_loss):
+                resolved = resolve_objective(
+                    "DFlashDraftModel",
+                    loss={"terms": {"token": {"kind": ok_loss}}},
+                    weighting={"kind": "e2e_tv"},
+                )
+                self.assertEqual(resolved.weighting.kind, "e2e_tv")
+                self.assertIn("target_last_hidden_states", resolved.registration.inputs)
 
 
 if __name__ == "__main__":

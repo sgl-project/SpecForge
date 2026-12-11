@@ -45,6 +45,6 @@ training:
   weighting: {kind: e2e_tv}
 ```
 
-`e2e_tv` is a chain position weighting rather than a standalone token loss, so pair it with `token: {kind: tv}` (or `lk_tv`). It computes the exact marginal accepted-length credit `P_excl[j] * (1 + S[j])` (omitting `a_j`), so with the default `alpha: 0.0` its gradient matches direct differentiation of `-E[L] = -sum_k prod_{i <= k} (1 - TV_i)` exactly while preserving chunked execution and fused TV kernels. Set `alpha > 0` (for example `alpha: 0.3`) to add cold-start smoothing for deep slots.
+`e2e_tv` is a chain position weighting rather than a standalone token loss, and objective resolution enforces pairing it with a TV-family token loss (`tv`, `lk_tv`, `lk`, `lk_lambda`, or `ce_l1`); pure log-acceptance losses (`ce`, `kl`, `neg_log_overlap`, `renyi_half`) are rejected with a prompt to use `dpal` or `dpace`. It computes the exact marginal accepted-length credit `P_excl[j] * (1 + S[j])` (omitting `a_j`), so with the default `alpha: 0.0` its gradient matches direct differentiation of `-E[L] = -sum_k prod_{i <= k} (1 - TV_i)` exactly while preserving chunked execution and fused TV kernels. Set `alpha > 0` (for example `alpha: 0.3`) to add cold-start smoothing for deep slots.
 
 Note on logged loss values: because chain credit weights are detached, the reported `tv_loss` scalar is the weighted surrogate `sum_j sg[w_j] * TV_j` rather than `K - E[L]`. Its gradient is exact, but training progress should be monitored through accepted-length metrics rather than the raw surrogate loss curve.

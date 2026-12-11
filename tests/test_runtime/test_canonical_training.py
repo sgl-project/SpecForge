@@ -453,7 +453,7 @@ class CanonicalTrainingTest(unittest.TestCase):
                 ("lk_lambda", "dpace"),
                 ("ce", "dpal"),
                 ("renyi_half", "dpal"),
-                ("ce", "e2e_tv"),
+                ("lk", "e2e_tv"),
                 ("tv", "e2e_tv"),
             ):
                 with self.subTest(loss=kind, weighting=weighting):

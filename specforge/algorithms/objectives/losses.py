@@ -641,6 +641,8 @@ class ChainWeightingSpec:
     credit: Callable[..., torch.Tensor]
     probability: Callable
     extra_requires: frozenset[str] = frozenset()
+    compatible_losses: frozenset[str] | None = None
+    incompatibility_hint: str = ""
 
 
 _STATIC_WEIGHTINGS = frozenset({"uniform", "exponential", "geometric"})
@@ -701,6 +703,10 @@ register_chain_weighting(
         e2e_tv_weights,
         _overlap_probability,
         extra_requires=frozenset({"teacher_logits"}),
+        compatible_losses=frozenset({"tv", "lk_tv", "lk", "lk_lambda", "ce_l1"}),
+        incompatibility_hint=(
+            "use 'dpal' or 'dpace' weighting for log-acceptance losses"
+        ),
     ),
 )
 
@@ -760,6 +766,27 @@ class PositionWeighting:
     def chain_probability(self, logits, labels, teacher):
         """Return per-slot acceptance for the configured chain weighting."""
         return self.chain_spec.probability(logits, labels, teacher)
+
+    def validate_losses(self, loss_configuration) -> None:
+        """Verify that active categorical plan terms match this weighting's contract."""
+        spec = self.chain_spec
+        if spec is None or spec.compatible_losses is None:
+            return
+        incompatible = [
+            f"{name}={term.loss.kind!r}"
+            for name, term in loss_configuration.terms.items()
+            if term.in_plan
+            and term.coefficient != 0
+            and term.loss.registration.input_kind == "categorical"
+            and term.loss.kind not in spec.compatible_losses
+        ]
+        if incompatible:
+            allowed = ", ".join(sorted(spec.compatible_losses))
+            hint = f"; {spec.incompatibility_hint}" if spec.incompatibility_hint else ""
+            raise ValueError(
+                f"{spec.display_name} weighting is only compatible with token losses "
+                f"({allowed}), got {', '.join(incompatible)}{hint}"
+            )
 
     def __call__(self, weights, positions):
         if self.is_chain:
