@@ -302,6 +302,31 @@ assert not any(x in sys.modules for x in ('torch', 'transformers', 'pydantic', '
             }
             self.assertEqual(fill_absent_spec_defaults(payload), payload)
 
+    def test_absent_defaults_fill_the_top_level_components(self):
+        from specforge.config.draft.codec import fill_absent_spec_defaults
+        from specforge.config.draft.registry import (
+            component_schema,
+            component_type_field,
+        )
+
+        payload = encode_config(draft_config())
+        for field, kind in (
+            ("norm_config", "norm"),
+            ("residual_config", "residual"),
+            ("rope_parameters", "rope"),
+            ("target_logit_transform", "logits"),
+        ):
+            schema = component_schema(kind, payload[field][component_type_field(kind)])
+            with (
+                self.subTest(field=field),
+                unittest.mock.patch.object(
+                    schema, "absent_field_defaults", lambda: {"added": 1}, create=True
+                ),
+            ):
+                filled = fill_absent_spec_defaults(payload)
+                self.assertEqual(filled[field], {**payload[field], "added": 1})
+                self.assertEqual({**filled, field: payload[field]}, payload)
+
 
 if __name__ == "__main__":
     unittest.main()

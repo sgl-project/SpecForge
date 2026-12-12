@@ -3,7 +3,11 @@
 import unittest
 from dataclasses import dataclass
 
-from specforge.config.draft.codec.nodes import decode_node, encode_node
+from specforge.config.draft.codec.nodes import (
+    decode_node,
+    encode_node,
+    fill_absent_node_defaults,
+)
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,32 @@ class NodeCodecTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, r"settings\.router: unhashable"):
             decode_node(Settings, {"router": {"top_k": 2}}, "settings")
+
+    def test_absent_defaults_fill_nested_optional_and_tuple_nodes(self):
+        @dataclass(frozen=True)
+        class Route:
+            top_k: int
+            scale: float
+
+            @classmethod
+            def absent_field_defaults(cls):
+                return {"scale": 1.0}
+
+        @dataclass(frozen=True)
+        class Routes:
+            first: Route
+            spare: Route | None
+            rest: tuple[Route, ...]
+
+        older = dict(first={"top_k": 1}, spare=None, rest=[{"top_k": 2}, {"top_k": 3}])
+        with self.assertRaisesRegex(ValueError, "missing fields"):
+            decode_node(Routes, older, "routes")
+        filled = fill_absent_node_defaults(Routes, older)
+        node = decode_node(Routes, filled, "routes")
+        self.assertEqual(
+            node, Routes(Route(1, 1.0), None, (Route(2, 1.0), Route(3, 1.0)))
+        )
+        self.assertEqual(filled, encode_node(node))
 
 
 if __name__ == "__main__":
