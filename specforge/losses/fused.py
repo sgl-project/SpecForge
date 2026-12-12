@@ -576,7 +576,7 @@ def fused_ce_l1_loss(
         are retained without mutation; gradients have their original dtype.
         Argmax/top-1 diagnostics and candidate IDs are non-differentiable.
 
-    On Ascend, CE and teacher L1 require Triton Ascend and ``top_k=0``.
+    On Ascend, native top-k selection feeds the fused CE/L1 backward.
     Use ``ce_l1_loss`` for the CPU-safe reference. Saving logits does not itself
     disable a caller's checkpoint; that remains a separate memory policy.
     """
@@ -601,8 +601,6 @@ def fused_ce_l1_loss(
         raise ValueError(
             "fused_ce_l1_loss requires FP16/BF16/FP32 CUDA/ROCm or NPU logits"
         )
-    if logits.device.type == "npu" and top_k:
-        raise ValueError("fused CE/L1 on NPU requires top_k=0")
     try:
         from ._fused_logits_loss_triton import _FusedCEL1Loss
     except ImportError as exc:

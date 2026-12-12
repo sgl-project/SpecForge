@@ -61,8 +61,6 @@ class NPUTokenLossTest(unittest.TestCase):
                     self.assertTrue((grad[:, 0] == 0).all())
                     self.assertFalse(actual.top1_probability.requires_grad)
                     self.assertFalse(actual.teacher_top1_probability.requires_grad)
-                    with self.assertRaisesRegex(ValueError, "top_k=0"):
-                        fused_ce_l1_loss(logits, labels, top_k=1)
 
     def test_large_batch_spans_multiple_launches(self):
         # Exceed Ascend's 65,535-program grid limit by a partial block.
@@ -121,3 +119,75 @@ class NPUTokenLossTest(unittest.TestCase):
         self.assertEqual(runtime.loss_implementations.names["0:0"], "token_" + kind)
         self.assertTrue(actual[1])
         torch.testing.assert_close(actual, expected, rtol=8e-4, atol=3e-5)
+
+    def test_candidate_gradients(self):
+        torch.manual_seed(9)
+        for k, dtype in (
+            (1, torch.float16),
+            (16, torch.bfloat16),
+            (65, torch.float32),
+            (4097, torch.float32),
+        ):
+            with self.subTest(k=k, dtype=dtype):
+                logits = torch.randn(4, 4133, dtype=dtype)
+                logits[0, :4] = 7  # Include ties across the selection boundary.
+                logits = logits.to("npu").requires_grad_()
+                teacher = torch.randn_like(logits, requires_grad=True)
+                labels = torch.tensor([0, 2, 8, 33], device="npu")
+                weights = torch.randn(k, 4, device="npu").t()
+                for detached in (False, True):
+                    options = dict(
+                        top_k=k, teacher_logits=teacher, teacher_l1_grad=not detached
+                    )
+                    actual = fused_ce_l1_loss(logits, labels, **options)
+                    expected = ce_l1_loss(logits, labels, **options)
+                    torch.testing.assert_close(actual.topk_values, expected.topk_values)
+                    torch.testing.assert_close(actual.topk_ids, expected.topk_ids)
+                    self.assertEqual(actual.teacher_l1.requires_grad, not detached)
+
+                    def gradient(out):
+                        loss = (out.topk_values * weights).sum()
+                        if not detached:
+                            loss += (out.cross_entropy + out.teacher_l1).sum()
+                        return torch.autograd.grad(loss, logits)[0]
+
+                    torch.testing.assert_close(gradient(actual), gradient(expected))
+
+        identical = fused_ce_l1_loss(
+            logits, labels, top_k=16, teacher_logits=logits.detach()
+        )
+        self.assertTrue((identical.teacher_l1 == 0).all())
+        self.assertTrue(
+            (torch.autograd.grad(identical.teacher_l1.sum(), logits)[0] == 0).all()
+        )
+
+    def test_dflash2_training(self):
+        from dataclasses import replace
+
+        from specforge.algorithms.objectives import build_objective_model
+        from specforge.modeling import build_draft_model
+        from tests.test_modeling.test_canonical_dflash2 import dflash2_config
+
+        for kind in ("ce", "ce_l1"):
+            with self.subTest(kind=kind):
+                torch.manual_seed(0)
+                config = dflash2_config()
+                config = replace(
+                    config, spec_config=replace(config.spec_config, selector_top_k=16)
+                )
+                runtime = build_objective_model(
+                    build_draft_model(config),
+                    options={"num_anchors": 3},
+                    target_head=torch.nn.Linear(
+                        config.hidden_size, config.vocab_size, bias=False
+                    ),
+                    loss={"terms": {"token": {"kind": kind}}},
+                ).to("npu")
+                batch = {k: v.to("npu") for k, v in training_batch(config).items()}
+                self._check_training(runtime, batch, kind)
+                names = runtime.loss_implementations.names
+                self.assertNotIn("0/compute/candidates:0", names)
+                selector = runtime.draft_model.candidate_selector
+                self.assertGreater(
+                    selector.successor_codebook.grad.abs().max().item(), 0
+                )

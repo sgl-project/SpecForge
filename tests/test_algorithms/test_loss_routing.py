@@ -781,11 +781,6 @@ class LossRoutingTest(unittest.TestCase):
             for kind in npu_kinds:
                 with self.subTest(npu_supported=kind):
                     req = self._device_request(TokenLoss(kind), device_type="npu")
-                    if kind in ("ce", "ce_l1"):
-                        self.assertEqual(
-                            select_implementation(req, fused=None).name, "reference"
-                        )
-                        req = replace(req, unreduced=False)
                     self.assertEqual(
                         select_implementation(req, fused=None).name, f"token_{kind}"
                     )
@@ -797,11 +792,11 @@ class LossRoutingTest(unittest.TestCase):
                 req = self._device_request(TokenLoss(kind), device_type="npu")
                 self.assertTrue(fused_loss.supports_fused_ce_l1_loss(req.input_tensor))
                 candidates = replace(req, requested_outputs={"top_k": 2})
-                self.assertEqual(
-                    select_implementation(candidates, fused=None).name, "reference"
-                )
-                with self.assertRaisesRegex(ValueError, "top-k candidates"):
-                    select_implementation(candidates, fused=True)
+                for fused in (True, None):
+                    self.assertEqual(
+                        select_implementation(candidates, fused=fused).name,
+                        f"token_{kind}",
+                    )
 
             kl_req = self._device_request(TokenLoss("kl"), device_type="npu")
             npu_logits = kl_req.tensor(0)

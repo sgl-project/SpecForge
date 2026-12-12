@@ -31,13 +31,19 @@ def _launch_rows(kernel, grid, logits, *args, **kwargs):
         kernel[(size, *grid[1:])](logits[start:], *buffers, **kwargs)
 
 
+def _stats_top_k(logits, top_k):
+    # Ascend uses native top-k and shares the same statistics layout with the
+    # teacher, independent of how many candidates the selector requests.
+    return top_k if logits.device.type == "cuda" and top_k <= MAX_FUSED_TOP_K else 0
+
+
 def _statistics(logits, targets, top_k=0, *, layout=None):
     rows = logits.shape[0]
     lse = torch.empty(rows, device=logits.device, dtype=torch.float32)
     target = torch.empty_like(lse)
     top1 = torch.empty_like(lse)
     ids = torch.empty(rows, device=logits.device, dtype=torch.long)
-    fused_k = top_k if top_k <= MAX_FUSED_TOP_K else 0
+    fused_k = _stats_top_k(logits, top_k)
     topv = torch.empty(rows, fused_k, device=logits.device, dtype=torch.float32)
     topi = torch.empty(rows, fused_k, device=logits.device, dtype=torch.long)
     if rows:
@@ -54,7 +60,7 @@ class _FusedCEL1Loss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, logits, targets, teacher, top_k, teacher_l1_grad=True):
         rows, vocab = logits.shape
-        fused_k = top_k if top_k <= MAX_FUSED_TOP_K else 0
+        fused_k = _stats_top_k(logits, top_k)
         # Share the exact tile/split/warp reduction between draft and teacher
         # logits when top-k narrows draft tiles so identical inputs give 0 L1.
         layout = (
@@ -145,9 +151,15 @@ class _FusedCEL1Loss(torch.autograd.Function):
                 num_warps=warps,
             )
             if grad_topv is not None and topi.shape[-1]:
+                top_k = topi.shape[-1]
+                block = triton.next_power_of_2(top_k)
+                if logits.device.type == "npu":
+                    # Avoid scalar indirect stores in Triton Ascend and bound
+                    # candidate tiles for large vocabularies.
+                    block = max(16, _calculate_settings(top_k, logits.device)[0])
                 _launch_rows(
                     _topk_grad_kernel,
-                    (rows,),
+                    (rows, triton.cdiv(top_k, block)),
                     logits,
                     grad_logits,
                     targets,
@@ -160,8 +172,8 @@ class _FusedCEL1Loss(torch.autograd.Function):
                     topi,
                     grad_topv.contiguous(),
                     vocab,
-                    topi.shape[-1],
-                    BLOCK=triton.next_power_of_2(topi.shape[-1]),
+                    top_k,
+                    BLOCK=block,
                     HAS_L1=has_l1,
                 )
         return grad_logits, None, None, None, None
@@ -292,7 +304,7 @@ def _topk_grad_kernel(
     HAS_L1: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    k = tl.arange(0, BLOCK)
+    k = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     cols = tl.load(topi + row * top_k + k, k < top_k, other=0)
     grad = _loss_gradient(
         logits,

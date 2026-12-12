@@ -179,7 +179,9 @@ and reduction belong to the caller; use `0.5 * terms.teacher_l1` for TV.
 `topk_ids` with shape `[..., K]`, for DFlash2's selector. `argmax_ids` and the
 optional draft/teacher top-1 probabilities are detached diagnostics. The
 fused implementation requires Triton on CUDA/ROCm or Triton Ascend on NPU.
-On Ascend, use `top_k=0`. Use `ce_l1_loss` on CPU.
+On Ascend, native top-k selects candidates. The fused backward adds their
+gradients to the CE and teacher L1 contributions in FP32 before casting
+to the logits dtype. Use `ce_l1_loss` on CPU.
 Importing the public module does not require Triton. The eager reference promotes low-precision
 CE to FP32 and preserves explicitly supplied FP64 inputs for numerical checks.
 
