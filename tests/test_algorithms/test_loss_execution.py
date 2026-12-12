@@ -237,6 +237,53 @@ class LossExecutionTest(unittest.TestCase):
                 result.loss.backward()
             self.assertEqual(calls.call_count, expected_calls)
 
+    def test_vocabulary_mapping_and_compact_teacher_keep_their_fallbacks(self):
+        torch.manual_seed(23)
+        hidden = torch.randn(4, 2, 5, requires_grad=True)
+        captured = torch.randn(4, 2, 5)
+        draft = nn.Linear(5, 3, bias=False)
+        teacher = nn.Linear(5, 7, bias=False)
+        vocab_mask = torch.tensor([False, True, False, True, False, False, True])
+        predictions = Predictions(
+            hidden=hidden,
+            projection=Projection(lambda value: {"logits": draft(value)}),
+            mask=torch.ones(4, 2),
+            positions=torch.arange(2).expand(4, 2),
+            labels=torch.randint(7, (4, 2)),
+            teacher=Teacher(captured, teacher),
+            default_loss=TokenLoss("ce_l1"),
+            vocab_mask=vocab_mask,
+            draft_to_target=torch.tensor([1, 2, 3]),
+        )
+
+        def run(checkpoint, teacher_chunk_size):
+            with patch.object(teacher, "forward", wraps=teacher.forward) as calls:
+                result = execute_batch(
+                    PredictionBatch((predictions,)),
+                    None,
+                    PositionWeighting(),
+                    training=True,
+                    execution=LossExecution(
+                        chunk_size=2,
+                        checkpoint=checkpoint,
+                        teacher_chunk_size=teacher_chunk_size,
+                    ),
+                )
+                gradients = torch.autograd.grad(result.loss, (hidden, draft.weight))
+            return (
+                (result.loss.detach(), result.denominator, result.ratios),
+                gradients,
+                calls.call_count,
+            )
+
+        for compact in (None, 3):
+            with self.subTest(teacher_chunk_size=compact):
+                expected, expected_gradients, _ = run(False, compact)
+                actual, actual_gradients, calls = run(True, compact)
+                self.assertEqual(calls, 0 if compact else 4)
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(actual_gradients, expected_gradients)
+
     def test_empty_trim_and_fractional_weights(self):
         hidden = torch.randn(5, 1, 8, requires_grad=True)
         head = nn.Linear(8, 17, bias=False)

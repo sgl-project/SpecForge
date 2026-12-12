@@ -548,6 +548,12 @@ def evaluate_chunks(
             # replay. Keep vocabulary mapping/tiling on the regular path; without
             # them, prepare the raw teacher input without changing supervision
             # preparation or the checkpointed draft projection/loss function.
+            # Cached full-vocab values are held by checkpoint frames at least
+            # until replay. Across chunks/prediction sets still live for backward,
+            # teacher memory adds sum(units*positions*vocab*element_size), not just
+            # the latest chunk. Normally this follows the current graph's lifetime,
+            # not across optimizer steps; retain_graph or other live references can
+            # extend it. This is a shaping term, not a predicted memory delta.
             teacher = item.teacher
             if (
                 requires_teacher
