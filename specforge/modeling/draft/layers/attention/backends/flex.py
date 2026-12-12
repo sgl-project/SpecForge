@@ -14,6 +14,10 @@ _compiled_block_mask = torch.compile(create_block_mask)
 
 
 class FlexAttentionBackend(AttentionBackend):
+    @property
+    def supports_lse_grad(self) -> bool:
+        return True
+
     def __init__(self, *, kernel_backend="TRITON"):
         if kernel_backend not in {"TRITON", "FLASH"}:
             raise ValueError("Flex kernel_backend must be TRITON or FLASH")

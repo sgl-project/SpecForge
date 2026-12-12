@@ -382,6 +382,33 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+# DeepSeek-V4.1 renders with the chat_template.jinja its repository ships.
+# The template emits </think> (chat / dropped-thinking turns) or <think>
+# (active thinking turns) as part of the prompt transition, never model output.
+TEMPLATE_REGISTRY.register(
+    name="deepseek-v4.1",
+    template=ChatTemplate(
+        assistant_header="<｜Assistant｜></think>",
+        user_header="<｜User｜>",
+        system_prompt=None,
+        end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="thinking",
+        enable_thinking=False,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
+    name="deepseek-v4.1-thinking",
+    template=ChatTemplate(
+        assistant_header="<｜Assistant｜><think>",
+        user_header="<｜User｜>",
+        system_prompt=None,
+        end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="thinking",
+        enable_thinking=True,
+    ),
+)
+
 TEMPLATE_REGISTRY.register(
     name="glm-5.2",
     template=ChatTemplate(

@@ -339,6 +339,15 @@ def dspark(config):
         config.norm_config.weight_offset == 0,
         "pinned SGLang DSpark does not support offset (1 + w) RMSNorm",
     )
+    require(
+        config.spec_config.context_window is None,
+        "pinned SGLang DSpark has no block-anchored context_window",
+    )
+    confidence = config.spec_config.confidence
+    require(
+        confidence is None or (confidence.input == "post_norm" and confidence.bias),
+        "pinned SGLang DSpark scores confidence on the normed output with a bias",
+    )
     result = context(config)
     spec = config.spec_config
     require(spec.markov is not None, "pinned DSpark requires a Markov head")

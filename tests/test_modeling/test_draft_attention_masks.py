@@ -227,12 +227,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def prepare_blocks_visibility(anchors, keep, padding, size, offset):
+def prepare_blocks_visibility(anchors, keep, padding, size, offset, window=None):
     """The mask `prepare_blocks` built inline before ContextBlocks existed."""
     batch, count = anchors.shape
     rows = padding.shape[1]
     context = torch.arange(rows).expand(batch, -1)
     context_visible = context[:, None, None, :] < (anchors + offset)[..., None, None]
+    if window is not None:
+        # Block-anchored: the last `window` rows before the block's context end.
+        first = (anchors + offset).clamp(0, rows) - window
+        context_visible &= context[:, None, None, :] >= first[..., None, None]
     context_visible = context_visible & padding[:, None, None, :].bool()
     context_visible = context_visible.expand(-1, -1, size, -1).reshape(batch, -1, rows)
     block_ids = torch.arange(count).repeat_interleave(size)
@@ -258,6 +262,7 @@ class ContextBlocksTest(unittest.TestCase):
             padding = torch.arange(rows) < valid
             if trial % 4 == 0:
                 padding = torch.rand(batch, rows, generator=generator) < 0.8
+            window = (None, 1, 4, 64)[trial // 5 % 4]
             with self.subTest(trial=trial):
                 queries = (anchors[..., None] + torch.arange(size)).flatten(1)
                 blocks = ContextBlocks(
@@ -265,6 +270,7 @@ class ContextBlocksTest(unittest.TestCase):
                     context_lengths=(anchors + offset).clamp(0, rows),
                     context_valid=padding,
                     active_blocks=keep,
+                    context_window=window,
                 )
                 layout = AttentionLayout(
                     query_positions=queries,
@@ -274,7 +280,7 @@ class ContextBlocksTest(unittest.TestCase):
                     context_blocks=blocks,
                 )
                 visible, active = prepare_blocks_visibility(
-                    anchors, keep, padding, size, offset
+                    anchors, keep, padding, size, offset, window
                 )
                 self.assertIs(layout.visibility, blocks)
                 self.assertTrue(
@@ -341,6 +347,42 @@ class ContextBlocksTest(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "context_lengths"):
             dataclasses.replace(blocks, context_lengths=torch.ones(1, 2))
+        for window in (0, -1, True, 2.0):
+            with self.assertRaisesRegex(ValueError, "context_window"):
+                dataclasses.replace(blocks, context_window=window)
+        # Every slot of a block reads the same last rows; a window past the start clips.
+        windowed = dataclasses.replace(
+            blocks, context_window=2, active_blocks=torch.tensor([[True, True]])
+        )
+        self.assertEqual(
+            windowed.compute_visibility()[0, 0, :, :4].int().tolist(),
+            [[1, 0, 0, 0], [1, 0, 0, 0], [0, 1, 1, 0], [0, 1, 1, 0]],
+        )
+        # A window at or beyond context_lengths.dtype's max must not wrap in int32.
+        int32_blocks = ContextBlocks(
+            block_size=2,
+            context_lengths=torch.tensor([[1, 3]], dtype=torch.int32),
+            context_valid=torch.tensor([[True, True, True, False]]),
+            active_blocks=torch.tensor([[True, True]]),
+        )
+        full = int32_blocks.compute_visibility()
+        for huge in (torch.iinfo(torch.int32).max, torch.iinfo(torch.int32).max + 10):
+            large = dataclasses.replace(int32_blocks, context_window=huge)
+            self.assertTrue(torch.equal(large.compute_visibility(), full))
+            queries = torch.arange(4, dtype=torch.int32)[None]
+            keys = torch.arange(8, dtype=torch.int32)[None]
+            layout = AttentionLayout(
+                query_positions=queries, key_positions=keys, context_blocks=large
+            )
+            mask = create_mask(
+                layout.mask_mod(is_causal=False, sliding_window=None),
+                1,
+                None,
+                4,
+                8,
+                device=queries.device,
+            )
+            self.assertTrue(torch.equal(mask, full))
 
     def test_context_blocks_stays_lazy_until_dense_materialization(self):
         blocks = ContextBlocks(

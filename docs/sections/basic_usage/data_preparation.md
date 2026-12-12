@@ -88,7 +88,7 @@ python scripts/regenerate_train_data.py \
     --output-file-path ./cache/dataset/sharegpt_train_regen.jsonl
 ```
 
-For reasoning models, add `--reasoning save` to store `reasoning_content` in the regenerated dataset. To use a reasoning model with thinking disabled, add `--reasoning disable`, which forwards `chat_template_kwargs.enable_thinking=false` to the SGLang server and does not save `reasoning_content`.
+For reasoning models, add `--reasoning save` to store `reasoning_content` in the regenerated dataset (forwarding `chat_template_kwargs={"enable_thinking": true, "thinking": true}`). To use a reasoning model with thinking disabled, add `--reasoning disable`, which forwards `chat_template_kwargs={"enable_thinking": false, "thinking": false}` to the SGLang server and does not save `reasoning_content`.
 
 ### Multi-turn structured reasoning
 
@@ -147,7 +147,7 @@ bash examples/data_regeneration/run_qwen_sharegpt_regeneration.sh
 ```
 
 This profile sets temperature to zero, disables thinking through
-`chat_template_kwargs.enable_thinking=false`, and rejects non-empty structured
+`chat_template_kwargs` (`enable_thinking=false`, `thinking=false`), and rejects non-empty structured
 reasoning in successful rows.
 
 For Qwen3.6-27B structured-reasoning regeneration, start SGLang with the Qwen3
