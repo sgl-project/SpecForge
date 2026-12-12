@@ -9,7 +9,7 @@ pruned vocabulary (`draft_vocab_size < vocab_size`) mapped through `t2d`/`d2t`
 tables. For large-vocabulary models, pruning drops tail tokens and introduces
 extra mapping management between capture, training, and serving.
 
-EAGLE4 keeps the same recurrent multi-layer feature-fusion backbone as
+[EAGLE4](https://github.com/eagle-hq/eagle-4) keeps the same recurrent multi-layer feature-fusion backbone as
 [EAGLE3](./EAGLE3.md), but trains over the **full target vocabulary** and uses
 a two-stage **retrieve-and-rescore head** during inference. In SpecForge,
 EAGLE4 stage 1 is expressed directly on the canonical `Eagle3DraftModel` and
