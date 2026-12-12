@@ -59,6 +59,36 @@ def _describe(value) -> str:
     return type(value).__name__
 
 
+def _unwrap_dataclass(annotation) -> type | None:
+    origin = get_origin(annotation)
+    if origin in (Union, UnionType):
+        choices = [item for item in get_args(annotation) if item is not type(None)]
+        if len(choices) == 1:
+            return _unwrap_dataclass(choices[0])
+        return None
+    if isinstance(annotation, type) and is_dataclass(annotation):
+        return annotation
+    return None
+
+
+def fill_absent_node_defaults(schema: type, payload: Mapping) -> dict:
+    """Fill omitted fields declared by ``schema`` and its nested dataclass nodes."""
+    updated = dict(payload)
+    defaults_fn = getattr(schema, "absent_field_defaults", None)
+    if callable(defaults_fn):
+        for name, default in defaults_fn().items():
+            if name not in updated:
+                updated[name] = default
+    annotations = get_type_hints(schema)
+    for field in serialized_fields(schema):
+        sub_schema = _unwrap_dataclass(annotations.get(field.name))
+        if sub_schema is not None and isinstance(updated.get(field.name), Mapping):
+            updated[field.name] = fill_absent_node_defaults(
+                sub_schema, updated[field.name]
+            )
+    return updated
+
+
 def decode_node(schema: type, payload: Mapping, path: str):
     if not isinstance(payload, Mapping):
         raise ValueError(f"{path}: expected a configuration object")

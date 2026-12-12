@@ -38,6 +38,15 @@ def build_eagle_backbone(
         raise ValueError(
             f"EAGLE assembly does not support sublayer_conv (layers {convolved})"
         )
+    clipped = [
+        name
+        for name in dict.fromkeys(config.layer_types)
+        if config.layer_configs[name].mlp_output_clip is not None
+    ]
+    if clipped:
+        raise ValueError(
+            f"EAGLE assembly does not support mlp_output_clip (layers {clipped})"
+        )
     for kind, nodes in (
         ("attention", config.attention_configs.values()),
         ("mlp", config.mlp_configs.values()),

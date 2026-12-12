@@ -202,6 +202,8 @@ class SGLangServerCaptureAdapter:
         server_capture: str = "plugin",
         server_info_fn: Optional[Callable[[str, float], Mapping[str, Any]]] = None,
         mtp_verified: bool = False,
+        target_hidden_source: Optional[str] = None,
+        aux_hidden_source_verified: bool = False,
     ) -> None:
         if server_capture not in ("auto", *SERVER_CAPTURE_BACKENDS):
             raise ValueError(
@@ -247,6 +249,10 @@ class SGLangServerCaptureAdapter:
         self._mtp_verified = (
             bool(mtp_verified) or self.schema.mtp_hidden_feature is None
         )
+        self.target_hidden_source = target_hidden_source
+        self._aux_hidden_source_verified = (
+            bool(aux_hidden_source_verified) or target_hidden_source is None
+        )
         self._server_capture_lock = threading.Lock()
         self._healthy = True
 
@@ -254,7 +260,8 @@ class SGLangServerCaptureAdapter:
         with self._server_capture_lock:
             needs_backend = self.server_capture == "auto"
             needs_mtp = not self._mtp_verified
-            if needs_backend or needs_mtp:
+            needs_hidden_source = not self._aux_hidden_source_verified
+            if needs_backend or needs_mtp or needs_hidden_source:
                 try:
                     info = self.server_info_fn(
                         f"{self.base_url}/server_info", _SERVER_INFO_TIMEOUT_S
@@ -271,8 +278,8 @@ class SGLangServerCaptureAdapter:
                     if needs_backend
                     else self.server_capture
                 )
+                states = info.get("internal_states") or []
                 if needs_mtp:
-                    states = info.get("internal_states") or []
                     if not any(
                         isinstance(state, Mapping)
                         and state.get("spec_capture_mtp_hidden") is True
@@ -283,8 +290,23 @@ class SGLangServerCaptureAdapter:
                             "in /server_info; launch the capture server with "
                             "--enable-return-mtp-hidden-states and --disable-radix-cache"
                         )
+                if needs_hidden_source:
+                    if not any(
+                        isinstance(state, Mapping)
+                        and state.get("spec_capture_aux_hidden_source")
+                        == self.target_hidden_source
+                        for state in states
+                    ):
+                        raise RuntimeError(
+                            f"{self.base_url} does not advertise "
+                            "spec_capture_aux_hidden_source="
+                            f"{self.target_hidden_source!r} in /server_info; "
+                            "launch the capture server with "
+                            "--return-aux-hidden-state-source to match the draft config"
+                        )
                 self.server_capture = resolved
                 self._mtp_verified = True
+                self._aux_hidden_source_verified = True
                 if needs_backend:
                     logger.info(
                         "%s runs spec capture via the %s",
@@ -597,6 +619,7 @@ class SGLangServerCaptureAdapter:
                         if recorded_aux_layer_ids is not None
                         else None
                     ),
+                    recorded_hidden_source=result.get("aux_hidden_source"),
                     aux_feature_name=self.schema.aux_feature or "hidden_state",
                     target_feature_name=self.schema.last_hidden_feature or "target",
                     mtp_feature_name=self.schema.mtp_hidden_feature,

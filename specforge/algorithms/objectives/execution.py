@@ -1,11 +1,12 @@
 """Shared eager and chunked loss execution over deferred predictions."""
 
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import torch
 
-from specforge.losses.position_weights import DPACE_LOSS_TYPES, dpace_weights
+from specforge.losses.position_weights import DPACE_LOSS_TYPES
 
 from .base import ObjectiveResult
 from .computation import LossComputation
@@ -322,7 +323,7 @@ class OrderedChainWeighting:
     """
 
     alpha: float
-    mode: str
+    credit: Callable[..., torch.Tensor]
     scale: torch.Tensor
 
     def select(self, units):
@@ -334,12 +335,7 @@ class OrderedChainWeighting:
         """Return detached normalized weights from raw CE and eligible supervision."""
         probability = cross_entropy.detach().neg().exp()
         supervision = mask.detach().float()
-        credit = dpace_weights(
-            probability,
-            supervision,
-            alpha=self.alpha,
-            mode=self.mode,
-        )
+        credit = self.credit(probability, supervision, alpha=self.alpha)
         return (credit * supervision * self.scale).detach()
 
 
@@ -408,11 +404,10 @@ def chain_weights(predictions, projected, weighting):
     dense_mask[sorted_chain, offsets] = mask[order]
     dense_supervised[sorted_chain, offsets] = supervised[order]
     dense_probability[sorted_chain, offsets] = probability[order]
-    credit = dpace_weights(
+    credit = weighting.chain_spec.credit(
         dense_probability,
         dense_supervised,
         alpha=weighting.alpha,
-        mode=weighting.chain_spec.credit_mode,
     )
     valid = dense_mask.any(-1)
     _, sequence_index = chain_sequence.unique(return_inverse=True)
@@ -480,7 +475,7 @@ def _ordered_chain_weighting(predictions, loss, weighting, execution):
     return (
         OrderedChainWeighting(
             weighting.alpha,
-            weighting.chain_spec.credit_mode,
+            weighting.chain_spec.credit,
             scale.detach()[:, None],
         ),
         denominator.detach(),

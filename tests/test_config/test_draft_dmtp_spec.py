@@ -311,3 +311,16 @@ class MTPConditioningSpecTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "mtp.hidden_size"):
             mismatch.validate_target(target)
+
+    def test_lowrank_linear_and_rmsnorm_conditioning_modes(self):
+        for mode in ("residual_lowrank_linear", "residual_lowrank_linear_rmsnorm"):
+            spec = mtp_spec(conditioning=mode, residual_rank=16, residual_eps=1e-6)
+            base = dmtp_config()
+            cfg = dataclasses.replace(
+                base, spec_config=dataclasses.replace(base.spec_config, mtp=spec)
+            )
+            self.assertEqual(decode_config(encode_config(cfg)), cfg)
+            with self.assertRaisesRegex(ValueError, "residual_rank"):
+                mtp_spec(conditioning=mode, residual_rank=None, residual_eps=1e-6)
+            with self.assertRaisesRegex(ValueError, "residual_eps"):
+                mtp_spec(conditioning=mode, residual_rank=16, residual_eps=None)

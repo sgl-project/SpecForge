@@ -82,7 +82,9 @@ class Evaluator:
                     continue
                 if sums is None:
                     sums = torch.zeros(
-                        9, dtype=torch.float64, device=result.numerator.device
+                        9,
+                        dtype=torch.float64,
+                        device=self._metric64(result.numerator).device,
                     )
                 sums[0] += self._sum64(result.numerator, sums.device)
                 sums[1] += self._sum64(result.denominator, sums.device)
@@ -178,12 +180,22 @@ class Evaluator:
         return metrics
 
     @staticmethod
+    def _metric64(value: Any) -> torch.Tensor:
+        if not isinstance(value, torch.Tensor):
+            return torch.as_tensor(value, dtype=torch.float64, device="cpu")
+        value = value.detach()
+        # Ascend 910B silently downcasts double arithmetic to float32.
+        if value.device.type == "npu":
+            value = value.cpu()
+        return value.double()
+
+    @staticmethod
     def _stack(values: Iterable[Any]) -> torch.Tensor:
-        return torch.stack([torch.as_tensor(v).detach().double() for v in values])
+        return torch.stack([Evaluator._metric64(v) for v in values])
 
     @staticmethod
     def _sum64(value: Any, device: torch.device) -> torch.Tensor:
-        return torch.as_tensor(value).detach().double().sum().to(device)
+        return Evaluator._metric64(value).sum().to(device)
 
     @staticmethod
     def _simulated_acc_len(per_position_acc: List[float]) -> float:
@@ -200,17 +212,10 @@ class Evaluator:
         """This batch's token weight as a 0-dim float64 tensor (no host sync):
         the acceptance pairs' denominators, else the loss mask, else 1."""
         if acceptance:
-            return (
-                torch.stack(
-                    [torch.as_tensor(d).detach().float() for _, d in acceptance]
-                )
-                .sum()
-                .double()
-                .to(device)
-            )
+            return Evaluator._stack(d for _, d in acceptance).sum().to(device)
         loss_mask = batch.tensors.get("loss_mask")
         if isinstance(loss_mask, torch.Tensor):
-            return loss_mask.sum().double().to(device)
+            return Evaluator._metric64(loss_mask.sum()).to(device)
         return torch.ones((), dtype=torch.float64, device=device)
 
 

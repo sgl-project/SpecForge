@@ -123,7 +123,10 @@ class RolloutDiagnosticsTest(unittest.TestCase):
                 runtime, tensors = prepared_rollout(case)
                 model = runtime.draft_model
                 sets = ROLLOUT_DEPTHS if case.kind == "eagle3" else 1
-                for detailed, projections in ((False, sets), (True, 2 * sets)):
+                for detailed, projections in (
+                    (False, sets),
+                    (True, sets if case.kind == "peagle" else 2 * sets),
+                ):
                     with (
                         patch.object(model, "project", wraps=model.project) as project,
                         patch.object(model, "forward", wraps=model.forward) as forward,
@@ -132,6 +135,36 @@ class RolloutDiagnosticsTest(unittest.TestCase):
                     self.assertEqual(project.call_count, projections)
                     # the diagnostics never run the draft again
                     self.assertEqual(forward.call_count, sets)
+
+    def test_peagle_counts_reuse_existing_accuracy(self):
+        from specforge.algorithms.objectives.protocols.peagle import depth_counts
+
+        case = RolloutCase("peagle", "peagle")
+        runtime, tensors = prepared_rollout(case)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(48)
+            prepared = runtime.objective(
+                runtime,
+                tensors,
+                step=STEP,
+                total_steps=TOTAL_STEPS,
+                collect_detailed_metrics=True,
+            )
+        prediction = next(iter(prepared.predictions))
+        expected, _ = depth_counts(runtime, prediction, ROLLOUT_DEPTHS)
+        with patch.object(
+            runtime.target_head,
+            "forward",
+            wraps=runtime.target_head.forward,
+        ) as teacher_projection:
+            result = run(runtime, tensors)
+        self.assertEqual(teacher_projection.call_count, 1)
+        torch.testing.assert_close(
+            {name: result.ratios[name] for name in expected},
+            expected,
+            rtol=0,
+            atol=0,
+        )
 
     def test_depth_losses_do_not_carry_the_depth_weight(self):
         runtime, tensors = prepared_rollout(RolloutCase("eagle3", "eagle3"))

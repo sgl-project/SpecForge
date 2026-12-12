@@ -619,6 +619,47 @@ def assert_realization_close(test, actual, expected, *, rtol, atol):
 
 
 class OrderedChainWeightTest(unittest.TestCase):
+    def test_credit_matches_each_bound_dpace_mode(self):
+        cross_entropy = torch.tensor(
+            [
+                [0.1, 0.7, 0.2, 1.1, 0.4],
+                [0.9, 0.3, 0.8, 0.2, 0.5],
+                [0.4, 0.2, 0.6, 0.1, 0.9],
+            ],
+            requires_grad=True,
+        )
+        mask = torch.tensor(
+            [
+                [1.0, 1.0, 1.0, 1.0, 1.0],
+                [1.0, 0.0, 1.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            requires_grad=True,
+        )
+        scale = torch.tensor([[0.5], [0.25], [0.0]])
+        for kind in sorted(DPACE_LOSS_TYPES):
+            with self.subTest(kind=kind):
+                weighting = PositionWeighting(kind=kind, alpha=0.3)
+                ordered = OrderedChainWeighting(
+                    weighting.alpha,
+                    weighting.chain_spec.credit,
+                    scale,
+                )
+                actual = ordered.weights(cross_entropy, mask)
+                supervision = mask.detach().float()
+                expected = (
+                    dpace_weights(
+                        cross_entropy.detach().neg().exp(),
+                        supervision,
+                        alpha=weighting.alpha,
+                        mode=kind,
+                    )
+                    * supervision
+                    * scale
+                )
+                self.assertFalse(actual.requires_grad)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_weights_denominator_loss_grads_and_rng_match_generic(self):
         for kind in ("ce", "ce_l1_confidence"):
             prediction, parameters = make_prediction(kind=kind)
