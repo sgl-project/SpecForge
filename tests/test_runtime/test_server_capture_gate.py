@@ -29,6 +29,7 @@ A separate server interpreter can be set with
 
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,7 @@ ENABLED = os.environ.get("SPECFORGE_RUN_SERVER_CAPTURE_TESTS") == "1"
 PORT = int(os.environ.get("SPECFORGE_CAPTURE_GATE_PORT", "30989"))
 AUX_LAYER_IDS = [1, 3, 4]
 H, TOL = 64, 2e-2  # fixture hidden size; documented bf16 tolerance
+CHUNKED_PREFILL_SIZE = 16  # the chunked-prefill server splits prompts at this size
 
 
 def _capture_schema(algorithm: str, *, teacher_metrics: bool = True):
@@ -173,6 +175,13 @@ class TestServerCaptureGate(unittest.TestCase):
 
         cls._ensure_mooncake_master()
 
+        cls.server = cls._spawn_server(PORT, -1, "server.log")
+        cls._wait_healthy(cls.server, PORT, "server.log")
+
+    @classmethod
+    def _spawn_server(
+        cls, port, chunked_prefill_size, log_name, *, mem_fraction_static=0.2
+    ):
         env = dict(
             os.environ,
             FLASHINFER_DISABLE_VERSION_CHECK="1",
@@ -190,7 +199,7 @@ class TestServerCaptureGate(unittest.TestCase):
             env["PATH"] = server_bin + os.pathsep + env.get("PATH", "")
             env.pop("PYTHONPATH", None)
             env.pop("VIRTUAL_ENV", None)
-        cls.server = subprocess.Popen(
+        return subprocess.Popen(
             [
                 server_python or sys.executable,
                 "-m",
@@ -201,7 +210,7 @@ class TestServerCaptureGate(unittest.TestCase):
                 "--attention-backend",
                 "triton",
                 "--mem-fraction-static",
-                "0.3",
+                str(mem_fraction_static),
                 "--max-total-tokens",
                 "4096",
                 (
@@ -211,34 +220,37 @@ class TestServerCaptureGate(unittest.TestCase):
                 ),
                 "4",
                 "--chunked-prefill-size",
-                "-1",
+                str(chunked_prefill_size),
                 "--tp-size",
                 os.environ.get("SPECFORGE_CAPTURE_GATE_TP_SIZE", "1"),
                 *_capture_server_flags(),
                 "--port",
-                str(PORT),
+                str(port),
             ],
-            stdout=open(os.path.join(cls.workdir, "server.log"), "w"),
+            stdout=open(os.path.join(cls.workdir, log_name), "w"),
             stderr=subprocess.STDOUT,
             env=env,
             start_new_session=True,
         )
+
+    @classmethod
+    def _wait_healthy(cls, server, port, log_name):
         import requests
 
         deadline = time.time() + 300
         while time.time() < deadline:
             try:
-                if requests.get(f"http://localhost:{PORT}/health", timeout=5).ok:
+                if requests.get(f"http://localhost:{port}/health", timeout=5).ok:
                     return
             except requests.RequestException:
                 pass
-            if cls.server.poll() is not None:
+            if server.poll() is not None:
                 break
             time.sleep(5)
         raise RuntimeError(
             "sglang server did not become healthy "
-            f"(exit code {cls.server.poll()}); tail of {cls.workdir}/server.log:\n"
-            + _log_tail(os.path.join(cls.workdir, "server.log"))
+            f"(exit code {server.poll()}); tail of {cls.workdir}/{log_name}:\n"
+            + _log_tail(os.path.join(cls.workdir, log_name))
         )
 
     @classmethod
@@ -388,6 +400,70 @@ class TestServerCaptureGate(unittest.TestCase):
                     rtol=TOL,
                     atol=TOL,
                 )
+
+    def test_chunked_prefill_capture_matches_reference(self):
+        """A prompt prefilled in several chunks captures the same rows as the
+        HF reference: the plugin assembles every chunk before publication."""
+        from specforge.offline_capture import OfflineCaptureClient
+        from tests.test_algorithms.fixtures import builtin_algorithm_registry
+
+        port = PORT + 1
+        server = self._spawn_server(port, CHUNKED_PREFILL_SIZE, "server_chunked.log")
+        # The server mounts a store segment that later tests may write into, so it
+        # stays up until the class tears down.
+        type(self).addClassCleanup(terminate_process_trees, server, grace_s=30)
+        self._wait_healthy(server, port, "server_chunked.log")
+        layout = (
+            builtin_algorithm_registry()
+            .resolve("eagle3")
+            .providers.offline_for("text")
+            .capture_layout
+        )
+        # Four prefill chunks, the last one partial.
+        row = [(7 * i + 3) % 256 for i in range(3 * CHUNKED_PREFILL_SIZE + 5)]
+        log_path = os.path.join(self.workdir, "server_chunked.log")
+        log_start = os.path.getsize(log_path)
+        with OfflineCaptureClient(
+            [f"http://localhost:{port}"],
+            target_model_path=self.target_dir,
+            capture_layers=AUX_LAYER_IDS,
+            layout=layout,
+            target_hidden_size=H,
+        ) as client:
+            with client.capture_rows([row], sample_ids=["chunked"]) as rows:
+                aux = rows[0]["aux_hidden_states"].float().reshape(len(row), -1)
+                last_hidden = rows[0]["last_hidden_states"].clone()
+        # The scheduler logs one line per prefill batch; this row is the only
+        # request since the server became healthy.
+        with open(log_path, errors="replace") as f:
+            f.seek(log_start)
+            chunks = [
+                int(n)
+                for n in re.findall(
+                    r"Prefill batch[^,]*, .*?#new-token: (\d+)", f.read()
+                )
+            ]
+        self.assertEqual(
+            chunks,
+            [CHUNKED_PREFILL_SIZE] * 3 + [5],
+            f"expected four prefill chunks; tail of {log_path}:\n"
+            + _log_tail(log_path),
+        )
+        aux_ref, logits_ref = self._hf_reference([row])
+        torch.testing.assert_close(
+            aux, aux_ref[0].float().reshape(len(row), -1), rtol=TOL, atol=TOL
+        )
+        from tests.test_runtime import _fixtures as fx
+
+        head = fx.load_target_head(self.target_dir)
+        with torch.no_grad():
+            recomputed = head(last_hidden.cuda()).cpu().float()
+        torch.testing.assert_close(
+            recomputed.reshape(len(row), -1),
+            logits_ref[0].float().reshape(len(row), -1),
+            rtol=TOL,
+            atol=TOL,
+        )
 
     def test_eagle3_zero_copy_end_to_end(self):
         from specforge.inference.adapters.server_capture import (
