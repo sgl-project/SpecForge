@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -164,6 +166,9 @@ def init_distributed(
         timeout(int): Timeout for collective communication in minutes
         tp_size(int): The degree of tensor parallelism
     """
+    # Validate teardown timeout at startup so a bad env value cannot interrupt
+    # failure teardown later.
+    _teardown_timeout_s()
     device_type = get_device_type()
     backend = _distributed_backend(device_type)
     # HCCL requires the process to bind its local NPU before process-group
@@ -175,7 +180,7 @@ def init_distributed(
     # sizes exceed 1. For SP=1, the SP groups are the singleton DeviceMesh
     # group below; a None group would make torch.distributed operations
     # silently use the default WORLD group instead.
-    if sp_ulysses_size * sp_ring_size > 1:
+    if sp_ulysses_size * sp_ring_size > 1 and device_type != "npu":
         try:
             process_group, set_seq_parallel_pg = _load_yunchang_globals()
         except ImportError:
@@ -288,19 +293,48 @@ def _build_topology(
     )
 
 
-def destroy_distributed(topology: Topology, *, abort: bool = False) -> None:
+_DEFAULT_TEARDOWN_TIMEOUT_S = 30.0
+
+
+def _teardown_timeout_s() -> float:
+    raw = os.environ.get("SPECFORGE_TEARDOWN_TIMEOUT_S")
+    if raw is None or not raw.strip():
+        return _DEFAULT_TEARDOWN_TIMEOUT_S
+    timeout = float(raw)
+    if timeout <= 0:
+        raise ValueError(f"SPECFORGE_TEARDOWN_TIMEOUT_S must be positive, got {raw!r}")
+    return timeout
+
+
+def _run_teardown_bounded(fn, timeout: float) -> bool:
+    """Run ``fn`` on a daemon thread; return False if it is still blocked.
+
+    Only used while aborting after a failure, so a leaked thread is preferable
+    to a hung job: the process is about to exit anyway.
+    """
+    worker = threading.Thread(target=fn, name="teardown", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return not worker.is_alive()
+
+
+def destroy_distributed(
+    topology: Topology, *, abort: bool = False, timeout: float | None = None
+) -> bool:
     """Tear down every process group ``topology`` holds.
 
-    ``abort=True`` (rank-local failure path) aborts communicators instead of the
-    collective destroy, so this rank exits with its traceback instead of hanging
-    behind peers stuck in a collective; torchrun then terminates the peers.
+    ``abort=True`` (rank-local failure path) aborts communicators on a daemon
+    thread bounded by ``SPECFORGE_TEARDOWN_TIMEOUT_S`` (default 30s) instead of
+    the collective destroy, so this rank exits with its traceback instead of
+    hanging behind peers stuck in a collective; torchrun then terminates the
+    peers. The normal ``abort=False`` path runs synchronously on the calling
+    thread.
+
+    Returns ``False`` when an abort teardown did not complete in time.
     """
-    # Teardown must never crash the process. Several handles can alias the same
-    # underlying group (e.g. DP and draft-DP when there is no sequence
-    # parallelism), and degenerate single-rank SP groups (created when
-    # sp_ulysses_size == 1 or sp_ring_size == 1) are not registered in torch's
-    # process-group map and would raise on destroy. Clean up each distinct,
-    # valid group at most once.
+    limit = (_teardown_timeout_s() if timeout is None else timeout) if abort else None
+    deadline = None if limit is None else time.monotonic() + limit
+    clean = True
     seen = set()
     for group in (
         topology.tp_group,
@@ -314,13 +348,25 @@ def destroy_distributed(topology: Topology, *, abort: bool = False) -> None:
         if group is None or id(group) in seen:
             continue
         seen.add(id(group))
-        try:
-            abort_group = getattr(group, "abort", None)
-            if abort and callable(abort_group):
-                abort_group()
-            else:
-                dist.destroy_process_group(group)
-        except Exception:
-            # Group not registered (e.g. degenerate single-rank SP group) or
-            # already destroyed.
-            pass
+        abort_group = getattr(group, "abort", None)
+
+        def _teardown(g=group, use_abort=abort and callable(abort_group)):
+            try:
+                if use_abort:
+                    g.abort()
+                else:
+                    dist.destroy_process_group(g)
+            except Exception:
+                pass
+
+        if not abort:
+            _teardown()
+            continue
+        remaining = max(0.0, deadline - time.monotonic())
+        if not _run_teardown_bounded(_teardown, remaining):
+            clean = False
+            print_with_rank(
+                f"destroy_distributed: group teardown exceeded "
+                f"{limit}s budget, abandoning it"
+            )
+    return clean

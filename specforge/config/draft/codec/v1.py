@@ -8,11 +8,12 @@ from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 
 from .._validation import positive_int
+from ..layer import LayerSpec
 from ..model import DraftConfig
 from ..registry import architecture_spec
 from ._schema import _construct
 from .components import decode_component, decode_layer, encode_component, encode_layer
-from .nodes import decode_node, encode_node
+from .nodes import decode_node, encode_node, fill_absent_node_defaults
 from .target import resolve_target_logits, validate_target
 
 # Canonical v1 is provisional until the format cutover (design step 6).
@@ -228,13 +229,21 @@ def fill_absent_spec_defaults(payload: Mapping) -> dict:
         schema = architecture_spec(architectures[0]).schema
     except ValueError:
         return values
-    missing = {
-        name: default
-        for name, default in schema.absent_field_defaults().items()
-        if name not in spec
-    }
-    if missing:
-        values["spec_config"] = {**spec, **missing}
+    updated_spec = fill_absent_node_defaults(schema, spec)
+    if updated_spec != spec:
+        values["spec_config"] = updated_spec
+    layer_configs = values.get("layer_configs")
+    if isinstance(layer_configs, Mapping):
+        updated_layers = {
+            name: (
+                fill_absent_node_defaults(LayerSpec, layer)
+                if isinstance(layer, Mapping)
+                else layer
+            )
+            for name, layer in layer_configs.items()
+        }
+        if updated_layers != layer_configs:
+            values["layer_configs"] = updated_layers
     return values
 
 

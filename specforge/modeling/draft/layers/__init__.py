@@ -7,12 +7,13 @@ from .logits import MuPLogitTransform, NoLogitTransform, TargetLogitTransform
 from .mlp import DenseFFN, MoEFFN
 from .norm import RMSNorm
 from .registry import build_component, component_builder, register_component_builder
-from .residual import MHCResidual, StandardResidual
+from .residual import GatedHCResidual, MHCResidual, StandardResidual
 
 __all__ = [
     "DenseFFN",
     "DecoderLayer",
     "GQAAttention",
+    "GatedHCResidual",
     "GroupedCausalConv",
     "MHCResidual",
     "MLAAttention",

@@ -10,7 +10,14 @@ from .implementations.registry import (
     register_implementation,
 )
 from .implementations.token_kernels import register_token_kernel
-from .losses import LossOutput, loss_registrations, register_loss
+from .losses import (
+    ChainWeightingSpec,
+    LossOutput,
+    chain_weighting_registrations,
+    loss_registrations,
+    register_chain_weighting,
+    register_loss,
+)
 from .plan import LossPlan, LossTerm
 from .predictions import AuxLoss, PredictionBatch, Predictions
 from .projection import DominoSuffixProjection, LinearProjection, Projection
@@ -38,6 +45,9 @@ __all__ = [
     "objective_record",
     "objective_registrations",
     "register_objective",
+    "ChainWeightingSpec",
+    "register_chain_weighting",
+    "chain_weighting_registrations",
     "register_loss",
     "loss_registrations",
     "register_implementation",

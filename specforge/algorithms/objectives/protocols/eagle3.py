@@ -116,7 +116,11 @@ class Eagle3Objective:
             else None
         )
         anchor = torch.arange(length, device=ids.device)
-        initial = model.fusion(batch["hidden_states"])[:, :length]
+        denominator = batch.get("shard_loss_denominator") if parallel else None
+        if denominator is None:
+            # Manually sharded batches from earlier callers carry owned width only.
+            denominator = torch.tensor(float(ids.shape[0] * length), device=ids.device)
+        initial = model.fusion(batch["hidden_states"][:, :length])
         hidden, prefix, positions = initial, None, []
         for depth in range(self.ttt_length):
             original = (anchor + depth + 1).expand(ids.shape[0], -1)
@@ -175,9 +179,7 @@ class Eagle3Objective:
                 draft_to_target=model.vocabulary.d2t,
                 requires=frozenset({"teacher_logits"}),
                 default_loss=self.default_loss,
-                denominator=torch.tensor(
-                    float(ids.shape[0] * length), device=ids.device
-                ),
+                denominator=denominator,
                 # every depth also counts toward the pooled ``acc``
                 accuracy_name=f"acc_{depth}",
                 reduce_statistics=groups.reduce_statistics if groups else None,
@@ -213,9 +215,22 @@ def loss_and_expected_acceptance(computation):
         computation.partials.update(measured)
 
 
+def _acceptance_pair(runtime, accepted, supervised, denominator, reduce_statistics):
+    """Weight acceptance by its fixed denominator, pooling USP counts first."""
+    if (
+        getattr(runtime, "attention_backend", None) == "usp"
+        and reduce_statistics is not None
+    ):
+        accepted, supervised, _ = reduce_statistics(accepted, supervised, None)
+    rate = accepted / supervised.clamp_min(1e-8)
+    return rate * denominator, denominator
+
+
 def depth_metrics(runtime, results):
     """Reduce per-depth acceptance sums accumulated during loss evaluation."""
     ratios = depth_losses(runtime, results)
+    groups = getattr(runtime, "sequence_parallel", None)
+    reduce_statistics = groups.reduce_statistics if groups is not None else None
     accepted, tokens, has_acceptance = 0, 0, False
     for depth, result in enumerate(results):
         if "accepted" not in result.partials:
@@ -223,9 +238,12 @@ def depth_metrics(runtime, results):
         has_acceptance = True
         denominator = result.terms[0].denominator
         supervised = result.partials["supervised"]
-        pair = (
-            result.partials["accepted"] / supervised.clamp_min(1e-8) * denominator,
+        pair = _acceptance_pair(
+            runtime,
+            result.partials["accepted"],
+            supervised,
             denominator,
+            reduce_statistics,
         )
         ratios[f"acceptance_rate_{depth}"] = ratios[f"expected_acceptance_{depth}"] = (
             pair
@@ -273,8 +291,13 @@ def depth_acceptance(runtime, deferred):
     for depth, build in enumerate(deferred):
         predictions = build()
         measured = measure_predictions(runtime, predictions, expected_acceptance)
-        rate = measured["accepted"] / measured["supervised"].clamp_min(1e-8)
-        pair = (rate * predictions.denominator, predictions.denominator)
+        pair = _acceptance_pair(
+            runtime,
+            measured["accepted"],
+            measured["supervised"],
+            predictions.denominator,
+            predictions.reduce_statistics,
+        )
         ratios[f"acceptance_rate_{depth}"] = ratios[f"expected_acceptance_{depth}"] = (
             pair
         )

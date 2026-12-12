@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
@@ -19,8 +20,15 @@ from typing import (
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.distributed.tensor import DTensor
 
 from specforge.lr_scheduler import build_lr_scheduler
+from specforge.optimizers.common import is_no_decay_1d, local_tensor
+from specforge.optimizers.matrix import (
+    build_matrix_optimizer,
+    muon_matrix_param_groups,
+    resolve_matrix_optimizer_config,
+)
 from specforge.training.contracts import OptimizerSpec, SchedulerSpec
 from specforge.utils import print_on_rank0
 
@@ -31,21 +39,12 @@ logger = logging.getLogger(__name__)
 FSDP2_OPTIMIZER_FORMAT_KEY = "parameters_are_masters"
 
 
-def local_tensor(tensor: Any) -> Any:
-    """This rank's local shard of a DTensor, or ``tensor`` itself otherwise."""
-    from torch.distributed.tensor import DTensor
-
-    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
-
-
 def like_parameter(value: Any, param: torch.Tensor) -> Any:
     """Wrap a saved rank-local tensor to match ``param``'s DTensor placement.
 
     Global shape and stride are taken from ``param`` so uneven shards restore
     identically. Scalars (e.g. AdamW's step tensor) are returned unchanged.
     """
-    from torch.distributed.tensor import DTensor
-
     if not (isinstance(param, DTensor) and torch.is_tensor(value) and value.ndim):
         return value
     local = local_tensor(param)
@@ -133,6 +132,10 @@ def restore_optimizer_kernel_state(
     fused checkpoint would break CPU masters). Fused AdamW requires step
     counters on the parameter's device; unfused keeps them on CPU.
     """
+    restore = getattr(optimizer, "restore_kernel_state", None)
+    if callable(restore):
+        restore(fused=fused)
+        return
     if not isinstance(optimizer, torch.optim.AdamW):
         return
     if fused is None:
@@ -196,10 +199,10 @@ def _no_decay_1d_param_groups(
             if param_ndims is not None
             else param.ndim
         )
-        if ndim >= 2 and not name.endswith(".bias") and name != "bias":
-            decay.append(param)
-        else:
+        if is_no_decay_1d(name, ndim):
             no_decay.append(param)
+        else:
+            decay.append(param)
     groups: List[Dict[str, Any]] = []
     if decay:
         groups.append({"params": decay, "weight_decay": spec.weight_decay})
@@ -210,6 +213,7 @@ def _no_decay_1d_param_groups(
 
 _PARAM_GROUP_POLICIES: Dict[str, Callable[..., List[Dict[str, Any]]]] = {
     "default": _default_param_groups,
+    "muon_matrix": muon_matrix_param_groups,
     "no_decay_1d": _no_decay_1d_param_groups,
 }
 
@@ -249,7 +253,8 @@ def build_param_groups(
     ``param_ndims`` maps ``id(param)`` to the parameter's pre-sharding rank
     when a wrapper such as FSDP1 has flattened shards to 1-D.
     """
-    policy = _PARAM_GROUP_POLICIES.get(spec.param_group_policy)
+    policy_name = _effective_param_group_policy(spec.kind, spec.param_group_policy)
+    policy = _PARAM_GROUP_POLICIES.get(policy_name)
     if policy is None:
         raise ValueError(
             f"unsupported param_group_policy={spec.param_group_policy!r}; "
@@ -283,11 +288,55 @@ def _build_adamw(
     )
 
 
-_OPTIMIZERS: Dict[
-    str, Callable[[List[Dict[str, Any]], OptimizerSpec], torch.optim.Optimizer]
-] = {
-    "adamw": _build_adamw,
+@dataclass(frozen=True)
+class _OptimizerEntry:
+    """Registered optimizer builder and capability metadata."""
+
+    builder: Callable[[List[Dict[str, Any]], OptimizerSpec], torch.optim.Optimizer]
+    validator: Optional[Callable[[OptimizerSpec], Any]] = None
+    default_param_group_policy: str = "default"
+    fsdp2_only: bool = False
+    supports_matrix_policy: bool = False
+
+
+def _validate_adamw_spec(spec: OptimizerSpec) -> None:
+    if spec.extra:
+        raise ValueError(
+            f"adamw optimizer accepts no extra options, got {sorted(spec.extra)}"
+        )
+
+
+def _matrix_optimizer_entry() -> _OptimizerEntry:
+    return _OptimizerEntry(
+        builder=build_matrix_optimizer,
+        validator=resolve_matrix_optimizer_config,
+        default_param_group_policy="muon_matrix",
+        fsdp2_only=True,
+        supports_matrix_policy=True,
+    )
+
+
+_OPTIMIZERS: Dict[str, _OptimizerEntry] = {
+    "adamw": _OptimizerEntry(builder=_build_adamw, validator=_validate_adamw_spec),
+    "moonlight": _matrix_optimizer_entry(),
+    "muon": _matrix_optimizer_entry(),
+    "muonh": _matrix_optimizer_entry(),
 }
+
+
+def _effective_param_group_policy(kind: str, policy: str) -> str:
+    """Resolve ``"default"`` to the optimizer's registered default policy."""
+    if policy == "default":
+        entry = _OPTIMIZERS.get(kind)
+        if entry is not None:
+            return entry.default_param_group_policy
+    return policy
+
+
+def optimizer_requires_fsdp2(kind: str) -> bool:
+    """Return True if registered optimizer ``kind`` requires ``runtime='fsdp2'``."""
+    entry = _OPTIMIZERS.get(kind)
+    return bool(entry is not None and entry.fsdp2_only)
 
 
 def register_optimizer(
@@ -295,13 +344,23 @@ def register_optimizer(
     builder: Callable[[List[Dict[str, Any]], OptimizerSpec], torch.optim.Optimizer],
     *,
     override: bool = False,
+    validator: Optional[Callable[[OptimizerSpec], Any]] = None,
+    default_param_group_policy: str = "default",
+    fsdp2_only: bool = False,
+    supports_matrix_policy: bool = False,
 ) -> None:
-    """Register an optimizer builder under ``name``."""
+    """Register an optimizer builder and optional metadata under ``name``."""
     if not name:
         raise ValueError("optimizer name must be non-empty")
     if name in _OPTIMIZERS and not override:
         raise ValueError(f"optimizer {name!r} is already registered")
-    _OPTIMIZERS[name] = builder
+    _OPTIMIZERS[name] = _OptimizerEntry(
+        builder=builder,
+        validator=validator,
+        default_param_group_policy=default_param_group_policy,
+        fsdp2_only=fsdp2_only,
+        supports_matrix_policy=supports_matrix_policy,
+    )
 
 
 def registered_optimizers() -> Tuple[str, ...]:
@@ -311,7 +370,8 @@ def registered_optimizers() -> Tuple[str, ...]:
 
 def validate_optimizer_spec(spec: OptimizerSpec) -> None:
     """Validate optimizer and parameter-group policy names and built-in options."""
-    if spec.kind not in _OPTIMIZERS:
+    entry = _OPTIMIZERS.get(spec.kind)
+    if entry is None:
         raise ValueError(
             f"unsupported optimizer={spec.kind!r}; expected one of {sorted(_OPTIMIZERS)}"
         )
@@ -320,10 +380,16 @@ def validate_optimizer_spec(spec: OptimizerSpec) -> None:
             f"unsupported param_group_policy={spec.param_group_policy!r}; "
             f"expected one of {sorted(_PARAM_GROUP_POLICIES)}"
         )
-    if spec.kind == "adamw" and spec.extra:
-        raise ValueError(
-            f"adamw optimizer accepts no extra options, got {sorted(spec.extra)}"
+    if spec.param_group_policy == "muon_matrix" and not entry.supports_matrix_policy:
+        matrix_kinds = sorted(
+            name for name, item in _OPTIMIZERS.items() if item.supports_matrix_policy
         )
+        raise ValueError(
+            "param_group_policy='muon_matrix' requires a matrix optimizer "
+            f"({matrix_kinds}), not {spec.kind!r}"
+        )
+    if entry.validator is not None:
+        entry.validator(spec)
 
 
 def optimizer_resume_metadata(
@@ -335,7 +401,9 @@ def optimizer_resume_metadata(
     meta: Dict[str, Any] = {}
     if optimizer_spec is not None:
         meta["optimizer_type"] = optimizer_spec.kind
-        meta["param_group_policy"] = optimizer_spec.param_group_policy
+        meta["param_group_policy"] = _effective_param_group_policy(
+            optimizer_spec.kind, optimizer_spec.param_group_policy
+        )
         meta["optimizer_options"] = dict(optimizer_spec.extra)
     if scheduler_spec is not None:
         meta["lr_scheduler_type"] = scheduler_spec.kind
@@ -367,12 +435,17 @@ def validate_optimizer_resume_metadata(
                 f"checkpoint optimizer used optimizer={saved_opt!r} but this run "
                 f"has optimizer={optimizer_spec.kind!r}"
             )
-        saved_policy = state_dict.get("param_group_policy", "default")
-        if saved_policy != optimizer_spec.param_group_policy:
+        saved_policy = _effective_param_group_policy(
+            saved_opt, state_dict.get("param_group_policy", "default")
+        )
+        live_policy = _effective_param_group_policy(
+            optimizer_spec.kind, optimizer_spec.param_group_policy
+        )
+        if saved_policy != live_policy:
             raise ValueError(
                 "checkpoint optimizer used param_group_policy="
                 f"{saved_policy!r} but this run has "
-                f"param_group_policy={optimizer_spec.param_group_policy!r}"
+                f"param_group_policy={live_policy!r}"
             )
         saved_opt_extra = dict(state_dict.get("optimizer_options") or {})
         live_opt_extra = dict(optimizer_spec.extra)
@@ -419,7 +492,7 @@ def build_optimizer(
         target.named_parameters() if isinstance(target, nn.Module) else target
     )
     param_groups = build_param_groups(named_params, spec, param_ndims=param_ndims)
-    return _OPTIMIZERS[spec.kind](param_groups, spec)
+    return _OPTIMIZERS[spec.kind].builder(param_groups, spec)
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +549,11 @@ class BF16Optimizer:
         )
         self._optimizer_spec = opt_spec
         self._scheduler_spec = sched_spec
+        if optimizer_requires_fsdp2(opt_spec.kind):
+            raise ValueError(
+                f"optimizer={opt_spec.kind!r} is fsdp2-only and is not supported by "
+                "BF16Optimizer / training.runtime='fsdp'"
+            )
         self.model = model
         named_trainable = [
             (name, p) for name, p in model.named_parameters() if p.requires_grad

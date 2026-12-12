@@ -118,12 +118,17 @@ def build_decoder_backbone(
                     layer_index=index, sublayer="mlp", **options
                 ),
                 sublayer_conv=conv,
+                mlp_output_clip=layer.mlp_output_clip,
                 **options,
             )
         )
     return DecoderBackbone(
         layers,
-        final_norm=build_component("norm", config.norm_config, **options),
+        final_norm=(
+            None
+            if residual.skips_final_norm
+            else build_component("norm", config.norm_config, **options)
+        ),
         rotary=rotary,
         residual=residual,
     )

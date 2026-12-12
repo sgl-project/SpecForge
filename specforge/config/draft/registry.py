@@ -29,7 +29,12 @@ from .layer import KIND_BY_REFERENCE_FIELD
 from .logits import MuPLogitTransformSpec, NoLogitTransformSpec, TargetLogitSpec
 from .mlp import DenseFFNSpec, FFNSpec, MoEFFNSpec
 from .norm import NormSpec, RMSNormSpec
-from .residual import MHCResidualSpec, ResidualSpec, StandardResidualSpec
+from .residual import (
+    GatedHCResidualSpec,
+    MHCResidualSpec,
+    ResidualSpec,
+    StandardResidualSpec,
+)
 from .rope import (
     DefaultRoPESpec,
     DynamicNTKRoPESpec,
@@ -230,6 +235,7 @@ for _kind, _schema in (
     ("norm", RMSNormSpec),
     ("residual", StandardResidualSpec),
     ("residual", MHCResidualSpec),
+    ("residual", GatedHCResidualSpec),
     ("rope", DefaultRoPESpec),
     ("rope", LinearRoPESpec),
     ("rope", NoRoPESpec),

@@ -3,12 +3,17 @@
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 
 import torch
 import torch.nn.functional as F
 
 from specforge.losses import fused as fused_loss
-from specforge.losses.position_weights import DPACE_LOSS_TYPES
+from specforge.losses.position_weights import (
+    DPACE_LOSS_TYPES,
+    dpace_weights,
+    e2e_tv_weights,
+)
 
 from .base import check_options
 
@@ -620,26 +625,98 @@ def _overlap_probability(logits, labels, teacher):
 
 @dataclass(frozen=True)
 class ChainWeightingSpec:
+    """Declarative specification for a complete-chain position weighting rule.
+
+    Decouples chain-level weighting into orthogonal, extensible parts:
+    - ``probability``: per-slot acceptance estimator (hard token probability or
+      teacher–draft distribution overlap).
+    - ``credit``: callable ``(probability, mask, *, alpha) -> Tensor`` computing
+      detached per-slot credit weights along each chain.
+    - ``extra_requires``: additional supervision capabilities needed by
+      ``probability`` (e.g. ``{"teacher_logits"}``).
+    - ``compatible_losses`` / ``required_loss_capabilities``: optional token-loss
+      pairing constraints enforced during objective resolution.
+    """
+
     display_name: str
     default_alpha: float
-    credit_mode: str
+    credit: Callable[..., torch.Tensor]
     probability: Callable
     extra_requires: frozenset[str] = frozenset()
+    compatible_losses: frozenset[str] | None = None
+    required_loss_capabilities: frozenset[str] = frozenset()
+    incompatibility_hint: str = ""
 
 
-_CHAIN_SPECS = {
-    **{
-        kind: ChainWeightingSpec("D-PACE", 0.5, kind, _hard_token_probability)
-        for kind in DPACE_LOSS_TYPES
-    },
-    "dpal": ChainWeightingSpec(
+_STATIC_WEIGHTINGS = frozenset({"uniform", "exponential", "geometric"})
+_CHAIN_SPECS: dict[str, ChainWeightingSpec] = {}
+
+
+def chain_weighting_registrations() -> dict[str, ChainWeightingSpec]:
+    """Return registered complete-chain position weighting specifications."""
+    return dict(_CHAIN_SPECS)
+
+
+def register_chain_weighting(kind: str, spec: ChainWeightingSpec) -> ChainWeightingSpec:
+    """Register a declarative complete-chain position weighting rule."""
+    if kind in _STATIC_WEIGHTINGS:
+        raise ValueError(f"cannot shadow built-in static weighting: {kind!r}")
+    if kind in _CHAIN_SPECS:
+        raise ValueError(f"chain weighting already registered: {kind!r}")
+    _CHAIN_SPECS[kind] = spec
+    return spec
+
+
+for _dpace_kind in sorted(DPACE_LOSS_TYPES):
+    register_chain_weighting(
+        _dpace_kind,
+        ChainWeightingSpec(
+            "D-PACE",
+            0.5,
+            partial(dpace_weights, mode=_dpace_kind),
+            _hard_token_probability,
+        ),
+    )
+
+# D-PAL retains the current-slot overlap factor a_j in its suffix weight, which
+# cancels the 1 / a_j derivative of log-acceptance losses (e.g. neg_log_overlap).
+register_chain_weighting(
+    "dpal",
+    ChainWeightingSpec(
         "D-PAL",
         0.3,
-        "dpace",
+        dpace_weights,
         _overlap_probability,
         extra_requires=frozenset({"teacher_logits"}),
     ),
-}
+)
+
+# E2E-TV is a chain weighting (not a standalone token loss) whose credit omits
+# current-slot a_j. Exactness with respect to -E[L] = -sum_k m_k prod_{i<=k}(1 - TV_i)
+# holds for linear teacher-overlap TV losses ("tv", and "lk_tv" with
+# target="teacher") at alpha == 0.0. Cold-start hybrid losses ("lk", "lk_lambda"
+# with target="teacher", and "ce_l1") are also permitted: they add KL/CE terms
+# to bootstrap low-overlap training and are therefore approximate rather than
+# exact -E[L] gradients. At alpha == 0.0, a slot whose overlap rounds to 0 (for
+# example early in BF16 training) zeroes downstream weights; set alpha > 0
+# (e.g. 0.3) or pair with a hybrid loss for cold-start protection. Because
+# weights are detached, the logged tv_loss scalar is a surrogate value rather
+# than -E[L]; monitor accepted-length metrics for true chain progress.
+register_chain_weighting(
+    "e2e_tv",
+    ChainWeightingSpec(
+        "E2E-TV",
+        0.0,
+        e2e_tv_weights,
+        _overlap_probability,
+        extra_requires=frozenset({"teacher_logits"}),
+        compatible_losses=frozenset({"tv", "lk_tv", "lk", "lk_lambda", "ce_l1"}),
+        required_loss_capabilities=frozenset({"teacher_logits"}),
+        incompatibility_hint=(
+            "use 'dpal' or 'dpace' weighting for log-acceptance losses"
+        ),
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -668,10 +745,7 @@ class PositionWeighting:
         return frozenset(flags)
 
     def __post_init__(self):
-        if (
-            self.kind
-            not in {"uniform", "exponential", "geometric"} | _CHAIN_SPECS.keys()
-        ):
+        if self.kind not in _STATIC_WEIGHTINGS | _CHAIN_SPECS.keys():
             raise ValueError(f"unknown position weighting: {self.kind!r}")
         check_options(
             positive={"gamma": self.gamma},
@@ -688,9 +762,10 @@ class PositionWeighting:
             if self.alpha is None:
                 object.__setattr__(self, "alpha", spec.default_alpha)
         elif self.alpha is not None:
-            raise ValueError(
-                "alpha is only valid for chain weightings (D-PACE / D-PAL)"
+            names = " / ".join(
+                dict.fromkeys(s.display_name for s in _CHAIN_SPECS.values())
             )
+            raise ValueError(f"alpha is only valid for chain weightings ({names})")
 
     @property
     def chain_name(self) -> str:
@@ -699,6 +774,50 @@ class PositionWeighting:
     def chain_probability(self, logits, labels, teacher):
         """Return per-slot acceptance for the configured chain weighting."""
         return self.chain_spec.probability(logits, labels, teacher)
+
+    def validate_losses(self, loss_configuration) -> None:
+        """Verify that active categorical plan terms match this weighting's contract."""
+        spec = self.chain_spec
+        if spec is None:
+            return
+        active_categorical = [
+            (name, term)
+            for name, term in loss_configuration.terms.items()
+            if term.in_plan
+            and term.coefficient != 0
+            and term.loss.registration.input_kind == "categorical"
+        ]
+        if spec.compatible_losses is not None:
+            incompatible = [
+                f"{name}={term.loss.kind!r}"
+                for name, term in active_categorical
+                if term.loss.kind not in spec.compatible_losses
+            ]
+            if incompatible:
+                allowed = ", ".join(sorted(spec.compatible_losses))
+                hint = (
+                    f"; {spec.incompatibility_hint}"
+                    if spec.incompatibility_hint
+                    else ""
+                )
+                raise ValueError(
+                    f"{spec.display_name} weighting is only compatible with token "
+                    f"losses ({allowed}), got {', '.join(incompatible)}{hint}"
+                )
+        if spec.required_loss_capabilities:
+            missing_caps = [
+                f"{name}={term.loss.kind!r} (missing "
+                f"{sorted(spec.required_loss_capabilities - term.loss.requires)})"
+                for name, term in active_categorical
+                if not spec.required_loss_capabilities <= term.loss.requires
+            ]
+            if missing_caps:
+                raise ValueError(
+                    f"{spec.display_name} weighting requires token losses providing "
+                    f"{sorted(spec.required_loss_capabilities)}, got "
+                    f"{', '.join(missing_caps)} "
+                    "(for LK losses, set options.target='teacher')"
+                )
 
     def __call__(self, weights, positions):
         if self.is_chain:

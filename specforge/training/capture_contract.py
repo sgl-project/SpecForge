@@ -18,6 +18,7 @@ class ServerCaptureContract:
     target_vocab_size: int
     draft_vocab_size: int
     mtp_hidden_size: int | None = None
+    target_hidden_source: str | None = None
 
 
 def resolve_server_capture_contract(
@@ -60,6 +61,12 @@ def resolve_server_capture_contract(
             hidden_size,
             context="server capture",
         )
+    target_features = draft_cfg.get("spec_config", {}).get("target_features")
+    target_hidden_source = (
+        target_features.get("hidden_source")
+        if isinstance(target_features, dict)
+        else None
+    )
     return ServerCaptureContract(
         method=streaming.capture_method,
         aux_layer_ids=tuple(layers),
@@ -69,6 +76,7 @@ def resolve_server_capture_contract(
             draft_cfg.get("draft_vocab_size") or draft_cfg["vocab_size"]
         ),
         mtp_hidden_size=mtp_hidden_size,
+        target_hidden_source=target_hidden_source,
     )
 
 

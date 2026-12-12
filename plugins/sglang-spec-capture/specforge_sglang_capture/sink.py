@@ -306,8 +306,14 @@ class NvlinkArena:
 class SpecCaptureSink:
     """Writes captured per-request tensors into Mooncake in SpecForge layout."""
 
-    def __init__(self, aux_layer_ids: Optional[Sequence[int]] = None) -> None:
+    def __init__(
+        self,
+        aux_layer_ids: Optional[Sequence[int]] = None,
+        *,
+        aux_hidden_source: Optional[str] = None,
+    ) -> None:
         self.aux_layer_ids = list(aux_layer_ids) if aux_layer_ids else None
+        self.aux_hidden_source = aux_hidden_source
         self._store = None
         self._put_config = None
         self._nvlink: Optional[NvlinkArena] = None
@@ -585,15 +591,16 @@ class SpecCaptureSink:
                     tensor=tensor,
                     **common,
                 )
-            results.append(
-                {
-                    "sample_id": sample_id,
-                    "store_id": store_id,
-                    "gen": gen,
-                    "aux_layer_ids": self.aux_layer_ids,
-                    "features": result_feats,
-                }
-            )
+            entry = {
+                "sample_id": sample_id,
+                "store_id": store_id,
+                "gen": gen,
+                "aux_layer_ids": self.aux_layer_ids,
+                "features": result_feats,
+            }
+            if self.aux_hidden_source is not None:
+                entry["aux_hidden_source"] = self.aux_hidden_source
+            results.append(entry)
 
         for device in {t.device for t in tensors if t.is_cuda}:
             # Complete the contiguous copies this thread made.
