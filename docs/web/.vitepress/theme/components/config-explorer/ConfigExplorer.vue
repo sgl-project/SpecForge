@@ -21,6 +21,7 @@ const trail = ref<BreadcrumbItem[]>([
 const searchQuery = ref('')
 const highlightedField = ref<string | null>(null)
 const copied = ref(false)
+const showYaml = ref(true)
 
 const currentNode = computed<ConfigNode>(() => schema.nodes[selectedNodeId.value])
 
@@ -179,19 +180,13 @@ watch(selectedNodeId, () => {
 
 <template>
   <div class="ce-root">
-    <div class="ce-page-head">
-      <div>
+    <!-- Compact single-row top bar -->
+    <div class="ce-topbar">
+      <div class="ce-brand">
         <h1 class="ce-page-title">Config Explorer</h1>
-        <p class="ce-page-sub">
-          Browse and search every typed parameter in SpecForge's Run Config and
-          Draft Config schemas. Click any nested module or variant chip to drill
-          down and copy a YAML skeleton.
-        </p>
+        <span class="ce-page-hint">Click any sub-module chip to drill down</span>
       </div>
-    </div>
 
-    <!-- Controls bar -->
-    <div class="ce-toolbar">
       <div class="ce-tabs" role="tablist">
         <button
           type="button"
@@ -246,10 +241,19 @@ watch(selectedNodeId, () => {
           </button>
         </div>
       </div>
+
+      <button
+        type="button"
+        class="ce-yaml-toggle"
+        @click="showYaml = !showYaml"
+      >
+        {{ showYaml ? 'Hide YAML' : 'Show YAML' }}
+      </button>
     </div>
 
-    <!-- Main two-column explorer -->
-    <div class="ce-layout">
+    <!-- Full-viewport widescreen workspace -->
+    <div :class="['ce-workspace', { 'no-yaml': !showYaml }]">
+      <!-- Left: module tree -->
       <aside class="ce-sidebar" aria-label="Configuration modules">
         <div v-for="group in sidebarGroups" :key="group.title" class="ce-group">
           <div class="ce-group-title">{{ group.title }}</div>
@@ -266,48 +270,49 @@ watch(selectedNodeId, () => {
         </div>
       </aside>
 
+      <!-- Center: parameter table (no unnecessary wrapping) -->
       <main class="ce-detail">
-        <!-- Breadcrumb navigation -->
-        <div class="ce-breadcrumb-bar">
-          <button
-            v-if="trail.length > 1"
-            type="button"
-            class="ce-back-btn"
-            @click="goBack"
-          >
-            ← Back
-          </button>
-          <nav class="ce-breadcrumbs" aria-label="Breadcrumb">
-            <template v-for="(crumb, idx) in trail" :key="crumb.nodeId">
-              <span v-if="idx > 0" class="ce-sep">/</span>
+        <div class="ce-header">
+          <div class="ce-header-top">
+            <div class="ce-breadcrumb-bar">
               <button
+                v-if="trail.length > 1"
                 type="button"
-                :class="['ce-crumb', { current: idx === trail.length - 1 }]"
-                @click="jumpToBreadcrumb(idx)"
+                class="ce-back-btn"
+                @click="goBack"
               >
-                {{ crumb.label }}
+                ← Back
               </button>
-            </template>
-          </nav>
-        </div>
+              <nav class="ce-breadcrumbs" aria-label="Breadcrumb">
+                <template v-for="(crumb, idx) in trail" :key="crumb.nodeId">
+                  <span v-if="idx > 0" class="ce-sep">/</span>
+                  <button
+                    type="button"
+                    :class="['ce-crumb', { current: idx === trail.length - 1 }]"
+                    @click="jumpToBreadcrumb(idx)"
+                  >
+                    {{ crumb.label }}
+                  </button>
+                </template>
+              </nav>
+            </div>
 
-        <!-- Node header -->
-        <header class="ce-header">
-          <div class="ce-header-row">
+            <div v-if="currentNode.sourcePath" class="ce-source">
+              <code>{{ currentNode.className }}</code>
+              <span> · </span>
+              <a :href="REPO_BLOB + currentNode.sourcePath" target="_blank" rel="noopener">
+                {{ currentNode.sourcePath }}
+              </a>
+            </div>
+          </div>
+
+          <div class="ce-title-row">
             <h2 class="ce-title">{{ currentNode.name }}</h2>
             <span class="ce-badge">{{ currentNode.category }}</span>
+            <span v-if="currentNode.summary" class="ce-summary">— {{ currentNode.summary }}</span>
           </div>
-          <p v-if="currentNode.summary" class="ce-summary">{{ currentNode.summary }}</p>
-          <div v-if="currentNode.sourcePath" class="ce-source">
-            <code>{{ currentNode.className }}</code>
-            <span> · </span>
-            <a :href="REPO_BLOB + currentNode.sourcePath" target="_blank" rel="noopener">
-              {{ currentNode.sourcePath }}
-            </a>
-          </div>
-        </header>
+        </div>
 
-        <!-- Fields table -->
         <div class="ce-table-wrap">
           <table class="ce-table">
             <thead>
@@ -315,7 +320,7 @@ watch(selectedNodeId, () => {
                 <th>Parameter</th>
                 <th>Type</th>
                 <th>Default</th>
-                <th>Details &amp; Sub-modules</th>
+                <th class="ce-th-wide">Details &amp; Sub-modules</th>
               </tr>
             </thead>
             <tbody>
@@ -324,34 +329,37 @@ watch(selectedNodeId, () => {
                 :key="field.name"
                 :class="{ highlighted: highlightedField === field.name }"
               >
-                <td class="ce-col-name">
+                <td class="ce-col-nowrap">
                   <code class="ce-field-name">{{ field.name }}</code>
-                  <span v-if="field.required" class="ce-req">required</span>
+                  <span v-if="field.required" class="ce-req">req</span>
                 </td>
                 <td class="ce-col-type">
-                  <code class="ce-type">{{ field.type }}</code>
-                  <div v-if="field.choices.length > 0" class="ce-choices">
-                    <span v-for="c in field.choices" :key="String(c)" class="ce-choice">
+                  <div class="ce-type-row">
+                    <code class="ce-type">{{ field.type }}</code>
+                    <span
+                      v-for="c in field.choices"
+                      :key="String(c)"
+                      class="ce-choice"
+                    >
                       {{ formatDefault(c) }}
                     </span>
                   </div>
                 </td>
-                <td class="ce-col-default">
+                <td class="ce-col-nowrap">
                   <code v-if="!field.required" class="ce-default">{{ formatDefault(field.default) }}</code>
                   <span v-else class="ce-muted">—</span>
                 </td>
                 <td class="ce-col-desc">
-                  <p v-if="field.description" class="ce-desc-text">{{ field.description }}</p>
-                  <div v-if="field.targetNode" class="ce-drill-row">
+                  <div class="ce-desc-inline">
+                    <span v-if="field.description" class="ce-desc-text">{{ field.description }}</span>
                     <button
+                      v-if="field.targetNode"
                       type="button"
-                      class="ce-chip ce-chip-single"
+                      class="ce-chip"
                       @click="drillDown(field.targetNode!, `${field.name} (${schema.nodes[field.targetNode!].name})`)"
                     >
-                      Inspect {{ schema.nodes[field.targetNode].name }} →
+                      {{ schema.nodes[field.targetNode].name }} →
                     </button>
-                  </div>
-                  <div v-if="field.variants.length > 0" class="ce-drill-row">
                     <button
                       v-for="variant in field.variants"
                       :key="variant.nodeId"
@@ -367,18 +375,18 @@ watch(selectedNodeId, () => {
             </tbody>
           </table>
         </div>
-
-        <!-- YAML snippet -->
-        <section class="ce-yaml-box">
-          <div class="ce-yaml-header">
-            <span>YAML Skeleton</span>
-            <button type="button" class="ce-copy-btn" @click="copyYaml">
-              {{ copied ? 'Copied' : 'Copy YAML' }}
-            </button>
-          </div>
-          <pre class="ce-yaml-pre"><code>{{ yamlPreview }}</code></pre>
-        </section>
       </main>
+
+      <!-- Right: side-by-side YAML preview pane -->
+      <aside v-if="showYaml" class="ce-yaml-pane" aria-label="YAML skeleton">
+        <div class="ce-yaml-header">
+          <span>YAML Skeleton</span>
+          <button type="button" class="ce-copy-btn" @click="copyYaml">
+            {{ copied ? 'Copied' : 'Copy' }}
+          </button>
+        </div>
+        <pre class="ce-yaml-pre"><code>{{ yamlPreview }}</code></pre>
+      </aside>
     </div>
   </div>
 </template>
@@ -386,23 +394,11 @@ watch(selectedNodeId, () => {
 <style scoped>
 .ce-root {
   width: 100%;
-  max-width: var(--vp-layout-max-width, 1440px);
-  margin: 0 auto;
-  padding: 28px 24px 64px;
+  max-width: none;
+  margin: 0;
+  padding: 14px 24px 24px;
   color: var(--vp-c-text-1);
   box-sizing: border-box;
-}
-
-@media (min-width: 640px) {
-  .ce-root {
-    padding: 32px 48px 64px;
-  }
-}
-
-@media (min-width: 960px) {
-  .ce-root {
-    padding: 36px 64px 72px;
-  }
 }
 
 .ce-root code {
@@ -413,54 +409,58 @@ watch(selectedNodeId, () => {
   background: var(--vp-c-default-soft);
 }
 
-.ce-page-head {
-  margin-bottom: 20px;
+/* Compact single-row top bar */
+.ce-topbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.ce-brand {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-right: 4px;
 }
 
 .ce-page-title {
-  margin: 0 0 8px;
-  font-size: 30px;
+  margin: 0;
+  font-size: 20px;
   line-height: 1.2;
   font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--vp-c-text-1);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
 }
 
-.ce-page-sub {
-  margin: 0;
-  max-width: 76ch;
-  font-size: 15px;
-  line-height: 1.55;
-  color: var(--vp-c-text-2);
-}
-
-.ce-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 14px;
-  align-items: center;
-  margin-bottom: 20px;
+.ce-page-hint {
+  font-size: 12.5px;
+  color: var(--vp-c-text-3);
+  white-space: nowrap;
 }
 
 .ce-tabs {
   display: inline-flex;
-  padding: 4px;
-  border-radius: 10px;
+  padding: 3px;
+  border-radius: 9px;
   background: var(--vp-c-bg-soft);
   border: 1px solid var(--vp-c-divider);
+  flex-shrink: 0;
 }
 
 .ce-tab {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
+  gap: 6px;
+  padding: 6px 13px;
   border: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: var(--vp-c-text-2);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.15s, color 0.15s;
 }
@@ -468,12 +468,12 @@ watch(selectedNodeId, () => {
 .ce-tab.active {
   background: var(--vp-c-bg);
   color: var(--vp-c-brand-1);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .ce-count {
-  font-size: 12px;
-  padding: 1px 7px;
+  font-size: 11px;
+  padding: 0 6px;
   border-radius: 999px;
   background: var(--vp-c-default-soft);
   color: var(--vp-c-text-2);
@@ -482,18 +482,18 @@ watch(selectedNodeId, () => {
 .ce-search-wrap {
   position: relative;
   flex: 1;
-  min-width: 280px;
+  min-width: 260px;
 }
 
 .ce-search {
   width: 100%;
-  height: 42px;
-  padding: 0 14px;
+  height: 36px;
+  padding: 0 12px;
   border: 1px solid var(--vp-c-divider);
-  border-radius: 10px;
+  border-radius: 8px;
   background: var(--vp-c-bg-soft);
   color: var(--vp-c-text-1);
-  font-size: 14px;
+  font-size: 13.5px;
   box-sizing: border-box;
 }
 
@@ -503,9 +503,27 @@ watch(selectedNodeId, () => {
   background: var(--vp-c-bg);
 }
 
+.ce-yaml-toggle {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ce-yaml-toggle:hover {
+  border-color: var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1);
+}
+
 .ce-search-dropdown {
   position: absolute;
-  top: 48px;
+  top: 42px;
   left: 0;
   right: 0;
   max-height: 380px;
@@ -518,7 +536,7 @@ watch(selectedNodeId, () => {
 }
 
 .ce-search-empty {
-  padding: 14px 16px;
+  padding: 12px 14px;
   font-size: 13px;
   color: var(--vp-c-text-2);
 }
@@ -527,7 +545,7 @@ watch(selectedNodeId, () => {
   display: block;
   width: 100%;
   text-align: left;
-  padding: 10px 14px;
+  padding: 9px 14px;
   border: none;
   border-bottom: 1px solid var(--vp-c-divider);
   background: transparent;
@@ -546,7 +564,6 @@ watch(selectedNodeId, () => {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
 }
 
 .ce-hit-field {
@@ -573,7 +590,7 @@ watch(selectedNodeId, () => {
 }
 
 .ce-hit-meta {
-  margin-top: 3px;
+  margin-top: 2px;
   font-size: 12px;
   color: var(--vp-c-text-2);
   white-space: nowrap;
@@ -581,32 +598,36 @@ watch(selectedNodeId, () => {
   text-overflow: ellipsis;
 }
 
-.ce-layout {
+/* Full-viewport 3-pane workspace */
+.ce-workspace {
   display: grid;
-  grid-template-columns: clamp(240px, 21%, 290px) minmax(0, 1fr);
-  gap: 24px;
-  align-items: start;
+  grid-template-columns: 240px minmax(0, 1fr) 340px;
+  gap: 16px;
+  align-items: stretch;
+  height: calc(100vh - var(--vp-nav-height, 64px) - 82px);
+  min-height: 540px;
+}
+
+.ce-workspace.no-yaml {
+  grid-template-columns: 240px minmax(0, 1fr);
 }
 
 .ce-sidebar {
-  position: sticky;
-  top: calc(var(--vp-nav-height, 64px) + 20px);
-  max-height: calc(100vh - var(--vp-nav-height, 64px) - 40px);
   overflow-y: auto;
-  padding: 14px 12px;
+  padding: 12px 10px;
   border: 1px solid var(--vp-c-divider);
-  border-radius: 12px;
+  border-radius: 10px;
   background: var(--vp-c-bg-soft);
 }
 
 .ce-group + .ce-group {
-  margin-top: 14px;
-  padding-top: 12px;
+  margin-top: 12px;
+  padding-top: 10px;
   border-top: 1px solid var(--vp-c-divider);
 }
 
 .ce-group-title {
-  padding: 0 8px 6px;
+  padding: 0 8px 5px;
   font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
@@ -618,14 +639,14 @@ watch(selectedNodeId, () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
-  padding: 7px 10px;
+  padding: 5px 8px;
   border: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: var(--vp-c-text-1);
-  font-size: 13.5px;
+  font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
@@ -652,27 +673,45 @@ watch(selectedNodeId, () => {
   flex-shrink: 0;
 }
 
+/* Center detail pane */
 .ce-detail {
   min-width: 0;
-  padding: 24px 28px;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--vp-c-divider);
-  border-radius: 12px;
+  border-radius: 10px;
   background: var(--vp-c-bg);
+  overflow: hidden;
+}
+
+.ce-header {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  flex-shrink: 0;
+}
+
+.ce-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
 }
 
 .ce-breadcrumb-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
 }
 
 .ce-back-btn {
-  padding: 4px 10px;
+  padding: 2px 8px;
   border: 1px solid var(--vp-c-divider);
-  border-radius: 6px;
-  background: var(--vp-c-bg-soft);
+  border-radius: 5px;
+  background: var(--vp-c-bg);
   color: var(--vp-c-text-1);
   font-size: 12px;
   font-weight: 500;
@@ -688,8 +727,8 @@ watch(selectedNodeId, () => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  font-size: 13px;
+  gap: 4px;
+  font-size: 12.5px;
 }
 
 .ce-sep {
@@ -699,7 +738,7 @@ watch(selectedNodeId, () => {
 .ce-crumb {
   border: none;
   background: transparent;
-  padding: 2px 4px;
+  padding: 1px 4px;
   color: var(--vp-c-text-2);
   cursor: pointer;
   border-radius: 4px;
@@ -714,47 +753,10 @@ watch(selectedNodeId, () => {
   font-weight: 600;
 }
 
-.ce-header {
-  margin-bottom: 18px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--vp-c-divider);
-}
-
-.ce-header-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.ce-title {
-  margin: 0;
-  font-size: 24px;
-  line-height: 1.25;
-  font-weight: 700;
-  color: var(--vp-c-text-1);
-}
-
-.ce-badge {
-  font-size: 12px;
-  font-weight: 600;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--vp-c-brand-soft);
-  color: var(--vp-c-brand-1);
-}
-
-.ce-summary {
-  margin: 8px 0 0;
-  font-size: 14px;
-  line-height: 1.55;
-  color: var(--vp-c-text-2);
-}
-
 .ce-source {
-  margin-top: 10px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--vp-c-text-3);
+  white-space: nowrap;
 }
 
 .ce-source a {
@@ -766,49 +768,72 @@ watch(selectedNodeId, () => {
   text-decoration: underline;
 }
 
+.ce-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ce-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--vp-c-text-1);
+  white-space: nowrap;
+}
+
+.ce-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 9px;
+  border-radius: 999px;
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
+  white-space: nowrap;
+}
+
+.ce-summary {
+  font-size: 13px;
+  color: var(--vp-c-text-2);
+}
+
+/* Auto-sized single-line-first table */
 .ce-table-wrap {
-  overflow-x: auto;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 10px;
+  flex: 1;
+  overflow: auto;
 }
 
 .ce-table {
   width: 100%;
-  table-layout: fixed;
   border-collapse: collapse;
-  font-size: 13.5px;
-}
-
-.ce-table th:nth-child(1) {
-  width: 21%;
-}
-.ce-table th:nth-child(2) {
-  width: 22%;
-}
-.ce-table th:nth-child(3) {
-  width: 13%;
-}
-.ce-table th:nth-child(4) {
-  width: 44%;
+  font-size: 13px;
 }
 
 .ce-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   text-align: left;
-  padding: 11px 14px;
-  font-size: 12px;
+  padding: 9px 14px;
+  font-size: 11.5px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.03em;
   color: var(--vp-c-text-2);
   border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-soft);
+  background: var(--vp-c-bg);
+  white-space: nowrap;
+}
+
+.ce-th-wide {
+  width: 100%;
 }
 
 .ce-table td {
-  padding: 12px 14px;
-  vertical-align: top;
+  padding: 8px 14px;
+  vertical-align: middle;
   border-bottom: 1px solid var(--vp-c-divider);
-  overflow-wrap: anywhere;
 }
 
 .ce-table tbody tr:last-child td {
@@ -823,6 +848,21 @@ watch(selectedNodeId, () => {
   background: var(--vp-c-brand-soft);
 }
 
+.ce-col-nowrap {
+  white-space: nowrap;
+}
+
+.ce-col-type {
+  white-space: nowrap;
+}
+
+.ce-type-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
 .ce-field-name {
   font-weight: 600;
   color: var(--vp-c-text-1);
@@ -831,10 +871,9 @@ watch(selectedNodeId, () => {
 .ce-req {
   display: inline-block;
   margin-left: 6px;
-  margin-top: 2px;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 4px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   background: var(--vp-c-danger-soft);
   color: var(--vp-c-danger-1);
@@ -845,17 +884,10 @@ watch(selectedNodeId, () => {
   color: var(--vp-c-text-2);
 }
 
-.ce-choices {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 6px;
-}
-
 .ce-choice {
   font-family: var(--vp-font-family-mono);
   font-size: 11px;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 4px;
   background: var(--vp-c-default-soft);
   color: var(--vp-c-text-2);
@@ -870,30 +902,34 @@ watch(selectedNodeId, () => {
   color: var(--vp-c-text-3);
 }
 
-.ce-desc-text {
-  margin: 0 0 6px;
-  font-size: 13.5px;
-  line-height: 1.55;
-  color: var(--vp-c-text-2);
+.ce-col-desc {
+  width: 100%;
 }
 
-.ce-drill-row {
+.ce-desc-inline {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 4px;
+  gap: 6px 8px;
+}
+
+.ce-desc-text {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--vp-c-text-2);
 }
 
 .ce-chip {
   display: inline-flex;
   align-items: center;
-  padding: 4px 11px;
+  padding: 2px 9px;
   border: 1px solid var(--vp-c-brand-1);
   border-radius: 999px;
   background: var(--vp-c-brand-soft);
   color: var(--vp-c-brand-1);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.15s, color 0.15s;
 }
@@ -903,8 +939,10 @@ watch(selectedNodeId, () => {
   color: #ffffff;
 }
 
-.ce-yaml-box {
-  margin-top: 24px;
+/* Right YAML pane */
+.ce-yaml-pane {
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--vp-c-divider);
   border-radius: 10px;
   overflow: hidden;
@@ -915,17 +953,18 @@ watch(selectedNodeId, () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 9px 16px;
+  padding: 9px 14px;
   font-size: 12px;
   font-weight: 600;
   color: var(--vp-c-text-2);
   border-bottom: 1px solid var(--vp-c-divider);
+  flex-shrink: 0;
 }
 
 .ce-copy-btn {
-  padding: 4px 12px;
+  padding: 3px 10px;
   border: 1px solid var(--vp-c-divider);
-  border-radius: 6px;
+  border-radius: 5px;
   background: var(--vp-c-bg);
   color: var(--vp-c-text-1);
   font-size: 12px;
@@ -939,12 +978,13 @@ watch(selectedNodeId, () => {
 }
 
 .ce-yaml-pre {
+  flex: 1;
   margin: 0;
-  padding: 16px 18px;
-  overflow-x: auto;
+  padding: 12px 14px;
+  overflow: auto;
   font-family: var(--vp-font-family-mono);
-  font-size: 13px;
-  line-height: 1.6;
+  font-size: 12px;
+  line-height: 1.55;
   color: var(--vp-c-text-1);
 }
 
@@ -954,16 +994,28 @@ watch(selectedNodeId, () => {
   font-size: inherit;
 }
 
-@media (max-width: 960px) {
-  .ce-layout {
+@media (max-width: 1280px) {
+  .ce-workspace {
+    grid-template-columns: 220px minmax(0, 1fr);
+    height: auto;
+  }
+  .ce-yaml-pane {
+    grid-column: 1 / -1;
+    max-height: 300px;
+  }
+}
+
+@media (max-width: 860px) {
+  .ce-workspace,
+  .ce-workspace.no-yaml {
     grid-template-columns: 1fr;
+    height: auto;
   }
   .ce-sidebar {
-    position: static;
-    max-height: 260px;
+    max-height: 240px;
   }
-  .ce-table {
-    table-layout: auto;
+  .ce-page-hint {
+    display: none;
   }
 }
 </style>
