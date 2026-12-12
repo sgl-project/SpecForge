@@ -57,11 +57,32 @@ class Eagle3Objective:
         return {"kind": "geometric", "factor": self.depth_decay}
 
     def __call__(self, runtime, batch, **context):
-        deferred = [] if context.get("collect_detailed_metrics", True) else None
+        collect = context.get("collect_detailed_metrics", True)
+        # Whole-chain weights reduce elsewhere. Actual loss chunking also keeps
+        # the deferred form: a callback would trigger an extra teacher eligibility
+        # pre-projection before the supervision needed by its loss and metrics.
+        chunk = runtime.execution.chunk_size
+        width = batch["input_ids"].shape[1]
+        units = batch["input_ids"].shape[0] * (
+            width - (self.ttt_length if runtime.attention_backend == "usp" else 0)
+        )
+        deferred = (
+            []
+            if collect
+            and (
+                runtime.weighting.is_chain or (chunk is not None and 0 < chunk < units)
+            )
+            else None
+        )
         return PredictionBatch(
-            self.rollout(runtime, batch, deferred),
+            self.rollout(
+                runtime,
+                batch,
+                deferred,
+                collect_acceptance=collect and deferred is None,
+            ),
             reduction="sum_means",
-            set_metrics=partial(depth_losses, runtime),
+            set_metrics=partial(depth_metrics, runtime),
             diagnostics=(
                 None
                 if deferred is None
@@ -69,12 +90,12 @@ class Eagle3Objective:
             ),
         )
 
-    def rollout(self, runtime, batch, deferred=None):
+    def rollout(self, runtime, batch, deferred=None, *, collect_acceptance=False):
         """Yield each depth's predictions as the rollout reaches it.
 
-        A list passed as ``deferred`` receives one builder per depth: the
-        diagnostics rebuild a depth from it, so no depth's gathered teacher
-        outlives its loss.
+        When acceptance is requested, ``collect_acceptance`` computes it in the
+        same chunk-local execution as the loss. A separately supplied ``deferred``
+        list retains the prediction builders for independent inspection.
         """
         model, ids = runtime.draft_model, batch["input_ids"]
         valid = valid_tokens(batch)
@@ -162,11 +183,75 @@ class Eagle3Objective:
                 # every depth also counts toward the pooled ``acc``
                 accuracy_name=f"acc_{depth}",
                 reduce_statistics=groups.reduce_statistics if groups else None,
+                compute=loss_and_expected_acceptance if collect_acceptance else None,
             )
             if deferred is not None:
                 deferred.append(build)
             yield build()
             hidden = model.feedback_hidden(hidden)
+
+
+def loss_and_expected_acceptance(computation):
+    """Share the prepared teacher and projected logits with acceptance metrics."""
+    computation.run()
+    with torch.no_grad():
+        # Import locally to keep the objective registration independent of execution.
+        from ..execution import Projected
+
+        context = computation.request.terms[0].context
+        outputs = computation.outputs()
+        measured = expected_acceptance(
+            computation.predictions,
+            outputs,
+            Projected(
+                output=outputs,
+                teacher=computation.teacher,
+                teacher_ids=None,
+                labels=computation.labels,
+                mask=context.mask,
+                teacher_mass=context.teacher_mass,
+            ),
+        )
+        computation.partials.update(measured)
+
+
+def _acceptance_pair(runtime, accepted, supervised, denominator, reduce_statistics):
+    """Weight acceptance by its fixed denominator, pooling USP counts first."""
+    if (
+        getattr(runtime, "attention_backend", None) == "usp"
+        and reduce_statistics is not None
+    ):
+        accepted, supervised, _ = reduce_statistics(accepted, supervised, None)
+    rate = accepted / supervised.clamp_min(1e-8)
+    return rate * denominator, denominator
+
+
+def depth_metrics(runtime, results):
+    """Reduce per-depth acceptance sums accumulated during loss evaluation."""
+    ratios = depth_losses(runtime, results)
+    groups = getattr(runtime, "sequence_parallel", None)
+    reduce_statistics = groups.reduce_statistics if groups is not None else None
+    accepted, tokens, has_acceptance = 0, 0, False
+    for depth, result in enumerate(results):
+        if "accepted" not in result.partials:
+            continue
+        has_acceptance = True
+        denominator = result.terms[0].denominator
+        supervised = result.partials["supervised"]
+        pair = _acceptance_pair(
+            runtime,
+            result.partials["accepted"],
+            supervised,
+            denominator,
+            reduce_statistics,
+        )
+        ratios[f"acceptance_rate_{depth}"] = ratios[f"expected_acceptance_{depth}"] = (
+            pair
+        )
+        accepted, tokens = accepted + pair[0], tokens + pair[1]
+    if has_acceptance:
+        ratios["acceptance_rate"] = ratios["expected_acceptance"] = (accepted, tokens)
+    return ratios
 
 
 def depth_losses(runtime, results):
@@ -206,16 +291,13 @@ def depth_acceptance(runtime, deferred):
     for depth, build in enumerate(deferred):
         predictions = build()
         measured = measure_predictions(runtime, predictions, expected_acceptance)
-        accepted_sum, count = measured["accepted"], measured["supervised"]
-        if (
-            getattr(runtime, "attention_backend", None) == "usp"
-            and predictions.reduce_statistics is not None
-        ):
-            accepted_sum, count, _ = predictions.reduce_statistics(
-                accepted_sum, count, None
-            )
-        rate = accepted_sum / count.clamp_min(1e-8)
-        pair = (rate * predictions.denominator, predictions.denominator)
+        pair = _acceptance_pair(
+            runtime,
+            measured["accepted"],
+            measured["supervised"],
+            predictions.denominator,
+            predictions.reduce_statistics,
+        )
         ratios[f"acceptance_rate_{depth}"] = ratios[f"expected_acceptance_{depth}"] = (
             pair
         )

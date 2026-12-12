@@ -105,6 +105,8 @@ class RolloutDiagnosticsTest(unittest.TestCase):
             execution = runtime.execution
             for options in (
                 dict(chunk_size=5, checkpoint=False),
+                # Exercise actual EAGLE3 chunking (its unit count is B * length).
+                dict(chunk_size=1, checkpoint=False),
                 dict(trim=True),
                 # the teacher projected in vocabulary tiles, never whole
                 dict(teacher_chunk_size=24),
@@ -125,7 +127,8 @@ class RolloutDiagnosticsTest(unittest.TestCase):
                 sets = ROLLOUT_DEPTHS if case.kind == "eagle3" else 1
                 for detailed, projections in (
                     (False, sets),
-                    (True, sets if case.kind == "peagle" else 2 * sets),
+                    # Both objectives share their detailed counts with the loss.
+                    (True, sets),
                 ):
                     with (
                         patch.object(model, "project", wraps=model.project) as project,
@@ -135,6 +138,210 @@ class RolloutDiagnosticsTest(unittest.TestCase):
                     self.assertEqual(project.call_count, projections)
                     # the diagnostics never run the draft again
                     self.assertEqual(forward.call_count, sets)
+
+    def test_eagle3_inline_acceptance_matches_deferred_diagnostics(self):
+        from specforge.algorithms.objectives.protocols.eagle3 import depth_acceptance
+
+        for case in ROLLOUT_CASES:
+            if case.kind != "eagle3":
+                continue
+            with self.subTest(case=case.name):
+                runtime, tensors = prepared_rollout(case)
+                deferred = []
+                list(runtime.objective.rollout(runtime, tensors, deferred))
+                expected, _ = depth_acceptance(runtime, deferred)
+                actual = run(runtime, tensors).ratios
+                torch.testing.assert_close(
+                    {name: actual[name] for name in expected},
+                    expected,
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+
+    def test_inline_acceptance_runs_only_without_actual_loss_chunking(self):
+        for case in ROLLOUT_CASES:
+            if case.kind != "eagle3":
+                continue
+            with self.subTest(case=case.name):
+                runtime, tensors = prepared_rollout(case)
+                ids = tensors["input_ids"]
+                length = ids.shape[1] - (
+                    runtime.objective.ttt_length
+                    if runtime.attention_backend == "usp"
+                    else 0
+                )
+                units = ids.shape[0] * length
+                for chunk_size, deferred in ((2, True), (units, False)):
+                    runtime.execution = replace(
+                        runtime.execution, chunk_size=chunk_size
+                    )
+                    prepared = runtime.objective(
+                        runtime, tensors, collect_detailed_metrics=True
+                    )
+                    first = next(iter(prepared.predictions))
+                    self.assertEqual(first.compute is None, deferred)
+                    self.assertEqual(prepared.diagnostics is not None, deferred)
+
+    def test_eagle3_usp_acceptance_uses_full_sequence_counts(self):
+        from types import SimpleNamespace
+
+        from specforge.algorithms.metrics.rollout import expected_acceptance
+        from specforge.algorithms.objectives.base import ObjectiveResult
+        from specforge.algorithms.objectives.diagnostics import measure_predictions
+        from specforge.algorithms.objectives.execution_options import LossExecution
+        from specforge.algorithms.objectives.predictions import Predictions, Teacher
+        from specforge.algorithms.objectives.projection import Projection
+        from specforge.algorithms.objectives.protocols.eagle3 import (
+            depth_acceptance,
+            depth_metrics,
+        )
+        from specforge.algorithms.objectives.reductions import PlanResult
+        from specforge.training.sequence_parallel import SequenceParallel
+
+        class TwoRanks:
+            def size(self):
+                return 2
+
+        sequence_group = TwoRanks()
+        groups = SequenceParallel("ring", "ulysses", sequence_group)
+        runtime = SimpleNamespace(
+            attention_backend="usp",
+            sequence_parallel=groups,
+            execution=LossExecution(),
+            weighting=PositionWeighting(kind="uniform"),
+            loss_configuration=SimpleNamespace(
+                terms={"token": SimpleNamespace(loss=SimpleNamespace(kind="soft_ce"))}
+            ),
+        )
+        # Target token 3 is outside the draft vocabulary. It is supervised in
+        # the raw mask but excluded from both measured sums, as in the loss.
+        shards = [
+            {
+                "mask": [1, 1, 1, 0],
+                "draft": [
+                    [0.50, 0.25, 0.25],
+                    [0.30, 0.30, 0.40],
+                    [0.25, 0.15, 0.60],
+                    [0.20, 0.30, 0.50],
+                ],
+                "teacher": [
+                    [0.60, 0.20, 0.10, 0.10],
+                    [0.10, 0.10, 0.10, 0.70],
+                    [0.40, 0.30, 0.20, 0.10],
+                    [0.20, 0.30, 0.40, 0.10],
+                ],
+                # 0.8 + 0.6 over two eligible positions, without the helper.
+                "accepted": 1.4,
+                "supervised": 2.0,
+            },
+            {
+                "mask": [1, 0],
+                "draft": [[0.20, 0.30, 0.50], [0.30, 0.30, 0.40]],
+                "teacher": [[0.05, 0.05, 0.10, 0.80], [0.30, 0.40, 0.20, 0.10]],
+                "accepted": 0.0,
+                "supervised": 0.0,
+            },
+        ]
+        vocab_mask = torch.tensor([True, True, True, False])
+        for shard in shards:
+            mask = torch.tensor(shard["mask"], dtype=torch.float32)[:, None]
+            shard["denominator"] = torch.tensor(8.0)
+            predictions = Predictions(
+                hidden=torch.tensor(shard["draft"]).log()[:, None],
+                projection=Projection(lambda hidden: {"logits": hidden}),
+                mask=mask,
+                positions=torch.zeros_like(mask, dtype=torch.long),
+                labels=torch.zeros_like(mask, dtype=torch.long),
+                teacher=Teacher(torch.tensor(shard["teacher"]).log()[:, None]),
+                vocab_mask=vocab_mask,
+                requires=frozenset({"teacher_logits"}),
+                denominator=shard["denominator"],
+                reduce_statistics=groups.reduce_statistics,
+            )
+            measured = measure_predictions(runtime, predictions, expected_acceptance)
+            torch.testing.assert_close(
+                measured["accepted"], torch.tensor(shard["accepted"])
+            )
+            torch.testing.assert_close(
+                measured["supervised"], torch.tensor(shard["supervised"])
+            )
+            shard.update(predictions=predictions, measured=measured)
+            shard["stack"] = torch.stack(
+                (
+                    torch.tensor(shard["accepted"]),
+                    torch.tensor(shard["supervised"]),
+                    torch.tensor(shard["supervised"]),
+                )
+            )
+
+        ratio_names = {
+            "acceptance_rate",
+            "expected_acceptance",
+            "acceptance_rate_0",
+            "expected_acceptance_0",
+        }
+        # Independent full-sequence reference: (0.8 + 0.6) / (1 + 1).
+        expected_pair = (torch.tensor(5.6), torch.tensor(8.0))
+        for path in ("inline", "deferred"):
+            with self.subTest(path=path):
+                collectives = []
+
+                def all_reduce(values, group=None):
+                    rank = len(collectives)
+                    self.assertLess(rank, 2)
+                    self.assertIs(group, sequence_group)
+                    self.assertEqual(values.shape, (3,))
+                    self.assertEqual(values.dtype, torch.float32)
+                    self.assertEqual(values.device.type, "cpu")
+                    torch.testing.assert_close(values, shards[rank]["stack"])
+                    collectives.append(values.detach().clone())
+                    values.add_(shards[1 - rank]["stack"])
+
+                pairs = []
+                with patch(
+                    "specforge.training.sequence_parallel.dist.all_reduce",
+                    side_effect=all_reduce,
+                ):
+                    for shard in shards:
+                        if path == "inline":
+                            result = PlanResult(
+                                terms=(
+                                    ObjectiveResult(
+                                        torch.tensor(0.0), shard["denominator"]
+                                    ),
+                                ),
+                                coefficients=(1.0,),
+                                shared_reduction=True,
+                                ratios={},
+                                partials=shard["measured"],
+                            )
+                            reported = depth_metrics(runtime, [result])
+                        else:
+                            reported, _ = depth_acceptance(
+                                runtime, [lambda shard=shard: shard["predictions"]]
+                            )
+                        self.assertEqual(
+                            ratio_names,
+                            {
+                                name
+                                for name in reported
+                                if name.startswith(
+                                    ("acceptance_rate", "expected_acceptance")
+                                )
+                            },
+                        )
+                        for name in ratio_names:
+                            torch.testing.assert_close(
+                                reported[name], expected_pair, rtol=1e-6, atol=1e-6
+                            )
+                        pairs.append(reported["expected_acceptance"])
+                self.assertEqual(len(collectives), 2)
+                # The outer runner sums corresponding pairs over SP ranks.
+                numerator = sum(pair[0] for pair in pairs)
+                denominator = sum(pair[1] for pair in pairs)
+                torch.testing.assert_close(
+                    numerator / denominator, torch.tensor(0.7), rtol=1e-6, atol=1e-6
+                )
 
     def test_peagle_counts_reuse_existing_accuracy(self):
         from specforge.algorithms.objectives.protocols.peagle import depth_counts
