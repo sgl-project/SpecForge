@@ -63,3 +63,5 @@ deployment:
         - port: 30000
           cuda_visible_devices: ["0"]
           tp_size: 1
+          env:
+            SGLANG_MAMBA_SSM_DTYPE: bfloat16
