@@ -14,7 +14,11 @@ from torch import nn
 from specforge.config.draft.architecture import DFlash2Spec, MTPConditioningSpec
 from specforge.config.draft.architecture.block import AnchoredBlockSpec
 from specforge.config.draft.architecture.features import TargetFeatureSpec
-from specforge.config.draft.codec import decode_config, encode_config
+from specforge.config.draft.codec import (
+    decode_config,
+    encode_config,
+    fill_absent_spec_defaults,
+)
 from specforge.config.draft.codec.components import (
     decode_component,
     decode_layer,
@@ -357,7 +361,7 @@ class GatedHCModelingTest(unittest.TestCase):
                 for name, layer in base.layer_configs.items()
             },
             spec_config=DFlash2Spec(
-                block=AnchoredBlockSpec(block_size=4),
+                block=AnchoredBlockSpec(block_size=4, shift_label=False),
                 target_features=TargetFeatureSpec(
                     hidden_size=base.hidden_size,
                     mask_token_id=0,
@@ -409,7 +413,9 @@ class GatedHCModelingTest(unittest.TestCase):
             Path(__file__).resolve().parents[2]
             / "specforge/config/draft/presets/qwen4-35b-a3b-dmtp.yaml"
         )
-        cfg = decode_config(yaml.safe_load(preset_path.read_text()))
+        cfg = decode_config(
+            fill_absent_spec_defaults(yaml.safe_load(preset_path.read_text()))
+        )
         self.assertEqual(decode_config(encode_config(cfg)), cfg)
         self.assertEqual(cfg.residual_config.type, "gated_hc")
         self.assertEqual(
@@ -473,7 +479,7 @@ class GatedHCModelingTest(unittest.TestCase):
                 for name, layer in base.layer_configs.items()
             },
             spec_config=DFlash2Spec(
-                block=AnchoredBlockSpec(block_size=4),
+                block=AnchoredBlockSpec(block_size=4, shift_label=False),
                 target_features=TargetFeatureSpec(
                     hidden_size=base.hidden_size,
                     mask_token_id=0,
@@ -559,7 +565,9 @@ class GatedHCModelingTest(unittest.TestCase):
             Path(__file__).resolve().parents[2]
             / "specforge/config/draft/presets/qwen3.8-next-120b-dmtp.yaml"
         )
-        cfg = decode_config(yaml.safe_load(preset_path.read_text()))
+        cfg = decode_config(
+            fill_absent_spec_defaults(yaml.safe_load(preset_path.read_text()))
+        )
         self.assertEqual(decode_config(encode_config(cfg)), cfg)
         self.assertEqual(cfg.residual_config.type, "standard")
         self.assertEqual(cfg.spec_config.mtp.conditioning, "residual_fusion")

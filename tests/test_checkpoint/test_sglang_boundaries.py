@@ -305,3 +305,13 @@ class ServingBoundariesTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "hidden_source"):
             convert_config(with_source)
+
+        shifted = replace(
+            base,
+            spec_config=replace(
+                base.spec_config,
+                block=replace(base.spec_config.block, shift_label=True),
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "shift_label=True"):
+            convert_config(shifted)

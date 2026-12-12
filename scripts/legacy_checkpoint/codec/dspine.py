@@ -96,7 +96,7 @@ def decode_dspine(payload, *, target_config):
     config = DraftConfig(
         architecture="DSpineDraftModel",
         spec_config=DSpineSpec(
-            block=AnchoredBlockSpec(block_size=block_size),
+            block=AnchoredBlockSpec(block_size=block_size, shift_label=False),
             target_features=features,
             injection=AdjacentInjectionSpec(
                 **{

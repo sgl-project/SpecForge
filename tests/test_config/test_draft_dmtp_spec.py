@@ -52,7 +52,7 @@ def dmtp_config(
         base,
         architecture="DFlash2DraftModel",
         spec_config=DFlash2Spec(
-            block=AnchoredBlockSpec(block_size=block_size),
+            block=AnchoredBlockSpec(block_size=block_size, shift_label=False),
             target_features=base.spec_config.target_features,
             mtp=MTPConditioningSpec(
                 hidden_size=base.hidden_size,
@@ -120,7 +120,7 @@ class MTPConditioningSpecTest(unittest.TestCase):
             (
                 "dflash_dropped",
                 DFlashSpec(
-                    block=AnchoredBlockSpec(block_size=7),
+                    block=AnchoredBlockSpec(block_size=7, shift_label=False),
                     target_features=tf,
                     mtp=mtp_spec(drop_anchor=True),
                 ),
@@ -142,7 +142,7 @@ class MTPConditioningSpecTest(unittest.TestCase):
             (
                 "dflash2_dual",
                 DFlash2Spec(
-                    block=AnchoredBlockSpec(block_size=8),
+                    block=AnchoredBlockSpec(block_size=8, shift_label=False),
                     target_features=tf,
                     mtp=mtp_spec(drop_anchor=False),
                     selector_rank=8,
@@ -276,7 +276,7 @@ class MTPConditioningSpecTest(unittest.TestCase):
         tf = draft_config().spec_config.target_features
         with self.assertRaisesRegex(ValueError, "candidate slots"):
             DFlashSpec(
-                block=AnchoredBlockSpec(block_size=2),
+                block=AnchoredBlockSpec(block_size=2, shift_label=False),
                 target_features=tf,
                 mtp=mtp_spec(drop_anchor=False),
             )
@@ -324,3 +324,72 @@ class MTPConditioningSpecTest(unittest.TestCase):
                 mtp_spec(conditioning=mode, residual_rank=None, residual_eps=1e-6)
             with self.assertRaisesRegex(ValueError, "residual_eps"):
                 mtp_spec(conditioning=mode, residual_rank=16, residual_eps=None)
+
+    def test_anchored_block_shift_label_protocol_and_defaults(self):
+        from specforge.config.draft.architecture.dspine import (
+            AdjacentInjectionSpec,
+            DSpineSpec,
+        )
+        from specforge.config.draft.codec import fill_absent_spec_defaults
+
+        # Plain shifted AnchoredBlockSpec (sample_from_anchor): slots 0..7 predict T1..T8
+        shifted = AnchoredBlockSpec(block_size=8, shift_label=True)
+        self.assertEqual(shifted.label_offset, 1)
+        self.assertEqual(shifted.prediction_start, 0)
+        self.assertEqual(shifted.prediction_positions, tuple(range(8)))
+        self.assertEqual(shifted.num_draft_tokens, 8)
+        self.assertEqual(shifted.anchor_span, 2)
+
+        # Dual-anchor DMTP with shift_label=True: [A, T1, MASK*6], slots 1..7 predict T2..T8
+        base_dual = dmtp_config()
+        dual_cfg = dataclasses.replace(
+            base_dual,
+            spec_config=dataclasses.replace(
+                base_dual.spec_config,
+                block=shifted,
+            ),
+        )
+        dual = dual_cfg.spec_config.protocol
+        self.assertEqual(dual.label_offset, 1)
+        self.assertEqual(dual.prediction_start, 1)
+        self.assertEqual(dual.prediction_positions, (1, 2, 3, 4, 5, 6, 7))
+        self.assertEqual(dual.num_draft_tokens, 7)
+        self.assertEqual(dual.anchor_span, 3)
+
+        # Dropped-anchor DMTP with shift_label=True: [T1, MASK*6], slots 0..6 predict T2..T8
+        dropped_cfg = dmtp_config(
+            drop_anchor=True,
+            block_size=7,
+        )
+        dropped_cfg = dataclasses.replace(
+            dropped_cfg,
+            spec_config=dataclasses.replace(
+                dropped_cfg.spec_config,
+                block=AnchoredBlockSpec(block_size=7, shift_label=True),
+            ),
+        )
+        dropped = dropped_cfg.spec_config.protocol
+        self.assertEqual(dropped.label_offset, 2)
+        self.assertEqual(dropped.prediction_start, 0)
+        self.assertEqual(dropped.prediction_positions, (0, 1, 2, 3, 4, 5, 6))
+        self.assertEqual(dropped.num_draft_tokens, 7)
+        self.assertEqual(dropped.anchor_span, 3)
+
+        # Codec round-trip & backward-compatible absent default (False)
+        self.assertEqual(decode_config(encode_config(dual_cfg)), dual_cfg)
+        payload = encode_config(draft_config())
+        del payload["spec_config"]["block"]["shift_label"]
+        self.assertEqual(
+            decode_config(
+                fill_absent_spec_defaults(payload)
+            ).spec_config.block.shift_label,
+            False,
+        )
+
+        # DSpine explicitly rejects shift_label=True
+        with self.assertRaisesRegex(ValueError, "shift_label=False"):
+            DSpineSpec(
+                block=AnchoredBlockSpec(block_size=4, shift_label=True),
+                target_features=dual_cfg.spec_config.target_features,
+                injection=AdjacentInjectionSpec(transfer_rank=4, message_size=4),
+            )

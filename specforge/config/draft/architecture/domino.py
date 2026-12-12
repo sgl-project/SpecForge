@@ -30,23 +30,9 @@ class DominoBlockSpec(BlockProtocol):
 
     @property
     def tail_unused_slots(self) -> int:
-        return int(self.shift_label)
-
-    @property
-    def prediction_positions(self) -> tuple[int, ...]:
         # Shifted training also supervises the last slot, whose next-token
         # prediction is not used by the existing block sampler.
-        return tuple(range(1 - self.label_offset, self.block_size))
-
-    @property
-    def candidate_positions(self) -> tuple[int, ...]:
-        """Output slots used to propose the block's draft tokens at serving time."""
-        start = 1 - self.label_offset
-        return tuple(range(start, start + self.num_draft_tokens))
-
-    @property
-    def num_draft_tokens(self) -> int:
-        return self.block_size - 1
+        return int(self.shift_label)
 
     @property
     def num_external_candidates(self) -> int:
