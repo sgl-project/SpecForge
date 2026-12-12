@@ -121,6 +121,14 @@ The sink needs a differentiable attention log-sum-exp, so this node trains on
 `eager`, `flex_attention`, or Ulysses `usp` (`sp_ring_size=1` with an LSE-capable
 local backend), and refuses `sdpa` and `fa`.
 
+DSpark has three options for DeepSeek's own drafts, all off unless set:
+`spec_config.context_window` lets every block read only the last that many context
+positions before its anchor, `confidence.input: pre_norm` makes the confidence head
+score the backbone's output before the final norm instead of after it (running the
+confidence projection in FP32), and
+`confidence.bias: false` drops that head's bias. The SGLang converter targets SGLang's
+generic DSpark draft, which has none of the three, and refuses a draft that sets them.
+
 `residual_config` sets the residual layout of the whole model. `standard` is one
 stream. `mhc` is DeepSeek's manifold-constrained hyper-connections: every sublayer
 reads `num_streams` parallel streams as one weighted sum, then writes its update back
