@@ -29,6 +29,15 @@ class ArchitectureSpec(ABC):
         """Optional spec_config fields filled on YAML parse or older artifacts."""
         return {}
 
+    @classmethod
+    def fill_absent_fields(cls, spec: Mapping) -> dict:
+        """Return spec_config with omitted optional fields filled."""
+        updated = dict(spec)
+        for name, default in cls.absent_field_defaults().items():
+            if name not in updated:
+                updated[name] = default
+        return updated
+
     @abstractmethod
     def validate_target(self, target: Mapping) -> None:
         """Check this architecture's target-derived fields against the text config."""

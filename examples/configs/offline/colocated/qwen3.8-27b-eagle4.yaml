@@ -1,3 +1,14 @@
+# Stage 1 (default): train the dense full-vocabulary draft model.
+#   specforge train --config examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml
+#
+# Stage 2 (optional): refine low-rank retrieval factors from a stage-1 checkpoint
+# reusing this same config and draft preset:
+#   specforge train --config examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml \
+#     training.objective=eagle4_candidates \
+#     training.loss='{}' \
+#     initialization='{weights_from: {checkpoint: ./outputs/qwen3.8-27b-eagle4-offline, allow_new: [efficient_lm_head, efficient_lm_head_down_proj]}}}' \
+#     run_id=qwen3.8-27b-eagle4-candidates \
+#     output_dir=./outputs/qwen3.8-27b-eagle4-candidates
 model:
   target_model_path: Qwen/Qwen3.8-27B
   target_backend: sglang

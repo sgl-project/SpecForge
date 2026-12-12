@@ -155,7 +155,7 @@ class Eagle3SpecTest(unittest.TestCase):
             base.spec_config,
             attention_fusion=True,
             post_mlp_norm=True,
-            retrieval_head=RetrievalHeadSpec(rank=8, num_candidates=16),
+            retrieval_head=RetrievalHeadSpec(rank=8, num_candidates=16, learned=False),
         )
         node = dataclasses.replace(base, spec_config=spec)
         self.assertEqual(spec.attention_input_width(32, 0), 32)
@@ -171,12 +171,14 @@ class Eagle3SpecTest(unittest.TestCase):
                 draft_vocab_size=32,
                 spec_config=dataclasses.replace(
                     eagle_config().spec_config,
-                    retrieval_head=RetrievalHeadSpec(rank=4, num_candidates=8),
+                    retrieval_head=RetrievalHeadSpec(
+                        rank=4, num_candidates=8, learned=False
+                    ),
                 ),
             )
         for bad_head in (
-            RetrievalHeadSpec(rank=33, num_candidates=8),
-            RetrievalHeadSpec(rank=4, num_candidates=65),
+            RetrievalHeadSpec(rank=33, num_candidates=8, learned=False),
+            RetrievalHeadSpec(rank=4, num_candidates=65, learned=False),
         ):
             with self.assertRaisesRegex(ValueError, "exceed the dense head"):
                 dataclasses.replace(
@@ -185,9 +187,30 @@ class Eagle3SpecTest(unittest.TestCase):
                         base.spec_config, retrieval_head=bad_head
                     ),
                 )
+        learned_spec = dataclasses.replace(
+            spec,
+            retrieval_head=RetrievalHeadSpec(rank=8, num_candidates=16, learned=True),
+        )
+        learned_node = dataclasses.replace(base, spec_config=learned_spec)
+        self.assertEqual(
+            decode_config(json.loads(json.dumps(encode_config(learned_node)))),
+            learned_node,
+        )
+        for bad_head in (
+            RetrievalHeadSpec(rank=4, num_candidates=3, learned=True),
+            RetrievalHeadSpec(rank=4, num_candidates=64, learned=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "4 <= num_candidates < vocab_size"):
+                dataclasses.replace(
+                    base,
+                    spec_config=dataclasses.replace(
+                        base.spec_config, retrieval_head=bad_head
+                    ),
+                )
         for bad_kwargs in (
-            {"rank": 0, "num_candidates": 8},
-            {"rank": 4, "num_candidates": 0},
+            {"rank": 0, "num_candidates": 8, "learned": False},
+            {"rank": 4, "num_candidates": 0, "learned": False},
+            {"rank": 4, "num_candidates": 8, "learned": 1},
         ):
             with self.assertRaises(ValueError):
                 RetrievalHeadSpec(**bad_kwargs)

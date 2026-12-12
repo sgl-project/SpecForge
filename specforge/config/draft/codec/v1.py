@@ -229,7 +229,7 @@ def fill_absent_spec_defaults(payload: Mapping) -> dict:
         schema = architecture_spec(architectures[0]).schema
     except ValueError:
         return values
-    updated_spec = fill_absent_node_defaults(schema, spec)
+    updated_spec = fill_absent_node_defaults(schema, schema.fill_absent_fields(spec))
     if updated_spec != spec:
         values["spec_config"] = updated_spec
     layer_configs = values.get("layer_configs")
