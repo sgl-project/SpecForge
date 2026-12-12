@@ -1,0 +1,92 @@
+# IQuest-Q1 (320B-A15B MoE) DFlash2 disaggregated online training with
+# externally managed SGLang capture servers (TP=8 on H200 with FA3 for
+# learned attention sinks) and a DP=8 DFlash2 trainer node.
+#
+# Launch each external capture server with plugins/sglang-spec-capture,
+# SPECFORGE_SPEC_CAPTURE=1, --trust-remote-code, --attention-backend fa3,
+# --speculative-algorithm DFLASH --enable-return-aux-hidden-states
+# --return-aux-hidden-state-layer-ids 1 22 43 64 85 --return-hidden-states-mode full.
+# Size MOONCAKE_GLOBAL_SEGMENT_SIZE across capture servers for the in-flight
+# watermark (~240 MiB/sample at 8192 tokens; >=128 GiB total for 512 in-flight
+# refs) and override the loopback server/Mooncake URLs below for multi-node runs.
+model:
+  target_model_path: IQuestLab/IQuest-Q1
+  target_backend: sglang
+  trust_remote_code: true
+  embedding_key: model.embed_tokens.weight
+  lm_head_key: lm_head.weight
+  torch_dtype: bfloat16
+  sglang_attention_backend: fa3
+  sglang_mem_fraction_static: 0.85
+  sglang_disable_radix_cache: true
+  sglang_context_length: 8199
+
+draft: specforge/config/draft/presets/iquest-q1-dflash2.yaml
+
+data:
+  train_data_path: ./cache/dataset/iquest-q1-train.jsonl
+  max_length: 8192
+  chat_template: iquest-q1-thinking
+  build_dataset_num_proc: 32
+  dataloader_num_workers: 8
+  cache_dir: cache/iquest-q1-dflash2
+
+training:
+  loss:
+    execution:
+      # 128 blocks for each of the two batch rows
+      chunk_size: 256
+      checkpoint: false
+    terms:
+      selector:
+        coefficient: 1.0
+  weighting:
+    kind: exponential
+    gamma: 7.0
+  num_epochs: 1
+  tp_size: 1
+  # 8 ranks x 2 x 4 = 64 samples per optimizer step.
+  batch_size: 2
+  accumulation_steps: 4
+  fsdp_sharding: SHARD_GRAD_OP
+  learning_rate: 0.0005
+  lr_scheduler: constant
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  attention_backend: flex_attention
+  objective_options:
+    num_anchors: 512
+    selector_stop_gradient: false
+  save_interval: 500
+  log_interval: 10
+  dist_timeout: 30
+  seed: 42
+  prompt_seed: 42
+
+tracking:
+  report_to: none
+
+runtime:
+  producer_lease: 4
+  producer_concurrency: 4
+  in_flight_high_watermark: 512
+  in_flight_low_watermark: 256
+
+run_id: iquest-q1-dflash2-disaggregated
+output_dir: outputs/iquest-q1-dflash2-disaggregated
+
+deployment:
+  mode: disaggregated
+  trainer:
+    nnodes: 1
+    nproc_per_node: 8
+  disaggregated:
+    control_dir: outputs/iquest-q1-dflash2-disaggregated/control
+    consumer_state_dir: outputs/iquest-q1-dflash2-disaggregated/consumer-state
+    backend: mooncake
+    server_urls:
+      - http://127.0.0.1:30000
+    mooncake_metadata_server: http://127.0.0.1:35880/metadata
+    mooncake_master_server_addr: 127.0.0.1:35551
+    mooncake_protocol: tcp
+    client_buffer_size: 2147483648
