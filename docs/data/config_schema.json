@@ -30,7 +30,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Draft decoder hidden width.",
           "targetNode": null,
           "variants": []
         },
@@ -40,7 +40,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Full target model vocabulary size.",
           "targetNode": null,
           "variants": []
         },
@@ -50,7 +50,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Output head vocabulary size (equals vocab_size for full-vocab drafts, smaller for pruned EAGLE3).",
           "targetNode": null,
           "variants": []
         },
@@ -60,7 +60,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Maximum sequence position supported by the draft rotary tables.",
           "targetNode": null,
           "variants": []
         },
@@ -70,7 +70,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Standard deviation used to initialize newly created draft weights.",
           "targetNode": null,
           "variants": []
         },
@@ -80,7 +80,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Share weights between input token embeddings and the output language-model head.",
           "targetNode": null,
           "variants": []
         },
@@ -90,7 +90,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Named attention component definitions referenced by layer_configs.",
           "targetNode": null,
           "variants": [
             {
@@ -117,7 +117,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Named FFN or MoE component definitions referenced by layer_configs.",
           "targetNode": null,
           "variants": [
             {
@@ -136,7 +136,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Named optional sublayer convolution definitions referenced by layer_configs.",
           "targetNode": null,
           "variants": [
             {
@@ -151,7 +151,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Named decoder layer blueprints composing attention, mlp, and optional sublayer_conv.",
           "targetNode": "draft.nested.LayerSpec",
           "variants": []
         },
@@ -161,7 +161,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Ordered list of layer_configs names, one entry per draft decoder layer.",
           "targetNode": null,
           "variants": []
         },
@@ -171,7 +171,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Model-wide normalization component used for layer norms and final norm.",
           "targetNode": null,
           "variants": [
             {
@@ -186,7 +186,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Residual stream layout across decoder sublayers (standard, mhc, or gated_hc).",
           "targetNode": null,
           "variants": [
             {
@@ -209,7 +209,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Default rotary position embedding configuration for attention layers.",
           "targetNode": null,
           "variants": [
             {
@@ -248,7 +248,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Architecture-specific protocol, target feature taps, and prediction head settings.",
           "targetNode": null,
           "variants": [
             {
@@ -291,7 +291,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target weight tensors bound directly into the draft (such as embed_tokens and lm_head).",
           "targetNode": null,
           "variants": []
         },
@@ -301,7 +301,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Logit scaling transform reproduced from the served target model before loss evaluation.",
           "targetNode": null,
           "variants": [
             {
@@ -331,7 +331,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Anchored block size and label-shift protocol.",
           "targetNode": "draft.nested.AnchoredBlockSpec",
           "variants": []
         },
@@ -341,7 +341,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Captured target hidden-layer taps and mask token ID.",
           "targetNode": "draft.nested.TargetFeatureSpec",
           "variants": []
         },
@@ -351,7 +351,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional external first-candidate conditioning from the target's native MTP head.",
           "targetNode": "draft.nested.MTPConditioningSpec",
           "variants": []
         },
@@ -361,7 +361,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Hidden bottleneck width of DFlash2's top-k candidate selector head.",
           "targetNode": null,
           "variants": []
         },
@@ -371,7 +371,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of top draft vocabulary candidates scored per slot by the selector head.",
           "targetNode": null,
           "variants": []
         },
@@ -381,7 +381,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Positive scalar multiplier applied to draft output logits.",
           "targetNode": null,
           "variants": []
         },
@@ -391,7 +391,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional tanh softcap threshold applied to final logits (null disables softcapping).",
           "targetNode": null,
           "variants": []
         }
@@ -412,7 +412,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Anchored block size and label-shift protocol.",
           "targetNode": "draft.nested.AnchoredBlockSpec",
           "variants": []
         },
@@ -422,7 +422,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Captured target hidden-layer taps and mask token ID.",
           "targetNode": "draft.nested.TargetFeatureSpec",
           "variants": []
         },
@@ -432,7 +432,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional external first-candidate conditioning from the target's native MTP head.",
           "targetNode": "draft.nested.MTPConditioningSpec",
           "variants": []
         }
@@ -453,7 +453,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Draft-only block protocol defining the number of slots per block.",
           "targetNode": "draft.nested.DraftOnlyBlockSpec",
           "variants": []
         },
@@ -473,7 +473,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Captured target hidden-layer taps and mask token ID.",
           "targetNode": "draft.nested.TargetFeatureSpec",
           "variants": []
         },
@@ -483,7 +483,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional external first-candidate conditioning from the target's native MTP head.",
           "targetNode": "draft.nested.MTPConditioningSpec",
           "variants": []
         },
@@ -493,7 +493,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional low-rank Markov head injecting predecessor token embeddings across slots.",
           "targetNode": "draft.nested.MarkovHeadSpec",
           "variants": []
         },
@@ -503,7 +503,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional acceptance-rate confidence head for dynamic draft verification length.",
           "targetNode": "draft.nested.ConfidenceHeadSpec",
           "variants": []
         }
@@ -524,7 +524,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Anchored block size and label-shift protocol.",
           "targetNode": "draft.nested.AnchoredBlockSpec",
           "variants": []
         },
@@ -534,7 +534,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Captured target hidden-layer taps and mask token ID.",
           "targetNode": "draft.nested.TargetFeatureSpec",
           "variants": []
         },
@@ -544,7 +544,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Adjacent causal inter-layer message-passing widths.",
           "targetNode": "draft.nested.AdjacentInjectionSpec",
           "variants": []
         }
@@ -565,7 +565,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Block size (>= 2) and label-shift alignment protocol.",
           "targetNode": "draft.nested.DominoBlockSpec",
           "variants": []
         },
@@ -575,7 +575,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Captured target hidden-layer taps and mask token ID.",
           "targetNode": "draft.nested.TargetFeatureSpec",
           "variants": []
         },
@@ -585,7 +585,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional external first-candidate conditioning from the target's native MTP head.",
           "targetNode": "draft.nested.MTPConditioningSpec",
           "variants": []
         },
@@ -595,7 +595,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Sequential GRU correction head applied over the block suffix.",
           "targetNode": "draft.nested.GRUHeadSpec",
           "variants": []
         },
@@ -605,7 +605,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of leading predicted slots kept on raw backbone logits before the GRU suffix.",
           "targetNode": null,
           "variants": []
         }
@@ -626,7 +626,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target auxiliary hidden layers concatenated and fused at the draft input.",
           "targetNode": "draft.nested.AuxiliaryFeatureSpec",
           "variants": []
         },
@@ -636,7 +636,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply RMSNorm to fused target features before entering the decoder layer.",
           "targetNode": null,
           "variants": []
         },
@@ -646,7 +646,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply final_norm to the recurrent output fed both to lm_head and the next rollout step.",
           "targetNode": null,
           "variants": []
         },
@@ -656,7 +656,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Project concatenated [Norm(embed), Norm(hidden)] from 2H to H via eh_proj (EAGLE4).",
           "targetNode": null,
           "variants": []
         },
@@ -666,7 +666,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Normalize the recurrent state with a separate post_mlp_layernorm (requires norm_output=false).",
           "targetNode": null,
           "variants": []
         },
@@ -676,7 +676,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional two-stage SVD low-rank retrieval head specification for EAGLE4 serving export.",
           "targetNode": "draft.nested.RetrievalHeadSpec",
           "variants": []
         }
@@ -697,7 +697,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target final hidden state specification consumed by the native MTP draft layer.",
           "targetNode": "draft.nested.FinalHiddenFeatureSpec",
           "variants": []
         }
@@ -718,7 +718,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target auxiliary hidden layers fused into the parallel EAGLE decoder stack.",
           "targetNode": "draft.nested.AuxiliaryFeatureSpec",
           "variants": []
         },
@@ -728,7 +728,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Normalize hidden states before adding the residual connection.",
           "targetNode": null,
           "variants": []
         },
@@ -738,7 +738,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional padding token ID excluded from parallel rollout positions.",
           "targetNode": null,
           "variants": []
         },
@@ -748,7 +748,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Token ID used at masked parallel rollout slots.",
           "targetNode": null,
           "variants": []
         }
@@ -781,7 +781,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "None explicitly inherits model-level RoPE; NoRoPESpec disables rotation.",
           "targetNode": null,
           "variants": [
             {
@@ -820,7 +820,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Total number of query heads sharing the single KV head (divisible by o_groups).",
           "targetNode": null,
           "variants": []
         },
@@ -830,7 +830,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Per-head width shared by queries and the single key/value head.",
           "targetNode": null,
           "variants": []
         },
@@ -840,7 +840,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Even width of the trailing rotary slice on each head (at most head_dim).",
           "targetNode": null,
           "variants": []
         },
@@ -850,7 +850,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Low-rank query bottleneck width between q_a_proj and q_b_proj.",
           "targetNode": null,
           "variants": []
         },
@@ -860,7 +860,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of block-diagonal head groups in the grouped output projection o_a_proj.",
           "targetNode": null,
           "variants": []
         },
@@ -870,7 +870,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Per-group low-rank width produced by o_a_proj before o_b_proj.",
           "targetNode": null,
           "variants": []
         },
@@ -890,7 +890,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply a causal mask across positions.",
           "targetNode": null,
           "variants": []
         },
@@ -900,7 +900,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional per-token sliding-window width (null disables per-token windowing).",
           "targetNode": null,
           "variants": []
         },
@@ -910,7 +910,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Attention dropout probability in [0, 1) applied during training.",
           "targetNode": null,
           "variants": []
         }
@@ -943,7 +943,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "None explicitly inherits model-level RoPE; NoRoPESpec disables rotation.",
           "targetNode": null,
           "variants": [
             {
@@ -982,7 +982,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Total number of query attention heads (must be divisible by num_key_value_heads).",
           "targetNode": null,
           "variants": []
         },
@@ -992,7 +992,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of key and value heads (equals num_attention_heads for MHA).",
           "targetNode": null,
           "variants": []
         },
@@ -1002,7 +1002,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Per-head projection width.",
           "targetNode": null,
           "variants": []
         },
@@ -1012,7 +1012,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply normalization to query and key projections.",
           "targetNode": null,
           "variants": []
         },
@@ -1022,7 +1022,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Include learnable linear biases on Q, K, V, and output projections.",
           "targetNode": null,
           "variants": []
         },
@@ -1032,7 +1032,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Multiply attention output by a learned sigmoid gate before the output projection.",
           "targetNode": null,
           "variants": []
         },
@@ -1042,7 +1042,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply a causal mask so tokens only attend to current and earlier positions.",
           "targetNode": null,
           "variants": []
         },
@@ -1052,7 +1052,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional per-token sliding-window width (null attends to the full visible prefix).",
           "targetNode": null,
           "variants": []
         },
@@ -1062,7 +1062,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Attention dropout probability in [0, 1) applied during training.",
           "targetNode": null,
           "variants": []
         },
@@ -1072,7 +1072,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply Q/K normalization before_rope or after_rope (requires qk_norm=true).",
           "targetNode": null,
           "variants": []
         },
@@ -1082,7 +1082,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Normalize each head independently (head) or across the full projection (projection).",
           "targetNode": null,
           "variants": []
         },
@@ -1092,7 +1092,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional custom norm node for Q/K normalization (null reuses model norm_config).",
           "targetNode": null,
           "variants": [
             {
@@ -1130,7 +1130,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "None explicitly inherits model-level RoPE; NoRoPESpec disables rotation.",
           "targetNode": null,
           "variants": [
             {
@@ -1169,7 +1169,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Total number of query attention heads (must be divisible by num_key_value_heads).",
           "targetNode": null,
           "variants": []
         },
@@ -1179,7 +1179,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of key and value heads (equals num_attention_heads for MHA).",
           "targetNode": null,
           "variants": []
         },
@@ -1189,7 +1189,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Per-head projection width.",
           "targetNode": null,
           "variants": []
         },
@@ -1199,7 +1199,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply normalization to query and key projections.",
           "targetNode": null,
           "variants": []
         },
@@ -1209,7 +1209,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Include learnable linear biases on Q, K, V, and output projections.",
           "targetNode": null,
           "variants": []
         },
@@ -1219,7 +1219,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Multiply attention output by a learned sigmoid gate before the output projection.",
           "targetNode": null,
           "variants": []
         },
@@ -1229,7 +1229,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply a causal mask so tokens only attend to current and earlier positions.",
           "targetNode": null,
           "variants": []
         },
@@ -1239,7 +1239,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional per-token sliding-window width (null attends to the full visible prefix).",
           "targetNode": null,
           "variants": []
         },
@@ -1249,7 +1249,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Attention dropout probability in [0, 1) applied during training.",
           "targetNode": null,
           "variants": []
         },
@@ -1259,7 +1259,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply Q/K normalization before_rope or after_rope (requires qk_norm=true).",
           "targetNode": null,
           "variants": []
         },
@@ -1269,7 +1269,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Normalize each head independently (head) or across the full projection (projection).",
           "targetNode": null,
           "variants": []
         },
@@ -1279,7 +1279,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional custom norm node for Q/K normalization (null reuses model norm_config).",
           "targetNode": null,
           "variants": [
             {
@@ -1317,7 +1317,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "None explicitly inherits model-level RoPE; NoRoPESpec disables rotation.",
           "targetNode": null,
           "variants": [
             {
@@ -1356,7 +1356,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Total number of query attention heads.",
           "targetNode": null,
           "variants": []
         },
@@ -1366,7 +1366,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Low-rank query compression width (null uses a direct full-rank query projection).",
           "targetNode": null,
           "variants": []
         },
@@ -1376,7 +1376,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Latent key-value compression width.",
           "targetNode": null,
           "variants": []
         },
@@ -1386,7 +1386,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Non-rotary query/key head width.",
           "targetNode": null,
           "variants": []
         },
@@ -1396,7 +1396,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Even rotary query/key head width.",
           "targetNode": null,
           "variants": []
         },
@@ -1406,7 +1406,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Value head width before the output projection.",
           "targetNode": null,
           "variants": []
         },
@@ -1416,7 +1416,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Include learnable linear biases on MLA projections.",
           "targetNode": null,
           "variants": []
         },
@@ -1426,7 +1426,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply a causal mask across positions.",
           "targetNode": null,
           "variants": []
         },
@@ -1436,7 +1436,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional per-token sliding-window width (null disables windowing).",
           "targetNode": null,
           "variants": []
         },
@@ -1446,7 +1446,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Attention dropout probability in [0, 1) applied during training.",
           "targetNode": null,
           "variants": []
         }
@@ -1479,7 +1479,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Causal temporal kernel width across adjacent slots within a block.",
           "targetNode": null,
           "variants": []
         },
@@ -1489,7 +1489,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Channel width per convolution group (must divide hidden_size).",
           "targetNode": null,
           "variants": []
         }
@@ -1522,7 +1522,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Scalar muP output multiplier applied to logits so draft training matches target serving.",
           "targetNode": null,
           "variants": []
         }
@@ -1578,7 +1578,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Hidden width of the feed-forward intermediate projection.",
           "targetNode": null,
           "variants": []
         },
@@ -1588,7 +1588,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Elementwise activation function (silu, swish, gelu, gelu_pytorch_tanh, or relu).",
           "targetNode": null,
           "variants": []
         }
@@ -1621,7 +1621,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Total number of routed experts in the layer.",
           "targetNode": null,
           "variants": []
         },
@@ -1631,7 +1631,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of routed experts activated per token (top-k).",
           "targetNode": null,
           "variants": []
         },
@@ -1641,7 +1641,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Per-expert FFN configuration shared across all routed experts.",
           "targetNode": "draft.nested.MoEExpertSpec",
           "variants": []
         },
@@ -1651,7 +1651,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional always-active shared expert FFN summed with the routed output.",
           "targetNode": "draft.nested.MoEExpertSpec",
           "variants": []
         },
@@ -1661,7 +1661,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Gate the shared expert output with a learned sigmoid scalar per token.",
           "targetNode": null,
           "variants": []
         },
@@ -1671,7 +1671,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Top-k router scoring, normalization, scaling, and expert-bias settings.",
           "targetNode": "draft.nested.MoERouterSpec",
           "variants": []
         }
@@ -1704,7 +1704,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Positive variance epsilon added inside the RMS denominator.",
           "targetNode": null,
           "variants": []
         },
@@ -1714,7 +1714,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Scale parameterization: 0 multiplies by w, 1 multiplies by (1 + w).",
           "targetNode": null,
           "variants": []
         },
@@ -1724,7 +1724,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Allocate a learnable scale vector when true, or normalize without weights when false.",
           "targetNode": null,
           "variants": []
         }
@@ -1757,7 +1757,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of parallel hyper-connection residual streams (>= 2).",
           "targetNode": null,
           "variants": []
         },
@@ -1767,7 +1767,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Low-rank bottleneck width of the gated stream mixer.",
           "targetNode": null,
           "variants": []
         },
@@ -1777,7 +1777,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "RMSNorm epsilon used when normalizing residual branches.",
           "targetNode": null,
           "variants": []
         },
@@ -1787,7 +1787,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Normalize each residual stream independently before mixing.",
           "targetNode": null,
           "variants": []
         },
@@ -1797,7 +1797,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "RMSNorm weight offset: 0 uses w, 1 uses (1 + w).",
           "targetNode": null,
           "variants": []
         },
@@ -1807,7 +1807,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Apply a learned final stream mixer before collapsing streams at backbone output.",
           "targetNode": null,
           "variants": []
         }
@@ -1840,7 +1840,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of parallel hyper-connection residual streams carried across sublayers (>= 2).",
           "targetNode": null,
           "variants": []
         },
@@ -1850,7 +1850,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of Sinkhorn normalization iterations applied to the stream-mixing matrix.",
           "targetNode": null,
           "variants": []
         },
@@ -1936,7 +1936,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Base period theta used to compute inverse rotary frequencies.",
           "targetNode": null,
           "variants": []
         },
@@ -1946,7 +1946,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Fraction of each head's rotary input width that receives RoPE in (0, 1].",
           "targetNode": null,
           "variants": []
         },
@@ -1956,7 +1956,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Pair adjacent even/odd dimensions (true) instead of split-half dimensions (false).",
           "targetNode": null,
           "variants": []
         }
@@ -1989,7 +1989,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Base period theta used to compute inverse rotary frequencies.",
           "targetNode": null,
           "variants": []
         },
@@ -1999,7 +1999,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Fraction of each head's rotary input width that receives RoPE in (0, 1].",
           "targetNode": null,
           "variants": []
         },
@@ -2009,7 +2009,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Pair adjacent even/odd dimensions (true) instead of split-half dimensions (false).",
           "targetNode": null,
           "variants": []
         },
@@ -2019,7 +2019,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "NTK frequency scaling factor (> 0).",
           "targetNode": null,
           "variants": []
         },
@@ -2029,7 +2029,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Pre-extension context length of the base model.",
           "targetNode": null,
           "variants": []
         }
@@ -2062,7 +2062,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Base period theta used to compute inverse rotary frequencies.",
           "targetNode": null,
           "variants": []
         },
@@ -2072,7 +2072,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Fraction of each head's rotary input width that receives RoPE in (0, 1].",
           "targetNode": null,
           "variants": []
         },
@@ -2082,7 +2082,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Pair adjacent even/odd dimensions (true) instead of split-half dimensions (false).",
           "targetNode": null,
           "variants": []
         },
@@ -2092,7 +2092,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Linear position downscaling factor (> 0).",
           "targetNode": null,
           "variants": []
         }
@@ -2125,7 +2125,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Base period theta used to compute inverse rotary frequencies.",
           "targetNode": null,
           "variants": []
         },
@@ -2135,7 +2135,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Fraction of each head's rotary input width that receives RoPE in (0, 1].",
           "targetNode": null,
           "variants": []
         },
@@ -2145,7 +2145,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Pair adjacent even/odd dimensions (true) instead of split-half dimensions (false).",
           "targetNode": null,
           "variants": []
         },
@@ -2155,7 +2155,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Long-wavelength scaling factor applied past the low-frequency boundary.",
           "targetNode": null,
           "variants": []
         },
@@ -2165,7 +2165,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Lower wavelength boundary factor where smooth interpolation begins.",
           "targetNode": null,
           "variants": []
         },
@@ -2175,7 +2175,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Upper wavelength boundary factor below which frequencies stay unscaled.",
           "targetNode": null,
           "variants": []
         },
@@ -2185,7 +2185,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Original pretraining context length used to compute wavelengths.",
           "targetNode": null,
           "variants": []
         }
@@ -2218,7 +2218,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Base period theta used to compute inverse rotary frequencies.",
           "targetNode": null,
           "variants": []
         },
@@ -2228,7 +2228,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Fraction of each head's rotary input width that receives RoPE in (0, 1].",
           "targetNode": null,
           "variants": []
         },
@@ -2238,7 +2238,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Pair adjacent even/odd dimensions (true) instead of split-half dimensions (false).",
           "targetNode": null,
           "variants": []
         },
@@ -2248,7 +2248,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Three non-negative rotary pair counts partitioning the rotary dimension across axes.",
           "targetNode": null,
           "variants": []
         },
@@ -2258,7 +2258,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Interleave the three multi-axis rotary sections across frequency pairs.",
           "targetNode": null,
           "variants": []
         }
@@ -2314,7 +2314,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Base period theta used to compute inverse rotary frequencies.",
           "targetNode": null,
           "variants": []
         },
@@ -2324,7 +2324,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Fraction of each head's rotary input width that receives RoPE in (0, 1].",
           "targetNode": null,
           "variants": []
         },
@@ -2334,7 +2334,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Pair adjacent even/odd dimensions (true) instead of split-half dimensions (false).",
           "targetNode": null,
           "variants": []
         },
@@ -2344,7 +2344,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Context extension scaling factor.",
           "targetNode": null,
           "variants": []
         },
@@ -2354,7 +2354,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Original pretraining context length before YaRN extension.",
           "targetNode": null,
           "variants": []
         },
@@ -2364,7 +2364,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Amplitude multiplier applied to rotary cosine and sine tables.",
           "targetNode": null,
           "variants": []
         },
@@ -2374,7 +2374,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Fast-rotation ramp boundary controlling high-frequency extrapolation.",
           "targetNode": null,
           "variants": []
         },
@@ -2384,7 +2384,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Slow-rotation ramp boundary controlling low-frequency interpolation.",
           "targetNode": null,
           "variants": []
         },
@@ -2394,7 +2394,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Truncate YaRN ramp boundary indices to integers.",
           "targetNode": null,
           "variants": []
         },
@@ -2404,7 +2404,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Non-negative MLA full-score attention scaling coefficient.",
           "targetNode": null,
           "variants": []
         }
@@ -2425,7 +2425,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Low-rank transfer bottleneck width passed between adjacent positions across depth.",
           "targetNode": null,
           "variants": []
         },
@@ -2435,7 +2435,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Intermediate projected message width of the adjacent causal injection module.",
           "targetNode": null,
           "variants": []
         }
@@ -2456,7 +2456,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Total number of token slots processed per parallel draft block.",
           "targetNode": null,
           "variants": []
         }
@@ -2477,7 +2477,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target transformer layer indices concatenated and fused into the draft input.",
           "targetNode": null,
           "variants": []
         },
@@ -2487,7 +2487,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target model hidden width per captured auxiliary layer.",
           "targetNode": null,
           "variants": []
         }
@@ -2508,7 +2508,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Concatenate the Markov predecessor embedding into the confidence head input.",
           "targetNode": null,
           "variants": []
         },
@@ -2528,7 +2528,7 @@
           "required": false,
           "default": true,
           "choices": [],
-          "description": "",
+          "description": "Include a learnable scalar bias on the confidence linear projection.",
           "targetNode": null,
           "variants": []
         }
@@ -2549,7 +2549,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Total number of token slots processed per parallel draft block.",
           "targetNode": null,
           "variants": []
         },
@@ -2559,7 +2559,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Predict from slot 0 across all block_size slots when true, or start at slot 1 when false.",
           "targetNode": null,
           "variants": []
         }
@@ -2580,7 +2580,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Total number of token slots processed per parallel draft block.",
           "targetNode": null,
           "variants": []
         }
@@ -2601,7 +2601,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target model final hidden state width fed into the MTP module.",
           "targetNode": null,
           "variants": []
         }
@@ -2622,7 +2622,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Recurrent hidden state width of the Domino GRU cell.",
           "targetNode": null,
           "variants": []
         },
@@ -2632,7 +2632,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Projected predecessor token-embedding width fed into the GRU cell.",
           "targetNode": null,
           "variants": []
         }
@@ -2653,7 +2653,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Name of the attention entry in attention_configs used by this layer.",
           "targetNode": null,
           "variants": []
         },
@@ -2663,7 +2663,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Name of the FFN or MoE entry in mlp_configs used by this layer.",
           "targetNode": null,
           "variants": []
         },
@@ -2673,7 +2673,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional name of the sublayer convolution entry in conv_configs (used by DFlash2).",
           "targetNode": null,
           "variants": []
         },
@@ -2683,7 +2683,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional symmetric magnitude cap applied to the MLP sublayer output.",
           "targetNode": null,
           "variants": []
         }
@@ -2704,7 +2704,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Hidden width of the target model's native MTP representation.",
           "targetNode": null,
           "variants": []
         },
@@ -2714,7 +2714,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "How native MTP hidden states fuse with T1's token embedding (replace or residual modes).",
           "targetNode": null,
           "variants": []
         },
@@ -2724,7 +2724,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Low-rank bottleneck width for residual_lowrank* conditioning modes (null otherwise).",
           "targetNode": null,
           "variants": []
         },
@@ -2734,7 +2734,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "RMSNorm epsilon for residual_lowrank* conditioning modes (null otherwise).",
           "targetNode": null,
           "variants": []
         },
@@ -2744,7 +2744,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Start each block directly at T1+h_MTP (true) or keep the verified anchor at slot 0 (false).",
           "targetNode": null,
           "variants": []
         }
@@ -2765,7 +2765,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Recurrent coupling variant across block slots (vanilla, gated, or rnn).",
           "targetNode": null,
           "variants": []
         },
@@ -2775,7 +2775,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Low-rank bottleneck width of the Markov head projection.",
           "targetNode": null,
           "variants": []
         }
@@ -2796,7 +2796,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Per-expert intermediate FFN width.",
           "targetNode": null,
           "variants": []
         },
@@ -2806,7 +2806,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Expert activation function (silu, swish, gelu, gelu_pytorch_tanh, relu, or relu2).",
           "targetNode": null,
           "variants": []
         },
@@ -2816,7 +2816,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Use gated MLP structure act(gate) * up when true, or plain act(up) when false.",
           "targetNode": null,
           "variants": []
         },
@@ -2826,7 +2826,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional SwiGLU clamp limit capping gate at +limit and up to [-limit, +limit].",
           "targetNode": null,
           "variants": []
         }
@@ -2847,7 +2847,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Router affinity function over expert logits (softmax, sigmoid, or sqrtsoftplus).",
           "targetNode": null,
           "variants": []
         },
@@ -2857,7 +2857,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Renormalize selected top-k expert weights to sum to 1 before route_scale.",
           "targetNode": null,
           "variants": []
         },
@@ -2867,7 +2867,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Positive multiplier applied to the selected expert weights.",
           "targetNode": null,
           "variants": []
         },
@@ -2877,7 +2877,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Maintain an FP32 per-expert bias buffer that shifts top-k selection without scaling weights.",
           "targetNode": null,
           "variants": []
         }
@@ -2898,7 +2898,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Truncated SVD rank of the low-rank candidate retrieval projection.",
           "targetNode": null,
           "variants": []
         },
@@ -2908,7 +2908,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Number of top candidate token IDs retrieved and rescored by the dense lm_head.",
           "targetNode": null,
           "variants": []
         }
@@ -2929,7 +2929,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target model hidden dimension (must match the target config).",
           "targetNode": null,
           "variants": []
         },
@@ -2939,7 +2939,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Token ID placed in unconditioned draft mask slots within each block.",
           "targetNode": null,
           "variants": []
         },
@@ -2949,7 +2949,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target transformer layer indices tapped for context feature conditioning.",
           "targetNode": null,
           "variants": []
         },
@@ -2959,7 +2959,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional named tap location when capturing non-default target hidden states.",
           "targetNode": null,
           "variants": []
         }
@@ -2990,7 +2990,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "Canonical weights-only loading: `checkpoint`, or `weights_from` (`checkpoint`, `mapping`, `allow_new`) with optional disjoint `from_target` copies. See [canonical training](../../docs/draft_training.md).",
+          "description": "Canonical weights-only loading: `checkpoint`, or `weights_from` (`checkpoint`, `mapping`, `allow_new`) with optional disjoint `from_target` copies. See canonical training.",
           "targetNode": "run.InitializationConfig",
           "variants": []
         },
@@ -3010,7 +3010,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Target model path, frozen weight keys, dtype, and SGLang server flags.",
           "targetNode": "run.ModelConfig",
           "variants": []
         },
@@ -3020,7 +3020,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Training data source, chat template, token length, and preprocessing options.",
           "targetNode": "run.DataConfig",
           "variants": []
         },
@@ -3071,7 +3071,7 @@
             "prompt_seed": null
           },
           "choices": [],
-          "description": "",
+          "description": "Objective, loss terms, optimizer, learning-rate schedule, and parallelism.",
           "targetNode": "run.TrainingConfig",
           "variants": []
         },
@@ -3094,7 +3094,7 @@
             "mlflow_run_name": null
           },
           "choices": [],
-          "description": "",
+          "description": "Experiment logger selection and credentials (W&B, SwanLab, MLflow, TensorBoard).",
           "targetNode": "run.TrackingConfig",
           "variants": []
         },
@@ -3109,7 +3109,7 @@
             "record_shapes": false
           },
           "choices": [],
-          "description": "",
+          "description": "Bounded PyTorch profiler step window and shape recording controls.",
           "targetNode": "run.ProfilingConfig",
           "variants": []
         },
@@ -3129,7 +3129,7 @@
             "feature_store_max_quarantined_bytes": 8589934592
           },
           "choices": [],
-          "description": "",
+          "description": "Streaming feature-queue watermarks, producer leases, and memory caps.",
           "targetNode": "run.RuntimeConfig",
           "variants": []
         },
@@ -3149,7 +3149,7 @@
             "disaggregated": null
           },
           "choices": [],
-          "description": "",
+          "description": "Colocated or disaggregated process topology, Mooncake store, and capture servers.",
           "targetNode": "run.DeploymentConfig",
           "variants": []
         },
@@ -3190,7 +3190,7 @@
           "required": false,
           "default": "",
           "choices": [],
-          "description": ": online mode — raw conversation JSON/JSONL.",
+          "description": "Raw conversation/preformatted JSON or JSONL sent to the online capture producer.",
           "targetNode": null,
           "variants": []
         },
@@ -3200,7 +3200,7 @@
           "required": false,
           "default": "",
           "choices": [],
-          "description": ": online mode — already-tokenized JSONL records.",
+          "description": "Pre-tokenized online JSONL with `input_ids` and `loss_mask`.",
           "targetNode": null,
           "variants": []
         },
@@ -3210,7 +3210,7 @@
           "required": false,
           "default": "",
           "choices": [],
-          "description": ": offline mode — directory of precomputed hidden-state .ckpt files.",
+          "description": "Directory of precomputed offline feature `.ckpt` files. Selecting it makes the run offline.",
           "targetNode": null,
           "variants": []
         },
@@ -3220,7 +3220,7 @@
           "required": false,
           "default": "",
           "choices": [],
-          "description": ": Reserved migration field. Online evaluation is unsupported; keep empty.",
+          "description": "Reserved migration field. Online evaluation is unsupported; leave it empty.",
           "targetNode": null,
           "variants": []
         },
@@ -3230,7 +3230,7 @@
           "required": false,
           "default": "",
           "choices": [],
-          "description": ": offline evaluation — directory of precomputed hidden-state .ckpt files.",
+          "description": "Offline evaluation features; configure them together with a positive `training.eval_interval`.",
           "targetNode": null,
           "variants": []
         },
@@ -3240,7 +3240,7 @@
           "required": false,
           "default": 2048,
           "choices": [],
-          "description": "",
+          "description": "Maximum token length used by preparation, capture, and training.",
           "targetNode": null,
           "variants": []
         },
@@ -3250,7 +3250,7 @@
           "required": false,
           "default": "llama3",
           "choices": [],
-          "description": "",
+          "description": "Template name used to format conversations and locate assistant loss spans.",
           "targetNode": null,
           "variants": []
         },
@@ -3260,7 +3260,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Treat each record's text as already formatted by `chat_template`.",
           "targetNode": null,
           "variants": []
         },
@@ -3270,7 +3270,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Restrict the loss mask to the final assistant turn.",
           "targetNode": null,
           "variants": []
         },
@@ -3280,7 +3280,7 @@
           "required": false,
           "default": 8,
           "choices": [],
-          "description": "",
+          "description": "Positive CPU process count for dataset preprocessing.",
           "targetNode": null,
           "variants": []
         },
@@ -3290,7 +3290,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Ordered background feature-loader workers. ``None`` uses the shared : default (4) when unspecified.",
+          "description": "Ordered feature-loader workers. `null` preserves strategy defaults: EAGLE/P-EAGLE 4, DFlash-family 8; canonical runs use 4. Use 0 for synchronous loading.",
           "targetNode": null,
           "variants": []
         },
@@ -3300,7 +3300,7 @@
           "required": false,
           "default": "./cache",
           "choices": [],
-          "description": "",
+          "description": "Prepared dataset and derived vocabulary-mapping cache.",
           "targetNode": null,
           "variants": []
         },
@@ -3310,7 +3310,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional explicit namespace when multiple preparations share the same source.",
           "targetNode": null,
           "variants": []
         },
@@ -3320,7 +3320,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional non-negative prompt cap, useful for smoke tests.",
           "targetNode": null,
           "variants": []
         }
@@ -3344,7 +3344,7 @@
             "local_colocated",
             "disaggregated"
           ],
-          "description": "",
+          "description": "Set `local_colocated` or `disaggregated` explicitly in every new recipe.",
           "targetNode": null,
           "variants": []
         },
@@ -3360,7 +3360,7 @@
             "master_port": 29500
           },
           "choices": [],
-          "description": "",
+          "description": "Trainer process topology described by the fields below.",
           "targetNode": "run.TrainerDeploymentConfig",
           "variants": []
         },
@@ -3370,7 +3370,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Required object only when `deployment.mode: disaggregated`.",
           "targetNode": "run.DisaggregatedDeploymentConfig",
           "variants": []
         }
@@ -3391,7 +3391,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": ": Attempt-scoped shared directory. The launcher derives refs, manifest, : and lifecycle markers beneath it.",
+          "description": "Fresh attempt-scoped directory for refs/manifest and lifecycle markers. Shared by default; with `inbox_server_url`, only producer and consumer rank 0 must share it.",
           "targetNode": null,
           "variants": []
         },
@@ -3401,7 +3401,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Optional node-local root for the online consumer SQLite/WAL. When : omitted, the historical control_dir-derived path remains in use.",
+          "description": "Node-local rank-0 SQLite/WAL root. Required for multi-node online consumers; their rank inboxes remain under shared `control_dir`.",
           "targetNode": null,
           "variants": []
         },
@@ -3411,7 +3411,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Optional rank-0 HTTP relay for per-rank online inboxes.  This removes the : shared-filesystem requirement between trainer nodes while keeping the : authority-owned source channel and SQLite/WAL on trainer node 0.",
+          "description": "Optional private `http://host:port` rank-0 relay for tensor-free inbox refs when remote trainer ranks cannot share `control_dir`. Online multi-node only; no credentials, path, query, TLS, or built-in authentication.",
           "targetNode": null,
           "variants": []
         },
@@ -3424,7 +3424,7 @@
             "shared_dir",
             "mooncake"
           ],
-          "description": "",
+          "description": "`mooncake` or `shared_dir`. Online disaggregated runs require Mooncake.",
           "targetNode": null,
           "variants": []
         },
@@ -3434,7 +3434,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Shared feature directory; required when `backend: shared_dir`.",
           "targetNode": null,
           "variants": []
         },
@@ -3444,7 +3444,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Feature-store namespace; defaults to `run_id`.",
           "targetNode": null,
           "variants": []
         },
@@ -3454,7 +3454,7 @@
           "required": false,
           "default": [],
           "choices": [],
-          "description": "",
+          "description": "External SGLang capture endpoints (running the capture plugin). One rollout worker is created per entry. Do not set with `managed_local`.",
           "targetNode": null,
           "variants": []
         },
@@ -3467,7 +3467,7 @@
             "auto",
             "plugin"
           ],
-          "description": ": SGLang capture uses the : ``specforge-sglang-capture`` plugin on an SGLang build with forward : observers, deferred outputs and ``--enable-return-aux-hidden-states``. : ``auto`` takes ``DISAGG_SERVER_CAPTURE`` when set, else detects the : backend: managed_local probes each capture server's interpreter while : planning; the producer reads an external server's ``/server_info``.",
+          "description": "SGLang capture uses the `specforge-sglang-capture` plugin; allowed values are `auto` and `plugin`. `auto` honors `DISAGG_SERVER_CAPTURE=plugin`, otherwise managed-local planning checks each server interpreter for the plugin and its required SGLang APIs. External capture detects `spec_capture_backend: plugin` in `/server_info`. Missing support fails with installation instructions; source-patch servers are unsupported. See plugin setup.",
           "targetNode": null,
           "variants": []
         },
@@ -3477,7 +3477,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "External Mooncake metadata URL.",
           "targetNode": null,
           "variants": []
         },
@@ -3487,7 +3487,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "External Mooncake RPC `host:port`.",
           "targetNode": null,
           "variants": []
         },
@@ -3497,7 +3497,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Node-local Mooncake transfer hostname; usually supplied through the environment.",
           "targetNode": null,
           "variants": []
         },
@@ -3507,7 +3507,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "External transfer protocol, `tcp` or `rdma`. An exported `MOONCAKE_PROTOCOL` overrides this value; with neither set, `tcp`: SpecForge cannot see an external server's protocol, and every server and trainer of one store must use the same one.",
           "targetNode": null,
           "variants": []
         },
@@ -3517,7 +3517,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "External Mooncake RDMA-device selection; an exported `MOONCAKE_RDMA_DEVICES` overrides it. Under `rdma`, a producer or trainer checks every listed device, and unset selects the usable HCAs of its node; external capture servers must list theirs in `MOONCAKE_RDMA_DEVICES`.",
           "targetNode": null,
           "variants": []
         },
@@ -3527,7 +3527,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Offline Mooncake producers own ingested feature objects until the : consumer acknowledges them, so they require a positive segment. Online : capture remains server-owned and the launcher forces client segments to : zero for both SpecForge roles.",
+          "description": "Positive allocation owned by an offline Mooncake producer. Online capture is server-owned and forces client segments to zero.",
           "targetNode": null,
           "variants": []
         },
@@ -3537,7 +3537,7 @@
           "required": false,
           "default": 268435456,
           "choices": [],
-          "description": "",
+          "description": "Per-role Mooncake client buffer in bytes. For `receive_buffers: cuda`, size for the largest concurrently fetched tensors; an 8k-token Qwen3.8-27B feature can exceed this default. Use e.g. `2147483648` and increase with fetch concurrency.",
           "targetNode": null,
           "variants": []
         },
@@ -3551,7 +3551,7 @@
             "pinned",
             "cuda"
           ],
-          "description": ": Consumer receive buffers for Mooncake ``get_into``: ``pageable`` allocates : a fresh host tensor per feature (registered and unregistered around each : read, then copied to the device on the training stream); ``pinned`` keeps : a bounded pool of page-locked, once-registered host buffers and copies to : the device on a side stream; ``cuda`` keeps the pool on the trainer device : for device reads (Mooncake 0.3.x stages these through its client buffer).",
+          "description": "Consumer receive buffers for feature reads: `pinned` (pooled page-locked host buffers, side-stream device copy), `pageable` (fresh host tensor per feature), or `cuda` (pooled device buffers; Mooncake 0.3.x stages RDMA reads through its client buffer).",
           "targetNode": null,
           "variants": []
         },
@@ -3561,7 +3561,7 @@
           "required": false,
           "default": 8589934592,
           "choices": [],
-          "description": ": Retained receive-pool budget per rank; excludes output copies and overflow.",
+          "description": "Retained receive-pool budget per rank (`pinned`/`cuda`), excluding output copies and concurrent overflow. Failed-transfer buffers remain quarantined for the store lifetime.",
           "targetNode": null,
           "variants": []
         },
@@ -3571,7 +3571,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Positive consumer idle timeout.",
           "targetNode": null,
           "variants": []
         },
@@ -3581,7 +3581,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional positive producer/consumer peer-completion timeout. Unset is unbounded; expiration fails the attempt.",
           "targetNode": null,
           "variants": []
         },
@@ -3591,7 +3591,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional positive offline producer retention timeout. Unset is unbounded; expiration fails the attempt.",
           "targetNode": null,
           "variants": []
         },
@@ -3601,7 +3601,7 @@
           "required": false,
           "default": true,
           "choices": [],
-          "description": ": Online consumer: run each optimizer boundary's durable ack (ledger : commit, feature removes, DP ack collectives over a dedicated Gloo group) : on a background thread while the next step computes. The durable marker : lags by at most one optimizer step and is flushed before every : checkpoint. Exported as ``DISAGG_ASYNC_ACK``; an explicit env value wins. : Off keeps acks synchronous on the default group (no Gloo group).",
+          "description": "Online consumer: overlap each optimizer boundary's durable ack (ledger commit, feature removes, DP ack collectives on a dedicated Gloo group) with the next step on a background thread. The durable marker lags by at most one optimizer step and is flushed before every checkpoint, eval, and fit end. Exported as `DISAGG_ASYNC_ACK` (`0` disables; an explicit environment value wins). Multi-node trainers need Gloo TCP reachability between ranks (set `GLOO_SOCKET_IFNAME` when the hostname does not resolve to a routable address); disabling it on any rank keeps every rank's acks synchronous on the default process group and creates no Gloo group.",
           "targetNode": null,
           "variants": []
         },
@@ -3611,7 +3611,7 @@
           "required": false,
           "default": 30.0,
           "choices": [],
-          "description": ": SIGTERM-to-SIGKILL grace for a plain (non-managed) supervisor teardown. : Workers translate SIGTERM into cleanup (Mooncake drains, checkpoint : flush, failure sentinels), so this window must cover that work. : managed_local supervisors use managed_local.shutdown_grace_s instead.",
+          "description": "SIGTERM-to-SIGKILL window for a plain supervisor teardown; must cover worker cleanup (Mooncake drains, checkpoint flush, failure sentinels). `managed_local` stacks use `managed_local.shutdown_grace_s`.",
           "targetNode": null,
           "variants": []
         },
@@ -3621,7 +3621,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional owned single-node Mooncake + capture-server stack described below.",
           "targetNode": "run.ManagedLocalStackConfig",
           "variants": []
         }
@@ -3642,7 +3642,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Canonical checkpoint directory loaded for weights-only initialization (excludes weights_from and from_target).",
           "targetNode": null,
           "variants": []
         },
@@ -3652,7 +3652,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Selective weight import from a checkpoint with optional key remapping and allowed new modules.",
           "targetNode": "run.WeightsFromConfig",
           "variants": []
         },
@@ -3662,7 +3662,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Mapping of draft parameter prefixes copied from the target model at initialization.",
           "targetNode": null,
           "variants": []
         },
@@ -3672,7 +3672,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional checkpoint format adapter name (requires initialization.checkpoint).",
           "targetNode": null,
           "variants": []
         }
@@ -3693,7 +3693,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Unique capture HTTP port.",
           "targetNode": null,
           "variants": []
         },
@@ -3703,7 +3703,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Device tokens for this server. Their count must equal its `tp_size`.",
           "targetNode": null,
           "variants": []
         },
@@ -3713,7 +3713,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Python from a separate SGLang environment; None uses the trainer's Python.",
+          "description": "Python executable for a separate SGLang environment; defaults to the trainer's Python.",
           "targetNode": null,
           "variants": []
         },
@@ -3723,7 +3723,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "Target-model tensor parallelism for this server.",
           "targetNode": null,
           "variants": []
         },
@@ -3733,7 +3733,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Optional server-specific override. When omitted, inherit the canonical : model.sglang_mem_fraction_static setting instead of silently shadowing it.",
+          "description": "Optional SGLang static-memory override in `(0, 1]`; otherwise inherit `model.sglang_mem_fraction_static`.",
           "targetNode": null,
           "variants": []
         },
@@ -3743,7 +3743,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Server-specific override; otherwise inherit `model.sglang_attention_backend`.",
           "targetNode": null,
           "variants": []
         },
@@ -3753,7 +3753,7 @@
           "required": false,
           "default": 1800.0,
           "choices": [],
-          "description": "",
+          "description": "Positive server readiness timeout.",
           "targetNode": null,
           "variants": []
         },
@@ -3763,7 +3763,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": None selects CUDA publication in the capture worker when : mooncake.protocol is rdma explicitly, and host publication when the : protocol is left unset (CUDA publication also needs GPUDirect RDMA).",
+          "description": "Publish from CUDA memory automatically when `mooncake.protocol: rdma` is set explicitly; with the protocol unset, `null` keeps host publication. Set `false` to use host publication or `true` to require GPU publication; `true` requires the stack to resolve to RDMA or NVLink. RDMA GPU publication needs GPUDirect RDMA (`nvidia_peermem` or DMA-BUF support). NVLink requires GPU publication and rejects `false`.",
           "targetNode": null,
           "variants": []
         },
@@ -3773,7 +3773,7 @@
           "required": false,
           "default": 5.0,
           "choices": [],
-          "description": ": SGLang's generation-based /health waits at least one second internally.",
+          "description": "Positive, finite HTTP health-probe timeout, capped by the remaining startup timeout. SGLang's generation-based `/health` waits at least one second; allow headroom instead of setting this to one second.",
           "targetNode": null,
           "variants": []
         },
@@ -3783,7 +3783,7 @@
           "required": false,
           "default": [],
           "choices": [],
-          "description": ": SGLang CLI tokens for this server only, appended after : ``model.sglang_extra_args``.",
+          "description": "SGLang CLI tokens for this server only, appended after `model.sglang_extra_args` under the same rules. A flag may appear once per command line, so set a per-server flag here and not in the global list.",
           "targetNode": null,
           "variants": []
         },
@@ -3793,7 +3793,7 @@
           "required": false,
           "default": {},
           "choices": [],
-          "description": ": Extra environment for this server process, such as the capture : plugin's ``SGLANG_SPEC_CAPTURE_*`` knobs. Keys the launcher sets : (Mooncake, transport and device visibility) are rejected.",
+          "description": "Extra environment for this server process, for example the capture plugin's `SGLANG_SPEC_CAPTURE_TIMING` or `SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES`. Keys the launcher sets are rejected: `MOONCAKE_*`, `DISAGG_*`, device-visibility variables, `SGLANG_SPEC_CAPTURE_GPU_PUT` (use `gpu_put`) and `FLASHINFER_DISABLE_VERSION_CHECK`.",
           "targetNode": null,
           "variants": []
         }
@@ -3814,7 +3814,7 @@
           "required": false,
           "default": 35551,
           "choices": [],
-          "description": "",
+          "description": "Owned Mooncake RPC port.",
           "targetNode": null,
           "variants": []
         },
@@ -3824,7 +3824,7 @@
           "required": false,
           "default": 35880,
           "choices": [],
-          "description": "",
+          "description": "Owned metadata HTTP port.",
           "targetNode": null,
           "variants": []
         },
@@ -3834,7 +3834,7 @@
           "required": false,
           "default": 35903,
           "choices": [],
-          "description": "",
+          "description": "Owned metrics port.",
           "targetNode": null,
           "variants": []
         },
@@ -3844,7 +3844,7 @@
           "required": false,
           "default": "127.0.0.1",
           "choices": [],
-          "description": "",
+          "description": "Local transfer hostname.",
           "targetNode": null,
           "variants": []
         },
@@ -3858,7 +3858,7 @@
             "rdma",
             "nvlink"
           ],
-          "description": ": Transport for every owned Mooncake client. None is resolved once when : the launch plan is built: tcp on Ascend hosts and rdma everywhere else; : the launch fails when no usable HCA is found. tcp opts out of RDMA.",
+          "description": "`tcp`, `rdma`, or `nvlink`. Unset resolves to `rdma`, or to `tcp` on Ascend hosts, once when the plan is built. `tcp` opts out of RDMA. `nvlink` keeps captures in server GPU arenas and requires `arena_bytes` and `receive_buffers: cuda`.",
           "targetNode": null,
           "variants": []
         },
@@ -3868,7 +3868,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": nvlink keeps captures in server GPU arenas; see arena_bytes. : Comma-separated HCAs for rdma. None selects every usable HCA of one link : layer; a listed device that is not usable is an error.",
+          "description": "Comma-separated HCAs for `rdma`. Unset selects every usable HCA of one link layer (InfiniBand before RoCE); a listed device that is not usable is an error.",
           "targetNode": null,
           "variants": []
         },
@@ -3878,7 +3878,7 @@
           "required": false,
           "default": 34359738368,
           "choices": [],
-          "description": "",
+          "description": "Owned global segment size.",
           "targetNode": null,
           "variants": []
         },
@@ -3888,7 +3888,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Arena size: HBM each capture server reserves for capture objects. : Required with ``nvlink``. Leave room for it below ``mem_fraction_static``.",
+          "description": "Positive HBM capacity in bytes reserved by each capture server for capture objects. Required only with `protocol: nvlink`; omit for other protocols. Leave room for the arena when setting `mem_fraction_static`, and set `runtime.resident_high_watermark_bytes` no higher than the total arena capacity across capture servers.",
           "targetNode": null,
           "variants": []
         },
@@ -3898,7 +3898,7 @@
           "required": false,
           "default": 1073741824,
           "choices": [],
-          "description": "",
+          "description": "Owned local client buffer.",
           "targetNode": null,
           "variants": []
         },
@@ -3908,7 +3908,7 @@
           "required": false,
           "default": 60.0,
           "choices": [],
-          "description": "",
+          "description": "Positive Mooncake readiness timeout.",
           "targetNode": null,
           "variants": []
         },
@@ -3918,7 +3918,7 @@
           "required": false,
           "default": 5.0,
           "choices": [],
-          "description": ": Budget for one readiness probe, capped by the remaining startup timeout.",
+          "description": "Positive, finite budget for one HTTP + TCP readiness probe, capped by the remaining startup timeout.",
           "targetNode": null,
           "variants": []
         },
@@ -3928,7 +3928,7 @@
           "required": false,
           "default": 500,
           "choices": [],
-          "description": ": Master key-lease TTL (ms) forwarded to ``mooncake_master : --default_kv_lease_ttl``. The consumer's teardown drain allows about : 19.5s for leases to settle. Keep the managed-local default at 500ms so : normal shutdown does not spend several seconds waiting for an expired : read lease; set null to inherit Mooncake's server default.",
+          "description": "Master key-lease TTL (ms) forwarded to `mooncake_master --default_kv_lease_ttl`. Kept below the consumer's teardown drain window so managed_local shuts down cleanly; set `null` to inherit Mooncake's stock default.",
           "targetNode": null,
           "variants": []
         }
@@ -3949,7 +3949,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "One device token per `nproc_per_node`; trainer and capture devices must not overlap.",
           "targetNode": null,
           "variants": []
         },
@@ -3972,7 +3972,7 @@
             "default_kv_lease_ttl_ms": 500
           },
           "choices": [],
-          "description": "",
+          "description": "Owned loopback Mooncake configuration described by the nested fields below.",
           "targetNode": "run.ManagedLocalMooncakeConfig",
           "variants": []
         },
@@ -3982,7 +3982,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "One or more owned SGLang server running the capture plugin definitions.",
           "targetNode": "run.ManagedLocalCaptureServerConfig",
           "variants": []
         },
@@ -3992,7 +3992,7 @@
           "required": false,
           "default": 30.0,
           "choices": [],
-          "description": "",
+          "description": "Positive graceful process-group shutdown window.",
           "targetNode": null,
           "variants": []
         }
@@ -4013,7 +4013,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Local target directory or Hugging Face repository ID.",
           "targetNode": null,
           "variants": []
         },
@@ -4025,7 +4025,7 @@
           "choices": [
             "sglang"
           ],
-          "description": ": Online capture always runs on an external SGLang server; the in-process : HF/custom target backends were removed with the server-only cutover, so : configs naming them fail at load instead of being silently ignored.",
+          "description": "`sglang` is the only accepted value; retired `hf`/`custom` names fail at config load. Offline feature consumers do not instantiate a target inference backend.",
           "targetNode": null,
           "variants": []
         },
@@ -4035,7 +4035,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": ": Retained for offline/config migration only. The server-only online path : transports complete feature records and does not shard target outputs in : the trainer.",
+          "description": "Retained for config migration; leave it false on the online disaggregated path.",
           "targetNode": null,
           "variants": []
         },
@@ -4045,7 +4045,7 @@
           "required": false,
           "default": "text",
           "choices": [],
-          "description": ": Input family consumed by the capture provider. Built-in algorithms support : text only; unsupported modalities fail during application resolution.",
+          "description": "The provider modality. The unified runtime supports text only; VLM modalities such as `qwen2_5_vl` are rejected.",
           "targetNode": null,
           "variants": []
         },
@@ -4055,7 +4055,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Enable only for model repositories that require custom loading code.",
           "targetNode": null,
           "variants": []
         },
@@ -4065,7 +4065,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Liger kernels for RMSNorm and SwiGLU. ``None`` (auto) uses them on a : CUDA/ROCm trainer when the objective declares ``liger_by_default`` and : the draft's dense FFNs use silu/swish; ``true`` uses them for any : objective and fails when the trainer device or the activation cannot : run them; ``false`` keeps the PyTorch modules.",
+          "description": "Liger RMSNorm and SiLU-gated SwiGLU. Auto turns them on for the DFlash and DFlash2 objectives on a CUDA/ROCm trainer with a `silu`/`swish` draft and keeps PyTorch kernels elsewhere; `true` enables them for any objective and fails before training where they cannot run; `false` disables them. The choice is recorded for resume and does not change checkpoint parameters.",
           "targetNode": null,
           "variants": []
         },
@@ -4075,7 +4075,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Triton kernel for grouped causal convolutions (DFlash2). ``None`` (auto) : uses it when the draft has such a convolution and the trainer supports : it (CUDA/ROCm, FP16/BF16/FP32, power-of-two group size up to 1024); : ``true`` fails when it cannot be used; ``false`` keeps the eager one.",
+          "description": "Triton kernel for grouped convolutions (DFlash2). Auto uses it on a CUDA/ROCm trainer when the draft's group sizes support it and keeps the eager convolution elsewhere; `true` fails where it cannot run; `false` forces eager. Independent of Liger.",
           "targetNode": null,
           "variants": []
         },
@@ -4085,7 +4085,7 @@
           "required": false,
           "default": "model.embed_tokens.weight",
           "choices": [],
-          "description": "",
+          "description": "Target checkpoint key copied into or used by the draft embedding.",
           "targetNode": null,
           "variants": []
         },
@@ -4095,7 +4095,7 @@
           "required": false,
           "default": "lm_head.weight",
           "choices": [],
-          "description": "",
+          "description": "Target checkpoint key used for the frozen output head.",
           "targetNode": null,
           "variants": []
         },
@@ -4105,7 +4105,7 @@
           "required": false,
           "default": "",
           "choices": [],
-          "description": ": t2d/d2t vocab-mapping tensor file for the draft (\"\" = model has none).",
+          "description": "Target-to-draft vocabulary mapping. EAGLE3 disaggregated runs require an explicit shared file.",
           "targetNode": null,
           "variants": []
         },
@@ -4115,7 +4115,7 @@
           "required": false,
           "default": true,
           "choices": [],
-          "description": ": copy the frozen target embedding into the draft before training.",
+          "description": "Copy the frozen target embedding into a fresh draft when supported.",
           "targetNode": null,
           "variants": []
         },
@@ -4129,7 +4129,7 @@
             "float16",
             "float32"
           ],
-          "description": "",
+          "description": "`bfloat16`, `float16`, or `float32`.",
           "targetNode": null,
           "variants": []
         },
@@ -4139,7 +4139,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Model/tokenizer download cache. This is distinct from `data.cache_dir`.",
           "targetNode": null,
           "variants": []
         },
@@ -4149,7 +4149,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": DFlash-family and P-EAGLE mask token. ``None`` resolves it from the : draft config, then the target tokenizer. : Explicit tokenizer padding ID for released targets whose tokenizer : metadata omits it or whose padding row is outside the unpadded vocab.",
+          "description": "Explicit non-negative tokenizer pad ID. Use it for released tokenizers that omit padding metadata.",
           "targetNode": null,
           "variants": []
         },
@@ -4159,7 +4159,7 @@
           "required": false,
           "default": "flashinfer",
           "choices": [],
-          "description": ": SGLang target-engine tuning. Ignored by hf/custom backends.",
+          "description": "SGLang attention implementation for an in-process or managed capture server.",
           "targetNode": null,
           "variants": []
         },
@@ -4169,7 +4169,7 @@
           "required": false,
           "default": 0.4,
           "choices": [],
-          "description": "",
+          "description": "SGLang static-memory fraction in `(0, 1]`; inherited by managed capture servers unless they override it.",
           "targetNode": null,
           "variants": []
         },
@@ -4179,7 +4179,7 @@
           "required": false,
           "default": true,
           "choices": [],
-          "description": ": Keep the historical managed-local behavior by default. Hybrid targets : such as Inkling require the radix tree and can opt back in explicitly. : Disabling it is also required for hybrid linear-attention/Mamba targets : on ROCm, whose mamba radix-cache ``extra_buffer`` strategy asserts : CUDA/MUSA/NPU (FLA) at server init.",
+          "description": "Preserve the historical managed-capture behavior. Set `false` for hybrid targets such as Inkling that require the radix tree. Unique per-attempt cache namespaces still force complete capture prefills.",
           "targetNode": null,
           "variants": []
         },
@@ -4189,7 +4189,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Positive explicit context limit. Managed capture requires at least `data.max_length + 7`; omitting it derives that value.",
           "targetNode": null,
           "variants": []
         },
@@ -4199,7 +4199,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Pass the matching SGLang NCCL NVLS optimization flag.",
           "targetNode": null,
           "variants": []
         },
@@ -4209,7 +4209,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Pass the matching SGLang symmetric-memory flag.",
           "targetNode": null,
           "variants": []
         },
@@ -4219,7 +4219,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Enable the SGLang torch-compile path.",
           "targetNode": null,
           "variants": []
         },
@@ -4229,7 +4229,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Enable SGLang DP attention where supported. Managed-local capture currently rejects it.",
           "targetNode": null,
           "variants": []
         },
@@ -4239,7 +4239,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Enable SGLang DP LM head where supported. Managed-local capture currently rejects it.",
           "targetNode": null,
           "variants": []
         },
@@ -4249,7 +4249,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "SGLang expert-parallel size; it must divide and not exceed every managed capture server's `tp_size`.",
           "targetNode": null,
           "variants": []
         },
@@ -4259,7 +4259,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Positive SGLang request-concurrency limit.",
           "targetNode": null,
           "variants": []
         },
@@ -4269,7 +4269,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Positive SGLang token-pool limit.",
           "targetNode": null,
           "variants": []
         },
@@ -4279,7 +4279,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional SGLang data-parallel size.",
           "targetNode": null,
           "variants": []
         },
@@ -4289,7 +4289,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional SGLang MoE all-to-all backend name.",
           "targetNode": null,
           "variants": []
         },
@@ -4299,7 +4299,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional SGLang MoE runner backend name.",
           "targetNode": null,
           "variants": []
         },
@@ -4309,7 +4309,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional positive SGLang KV-cache page size.",
           "targetNode": null,
           "variants": []
         },
@@ -4319,7 +4319,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional SGLang target quantization mode.",
           "targetNode": null,
           "variants": []
         },
@@ -4329,7 +4329,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional SGLang FP4 GEMM runner backend, passed as `--fp4-gemm-backend`.",
           "targetNode": null,
           "variants": []
         },
@@ -4339,7 +4339,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional hybrid Mamba/radix cache strategy.",
           "targetNode": null,
           "variants": []
         },
@@ -4349,7 +4349,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional positive Mamba cache size.",
           "targetNode": null,
           "variants": []
         },
@@ -4359,7 +4359,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional SGLang sliding-window full-token ratio in `(0, 1]`.",
           "targetNode": null,
           "variants": []
         },
@@ -4369,7 +4369,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional SGLang Mamba full-memory ratio in `(0, 1]`.",
           "targetNode": null,
           "variants": []
         },
@@ -4379,7 +4379,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Positive token budget of one SGLang prefill batch.",
+          "description": "Optional positive token budget of one SGLang prefill batch (`--max-prefill-tokens`).",
           "targetNode": null,
           "variants": []
         },
@@ -4389,7 +4389,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Kernel backend for linear-attention (GDN/KDA) prefill in hybrid targets.",
+          "description": "Optional linear-attention (GDN/KDA) prefill kernel backend for hybrid targets (`--linear-attn-prefill-backend`).",
           "targetNode": null,
           "variants": []
         },
@@ -4399,7 +4399,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Blockwise FP8 GEMM runner, rendered as ``--fp8-gemm-backend``.",
+          "description": "Optional blockwise FP8 GEMM runner (`--fp8-gemm-backend`).",
           "targetNode": null,
           "variants": []
         },
@@ -4409,7 +4409,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": ": Pass SGLang's ``--disable-cuda-graph`` (decode and prefill graphs).",
+          "description": "Pass `--disable-cuda-graph`, which disables SGLang's decode and prefill CUDA graphs.",
           "targetNode": null,
           "variants": []
         },
@@ -4419,7 +4419,7 @@
           "required": false,
           "default": [],
           "choices": [],
-          "description": ": Further SGLang CLI tokens appended to every managed-local capture : server, one flag or value per item. Flags the launcher or another : ``sglang_*`` field already renders are rejected.",
+          "description": "Further SGLang CLI tokens appended to every managed-local capture server, one flag or value per list item (`[\"--prefill-max-requests\", \"8\"]`). The list must start with a `--flag`. Flags the launcher owns (`--model-path`, `--port`, `--host`, `--tp-size`, `--dtype`, `--trust-remote-code`, `--skip-tokenizer-init`, `--chunked-prefill-size`, `--context-length`, the auxiliary hidden-state capture flags) and flags another `model.sglang_*` field already renders are rejected, including their SGLang aliases and abbreviations; so are `--api-key` (the capture adapter sends no key), `--enable-dp-attention`/`--enable-dp-lm-head` (unsupported by managed-local capture) and `--config`. External servers take their flags from their own launch command.",
           "targetNode": null,
           "variants": []
         }
@@ -4440,7 +4440,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Enable PyTorch profiler traces on trainer ranks. Capture-only producer roles cannot enable it.",
           "targetNode": null,
           "variants": []
         },
@@ -4450,7 +4450,7 @@
           "required": false,
           "default": 30,
           "choices": [],
-          "description": "",
+          "description": "First completed optimizer step to profile.",
           "targetNode": null,
           "variants": []
         },
@@ -4460,7 +4460,7 @@
           "required": false,
           "default": 4,
           "choices": [],
-          "description": "",
+          "description": "Positive number of optimizer steps to record.",
           "targetNode": null,
           "variants": []
         },
@@ -4470,7 +4470,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Include tensor-shape metadata at additional overhead.",
           "targetNode": null,
           "variants": []
         }
@@ -4491,7 +4491,7 @@
           "required": false,
           "default": 8,
           "choices": [],
-          "description": "",
+          "description": "Prompts leased to a rollout worker at once.",
           "targetNode": null,
           "variants": []
         },
@@ -4506,7 +4506,7 @@
             "two_window_bucketed",
             "two_window_joint_balanced"
           ],
-          "description": "",
+          "description": "Use `cost_balanced` within each optimizer window, or `two_window_bucketed` / `two_window_joint_balanced` across two windows. Two-window policies can change sample grouping and require both `in_flight_high_watermark` and `in_flight_low_watermark` to cover two global optimizer windows.",
           "targetNode": null,
           "variants": []
         },
@@ -4516,7 +4516,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "Concurrent capture calls maintained by each server's logical producer. Increase to keep ingress full without duplicating producers.",
           "targetNode": null,
           "variants": []
         },
@@ -4526,7 +4526,7 @@
           "required": false,
           "default": 256,
           "choices": [],
-          "description": "",
+          "description": "Pause production at this many committed, unacknowledged refs.",
           "targetNode": null,
           "variants": []
         },
@@ -4536,7 +4536,7 @@
           "required": false,
           "default": 192,
           "choices": [],
-          "description": "",
+          "description": "Resume production at or below this count; it cannot exceed the high watermark.",
           "targetNode": null,
           "variants": []
         },
@@ -4546,7 +4546,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional byte-level pause threshold.",
           "targetNode": null,
           "variants": []
         },
@@ -4556,7 +4556,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional byte-level resume threshold; requires and cannot exceed the resident high watermark.",
           "targetNode": null,
           "variants": []
         },
@@ -4566,7 +4566,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional hard store budget; it cannot be smaller than the resident high watermark.",
           "targetNode": null,
           "variants": []
         },
@@ -4576,7 +4576,7 @@
           "required": false,
           "default": 8589934592,
           "choices": [],
-          "description": "",
+          "description": "Per-process Mooncake receive-buffer quarantine limit; exceeding it fails loudly.",
           "targetNode": null,
           "variants": []
         }
@@ -4603,7 +4603,7 @@
             "swanlab",
             "mlflow"
           ],
-          "description": "",
+          "description": "`none`, `wandb`, `tensorboard`, `swanlab`, or `mlflow`.",
           "targetNode": null,
           "variants": []
         },
@@ -4613,7 +4613,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "W&B project.",
           "targetNode": null,
           "variants": []
         },
@@ -4623,7 +4623,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "W&B run name.",
           "targetNode": null,
           "variants": []
         },
@@ -4633,7 +4633,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "W&B API key; prefer the environment instead of committing it.",
           "targetNode": null,
           "variants": []
         },
@@ -4643,7 +4643,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": "",
+          "description": "Use W&B offline mode.",
           "targetNode": null,
           "variants": []
         },
@@ -4653,7 +4653,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "W&B local state directory.",
           "targetNode": null,
           "variants": []
         },
@@ -4663,7 +4663,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "SwanLab project.",
           "targetNode": null,
           "variants": []
         },
@@ -4673,7 +4673,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "SwanLab run name.",
           "targetNode": null,
           "variants": []
         },
@@ -4683,7 +4683,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "SwanLab API key; prefer the environment.",
           "targetNode": null,
           "variants": []
         },
@@ -4693,7 +4693,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "MLflow tracking endpoint.",
           "targetNode": null,
           "variants": []
         },
@@ -4703,7 +4703,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "MLflow experiment.",
           "targetNode": null,
           "variants": []
         },
@@ -4713,7 +4713,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "MLflow run name.",
           "targetNode": null,
           "variants": []
         }
@@ -4734,7 +4734,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "Number of trainer nodes.",
           "targetNode": null,
           "variants": []
         },
@@ -4744,7 +4744,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "Trainer processes per node; the single CLI self-launches local ranks.",
           "targetNode": null,
           "variants": []
         },
@@ -4754,7 +4754,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Node-local identity. Shared multi-node configs normally provide this : through ``specforge train --node-rank`` instead.",
+          "description": "Node-local rank. Shared multi-node YAML normally omits it and passes `--node-rank`.",
           "targetNode": null,
           "variants": []
         },
@@ -4764,7 +4764,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Rendezvous address; required when `nnodes > 1`.",
           "targetNode": null,
           "variants": []
         },
@@ -4774,7 +4774,7 @@
           "required": false,
           "default": 29500,
           "choices": [],
-          "description": "",
+          "description": "Rendezvous port.",
           "targetNode": null,
           "variants": []
         }
@@ -4795,7 +4795,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Canonical objective registration; omission uses the architecture's default.",
           "targetNode": null,
           "variants": []
         },
@@ -4805,7 +4805,7 @@
           "required": false,
           "default": {},
           "choices": [],
-          "description": "",
+          "description": "Options for the selected canonical objective, such as `num_anchors` or `ttt_length`. Unknown options fail validation. For MoE drafts, DFlash and DSpark take `bias_update_rate` (`0`): the step every router's fp32 `expert_bias` moves per optimizer step toward the under-loaded experts, from token counts pooled over micro-batches and ranks; `0` keeps the bias fixed.",
           "targetNode": null,
           "variants": []
         },
@@ -4815,7 +4815,7 @@
           "required": false,
           "default": {},
           "choices": [],
-          "description": "",
+          "description": "Named loss terms, for example `{terms: {token: {kind: kl}}}`; `{}` keeps the objective's default loss. A loss that needs teacher logits also adds `target_last_hidden_states` to the required features. For MoE drafts, DFlash and DSpark also expose `moe_balance` (`coefficient: 0.0` by default; omitted from the resume contract while `0`). Persisted in the resume contract.",
           "targetNode": null,
           "variants": []
         },
@@ -4825,7 +4825,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Canonical position weighting, for example `{kind: exponential, gamma: 7.0}`; `null` keeps the objective's default. Persisted in the resume contract.",
           "targetNode": null,
           "variants": []
         },
@@ -4835,7 +4835,7 @@
           "required": false,
           "default": [],
           "choices": [],
-          "description": "",
+          "description": "Canonical module or parameter paths excluded from training; persisted in the resume contract.",
           "targetNode": null,
           "variants": []
         },
@@ -4845,7 +4845,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "Positive passes over a finite source.",
           "targetNode": null,
           "variants": []
         },
@@ -4855,7 +4855,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Positive hard stop in optimizer steps. If it is set while `total_steps` is omitted, it is also the fallback schedule horizon.",
           "targetNode": null,
           "variants": []
         },
@@ -4865,7 +4865,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Positive optimizer/loss schedule horizon; it does not itself stop an online stream. A finite online disaggregated run may omit both fields: the producer publishes the exact horizon derived from prepared prompts, epochs, DP size, batch size, and accumulation.",
           "targetNode": null,
           "variants": []
         },
@@ -4875,7 +4875,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "Per-rank microbatch size. P-EAGLE and USP require 1.",
           "targetNode": null,
           "variants": []
         },
@@ -4885,7 +4885,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "Positive microbatches per optimizer update.",
           "targetNode": null,
           "variants": []
         },
@@ -4899,7 +4899,7 @@
             "FULL_SHARD",
             "NO_SHARD"
           ],
-          "description": "",
+          "description": "Trainer FSDP mode: `SHARD_GRAD_OP`, `FULL_SHARD`, or `NO_SHARD`.",
           "targetNode": null,
           "variants": []
         },
@@ -4912,7 +4912,7 @@
             "fsdp",
             "fsdp2"
           ],
-          "description": ": The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which : stores the trainable draft in fp32 (the masters), computes in : ``model.torch_dtype``, and accumulates and reduces gradients in fp32 by : default (or ``model.torch_dtype`` via ``training.gradient_dtype``), : driving registry-built optimizers directly. ``fsdp`` (DDP for : ``NO_SHARD``, FSDP1 otherwise) is the previous runtime: it stores the : trainable draft in ``model.torch_dtype``, accumulates and reduces : gradients in it, and keeps fp32 masters in the optimizer. A run that : resumes an ``fsdp`` checkpoint has to name one of the two.",
+          "description": "Data-parallel runtime; `null` takes the default, `fsdp2`. `fsdp2`: the draft stored in fp32 (the masters), computed in `model.torch_dtype`, gradients accumulated and reduced in fp32 by default (or `model.torch_dtype` via `training.gradient_dtype`); drives registry-built optimizers directly and resumes both its own checkpoints and the `fsdp` runtime's (same world size and module structure). Not with `optimizer_cpu_offload`. `fsdp`: the previous runtime, DDP (`NO_SHARD`) or FSDP1, the draft stored and gradients accumulated and reduced in `model.torch_dtype`, fp32 masters in the optimizer; kept for platforms where `fsdp2` is not validated yet (TPU, Ascend NPU, ROCm) and for `optimizer_cpu_offload`. A run that resumes an `fsdp` checkpoint must name one of the two: `fsdp` continues on it, `fsdp2` migrates it one way.",
           "targetNode": null,
           "variants": []
         },
@@ -4926,7 +4926,7 @@
             "float16",
             "float32"
           ],
-          "description": ": Optional gradient accumulation and reduction dtype override. ``None`` : follows the runtime default (``model.torch_dtype`` for ``fsdp``, : ``float32`` for ``fsdp2``). Under ``fsdp2``, setting this to : ``model.torch_dtype`` (e.g. ``bfloat16``) avoids 2x unsharded fp32 : gradient buffers across micro-batches and gives FSDP1 parity.",
+          "description": "Optional gradient accumulation and reduction dtype override (`bfloat16`, `float16`, `float32`). `null` uses the runtime default (`model.torch_dtype` for `fsdp`, `float32` for `fsdp2`). Setting `bfloat16` under `fsdp2` halves unsharded accumulation-buffer memory for `accumulation_steps > 1` and matches FSDP1's bf16 gradient reduction.",
           "targetNode": null,
           "variants": []
         },
@@ -4936,7 +4936,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional DDP bucket target in MiB for `NO_SHARD`; unset keeps PyTorch's default. Benchmark changes because larger buckets trade launch overhead for later overlap.",
           "targetNode": null,
           "variants": []
         },
@@ -4946,7 +4946,7 @@
           "required": false,
           "default": 0,
           "choices": [],
-          "description": ": ``fsdp2`` with ``NO_SHARD`` only: every that many optimizer steps, stop : the run when the ranks' copies of a trainable parameter differ. ``NO_SHARD`` : never resynchronizes the copies, so they stay equal only while every rank : computes bit-identical updates. 0 never checks.",
+          "description": "`fsdp2` with `NO_SHARD` only: every that many optimizer steps, stop the run when the ranks' copies of a trainable parameter differ. `NO_SHARD` never resynchronizes the copies, so they stay equal only while every rank computes bit-identical updates. `0` never checks.",
           "targetNode": null,
           "variants": []
         },
@@ -4956,7 +4956,7 @@
           "required": false,
           "default": "adamw",
           "choices": [],
-          "description": "",
+          "description": "Registered optimizer name (built-in: `adamw`, plus `fsdp2`-only matrix optimizers `muon`, `moonlight`, `muonh`; extensions register via `specforge.optimizer.register_optimizer`).",
           "targetNode": null,
           "variants": []
         },
@@ -4966,7 +4966,7 @@
           "required": false,
           "default": {},
           "choices": [],
-          "description": "",
+          "description": "Extra keyword options forwarded to the registered optimizer builder. For `muon`/`moonlight`/`muonh`: `matrix_lr` (required for `muon` and `muonh`; defaults to `learning_rate` for `moonlight`), `matrix_weight_decay` (`0.0` for `muon`; defaults to `weight_decay` for `moonlight`; disallowed for `muonh` because Hyperball has no weight-decay term), `momentum` (`0.95`), `nesterov` (`true`), `ns_steps` (`5`), `ns_dtype` (`bfloat16` or `float32`). For matrix optimizers, the logged primary `lr` scalar reports the matrix group (`matrix_lr`), and step metrics also emit `lr_matrix` and `lr_adamw` when the two rates differ.",
           "targetNode": null,
           "variants": []
         },
@@ -4976,7 +4976,7 @@
           "required": false,
           "default": "default",
           "choices": [],
-          "description": "",
+          "description": "Registered parameter-grouping policy (`default`, `no_decay_1d`, or `muon_matrix`; matrix optimizers default to `muon_matrix`, which places decoder hidden linear weights in the matrix group, except any whose longer side is more than 128 times its shorter one, and applies `no_decay_1d` to auxiliary AdamW parameters; extensions register via `specforge.optimizer.register_param_group_policy`).",
           "targetNode": null,
           "variants": []
         },
@@ -4986,7 +4986,7 @@
           "required": false,
           "default": 0.0001,
           "choices": [],
-          "description": "",
+          "description": "Positive peak learning rate.",
           "targetNode": null,
           "variants": []
         },
@@ -4996,7 +4996,7 @@
           "required": false,
           "default": 0.0,
           "choices": [],
-          "description": "",
+          "description": "Non-negative decoupled weight decay.",
           "targetNode": null,
           "variants": []
         },
@@ -5006,7 +5006,7 @@
           "required": false,
           "default": "cosine",
           "choices": [],
-          "description": "",
+          "description": "Registered learning-rate schedule (`cosine`, `constant`, `linear`, `wsd`, or a custom registered scheduler/curve).",
           "targetNode": null,
           "variants": []
         },
@@ -5016,7 +5016,7 @@
           "required": false,
           "default": {},
           "choices": [],
-          "description": "",
+          "description": "Extra options forwarded to the registered LR scheduler (for `wsd`: `decay_ratio` and `decay_style`).",
           "targetNode": null,
           "variants": []
         },
@@ -5026,7 +5026,7 @@
           "required": false,
           "default": 0.015,
           "choices": [],
-          "description": "",
+          "description": "Fraction in `[0, 1]` used for scheduler warmup.",
           "targetNode": null,
           "variants": []
         },
@@ -5036,7 +5036,7 @@
           "required": false,
           "default": 0.0,
           "choices": [],
-          "description": "",
+          "description": "Minimum learning-rate floor as a fraction in `[0, 1]` of `learning_rate` (used by decaying schedules).",
           "targetNode": null,
           "variants": []
         },
@@ -5046,7 +5046,7 @@
           "required": false,
           "default": 0.5,
           "choices": [],
-          "description": "",
+          "description": "Positive gradient-clipping norm.",
           "targetNode": null,
           "variants": []
         },
@@ -5056,7 +5056,7 @@
           "required": false,
           "default": false,
           "choices": [],
-          "description": ": Keep FP32 Adam masters and moments on CPU while the trainable draft : remains on the accelerator.",
+          "description": "Keep the optimizer's FP32 master parameters and Adam state on CPU. Requires `training.runtime: fsdp`.",
           "targetNode": null,
           "variants": []
         },
@@ -5072,7 +5072,7 @@
             "fa",
             "usp"
           ],
-          "description": "",
+          "description": "`eager`, `sdpa`, `flex_attention`, `fa`, or `usp`; the selected strategy must support it. Canonical objectives accept `eager` (EAGLE3 also `sdpa`), so a canonical YAML must set it.",
           "targetNode": null,
           "variants": []
         },
@@ -5082,7 +5082,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": ": Trainer tensor parallelism. The unified runtime currently requires one; : target-model TP belongs to external or managed capture servers.",
+          "description": "Online disaggregated consumers must keep it at 1; configure target TP on capture servers. Offline non-USP ranks consume disjoint data.",
           "targetNode": null,
           "variants": []
         },
@@ -5092,7 +5092,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "Ulysses sequence-parallel factor for offline EAGLE3 USP.",
           "targetNode": null,
           "variants": []
         },
@@ -5102,7 +5102,7 @@
           "required": false,
           "default": 1,
           "choices": [],
-          "description": "",
+          "description": "Ring sequence-parallel factor for offline EAGLE3 USP.",
           "targetNode": null,
           "variants": []
         },
@@ -5112,7 +5112,7 @@
           "required": false,
           "default": 10,
           "choices": [],
-          "description": "",
+          "description": "Positive distributed-operation timeout in minutes.",
           "targetNode": null,
           "variants": []
         },
@@ -5122,7 +5122,7 @@
           "required": false,
           "default": 0,
           "choices": [],
-          "description": "",
+          "description": "Save every N optimizer steps; 0 disables periodic saves. A final checkpoint is still written.",
           "targetNode": null,
           "variants": []
         },
@@ -5132,7 +5132,7 @@
           "required": false,
           "default": 0,
           "choices": [],
-          "description": ": Run a full evaluation pass every N optimizer steps (0 = disabled).",
+          "description": "Evaluate every N optimizer steps; 0 disables evaluation.",
           "targetNode": null,
           "variants": []
         },
@@ -5142,7 +5142,7 @@
           "required": false,
           "default": 50,
           "choices": [],
-          "description": "",
+          "description": "Positive optimizer-step logging interval.",
           "targetNode": null,
           "variants": []
         },
@@ -5152,7 +5152,7 @@
           "required": false,
           "default": 0,
           "choices": [],
-          "description": ": CheckpointManager rotation: keep the newest N checkpoints (0 = keep all).",
+          "description": "Keep the newest N checkpoints; 0 keeps all.",
           "targetNode": null,
           "variants": []
         },
@@ -5162,7 +5162,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": resume target: a checkpoint dir / file:// URI / run root.",
+          "description": "Alias for `resume`. Restores a canonical full training checkpoint and excludes `initialization`. If both aliases are set they must agree.",
           "targetNode": null,
           "variants": []
         },
@@ -5177,7 +5177,7 @@
             "producer",
             "consumer"
           ],
-          "description": ": ``all`` is an offline colocated run. Online runs launch producer and : consumer as separate ``specforge train`` processes with the same config : and different roles.",
+          "description": "Use `all` for offline colocated training; disaggregated entrypoints select `auto`, `producer`, or `consumer`.",
           "targetNode": null,
           "variants": []
         },
@@ -5187,7 +5187,7 @@
           "required": false,
           "default": 42,
           "choices": [],
-          "description": "",
+          "description": "Run and per-rank RNG seed.",
           "targetNode": null,
           "variants": []
         },
@@ -5200,7 +5200,7 @@
             "device",
             "host"
           ],
-          "description": ": Where block objectives (DFlash, DFlash2, Domino, DSpark, DSpine) : draw their anchors. ``device`` samples in the forward from the global : generator. ``host`` samples before the batch is placed, from ``seed``, : the sample's id and the epoch, so a sample's anchors do not depend on its : rank, its padding or the data-parallel size. Same sampling law; other : draws, so switching changes a run's trajectory, and a resume must keep : the mode and the seed (the checkpoint records both). Reproducible across : launches only where sample ids are.",
+          "description": "Where block objectives (DFlash, DFlash2, Domino, DSpark, DSpine) draw anchors. `device` samples in the forward from the global generator. `host` samples before placement from `training.seed`, the sample id and the epoch: a sample's anchors do not depend on its rank, padding or the data-parallel size (a batch with no row of `num_anchors` valid positions still gives every row fewer slots). Same law, other draws; a resume must keep the mode and seed. Reproducible across launches only where sample ids are (single-epoch online prompts get fresh ids per launch); a padded repeat of a sample in one epoch repeats its draw.",
           "targetNode": null,
           "variants": []
         },
@@ -5210,7 +5210,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": ": Deterministic online prompt ordering. ``None`` preserves the historical : behavior of using the run RNG seed for both model and prompt sampling.",
+          "description": "Optional online prompt-shuffle seed. `null` preserves the historical behavior of using `training.seed`.",
           "targetNode": null,
           "variants": []
         }
@@ -5231,7 +5231,7 @@
           "required": true,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Source checkpoint directory to import weights from.",
           "targetNode": null,
           "variants": []
         },
@@ -5241,7 +5241,7 @@
           "required": false,
           "default": null,
           "choices": [],
-          "description": "",
+          "description": "Optional parameter-name remapping dictionary applied during weight import.",
           "targetNode": null,
           "variants": []
         },
@@ -5251,7 +5251,7 @@
           "required": false,
           "default": [],
           "choices": [],
-          "description": "",
+          "description": "Draft module or parameter prefixes allowed to stay freshly initialized when absent from the source checkpoint.",
           "targetNode": null,
           "variants": []
         }
