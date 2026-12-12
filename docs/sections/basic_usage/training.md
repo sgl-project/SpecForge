@@ -459,13 +459,19 @@ publishes the exact schedule horizon and the consumer trains to EOF.
 The launcher creates every process group from the typed run config:
 
 - Online target TP/EP belongs to each external SGLang capture server, not the
-  trainer. Online consumers keep `training.tp_size` and both SP sizes at 1;
-  every trainer rank receives a disjoint feature stream.
+  trainer. Online consumers keep `training.tp_size` at 1. Non-DSpark online
+  runs also keep both SP sizes at 1, so every trainer rank receives a disjoint
+  feature stream.
+- DSpark online can additionally use Ulysses USP: set
+  `training.attention_backend: usp` and `training.sp_ulysses_size > 1` (keep
+  `training.sp_ring_size: 1`). Each SP group receives the same captured sample
+  and shards it locally before collation.
 - Offline consumers also keep `training.tp_size` at 1. Without USP, every
   trainer rank receives a disjoint reference shard and participates as data
   parallelism.
-- EAGLE3 offline can set `training.attention_backend: usp` and choose
-  `training.sp_ulysses_size` and `training.sp_ring_size`. Their product must be
+- EAGLE3 offline, and DSpark offline or online, can set
+  `training.attention_backend: usp` and choose `training.sp_ulysses_size` and
+  `training.sp_ring_size` (DSpark online is Ulysses-only). Their product must be
   greater than one, USP currently uses `training.batch_size: 1`, and SP peers
   share one sequence while draft-DP groups receive disjoint references.
 

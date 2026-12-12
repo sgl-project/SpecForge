@@ -222,3 +222,33 @@ def build_reader(hidden_states_path, *, strategy, keys, **kwargs):
         target_repr="hidden_state" if "target_last_hidden_states" in keys else None,
         **kwargs,
     )
+
+
+def build_streaming_transform(
+    config,
+    topology,
+    *,
+    keys,
+    loss_mask_filter=None,
+    overlap=1,
+):
+    """Return a rank-local raw-stream transform, or None when USP is off.
+
+    Streaming captures arrive once per logical sample. Under USP every peer in
+    the draft sequence-parallel group must normalize that same sample and then
+    keep its own sequence chunk (plus teacher lookahead) before collation.
+    Non-USP runs keep the existing streaming path unchanged.
+    """
+    if getattr(config.training, "attention_backend", None) != "usp":
+        return None
+    if topology.sp_size <= 1:
+        return None
+    return build_normalizer(
+        config.data.max_length,
+        keys=keys,
+        loss_mask_filter=loss_mask_filter,
+        overlap=overlap,
+        use_usp_preprocess=True,
+        sp_rank=topology.sp_rank,
+        sp_size=topology.sp_size,
+    )

@@ -7,7 +7,12 @@ from tempfile import TemporaryDirectory
 import torch
 
 from specforge.application.composition import resolve_run
-from specforge.training.canonical_data import collate, normalize_sample, shard_sequence
+from specforge.training.canonical_data import (
+    build_streaming_transform,
+    collate,
+    normalize_sample,
+    shard_sequence,
+)
 from tests.test_modeling.test_canonical_eagle3 import model_config
 from tests.test_runtime.test_canonical_training import run_config, target_directory
 
@@ -160,6 +165,34 @@ class SequenceParallelTest(unittest.TestCase):
                             normalizer(raw)["attention_mask"][0], raw["attention_mask"]
                         )
                     )
+
+    def test_streaming_transform_shards_each_captured_sample(self):
+        from types import SimpleNamespace
+
+        raw = {
+            "input_ids": torch.arange(8),
+            "loss_mask": torch.ones(8),
+            "hidden_states": torch.arange(32).reshape(8, 4),
+            "target_last_hidden_states": torch.arange(32).reshape(8, 4),
+        }
+        transform = build_streaming_transform(
+            SimpleNamespace(
+                training=SimpleNamespace(attention_backend="usp"),
+                data=SimpleNamespace(max_length=8),
+            ),
+            SimpleNamespace(sp_size=2, sp_rank=1),
+            keys=(
+                "input_ids",
+                "loss_mask",
+                "hidden_states",
+                "target_last_hidden_states",
+            ),
+            overlap=1,
+        )
+        shard = transform(raw)
+        self.assertEqual(shard["input_ids"].tolist(), [[4, 5, 6, 7, 0]])
+        self.assertEqual(shard["attention_mask"].tolist(), [[1, 1, 1, 1, 0]])
+        self.assertEqual(shard["position_ids"].tolist(), [[4, 5, 6, 7, 8]])
 
     def test_canonical_eagle_accepts_usp(self):
         with TemporaryDirectory() as temp:

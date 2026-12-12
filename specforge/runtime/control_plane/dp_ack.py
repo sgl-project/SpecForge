@@ -178,6 +178,7 @@ class DPAckController(DataFlowController):
         sync_cleanup_error: Optional[Callable[[Optional[str]], Optional[str]]] = None,
         feature_store=None,
         process_group: Optional[Any] = None,
+        cleanup_local: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(run_id, **kwargs)
@@ -191,6 +192,7 @@ class DPAckController(DataFlowController):
             _gather_cleanup_errors, group=process_group
         )
         self.feature_store = feature_store
+        self.cleanup_local = bool(cleanup_local)
         self._cleanup_boundary = 0
         self._cleanup_pending: OrderedDict[str, int] = OrderedDict()
 
@@ -223,7 +225,7 @@ class DPAckController(DataFlowController):
             raise RuntimeError(f"durable DP acknowledgement failed: {commit_error}")
 
         cleanup_error = None
-        if optimizer_durable and self.feature_store is not None:
+        if optimizer_durable and self.feature_store is not None and self.cleanup_local:
             self._cleanup_boundary += 1
             boundary = self._cleanup_boundary
             failures = []
@@ -260,8 +262,7 @@ class DPAckController(DataFlowController):
                         self._cleanup_pending.pop(sample_id, None)
             except BaseException as exc:
                 failures.append(
-                    "optimizer-boundary selective retry: "
-                    f"{type(exc).__name__}: {exc}"
+                    f"optimizer-boundary selective retry: {type(exc).__name__}: {exc}"
                 )
 
             overdue_ids = [
