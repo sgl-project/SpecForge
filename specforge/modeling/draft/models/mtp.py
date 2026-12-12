@@ -7,6 +7,7 @@ from torch import Tensor
 from transformers.utils import ModelOutput
 
 from ..hf_config import SpecForgeDraftConfig
+from ..layers.attention.kv import AttentionKV
 from ..layers.inputs import LayerInputs
 from ..pretrained import DraftPreTrainedModel
 from .assembly import build_decoder_backbone
@@ -19,6 +20,7 @@ from .tokens import build_token_modules
 class MTPOutput(ModelOutput):
     hidden_states: Tensor | None = None
     logits: Tensor | None = None
+    kv: AttentionKV | None = None
 
 
 @register_draft_model
@@ -59,6 +61,8 @@ class MTPDraftModel(DraftPreTrainedModel):
         layer_inputs: Sequence[LayerInputs],
         *,
         output_logits: bool = True,
+        kv_prefix: AttentionKV | None = None,
+        output_kv: bool = False,
     ) -> MTPOutput:
         if input_ids.ndim != 2:
             raise ValueError("input_ids must be [batch, sequence]")
@@ -73,10 +77,31 @@ class MTPDraftModel(DraftPreTrainedModel):
                 raise ValueError(
                     "MTP consumes features through input fusion, not target KV context"
                 )
-        hidden = self.backbone(
-            self.fusion(self.embed_tokens(input_ids), target_features), layer_inputs
-        )
+        hidden = self.fusion(self.embed_tokens(input_ids), target_features)
+        kv = None
+        if kv_prefix is not None or output_kv:
+            draft = self.config.draft
+            layer = draft.layer_configs[draft.layer_types[0]]
+            attention = draft.attention_configs[layer.attention]
+            if (
+                self.backbone.num_layers != 1
+                or "projected_kv" not in attention.capabilities()
+                or layer.sublayer_conv is not None
+            ):
+                raise ValueError(
+                    "MTP rollout requires one layer with projected KV and no convolution"
+                )
+            state = self.backbone.begin(hidden, layer_inputs)
+            state = self.backbone.run_next_layer(
+                state, kv_prefix=kv_prefix, output_kv=output_kv
+            )
+            hidden = self.backbone.finalize(state)
+            if output_kv:
+                kv = state.layer_output.kv
+        else:
+            hidden = self.backbone(hidden, layer_inputs)
         return MTPOutput(
             hidden_states=hidden,
             logits=self.compute_logits(hidden) if output_logits else None,
+            kv=kv,
         )
