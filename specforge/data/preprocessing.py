@@ -40,6 +40,7 @@ from .parse import (
     GLMParser,
     HarmonyParser,
     MuseParser,
+    Qwen4Parser,
     ThinkingParser,
     require_right_truncation,
 )
@@ -55,6 +56,7 @@ _PARSER_CLASSES = {
     "glm": GLMParser,
     "openai-harmony": HarmonyParser,
     "muse": MuseParser,
+    "qwen4": Qwen4Parser,
 }
 
 

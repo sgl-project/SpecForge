@@ -214,7 +214,7 @@ Besides the provided datasets, you can also prepare your own dataset. We support
 
 ### Option 1: Conversation Format
 
-You should prepare the dataset in jsonl format and the schema should look like this:
+You should prepare the dataset in JSONL format (one JSON object per line). A minimal conversation row looks like this:
 
 ```json
 {
@@ -224,7 +224,98 @@ You should prepare the dataset in jsonl format and the schema should look like t
             "role": "user | assistant",
             "content": "The message content"
         }
-    ],
+    ]
+}
+```
+
+#### Multi-turn reasoning, tool calling, and per-row controls (e.g., Qwen4)
+
+In addition to `conversations`, each JSONL row may include optional top-level columns:
+
+- `tools`: list of OpenAI-format tool definitions (or a JSON-encoded list string).
+- Per-row template controls forwarded to the parser when present and non-`null` (rows that omit a column or set it to `null` fall back to the chat template's default):
+  - For `qwen4` and `qwen4-non-thinking`: `reasoning_effort` (`"off" | "low" | "high" | "xhigh"`), `enable_thinking` (`true | false`), and `preserve_thinking` (`true | false`).
+  - Use `data.chat_template: qwen4` as the default template: it leaves `enable_thinking` unset (`None`, defaulting to Qwen4's native `reasoning_effort="high"`) so a single dataset can mix thinking and non-thinking rows via per-row `reasoning_effort` / `enable_thinking`. Use `data.chat_template: qwen4-non-thinking` to force `reasoning_effort="off"` across datasets that do not specify it. Conflicting `enable_thinking` and `reasoning_effort` values on the same row raise `ValueError`.
+- Message fields inside `conversations`: `role` (`system`, `developer`, `user`, `assistant`, `tool`; ShareGPT `from`/`value` keys are also accepted), `content`, `reasoning_content` (alias `reasoning`), `tool_calls`, `name`, and `tool_call_id`.
+
+Below are two multi-turn example rows (pretty-printed for readability; store each object on a single line in `.jsonl`) that can live in the same dataset with `data.chat_template: qwen4`:
+
+```json
+{
+  "id": "example-1",
+  "reasoning_effort": "high",
+  "preserve_thinking": true,
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get current weather by city name",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": { "type": "string" }
+          },
+          "required": ["city"]
+        }
+      }
+    }
+  ],
+  "conversations": [
+    { "role": "system", "content": "You are a helpful assistant." },
+    { "role": "user", "content": "What is the weather in Beijing today?" },
+    {
+      "role": "assistant",
+      "reasoning_content": "The user asks for Beijing's weather; call get_weather.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Beijing\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "name": "get_weather",
+      "content": "{\"temp_c\": 22, \"condition\": \"Sunny\"}"
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "The tool returned 22C and sunny. Summarize for the user.",
+      "content": "It is sunny and 22C in Beijing today."
+    },
+    { "role": "user", "content": "What should I wear?" },
+    {
+      "role": "assistant",
+      "reasoning_content": "22C sunny weather is mild; light layers work well.",
+      "content": "A light long-sleeve shirt or a t-shirt with a light jacket."
+    }
+  ]
+}
+```
+
+```json
+{
+  "id": "example-2",
+  "reasoning_effort": "off",
+  "conversations": [
+    { "role": "user", "content": "Explain speculative decoding in one sentence." },
+    {
+      "role": "assistant",
+      "content": "Speculative decoding uses a small draft model to propose multiple tokens that the target model verifies in parallel."
+    },
+    { "role": "user", "content": "Does it change the output distribution?" },
+    {
+      "role": "assistant",
+      "content": "No, lossless verification preserves the exact target model distribution."
+    }
+  ]
 }
 ```
 
