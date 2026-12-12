@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch
+import yaml
 from safetensors.torch import save_file
 
 from scripts.convert_dmtp_checkpoint import (
@@ -24,6 +25,7 @@ from specforge.checkpoint.formats.sglang.dmtp import (
     unpack_gated_q_proj,
 )
 from specforge.config.draft.architecture import MTPConditioningSpec
+from specforge.config.draft.codec import parse_draft
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.logits import MuPLogitTransformSpec
@@ -437,6 +439,25 @@ class SGLangDMTPConverterTest(unittest.TestCase):
             cli_main(["export", "--input", str(imp_dir), "--output", str(cli_dmtp)])
             cli_main(["import", "--input", str(cli_dmtp), "--output", str(cli_re)])
             self.assertEqual(read_draft(cli_re).config, cfg)
+
+    def test_published_qwen4_dflash2_config_imports_as_preset(self):
+        # config.json of RadixArk/Qwen4-35B-A3B-Dflash2 at cb9d9b2: a SpecForge
+        # SGLang artifact (converter_version 1), not an sglang-dmtp export
+        root = Path(__file__).resolve().parents[2]
+        published = json.loads(
+            (
+                root / "tests/fixtures/serving_configs/qwen4-35b-a3b-dflash2.json"
+            ).read_text()
+        )
+        preset = parse_draft(
+            yaml.safe_load(
+                (
+                    root / "specforge/config/draft/presets/qwen4-35b-a3b-dflash2.yaml"
+                ).read_text()
+            ),
+            target_config=None,
+        )
+        self.assertEqual(dmtp_config_to_draft_config(published), preset)
 
 
 if __name__ == "__main__":

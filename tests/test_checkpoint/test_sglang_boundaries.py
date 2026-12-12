@@ -231,7 +231,11 @@ class ServingBoundariesTest(unittest.TestCase):
 
     def test_production_dflash2_fields_match_legacy_recipes(self):
         root = Path(__file__).resolve().parents[2]
-        for name in ("qwen3.8-27b-dflash2", "qwen3.6-27b-dflash2"):
+        for name in (
+            "qwen3.8-27b-dflash2",
+            "qwen3.6-27b-dflash2",
+            "qwen4-35b-a3b-dflash2",
+        ):
             with self.subTest(recipe=name):
                 payload = json.loads(
                     (
