@@ -178,15 +178,16 @@ and reduction belong to the caller; use `0.5 * terms.teacher_l1` for TV.
 `top_k=K` additionally returns differentiable `topk_values` and integer
 `topk_ids` with shape `[..., K]`, for DFlash2's selector. `argmax_ids` and the
 optional draft/teacher top-1 probabilities are detached diagnostics. The
-fused implementation requires CUDA and Triton; use `ce_l1_loss` on CPU.
+fused implementation requires Triton on CUDA/ROCm or Triton Ascend on NPU.
+On Ascend, use `top_k=0`. Use `ce_l1_loss` on CPU.
 Importing the public module does not require Triton. The eager reference promotes low-precision
 CE to FP32 and preserves explicitly supplied FP64 inputs for numerical checks.
 
 `training.loss.fused` is unset by default: objectives then use an
 optimized implementation where one applies and the reference elsewhere.
 `false` always evaluates the reference.
-An explicit `fused: true` for a categorical loss raises off
-CUDA/ROCm or outside FP16/BF16/FP32; it does not fall back (see
+An explicit `fused: true` for a categorical loss raises if no kernel supports
+the device, dtype or requested outputs (see
 [loss execution](/draft_training.md#loss-execution)).
 Domino selects its specialized CE kernel under the same flag.
 

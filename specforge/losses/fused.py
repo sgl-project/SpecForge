@@ -534,7 +534,7 @@ def triton_available(device: torch.device | str | None = None) -> bool:
 
 def supports_fused_ce_l1_loss(logits: torch.Tensor) -> bool:
     """Whether an optimized CE/L1 implementation supports this device and dtype."""
-    if logits.device.type != "cuda" or logits.dtype not in (
+    if logits.device.type not in _TRITON_DEVICE_BACKENDS or logits.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
@@ -559,7 +559,7 @@ def fused_ce_l1_loss(
     optional top-k gradients join that backward before its final dtype cast.
 
     Args:
-        logits: FP16/BF16/FP32 CUDA logits, shape ``[..., vocab]``. The caller
+        logits: FP16/BF16/FP32 CUDA/ROCm or NPU logits, shape ``[..., vocab]``. The caller
             applies the LM-head projection and any logit transforms first.
         target_ids: Int64 labels, shape ``[...]``, on the same device, with
             values in ``[0, vocab)``. No ignore_index is supported: apply masks
@@ -576,7 +576,7 @@ def fused_ce_l1_loss(
         are retained without mutation; gradients have their original dtype.
         Argmax/top-1 diagnostics and candidate IDs are non-differentiable.
 
-    This specialized backend supports CUDA/ROCm, not the upstream NPU path.
+    On Ascend, CE and teacher L1 require Triton Ascend and ``top_k=0``.
     Use ``ce_l1_loss`` for the CPU-safe reference. Saving logits does not itself
     disable a caller's checkpoint; that remains a separate memory policy.
     """
@@ -593,12 +593,16 @@ def fused_ce_l1_loss(
         teacher_logits.shape != logits.shape or teacher_logits.device != logits.device
     ):
         raise ValueError("teacher_logits must match the draft shape and device")
-    if logits.device.type != "cuda" or logits.dtype not in (
+    if logits.device.type not in _TRITON_DEVICE_BACKENDS or logits.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
     ):
-        raise ValueError("fused_ce_l1_loss requires FP16/BF16/FP32 CUDA logits")
+        raise ValueError(
+            "fused_ce_l1_loss requires FP16/BF16/FP32 CUDA/ROCm or NPU logits"
+        )
+    if logits.device.type == "npu" and top_k:
+        raise ValueError("fused CE/L1 on NPU requires top_k=0")
     try:
         from ._fused_logits_loss_triton import _FusedCEL1Loss
     except ImportError as exc:
