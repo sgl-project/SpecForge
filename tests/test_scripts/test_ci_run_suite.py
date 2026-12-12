@@ -1,6 +1,6 @@
 """Unit tests for the parallel CI test runner (tests/ci/run_suite.py)."""
 
-nCI_TIER = "parallel"
+CI_TIER = "parallel"
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +41,10 @@ class CIRunSuiteTest(unittest.TestCase):
             dc.write_text("import torch\nN = torch.cuda.device_count()\n")
             self.assertEqual(rs.classify_module(dc), "multi_gpu")
 
+            dc_mock = root / "test_dc_mock.py"
+            dc_mock.write_text("accelerator.device_count.return_value = 4\n")
+            self.assertEqual(rs.classify_module(dc_mock), "parallel")
+
             traj = root / "test_traj.py"
             traj.write_text("from tests.test_runtime.trajectories import record\n")
             self.assertEqual(rs.classify_module(traj), "multi_gpu")
@@ -80,6 +84,9 @@ class CIRunSuiteTest(unittest.TestCase):
         self.assertEqual(
             modules["test_scripts.test_regenerate_train_data"].tier, "exclusive_gpu"
         )
+        # Self-test and CPU-mocked device_count tests stay in parallel.
+        self.assertEqual(modules["test_scripts.test_ci_run_suite"].tier, "parallel")
+        self.assertEqual(modules["test_runtime.test_npu_portability"].tier, "parallel")
         # Non-package test_training is excluded just like `unittest discover -s ./tests`.
         self.assertNotIn("test_training.test_liger_kernel", modules)
 
@@ -96,6 +103,41 @@ class CIRunSuiteTest(unittest.TestCase):
             self.assertEqual([m.name for m in shard], sorted(m.name for m in shard))
         totals = sorted(sum(m.size for m in s) for s in shards)
         self.assertEqual(totals, [1100, 1100])
+
+    def test_build_multi_gpu_shards_keeps_colocated_modules_together(self):
+        mods = [
+            rs.TestModule(
+                "test_runtime.test_conformance", Path("c.py"), 500, "multi_gpu"
+            ),
+            rs.TestModule(
+                "test_runtime.test_trajectories", Path("t.py"), 800, "multi_gpu"
+            ),
+            rs.TestModule(
+                "test_runtime.test_fsdp2_cuda", Path("f.py"), 600, "multi_gpu"
+            ),
+            rs.TestModule("test_layers.test_decoder", Path("d.py"), 300, "multi_gpu"),
+        ]
+        shards = rs.build_multi_gpu_shards(mods, num_shards=2)
+        self.assertEqual(len(shards), 2)
+        self.assertEqual(
+            [m.name for m in shards[0]],
+            ["test_runtime.test_trajectories", "test_runtime.test_conformance"],
+        )
+        self.assertEqual(
+            [m.name for m in shards[1]],
+            ["test_layers.test_decoder", "test_runtime.test_fsdp2_cuda"],
+        )
+        single = rs.build_multi_gpu_shards(mods, num_shards=1)
+        self.assertEqual(len(single), 1)
+        self.assertEqual(
+            [m.name for m in single[0]],
+            [
+                "test_runtime.test_trajectories",
+                "test_runtime.test_conformance",
+                "test_layers.test_decoder",
+                "test_runtime.test_fsdp2_cuda",
+            ],
+        )
 
     def test_run_suite_executes_all_tiers_and_propagates_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
