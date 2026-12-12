@@ -420,8 +420,9 @@ separate `loss_execution`, old top-level loss flags, and loss coefficients in
   while projecting vocabulary tiles; no full-vocabulary logits are retained.
 
 `loss.fused` has three settings. Unset (auto) uses an optimized implementation
-wherever one applies and the reference formula elsewhere: off CUDA/ROCm, outside
-FP16/BF16/FP32, or without Triton, the run simply uses the reference. `true`
+wherever one applies. Unsupported devices, dtypes and missing optional kernels
+use the reference formula. On Ascend, Triton Ascend supports FP16/BF16/FP32
+`ce` and `ce_l1`, including DFlash2's differentiable top-k outputs. `true`
 requires optimized execution and raises where a categorical loss cannot be
 optimized. `false` always evaluates the reference. The implementations chosen for
 each loss group are logged once and recorded for resume. On resume an unset
@@ -532,7 +533,7 @@ entry chooses how to evaluate them:
 
 | Mode | Configuration | Selection |
 | --- | --- | --- |
-| Default | fused unset | A default-enabled optimization where one applies (CUDA/ROCm, plus Ascend NPU for Triton distillation kernels), otherwise the reference formula. Unsupported devices, dtypes, or missing kernel packages fall back silently. |
+| Default | fused unset | A default-enabled optimization where one applies (CUDA/ROCm, plus Ascend NPU for Triton CE, teacher L1 and distillation kernels), otherwise the reference formula. Unsupported devices, dtypes, or missing kernel packages fall back silently. |
 | Reference | fused: false | Registered mathematical formulas |
 | Required | fused: true | Compatible joint or per-term optimization, including opt-in kernels such as `linear_ce`. Categorical losses require an optimized kernel on a supported device and FP16/BF16/FP32 dtype and raise otherwise; non-categorical losses fall back to their reference implementations. |
 

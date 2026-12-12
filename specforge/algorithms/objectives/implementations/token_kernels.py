@@ -139,8 +139,12 @@ def register_token_kernel(kind, compute, *, devices=("cuda",), check_dependency=
     return execute
 
 
-register_token_kernel("ce", _ce, check_dependency=_require_triton("ce"))
-register_token_kernel("ce_l1", _ce_l1, check_dependency=_require_triton("ce_l1"))
+register_token_kernel(
+    "ce", _ce, devices=("cuda", "npu"), check_dependency=_require_triton("ce")
+)
+register_token_kernel(
+    "ce_l1", _ce_l1, devices=("cuda", "npu"), check_dependency=_require_triton("ce_l1")
+)
 for _kind, _compute in {
     "soft_ce": fused_loss.fused_soft_ce_loss,
     "kl": fused_loss.fused_kl_div_loss,
