@@ -11,9 +11,9 @@ from .base import NormSpec
 class RMSNormSpec(NormSpec):
     type: ClassVar[str] = "rms"
 
-    eps: float
-    weight_offset: int
-    has_weight: bool
+    eps: float  # Positive variance epsilon added inside the RMS denominator.
+    weight_offset: int  # Scale parameterization: 0 uses w, 1 uses (1 + w).
+    has_weight: bool  # Allocate a learnable scale vector when true, or normalize without weights when false.
 
     def __post_init__(self):
         boolean("has_weight", self.has_weight)

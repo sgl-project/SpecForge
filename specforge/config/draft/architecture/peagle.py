@@ -14,10 +14,10 @@ from .eagle_fusion import (
 
 @dataclass(frozen=True, kw_only=True)
 class PEagleSpec(ArchitectureSpec):
-    target_features: AuxiliaryFeatureSpec
-    norm_before_residual: bool
-    pad_token_id: int | None
-    mask_token_id: int
+    target_features: AuxiliaryFeatureSpec  # Target auxiliary hidden layers fused into the parallel EAGLE decoder stack.
+    norm_before_residual: bool  # Normalize hidden states before residual addition.
+    pad_token_id: int | None  # Optional padding token ID excluded from rollout slots.
+    mask_token_id: int  # Token ID used at masked parallel rollout slots.
 
     def __post_init__(self):
         if type(self.target_features) is not AuxiliaryFeatureSpec:

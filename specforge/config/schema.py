@@ -1002,9 +1002,11 @@ class DeploymentConfig(StrictConfigModel):
 
 
 class WeightsFromConfig(StrictConfigModel):
-    checkpoint: str
-    mapping: Optional[dict] = None
-    allow_new: List[str] = Field(default_factory=list)
+    checkpoint: str  # Source checkpoint directory to import weights from.
+    mapping: Optional[dict] = None  # Optional parameter-name remapping on weight load.
+    allow_new: List[str] = Field(
+        default_factory=list
+    )  # Draft module or parameter prefixes allowed to stay freshly initialized when absent from the source checkpoint.
 
 
 class InitializationConfig(StrictConfigModel):
@@ -1015,10 +1017,10 @@ class InitializationConfig(StrictConfigModel):
             reject_removed_fields("initialization", value)
         return value
 
-    checkpoint: Optional[str] = None
-    weights_from: Optional[WeightsFromConfig] = None
-    from_target: Optional[dict] = None
-    adapter: Optional[str] = None
+    checkpoint: Optional[str] = None  # Canonical checkpoint for weights-only init.
+    weights_from: Optional[WeightsFromConfig] = None  # Selective weight-import spec.
+    from_target: Optional[dict] = None  # Draft parameter prefixes copied from target.
+    adapter: Optional[str] = None  # Optional checkpoint format adapter name.
 
     @model_validator(mode="after")
     def _exclusive_sources(self):
@@ -1208,13 +1210,23 @@ class Config(StrictConfigModel):
     draft: Optional[dict | str] = None
     initialization: Optional[InitializationConfig] = None
     resume: Optional[str] = None
-    model: ModelConfig
-    data: DataConfig
-    training: TrainingConfig = Field(default_factory=TrainingConfig)
-    tracking: TrackingConfig = Field(default_factory=TrackingConfig)
-    profiling: ProfilingConfig = Field(default_factory=ProfilingConfig)
-    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
-    deployment: DeploymentConfig = Field(default_factory=DeploymentConfig)
+    model: ModelConfig  # Target model path, frozen weight keys, dtype, and SGLang server flags.
+    data: DataConfig  # Training data source, chat template, token length, and preprocessing options.
+    training: TrainingConfig = Field(
+        default_factory=TrainingConfig
+    )  # Objective, loss terms, optimizer, learning-rate schedule, and parallelism.
+    tracking: TrackingConfig = Field(
+        default_factory=TrackingConfig
+    )  # Experiment logger selection and credentials (W&B, SwanLab, MLflow, TensorBoard).
+    profiling: ProfilingConfig = Field(
+        default_factory=ProfilingConfig
+    )  # Bounded PyTorch profiler step window and shape recording controls.
+    runtime: RuntimeConfig = Field(
+        default_factory=RuntimeConfig
+    )  # Streaming feature-queue watermarks, producer leases, and memory caps.
+    deployment: DeploymentConfig = Field(
+        default_factory=DeploymentConfig
+    )  # Colocated or disaggregated process topology, Mooncake store, and capture servers.
     run_id: str = "specforge-run"
     output_dir: str = "./output"
 

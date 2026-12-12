@@ -13,12 +13,12 @@ class GatedHCResidualSpec(ResidualSpec):
 
     type: ClassVar[str] = "gated_hc"
 
-    num_streams: int
-    lowrank: int
-    rms_eps: float
-    per_branch_norm: bool
-    weight_offset: int
-    final_mixer: bool
+    num_streams: int  # Number of parallel hyper-connection residual streams (>= 2).
+    lowrank: int  # Low-rank bottleneck width of the gated stream mixer.
+    rms_eps: float  # RMSNorm epsilon used when normalizing residual branches.
+    per_branch_norm: bool  # Normalize each residual stream independently before mixing.
+    weight_offset: int  # RMSNorm weight offset: 0 uses w, 1 uses (1 + w).
+    final_mixer: bool  # Apply a learned final stream mixer before collapsing streams at backbone output.
 
     def __post_init__(self):
         positive_int("num_streams", self.num_streams)

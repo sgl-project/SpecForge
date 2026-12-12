@@ -14,8 +14,8 @@ class GroupedCausalConvSpec(ConvSpec):
     def capabilities(self) -> frozenset[str]:
         return frozenset({"block_sublayer_pair"})
 
-    kernel_size: int
-    group_size: int
+    kernel_size: int  # Causal temporal kernel width across adjacent block slots.
+    group_size: int  # Channel width per convolution group (must divide hidden_size).
 
     def __post_init__(self):
         positive_int("kernel_size", self.kernel_size)

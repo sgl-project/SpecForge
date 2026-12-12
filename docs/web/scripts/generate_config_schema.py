@@ -18,9 +18,12 @@ import argparse
 import ast
 import dataclasses
 import inspect
+import io
 import json
 import re
 import sys
+import textwrap
+import tokenize
 from collections.abc import Mapping
 from pathlib import Path
 from types import UnionType
@@ -40,16 +43,11 @@ from specforge.config.draft.codec._schema import serialized_fields
 DEFAULT_OUTPUT = REPO_ROOT / "docs" / "data" / "config_schema.json"
 RUN_README = REPO_ROOT / "examples" / "configs" / "README.md"
 
-_SECTION_TO_MODEL = {
-    "Top-level fields": "Config",
-    "`model`: target, draft, and capture backend": "ModelConfig",
-    "`data`: datasets, templates, and capture": "DataConfig",
-    "`training`: optimization, losses, and schedules": "TrainingConfig",
-    "`deployment`: colocated and disaggregated topologies": "DeploymentConfig",
-    "`tracking`: experiment loggers": "TrackingConfig",
-    "`profiling`: PyTorch profiler": "ProfilingConfig",
-    "`runtime`: process and teardown settings": "RuntimeConfig",
-}
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+
+
+def _strip_md_links(text: str) -> str:
+    return _MD_LINK_RE.sub(r"\1", text).strip()
 
 
 def _relative_source(cls: type) -> str:
@@ -68,11 +66,19 @@ def _clean_doc(cls: type) -> str:
     return " ".join(line.strip() for line in first_para.splitlines())
 
 
-def _extract_source_comments(cls: type) -> dict[str, str]:
-    """Extract preceding or inline `#` comments for annotated attributes of `cls`."""
+def _clean_comment_text(raw_comment: str) -> str:
+    body = raw_comment.lstrip("#").removeprefix(":").strip().replace("``", "`")
+    if body.startswith(("noqa", "type:", "fmt:", "pragma:")):
+        return ""
+    return body
+
+
+def _extract_class_comments(cls: type) -> dict[str, str]:
+    """Extract trailing inline or preceding `#` comments for annotated attributes."""
     try:
-        lines, start_line = inspect.getsourcelines(cls)
-        source = "".join(lines)
+        raw_lines, _ = inspect.getsourcelines(cls)
+        source = textwrap.dedent("".join(raw_lines))
+        lines = source.splitlines(keepends=True)
         tree = ast.parse(source)
     except (OSError, TypeError, SyntaxError):
         return {}
@@ -88,30 +94,37 @@ def _extract_source_comments(cls: type) -> dict[str, str]:
     if cls_node is None:
         return {}
 
+    token_comments: dict[int, str] = {}
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT:
+                cleaned = _clean_comment_text(tok.string)
+                if cleaned:
+                    token_comments[tok.start[0]] = cleaned
+    except tokenize.TokenError:
+        pass
+
     comments: dict[str, str] = {}
     for stmt in cls_node.body:
         if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
             continue
         field_name = stmt.target.id
-        idx = stmt.lineno - 1
-        # Check inline comment on the same line first.
-        line = lines[idx]
-        if "#" in line:
-            inline = line.split("#", 1)[1].strip()
-            if (
-                inline
-                and not inline.startswith("noqa")
-                and not inline.startswith("type:")
-            ):
-                comments[field_name] = inline
-                continue
-        # Otherwise gather contiguous `#` comment lines immediately above.
+        end_lineno = stmt.end_lineno or stmt.lineno
+        inline_parts = [
+            token_comments[ln]
+            for ln in range(stmt.lineno, end_lineno + 1)
+            if ln in token_comments
+        ]
+        if inline_parts:
+            comments[field_name] = " ".join(inline_parts)
+            continue
+
+        # Otherwise gather contiguous standalone `#` comment lines immediately above.
         above: list[str] = []
-        cursor = idx - 1
-        while cursor >= 0:
-            stripped = lines[cursor].strip()
-            if stripped.startswith("#"):
-                above.append(stripped.lstrip("#").strip())
+        cursor = stmt.lineno - 1
+        while cursor >= 1:
+            if lines[cursor - 1].strip().startswith("#") and cursor in token_comments:
+                above.append(token_comments[cursor])
                 cursor -= 1
             else:
                 break
@@ -120,31 +133,37 @@ def _extract_source_comments(cls: type) -> dict[str, str]:
     return comments
 
 
-def _parse_run_readme_descriptions() -> dict[tuple[str, str], str]:
-    """Parse markdown table descriptions from examples/configs/README.md."""
+def _extract_source_comments(cls: type) -> dict[str, str]:
+    """Extract field comments across `cls` and its base classes (subclass wins)."""
+    merged: dict[str, str] = {}
+    for base in reversed(cls.__mro__):
+        if base is object:
+            continue
+        merged.update(_extract_class_comments(base))
+    return merged
+
+
+def _parse_run_readme_descriptions() -> dict[str, str]:
+    """Parse dotted-path markdown table descriptions from examples/configs/README.md."""
     if not RUN_README.is_file():
         return {}
     text = RUN_README.read_text(encoding="utf-8")
-    current_model: str | None = None
-    descriptions: dict[tuple[str, str], str] = {}
+    descriptions: dict[str, str] = {}
     for raw in text.splitlines():
         line = raw.strip()
-        if line.startswith("### "):
-            heading = line[4:].strip()
-            current_model = _SECTION_TO_MODEL.get(heading)
-            if current_model is None:
-                m = re.match(r"`([a-z_]+)`", heading)
-                if m:
-                    prefix = m.group(1)
-                    current_model = f"{prefix.capitalize()}Config"
+        if not line.startswith("| `"):
             continue
-        if current_model and line.startswith("| `"):
-            parts = [p.strip() for p in line.strip("|").split("|")]
-            if len(parts) >= 3:
-                field_key = parts[0].strip("`")
-                desc = parts[2]
-                if field_key and desc and desc != "What to write":
-                    descriptions[(current_model, field_key)] = desc
+        parts = [p.strip() for p in line.strip("|").split("|")]
+        if len(parts) < 2:
+            continue
+        raw_keys = [k.strip().strip("`").replace("[]", "") for k in parts[0].split(",")]
+        desc = parts[2] if len(parts) >= 3 else parts[1]
+        if not desc or desc in ("What to write", "Lifetime and visibility", "Default"):
+            continue
+        cleaned = _strip_md_links(desc)
+        for key in raw_keys:
+            if key:
+                descriptions.setdefault(key, cleaned)
     return descriptions
 
 
@@ -260,7 +279,9 @@ class SchemaCollector:
 
     # --- Run Config (Pydantic) ---
 
-    def _visit_pydantic(self, cls: type[BaseModel], *, category: str) -> str:
+    def _visit_pydantic(
+        self, cls: type[BaseModel], *, category: str, path_prefix: str = ""
+    ) -> str:
         node_id = f"run.{cls.__name__}"
         if node_id in self.nodes:
             return node_id
@@ -270,6 +291,7 @@ class SchemaCollector:
         fields_out: list[dict[str, Any]] = []
 
         for name, fi in cls.model_fields.items():
+            dotted = f"{path_prefix}.{name}" if path_prefix else name
             ann = fi.annotation
             required = fi.is_required()
             default: Any = None
@@ -286,15 +308,19 @@ class SchemaCollector:
             target_node: str | None = None
             variants: list[dict[str, str]] = []
             if len(submodels) == 1:
-                target_node = self._visit_pydantic(submodels[0], category="Run Section")
+                target_node = self._visit_pydantic(
+                    submodels[0], category="Run Section", path_prefix=dotted
+                )
             elif len(submodels) > 1:
                 for sub in submodels:
-                    sub_id = self._visit_pydantic(sub, category="Run Section")
+                    sub_id = self._visit_pydantic(
+                        sub, category="Run Section", path_prefix=dotted
+                    )
                     variants.append({"label": sub.__name__, "nodeId": sub_id})
 
             desc = (
                 fi.description
-                or self._readme_descs.get((cls.__name__, name), "")
+                or self._readme_descs.get(dotted, "")
                 or comments.get(name, "")
             )
             fields_out.append(
@@ -471,8 +497,6 @@ class SchemaCollector:
                         variants.append({"label": sub_cls.__name__, "nodeId": sub_id})
 
             desc = comments.get(name, "")
-            if is_draft_root and name == "architecture":
-                desc = "Registered draft architecture name (determines spec_config schema)."
             fields_out.append(
                 {
                     "name": name,

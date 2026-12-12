@@ -8,7 +8,7 @@ from .._validation import positive_int
 
 @dataclass(frozen=True, kw_only=True)
 class BlockProtocol(ABC):
-    block_size: int
+    block_size: int  # Total number of token slots processed per parallel draft block.
 
     def __post_init__(self):
         positive_int("block_size", self.block_size)

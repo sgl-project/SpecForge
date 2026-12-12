@@ -16,7 +16,7 @@ from .mtp_conditioning import (
 
 @dataclass(frozen=True, kw_only=True)
 class DominoBlockSpec(BlockProtocol):
-    shift_label: bool
+    shift_label: bool  # Predict from slot 0 across all block_size slots when true, or start at slot 1 when false.
 
     def __post_init__(self):
         super().__post_init__()
@@ -55,8 +55,8 @@ class DominoBlockSpec(BlockProtocol):
 
 @dataclass(frozen=True, kw_only=True)
 class GRUHeadSpec:
-    hidden_size: int
-    projection_size: int
+    hidden_size: int  # Recurrent hidden state width of the Domino GRU cell.
+    projection_size: int  # Projected predecessor embedding width fed into the GRU.
 
     def __post_init__(self):
         positive_int("gru.hidden_size", self.hidden_size)
@@ -70,11 +70,11 @@ class GRUHeadSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class DominoSpec(ArchitectureSpec):
-    block: DominoBlockSpec
-    target_features: TargetFeatureSpec
-    mtp: MTPConditioningSpec | None
-    gru: GRUHeadSpec
-    pure_draft_prefix_len: int
+    block: DominoBlockSpec  # Block size (>= 2) and label-shift alignment protocol.
+    target_features: TargetFeatureSpec  # Captured target layer taps and mask token ID.
+    mtp: MTPConditioningSpec | None  # Optional target native MTP head conditioning.
+    gru: GRUHeadSpec  # Sequential GRU correction head applied over the block suffix.
+    pure_draft_prefix_len: int  # Number of leading predicted slots kept on raw backbone logits before the GRU suffix.
 
     def __post_init__(self):
         if type(self.block) is not DominoBlockSpec:

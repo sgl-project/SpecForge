@@ -51,6 +51,43 @@ class GenerateConfigSchemaTest(unittest.TestCase):
                         f"{node_id}.{field['name']} references missing variant {variant['nodeId']}",
                     )
 
+    def test_every_field_has_non_empty_description(self):
+        missing = [
+            f"{node_id}.{field['name']}"
+            for node_id, node in self.schema["nodes"].items()
+            for field in node["fields"]
+            if not field["description"].strip()
+        ]
+        self.assertEqual(
+            missing,
+            [],
+            f"Config Explorer fields missing descriptions: {missing}",
+        )
+
+    def test_extract_class_comments_supports_inline_multiline_and_above(self):
+        class Sample:
+            alpha: float  # Inline trailing comment.
+            beta: list[str] = []  # Multiline trailing comment after black wrapping.
+            # Preceding comment line one
+            # and line two.
+            gamma: int = 1
+            delta: str = "#not-a-comment"  # Real trailing comment after hash literal.
+
+        extracted = self.gen._extract_class_comments(Sample)
+        self.assertEqual(extracted["alpha"], "Inline trailing comment.")
+        self.assertEqual(
+            extracted["beta"],
+            "Multiline trailing comment after black wrapping.",
+        )
+        self.assertEqual(
+            extracted["gamma"],
+            "Preceding comment line one and line two.",
+        )
+        self.assertEqual(
+            extracted["delta"],
+            "Real trailing comment after hash literal.",
+        )
+
     def test_checked_in_schema_is_up_to_date_and_check_detects_drift(self):
         self.assertEqual(self.gen.main(["--check"]), 0)
         with tempfile.TemporaryDirectory() as tmp:

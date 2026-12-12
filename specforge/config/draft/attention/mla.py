@@ -19,16 +19,16 @@ class MLASpec(AttentionSpec):
             flags.add("causal")
         return frozenset(flags)
 
-    num_attention_heads: int
-    q_lora_rank: int | None
-    kv_lora_rank: int
-    qk_nope_head_dim: int
-    qk_rope_head_dim: int
-    v_head_dim: int
-    attention_bias: bool
-    is_causal: bool
-    sliding_window: int | None
-    attention_dropout: float
+    num_attention_heads: int  # Total number of query attention heads.
+    q_lora_rank: int | None  # Low-rank query compression width (null uses full rank).
+    kv_lora_rank: int  # Latent key-value compression width.
+    qk_nope_head_dim: int  # Non-rotary query/key head width.
+    qk_rope_head_dim: int  # Even rotary query/key head width.
+    v_head_dim: int  # Value head width before the output projection.
+    attention_bias: bool  # Include learnable linear biases on MLA projections.
+    is_causal: bool  # Apply a causal mask across positions.
+    sliding_window: int | None  # Optional per-token sliding-window attention width.
+    attention_dropout: float  # Attention dropout probability in [0, 1) for training.
 
     def __post_init__(self):
         super().__post_init__()

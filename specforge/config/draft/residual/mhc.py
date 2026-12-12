@@ -13,8 +13,8 @@ class MHCResidualSpec(ResidualSpec):
 
     type: ClassVar[str] = "mhc"
 
-    num_streams: int
-    sinkhorn_iters: int
+    num_streams: int  # Number of parallel hyper-connection residual streams carried across sublayers (>= 2).
+    sinkhorn_iters: int  # Number of Sinkhorn normalization iterations applied to the stream-mixing matrix.
     eps: float  # read floor and Sinkhorn epsilon
     rms_eps: float  # epsilon of the mix input's RMS
     pre_from_prev: bool  # read with the mix the previous sublayer computed

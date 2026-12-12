@@ -10,7 +10,7 @@ from .base import TargetLogitSpec
 @dataclass(frozen=True, kw_only=True)
 class MuPLogitTransformSpec(TargetLogitSpec):
     type: ClassVar[str] = "mup"
-    multiplier: float
+    multiplier: float  # Scalar muP output multiplier applied to logits so draft training matches target serving.
 
     def __post_init__(self):
         positive_number("multiplier", self.multiplier)

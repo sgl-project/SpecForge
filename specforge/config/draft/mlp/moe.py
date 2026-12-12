@@ -15,10 +15,10 @@ EXPERT_ACTIVATIONS = SUPPORTED_ACTIVATIONS | {"relu2"}
 class MoERouterSpec:
     """Top-k routing on `scoring` affinities; `expert_bias` shifts selection only."""
 
-    scoring: str
-    normalize_top_k: bool
-    route_scale: float
-    expert_bias: bool
+    scoring: str  # Router affinity function over expert logits (softmax, sigmoid, or sqrtsoftplus).
+    normalize_top_k: bool  # Renormalize selected top-k expert weights to sum to 1 before route_scale.
+    route_scale: float  # Positive multiplier applied to the selected expert weights.
+    expert_bias: bool  # Maintain an FP32 per-expert bias buffer that shifts top-k selection without scaling weights.
 
     def __post_init__(self):
         nonempty_string("scoring", self.scoring)
@@ -36,10 +36,10 @@ class MoERouterSpec:
 class MoEExpertSpec:
     """One expert FFN; `gated` selects `act(gate) * up`, else `act(up)`."""
 
-    intermediate_size: int
-    hidden_act: str
-    gated: bool
-    swiglu_limit: float | None
+    intermediate_size: int  # Per-expert intermediate FFN width.
+    hidden_act: str  # Expert activation function (silu, swish, gelu, gelu_pytorch_tanh, relu, or relu2).
+    gated: bool  # Use gated MLP structure act(gate) * up when true, or plain act(up) when false.
+    swiglu_limit: float | None  # Optional SwiGLU clamp limit on gate and up outputs.
 
     def __post_init__(self):
         positive_int("intermediate_size", self.intermediate_size)
@@ -69,12 +69,12 @@ class MoEFFNSpec(FFNSpec):
 
     type: ClassVar[str] = "moe"
 
-    num_experts: int
-    num_experts_per_tok: int
-    experts: MoEExpertSpec
-    shared_expert: MoEExpertSpec | None
-    shared_expert_gate: bool
-    router: MoERouterSpec
+    num_experts: int  # Total number of routed experts in the layer.
+    num_experts_per_tok: int  # Number of routed experts activated per token (top-k).
+    experts: MoEExpertSpec  # Per-expert FFN spec shared across all routed experts.
+    shared_expert: MoEExpertSpec | None  # Optional always-active shared expert FFN.
+    shared_expert_gate: bool  # Gate shared expert output with a per-token sigmoid.
+    router: MoERouterSpec  # Top-k router scoring, normalization, scaling, and expert-bias settings.
 
     def __post_init__(self):
         positive_int("num_experts", self.num_experts)

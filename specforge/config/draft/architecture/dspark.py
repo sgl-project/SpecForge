@@ -16,8 +16,8 @@ from .mtp_conditioning import (
 
 @dataclass(frozen=True, kw_only=True)
 class MarkovHeadSpec:
-    type: str
-    rank: int
+    type: str  # Recurrent coupling variant across block slots (vanilla, gated, or rnn).
+    rank: int  # Low-rank bottleneck width of the Markov head projection.
 
     def __post_init__(self):
         if type(self.type) is not str or self.type not in {"vanilla", "gated", "rnn"}:
@@ -27,10 +27,10 @@ class MarkovHeadSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class ConfidenceHeadSpec:
-    with_markov: bool
+    with_markov: bool  # Concatenate the Markov predecessor embedding into the confidence head input.
     # What the head scores: the backbone output, or its final norm's input (DeepSeek-V4).
     input: str
-    bias: bool
+    bias: bool  # Include a learnable scalar bias on the confidence linear projection.
 
     def __post_init__(self):
         boolean("confidence.with_markov", self.with_markov)
@@ -54,13 +54,13 @@ class ConfidenceHeadSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class DSparkSpec(ArchitectureSpec):
-    block: DraftOnlyBlockSpec
+    block: DraftOnlyBlockSpec  # Draft-only block protocol defining the number of slots per block.
     # Each block reads only its last this many context rows (DeepSeek-V4); None reads all.
     context_window: int | None
-    target_features: TargetFeatureSpec
-    mtp: MTPConditioningSpec | None
-    markov: MarkovHeadSpec | None
-    confidence: ConfidenceHeadSpec | None
+    target_features: TargetFeatureSpec  # Captured target layer taps and mask token ID.
+    mtp: MTPConditioningSpec | None  # Optional target native MTP head conditioning.
+    markov: MarkovHeadSpec | None  # Optional low-rank Markov predecessor-token head.
+    confidence: ConfidenceHeadSpec | None  # Optional acceptance-rate confidence head.
 
     def __post_init__(self):
         if type(self.block) is not DraftOnlyBlockSpec:

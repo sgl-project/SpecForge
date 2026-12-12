@@ -9,8 +9,8 @@ from .base import RotarySpec
 @dataclass(frozen=True, kw_only=True)
 class MultiAxisRoPESpec(RotarySpec):
     rope_type: ClassVar[str] = "mrope"
-    mrope_section: tuple[int, ...]
-    mrope_interleaved: bool
+    mrope_section: tuple[int, ...]  # Three rotary pair counts partitioning RoPE axes.
+    mrope_interleaved: bool  # Interleave the three multi-axis rotary frequency bands.
 
     def __post_init__(self):
         super().__post_init__()
