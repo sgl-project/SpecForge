@@ -1160,3 +1160,39 @@ class TestDPAckController(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSequenceParallelDispatch(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="refdist_sp_")
+        self.src_path = os.path.join(self.dir, "refs.jsonl")
+        self.inbox_dir = os.path.join(self.dir, "inboxes")
+        self.producer = StreamingRefChannel(self.src_path)
+        self.source = StreamingRefChannel(self.src_path)
+        self.feature_store = _AbortStore()
+
+    def test_sp_peers_receive_the_same_ref_and_count_once(self):
+        dist = RefDistributor(
+            self.source,
+            DataFlowController("run0"),
+            self.inbox_dir,
+            2,
+            feature_store=self.feature_store,
+            refs_per_rank_step=1,
+            dispatch_policy="round_robin",
+            num_anchors=512,
+            block_size=16,
+            sp_size=2,
+        )
+        self.producer.publish_batch([_ref("0"), _ref("1")])
+        _pump_until_quiet(dist)
+
+        self.assertEqual(_inbox_ids(self.inbox_dir, 0), ["0"])
+        self.assertEqual(_inbox_ids(self.inbox_dir, 1), ["0"])
+        self.assertEqual(_inbox_ids(self.inbox_dir, 2), ["1"])
+        self.assertEqual(_inbox_ids(self.inbox_dir, 3), ["1"])
+
+        for rank in range(4):
+            StreamingRefChannel(dist.inbox_path(self.inbox_dir, rank)).mark_consumed(1)
+        _pump_until_quiet(dist)
+        self.assertEqual(self.producer.in_flight_remote(), 0)
