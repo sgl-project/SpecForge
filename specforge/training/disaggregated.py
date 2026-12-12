@@ -746,6 +746,28 @@ def _build_online(
                 attention_mask_feature=layout.attention_mask_feature,
                 mtp_hidden_feature=layout.mtp_hidden_feature,
             )
+            deployment = cfg.deployment.disaggregated
+            server_urls = _server_urls(cfg)
+            prompt_seed = _online_prompt_seed(cfg)
+            prefix_mode = (
+                deployment.server_capture_prefix_cache if deployment else "auto"
+            )
+            prefix_flags = [False] * len(server_urls)
+            if input_adapter is None and layout.mtp_hidden_feature is None:
+                from specforge.inference.prefix_cache import (
+                    auto_prefix_cache_modes,
+                    supported_prefix_cache_modes,
+                )
+
+                if prefix_mode is True:
+                    prefix_flags = supported_prefix_cache_modes(server_urls)
+                elif prefix_mode == "auto":
+                    prefix_flags = auto_prefix_cache_modes(
+                        prompts,
+                        server_urls,
+                        lease=cfg.runtime.producer_lease,
+                        seed=prompt_seed,
+                    )
             adapters = [
                 SGLangServerCaptureAdapter(
                     url,
@@ -757,8 +779,9 @@ def _build_online(
                     target_model_version=cfg.model.target_model_path,
                     server_capture=_server_capture(cfg),
                     target_hidden_source=target_hidden_source,
+                    prefix_cache=prefix_enabled,
                 )
-                for url in _server_urls(cfg)
+                for url, prefix_enabled in zip(server_urls, prefix_flags, strict=True)
             ]
             target_repr = streaming.target_representation
             peer_wait_timeout_s = _optional_timeout_s("DISAGG_PEER_WAIT_TIMEOUT")
@@ -780,7 +803,7 @@ def _build_online(
                 mtp_hidden_size=mtp_hidden_size,
                 target_hidden_source=target_hidden_source,
                 prompt_epochs=cfg.training.num_epochs,
-                prompt_seed=_online_prompt_seed(cfg),
+                prompt_seed=prompt_seed,
                 lease=cfg.runtime.producer_lease,
                 in_flight_high_watermark=in_flight_high_watermark,
                 in_flight_low_watermark=in_flight_low_watermark,

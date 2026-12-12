@@ -48,6 +48,7 @@ from concurrent.futures import wait as wait_futures
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import torch
+from specforge_sglang_capture.prefix_cache import HiddenPrefixCache
 from specforge_sglang_capture.sink import (
     ARTIFACT_AUX,
     ARTIFACT_LAST_HIDDEN,
@@ -65,6 +66,8 @@ logger = logging.getLogger(__name__)
 SPEC_CAPTURE_KEY = "spec_capture"
 #: Bound on scheduler batches whose rows the sink still holds.
 MAX_PENDING_BATCHES_ENV = "SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES"
+PREFIX_CACHE_BYTES_ENV = "SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES"
+PREFIX_CACHE_MISS = "capture prefix hidden states are unavailable"
 
 _UNPARSED = object()
 _ARTIFACT_ATTRS = (
@@ -140,7 +143,23 @@ def request_spec(req) -> Optional[Dict[str, Any]]:
 
 
 def error_result(spec: Dict[str, Any], error: str) -> Dict[str, Any]:
-    return {"sample_id": str(spec.get("sample_id")), "error": error}
+    result = {"sample_id": str(spec.get("sample_id")), "error": error}
+    if error == PREFIX_CACHE_MISS:
+        result["error_code"] = "prefix_cache_miss"
+    return result
+
+
+def prefix_eligible(req, spec):
+    return (
+        spec.get("reuse_prefix") is True
+        and req.extra_key
+        and req.sampling_params.max_new_tokens == 0
+        and req.input_embeds is None
+        and req.multimodal_inputs is None
+        and req.lora_id is None
+        and getattr(req, "positional_embed_overrides", None) is None
+        and getattr(req, "session", None) is None
+    )
 
 
 def collect_capture_items(
@@ -151,9 +170,8 @@ def collect_capture_items(
     """Locate capture requests' rows; return the items and the total row count.
 
     A capture may complete in one full prefill or across multiple contiguous
-    chunks starting at prefix_len == 0. Prefix-cache hits (a chunk with
-    prefix_len > 0 that has no prior accumulated prefix) and chunk
-    discontinuities are rejected when chunks are consumed in forward order.
+    chunks starting at prefix_len == 0. Unchunked text captures can also
+    reconstruct a prefix from the hidden-state cache.
     """
     items: List[CaptureItem] = []
     offset = 0
@@ -199,7 +217,10 @@ class CaptureObserver:
         self.runtime = runtime
 
     def after_forward(self, batch, forward_batch, logits_output, *, can_run_graph):
-        if not self.runtime.is_writer or not forward_batch.forward_mode.is_extend():
+        cache = self.runtime.prefix_cache
+        if not forward_batch.forward_mode.is_extend() or (
+            not self.runtime.is_writer and cache is None
+        ):
             return None
         items, num_rows = collect_capture_items(
             batch.reqs,
@@ -244,6 +265,28 @@ class CaptureObserver:
                         ),
                     )
             checked.append(item)
+        if cache is not None and aux is not None and last_hidden is not None:
+            req_by_id = {req.rid: req for req in batch.reqs}
+            for item in checked:
+                req = req_by_id[item.rid]
+                if item.error is None and prefix_eligible(req, item.spec):
+                    span = slice(item.start, item.start + item.length)
+                    cache.stage(
+                        req,
+                        item.prefix_len,
+                        item.prefix_len + item.length,
+                        (aux[span], last_hidden[span]),
+                        copy=can_run_graph,
+                    )
+        if not self.runtime.is_writer:
+            return None
+        if cache is not None and any(
+            item.prefix_len and item.error is None and item.spec.get("reuse_prefix")
+            for item in checked
+        ):
+            return self._restore_prefixes(
+                batch.reqs, checked, aux, last_hidden, copy=can_run_graph
+            )
         has_mtp_request = any(
             item.error is None
             and ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
@@ -256,6 +299,52 @@ class CaptureObserver:
             last_hidden,
             mtp_hidden if has_mtp_request else None,
             copy=can_run_graph,
+        )
+
+    def _restore_prefixes(self, reqs, items, aux, last_hidden, *, copy):
+        cache = self.runtime.prefix_cache
+        req_by_id = {req.rid: req for req in reqs}
+        can_restore = cache is not None and aux is not None and last_hidden is not None
+        parts = []
+        rebased = []
+        hits = False
+        cursor = 0
+        for i, item in enumerate(items):
+            if item.error is not None:
+                rebased.append(item)
+                continue
+            restore = item.prefix_len and item.spec.get("reuse_prefix") is True
+            if restore:
+                prefix = (
+                    cache.read(req_by_id[item.rid], item.prefix_len)
+                    if can_restore
+                    else None
+                )
+                if prefix is None:
+                    item = dataclasses.replace(item, error=PREFIX_CACHE_MISS)
+                    items[i] = item
+                    rebased.append(item)
+                    continue
+                parts.append(prefix)
+                hits = True
+            if can_restore:
+                span = slice(item.start, item.start + item.length)
+                parts.append((aux[span], last_hidden[span]))
+            if restore:
+                item = dataclasses.replace(
+                    item, prefix_len=0, length=item.prefix_len + item.length
+                )
+            rebased.append(dataclasses.replace(item, start=cursor))
+            cursor += item.length
+        if not hits:
+            return CaptureDeviceOutput.from_rows(
+                self.runtime, items, aux, last_hidden, copy=copy
+            )
+
+        # The concatenations allocate fresh storage, including for graph outputs.
+        aux_parts, last_parts = zip(*parts, strict=True)
+        return CaptureDeviceOutput(
+            self.runtime, rebased, torch.cat(aux_parts), torch.cat(last_parts)
         )
 
 
@@ -682,11 +771,15 @@ class CaptureRuntime:
         gpu_put: bool,
         max_pending_batches: int,
         defer_response: Callable[[Any, CaptureCompletion], None],
+        prefix_cache: HiddenPrefixCache | None = None,
+        prefix_capacity_tokens: int = 0,
     ) -> None:
         self.sink = sink
         self.is_writer = is_writer
         self.gpu_put = gpu_put
         self.defer_response = defer_response
+        self.prefix_cache = prefix_cache
+        self.prefix_capacity_tokens = prefix_capacity_tokens
         # rid -> result dict, read by the streamer when the request streams.
         self.results: Dict[str, Dict[str, Any]] = {}
         # rid -> in-flight chunked-prefill buffers; cleaned up on finish or GC.
@@ -704,6 +797,48 @@ class CaptureRuntime:
         if self._partials.get(rid) is expected:
             self._partials.pop(rid, None)
         expected.close()
+
+
+def _configure_prefix_cache(tree, model_runner, features, budget, is_writer):
+    if not budget:
+        return None, 0
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.runtime_context import get_parallel
+
+    if (
+        type(tree) is not UnifiedRadixCache
+        or tree.disable
+        or tree.cache_controller is not None
+        or tree.linker is not None
+        or tree.logical_page_size != tree.page_size
+        or tree.supports_mamba()
+        or tree.tree_core.is_eagle
+        or tree.uocr_doc_reuse is not None
+        or get_parallel().pp_size != 1
+    ):
+        logger.info("SpecForge prefix reuse is unavailable on this radix cache")
+        return None, 0
+
+    layers = features.return_aux_hidden_state_layer_ids
+    if not layers:
+        return None, 0
+    bytes_per_token = (
+        model_runner.model_config.hidden_size
+        * (len(layers) + 1)
+        * model_runner.dtype.itemsize
+    )
+    hidden = HiddenPrefixCache(
+        budget,
+        tree.page_size,
+        is_writer=is_writer,
+        max_tokens=model_runner.max_total_num_tokens,
+    )
+    pages = hidden.capacity(tree.page_size * bytes_per_token)
+    if not pages:
+        return None, 0
+
+    tree._spec_capture_hidden = hidden
+    return hidden, pages * tree.page_size
 
 
 def install(scheduler) -> CaptureRuntime:
@@ -743,22 +878,39 @@ def install(scheduler) -> CaptureRuntime:
         # size now rather than failing every capture batch.
         arena_bytes()
 
+    prefix_cache_bytes = int(os.environ.get(PREFIX_CACHE_BYTES_ENV, "0"))
+    if prefix_cache_bytes < 0:
+        raise ValueError(f"{PREFIX_CACHE_BYTES_ENV} must be nonnegative")
+    is_writer = get_parallel().attn_tp_rank == 0
+    mtp_hidden_enabled = bool(
+        getattr(features, "enable_return_mtp_hidden_states", False)
+    )
     aux_hidden_source = getattr(features, "return_aux_hidden_state_source", None)
+    # Chunked prefill and MTP capture use their own full-prompt assembly path.
+    prefix_cache, prefix_capacity = None, 0
+    if (
+        prefix_cache_bytes
+        and not mtp_hidden_enabled
+        and (chunked_prefill_size is None or chunked_prefill_size <= 0)
+    ):
+        prefix_cache, prefix_capacity = _configure_prefix_cache(
+            scheduler.tree_cache, model_runner, features, prefix_cache_bytes, is_writer
+        )
     runtime = CaptureRuntime(
         sink=SpecCaptureSink(
             features.return_aux_hidden_state_layer_ids,
             aux_hidden_source=aux_hidden_source,
         ),
-        is_writer=get_parallel().attn_tp_rank == 0,
+        is_writer=is_writer,
         gpu_put=gpu_put_enabled(),
         max_pending_batches=int(os.environ.get(MAX_PENDING_BATCHES_ENV, "2")),
         defer_response=scheduler.defer_response,
+        prefix_cache=prefix_cache,
+        prefix_capacity_tokens=prefix_capacity,
     )
     method = features.aux_hidden_state_capture
     runtime.capture_method = str(getattr(method, "name", method)).lower()
-    runtime.mtp_hidden_enabled = bool(
-        getattr(features, "enable_return_mtp_hidden_states", False)
-    )
+    runtime.mtp_hidden_enabled = mtp_hidden_enabled
     model_runner.forward_observer = runtime.observer
     scheduler.output_streamer.spec_capture_results = runtime.results
     scheduler._specforge_capture_runtime = runtime
