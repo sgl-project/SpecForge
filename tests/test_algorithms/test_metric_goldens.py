@@ -411,9 +411,8 @@ class MetricGoldenTest(unittest.TestCase):
                 )
         depths = range(ROLLOUT_DEPTHS)
         for case in ROLLOUT_CASES:
-            # A depth's accuracy and loss come with the loss; EAGLE3's expected
-            # acceptance and P-EAGLE's raw count series still come from the
-            # diagnostic projection.
+            # A depth's accuracy and loss come with the loss. Other detailed
+            # metrics belong to the reporting stage and are absent otherwise.
             expected = ["acc", "loss"] + [f"acc_{depth}" for depth in depths]
             if case.kind == "eagle3":
                 name = "lk_loss" if case.token else "kl_loss"
