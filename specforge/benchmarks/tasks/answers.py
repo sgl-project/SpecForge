@@ -32,6 +32,27 @@ _GROUPED_NUMBER = re.compile(
 )
 _CODE_BLOCK = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
 _FUNCTION = re.compile(r"(def\s+\w+\s*\(.*?)(?=\n\S|\Z)", re.DOTALL)
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+def strip_reasoning(output: str, prompt: str = "") -> str:
+    """Return the part of ``output`` a reasoning model gives as its answer.
+
+    ``/generate`` returns raw text, so a thinking model's reply carries its
+    ``<think>...</think>`` block, and some chat templates (e.g. DeepSeek-R1)
+    open that block in the prompt so the reply only has the closing tag.
+    Scoring the reasoning would read draft code, intermediate numbers, or a
+    rejected choice as the answer.  Text after the last ``</think>`` is the
+    answer; a reply whose reasoning never closed (``<think>`` in the reply or
+    left open at the end of ``prompt``) has no answer and maps to ``""``.
+    """
+    close = output.rfind(_THINK_CLOSE)
+    if close >= 0:
+        return output[close + len(_THINK_CLOSE) :].lstrip()
+    if _THINK_OPEN in output or prompt.rfind(_THINK_OPEN) > prompt.rfind(_THINK_CLOSE):
+        return ""
+    return output
 
 
 def extract_boxed(text: str) -> Optional[str]:
@@ -199,4 +220,5 @@ __all__ = [
     "normalize_math",
     "numbers_equal",
     "run_python_tests",
+    "strip_reasoning",
 ]
