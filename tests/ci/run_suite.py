@@ -9,8 +9,9 @@ or assertions:
   server with ``--mem-frac=0.8``) run alone on a dedicated GPU.
 - ``parallel``: lightweight unit/CPU/single-GPU modules run in size-balanced,
   alphabetically-ordered ``unittest`` shards across worker processes.
-- ``multi_gpu``: modules referencing ``device_count`` or multi-rank CUDA
-  trajectories run sequentially in Wave 2 with all GPUs visible.
+- ``multi_gpu``: modules calling ``device_count()`` or importing multi-rank CUDA
+  trajectories run in Wave 2 across balanced concurrent shards with all GPUs
+  visible (keeping co-located trajectory/conformance modules in one shard).
 
 Any test module may explicitly declare ``CI_TIER = "parallel" | "exclusive_gpu"
 | "multi_gpu"`` at top level to override automatic AST classification.
@@ -38,7 +39,7 @@ _SKIP_RE = re.compile(r"skipped=(\d+)")
 _XFAIL_RE = re.compile(r"expected failures=(\d+)")
 
 # Trajectory recording is reused by conformance MutationTest when run in one process.
-_MULTI_GPU_PRIORITY = {
+_COLOCATED_MULTI_GPU = {
     "test_runtime.test_trajectories": 0,
     "test_runtime.test_conformance": 1,
 }
@@ -119,10 +120,13 @@ def classify_module(path: Path) -> str:
     #    init_rank_distributed guarantees no >=2-GPU test is ever silently skipped
     #    in a single-GPU worker.
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in (
-            "device_count",
-            "init_rank_distributed",
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "device_count"
         ):
+            return "multi_gpu"
+        if isinstance(node, ast.Attribute) and node.attr == "init_rank_distributed":
             return "multi_gpu"
         if isinstance(node, ast.Name) and node.id == "init_rank_distributed":
             return "multi_gpu"
@@ -159,6 +163,28 @@ def build_shards(
     # Schedule heaviest shards first so long tails start at t=0.
     buckets.sort(key=lambda b: -sum(m.size for m in b))
     return buckets
+
+
+def build_multi_gpu_shards(
+    modules: Sequence[TestModule], num_shards: int
+) -> list[list[TestModule]]:
+    """Split multi-GPU modules into balanced shards while keeping co-located modules together."""
+    if not modules:
+        return []
+    colocated = sorted(
+        (m for m in modules if m.name in _COLOCATED_MULTI_GPU),
+        key=lambda m: _COLOCATED_MULTI_GPU[m.name],
+    )
+    others = [m for m in modules if m.name not in _COLOCATED_MULTI_GPU]
+    if num_shards <= 1 or not others:
+        return [colocated + sorted(others, key=lambda m: m.name)]
+    if not colocated:
+        return build_shards(others, num_shards=num_shards)
+    # Keep co-located trajectory/conformance modules together in shard 0 so
+    # conformance reuses the in-process trajectory recording, and balance the
+    # remaining multi-GPU modules across the other shard(s).
+    other_shards = build_shards(others, num_shards=num_shards - 1)
+    return [colocated, *other_shards]
 
 
 def _visible_gpus() -> list[str]:
@@ -258,28 +284,38 @@ def run_suite(
     tests_root: Path,
     *,
     workers: int = 4,
-    shards_per_worker: int = 3,
+    shards_per_worker: int = 8,
+    multi_gpu_workers: int = 2,
     verbose: bool = False,
     dry_run: bool = False,
 ) -> int:
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+    if shards_per_worker < 1:
+        raise ValueError(f"shards_per_worker must be >= 1, got {shards_per_worker}")
+    if multi_gpu_workers < 1:
+        raise ValueError(f"multi_gpu_workers must be >= 1, got {multi_gpu_workers}")
+
     repo_root = tests_root.resolve().parent
     modules = discover_modules(tests_root)
     by_tier = {tier: [m for m in modules if m.tier == tier] for tier in VALID_TIERS}
-    by_tier["multi_gpu"].sort(
-        key=lambda m: (_MULTI_GPU_PRIORITY.get(m.name, 100), m.name)
-    )
 
     gpus = _visible_gpus()
     parallel_shards = build_shards(
         by_tier["parallel"],
-        num_shards=max(1, workers * shards_per_worker),
+        num_shards=workers * shards_per_worker,
+    )
+    multi_gpu_shards = build_multi_gpu_shards(
+        by_tier["multi_gpu"],
+        num_shards=multi_gpu_workers,
     )
 
     print(
         f"[ci_suite] Discovered {len(modules)} modules "
         f"(parallel={len(by_tier['parallel'])} in {len(parallel_shards)} shards, "
         f"exclusive_gpu={len(by_tier['exclusive_gpu'])}, "
-        f"multi_gpu={len(by_tier['multi_gpu'])}) | visible_gpus={gpus}",
+        f"multi_gpu={len(by_tier['multi_gpu'])} in {len(multi_gpu_shards)} shards) "
+        f"| visible_gpus={gpus}",
         flush=True,
     )
 
@@ -291,6 +327,10 @@ def run_suite(
         for idx, shard in enumerate(parallel_shards):
             print(
                 f"  [shard-{idx}] ({len(shard)} modules, {sum(m.size for m in shard)} bytes)"
+            )
+        for idx, shard in enumerate(multi_gpu_shards):
+            print(
+                f"  [multi-gpu-{idx}] ({len(shard)} modules): {[m.name for m in shard]}"
             )
         return 0
 
@@ -322,7 +362,7 @@ def run_suite(
             local.append(res)
         return local
 
-    def run_exclusive(gpu_id: str | None, *, help_drain: bool) -> list[ShardResult]:
+    def run_exclusive(gpu_id: str | None, *, helper_workers: int) -> list[ShardResult]:
         local: list[ShardResult] = []
         for idx, mod in enumerate(by_tier["exclusive_gpu"]):
             res = _run_shard(
@@ -335,22 +375,31 @@ def run_suite(
             )
             _print_result(res)
             local.append(res)
-        if help_drain:
-            local.extend(drain_parallel(gpu_id))
+        if helper_workers > 0:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=helper_workers
+            ) as helper_pool:
+                futs = [
+                    helper_pool.submit(drain_parallel, gpu_id)
+                    for _ in range(helper_workers)
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    local.extend(fut.result())
         return local
 
     has_exclusive = bool(by_tier["exclusive_gpu"])
     if len(gpus) >= 2 and has_exclusive:
         # Dedicate GPU 1 to exclusive_gpu modules; run parallel workers on GPU 0.
+        # Once exclusive_gpu finishes, GPU 1 helps drain any remaining parallel shards.
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers + 1) as pool:
-            futs = [pool.submit(run_exclusive, gpus[1], help_drain=True)]
+            futs = [pool.submit(run_exclusive, gpus[1], helper_workers=workers)]
             futs.extend(pool.submit(drain_parallel, gpus[0]) for _ in range(workers))
             for fut in concurrent.futures.as_completed(futs):
                 results.extend(fut.result())
     else:
         # Single-GPU or CPU host, or no exclusive_gpu modules.
         if has_exclusive:
-            results.extend(run_exclusive(gpus[0] if gpus else None, help_drain=False))
+            results.extend(run_exclusive(gpus[0] if gpus else None, helper_workers=0))
         if parallel_shards:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 futs = [
@@ -363,19 +412,28 @@ def run_suite(
                 for fut in concurrent.futures.as_completed(futs):
                     results.extend(fut.result())
 
-    # Wave 2: multi-GPU modules run sequentially with all visible GPUs.
-    if by_tier["multi_gpu"]:
+    # Wave 2: multi-GPU modules run with all visible GPUs across balanced shards.
+    if multi_gpu_shards:
         all_gpus = ",".join(gpus) if gpus else None
-        res = _run_shard(
-            "multi-gpu",
-            by_tier["multi_gpu"],
-            tests_root=tests_root,
-            repo_root=repo_root,
-            gpu=all_gpus,
-            verbose=verbose,
-        )
-        _print_result(res)
-        results.append(res)
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(multi_gpu_shards)
+        ) as pool:
+            futs = [
+                pool.submit(
+                    _run_shard,
+                    f"multi-gpu-{idx}",
+                    shard,
+                    tests_root=tests_root,
+                    repo_root=repo_root,
+                    gpu=all_gpus,
+                    verbose=verbose,
+                )
+                for idx, shard in enumerate(multi_gpu_shards)
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                _print_result(res)
+                results.append(res)
 
     total_wall = time.monotonic() - wall_start
     total_ran = sum(r.ran for r in results)
@@ -398,7 +456,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--tests-root", type=Path, default=Path("tests"))
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--shards-per-worker", type=int, default=3)
+    parser.add_argument("--shards-per-worker", type=int, default=8)
+    parser.add_argument("--multi-gpu-workers", type=int, default=2)
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
@@ -406,6 +465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.tests_root,
         workers=args.workers,
         shards_per_worker=args.shards_per_worker,
+        multi_gpu_workers=args.multi_gpu_workers,
         verbose=args.verbose,
         dry_run=args.dry_run,
     )
