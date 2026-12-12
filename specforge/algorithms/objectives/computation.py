@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 
-from .implementations.registry import ExecutionRequest, compute_loss
+from .implementations.registry import ExecutionRequest, GroupResult, compute_loss
 from .losses import LossOutput, TokenLoss
 
 
@@ -15,12 +15,16 @@ class LossComputation:
     requests for distributed agreement and resume validation.
     """
 
-    def __init__(self, request, selection, execution, prediction_index):
+    def __init__(
+        self, request, selection, execution, prediction_index, *, chain_weighting=None
+    ):
         self.request = request
         self.predictions = request.predictions
         self.selection = selection
         self.execution = execution
         self.prediction_index = prediction_index
+        self.chain_weighting = chain_weighting
+        self.chain_weights = None
         self.numerators = {}
         self.predicted = {}
         self.statistics = {}
@@ -78,17 +82,57 @@ class LossComputation:
         for indices in groups:
             if any(i in self.numerators for i in indices):
                 raise ValueError("Loss terms must execute exactly once")
+            defer_weights = (
+                self.chain_weighting is not None and self.chain_weights is None
+            )
+            if defer_weights and indices != (0,):
+                raise ValueError(
+                    "Ordered-chain execution requires the raw-CE token term first"
+                )
             request = (
                 replace(self.request, requested_outputs=requested_outputs)
                 if requested_outputs
                 else self.request
             )
+            if defer_weights:
+                # Only the reduction is deferred. CE/CE-L1's forward and backward
+                # formulas are unchanged, and their raw CE supplies the weights.
+                request = replace(request, unreduced=True)
             result = self._execute(
                 request,
                 indices,
                 self.prediction_index,
             )
+            if defer_weights:
+                result = self._apply_ordered_chain_weights(result)
             self._collect(result, indices)
+
+    def _apply_ordered_chain_weights(self, result):
+        """Reduce the first real CE/CE-L1 result with its own detached CE weights."""
+        if set(result.values) != {0}:
+            raise ValueError("Ordered-chain execution requires unreduced CE values")
+        kind = self.request.terms[0].loss.kind
+        if kind == "ce_l1":
+            raw_ce = result.statistics.get(0, {}).get("cross_entropy")
+            if raw_ce is None:
+                raise ValueError(
+                    "Ordered-chain CE-L1 requires combine_ce_l1 cross_entropy statistics"
+                )
+        elif kind == "ce":
+            raw_ce = result.values[0]
+        else:
+            raise ValueError("Ordered-chain fast path requires CE or CE-L1")
+        weights = self.chain_weighting.weights(raw_ce, self.request.terms[0].mask)
+        self.chain_weights = weights
+        terms = tuple(replace(term, weights=weights) for term in self.request.terms)
+        # Dependent terms such as DSpark confidence must use exactly the same
+        # weight realization as the token term, not independently derived credit.
+        self.request = replace(self.request, terms=terms)
+        return GroupResult(
+            {0: (result.values[0] * weights).sum()},
+            predictions=result.predictions,
+            statistics=result.statistics,
+        )
 
     def _collect(self, result, indices):
         """Merge one implementation result into this chunk's loss plan."""
