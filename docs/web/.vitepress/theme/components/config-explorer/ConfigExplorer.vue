@@ -179,6 +179,17 @@ watch(selectedNodeId, () => {
 
 <template>
   <div class="ce-root">
+    <div class="ce-page-head">
+      <div>
+        <h1 class="ce-page-title">Config Explorer</h1>
+        <p class="ce-page-sub">
+          Browse and search every typed parameter in SpecForge's Run Config and
+          Draft Config schemas. Click any nested module or variant chip to drill
+          down and copy a YAML skeleton.
+        </p>
+      </div>
+    </div>
+
     <!-- Controls bar -->
     <div class="ce-toolbar">
       <div class="ce-tabs" role="tablist">
@@ -374,17 +385,61 @@ watch(selectedNodeId, () => {
 
 <style scoped>
 .ce-root {
-  max-width: 1280px;
+  width: 100%;
+  max-width: var(--vp-layout-max-width, 1440px);
   margin: 0 auto;
-  padding: 8px 0 40px;
+  padding: 28px 24px 64px;
+  color: var(--vp-c-text-1);
+  box-sizing: border-box;
+}
+
+@media (min-width: 640px) {
+  .ce-root {
+    padding: 32px 48px 64px;
+  }
+}
+
+@media (min-width: 960px) {
+  .ce-root {
+    padding: 36px 64px 72px;
+  }
+}
+
+.ce-root code {
+  font-family: var(--vp-font-family-mono);
+  font-size: 12.5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--vp-c-default-soft);
+}
+
+.ce-page-head {
+  margin-bottom: 20px;
+}
+
+.ce-page-title {
+  margin: 0 0 8px;
+  font-size: 30px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--vp-c-text-1);
+}
+
+.ce-page-sub {
+  margin: 0;
+  max-width: 76ch;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--vp-c-text-2);
 }
 
 .ce-toolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 14px;
   align-items: center;
-  margin-bottom: 18px;
+  margin-bottom: 20px;
 }
 
 .ce-tabs {
@@ -399,7 +454,7 @@ watch(selectedNodeId, () => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 14px;
+  padding: 8px 16px;
   border: none;
   border-radius: 7px;
   background: transparent;
@@ -427,18 +482,19 @@ watch(selectedNodeId, () => {
 .ce-search-wrap {
   position: relative;
   flex: 1;
-  min-width: 260px;
+  min-width: 280px;
 }
 
 .ce-search {
   width: 100%;
-  height: 40px;
+  height: 42px;
   padding: 0 14px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 10px;
   background: var(--vp-c-bg-soft);
   color: var(--vp-c-text-1);
   font-size: 14px;
+  box-sizing: border-box;
 }
 
 .ce-search:focus {
@@ -449,12 +505,12 @@ watch(selectedNodeId, () => {
 
 .ce-search-dropdown {
   position: absolute;
-  top: 46px;
+  top: 48px;
   left: 0;
   right: 0;
-  max-height: 360px;
+  max-height: 380px;
   overflow-y: auto;
-  z-index: 30;
+  z-index: 40;
   border: 1px solid var(--vp-c-divider);
   border-radius: 10px;
   background: var(--vp-c-bg);
@@ -527,17 +583,17 @@ watch(selectedNodeId, () => {
 
 .ce-layout {
   display: grid;
-  grid-template-columns: 270px minmax(0, 1fr);
-  gap: 20px;
+  grid-template-columns: clamp(240px, 21%, 290px) minmax(0, 1fr);
+  gap: 24px;
   align-items: start;
 }
 
 .ce-sidebar {
   position: sticky;
-  top: 76px;
-  max-height: calc(100vh - 100px);
+  top: calc(var(--vp-nav-height, 64px) + 20px);
+  max-height: calc(100vh - var(--vp-nav-height, 64px) - 40px);
   overflow-y: auto;
-  padding: 12px;
+  padding: 14px 12px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 12px;
   background: var(--vp-c-bg-soft);
@@ -564,12 +620,12 @@ watch(selectedNodeId, () => {
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  padding: 6px 8px;
+  padding: 7px 10px;
   border: none;
   border-radius: 7px;
   background: transparent;
   color: var(--vp-c-text-1);
-  font-size: 13px;
+  font-size: 13.5px;
   text-align: left;
   cursor: pointer;
 }
@@ -593,11 +649,12 @@ watch(selectedNodeId, () => {
 .ce-nav-count {
   font-size: 11px;
   color: var(--vp-c-text-3);
+  flex-shrink: 0;
 }
 
 .ce-detail {
   min-width: 0;
-  padding: 20px 24px;
+  padding: 24px 28px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 12px;
   background: var(--vp-c-bg);
@@ -612,7 +669,7 @@ watch(selectedNodeId, () => {
 }
 
 .ce-back-btn {
-  padding: 3px 10px;
+  padding: 4px 10px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 6px;
   background: var(--vp-c-bg-soft);
@@ -659,7 +716,7 @@ watch(selectedNodeId, () => {
 
 .ce-header {
   margin-bottom: 18px;
-  padding-bottom: 14px;
+  padding-bottom: 16px;
   border-bottom: 1px solid var(--vp-c-divider);
 }
 
@@ -671,10 +728,9 @@ watch(selectedNodeId, () => {
 }
 
 .ce-title {
-  margin: 0 !important;
-  padding: 0 !important;
-  border: none !important;
-  font-size: 22px;
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.25;
   font-weight: 700;
   color: var(--vp-c-text-1);
 }
@@ -682,22 +738,22 @@ watch(selectedNodeId, () => {
 .ce-badge {
   font-size: 12px;
   font-weight: 600;
-  padding: 2px 10px;
+  padding: 3px 10px;
   border-radius: 999px;
   background: var(--vp-c-brand-soft);
   color: var(--vp-c-brand-1);
 }
 
 .ce-summary {
-  margin: 8px 0 0 !important;
+  margin: 8px 0 0;
   font-size: 14px;
   line-height: 1.55;
   color: var(--vp-c-text-2);
 }
 
 .ce-source {
-  margin-top: 8px;
-  font-size: 12px;
+  margin-top: 10px;
+  font-size: 12.5px;
   color: var(--vp-c-text-3);
 }
 
@@ -712,38 +768,59 @@ watch(selectedNodeId, () => {
 
 .ce-table-wrap {
   overflow-x: auto;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 10px;
 }
 
 .ce-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 13.5px;
-  margin: 0 !important;
-  display: table !important;
+}
+
+.ce-table th:nth-child(1) {
+  width: 21%;
+}
+.ce-table th:nth-child(2) {
+  width: 22%;
+}
+.ce-table th:nth-child(3) {
+  width: 13%;
+}
+.ce-table th:nth-child(4) {
+  width: 44%;
 }
 
 .ce-table th {
   text-align: left;
-  padding: 10px 10px;
+  padding: 11px 14px;
   font-size: 12px;
   font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
   color: var(--vp-c-text-2);
   border-bottom: 1px solid var(--vp-c-divider);
   background: var(--vp-c-bg-soft);
 }
 
 .ce-table td {
-  padding: 11px 10px;
+  padding: 12px 14px;
   vertical-align: top;
   border-bottom: 1px solid var(--vp-c-divider);
+  overflow-wrap: anywhere;
+}
+
+.ce-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.ce-table tbody tr:hover td {
+  background: var(--vp-c-bg-soft);
 }
 
 .ce-table tr.highlighted td {
   background: var(--vp-c-brand-soft);
-}
-
-.ce-col-name {
-  white-space: nowrap;
 }
 
 .ce-field-name {
@@ -754,6 +831,7 @@ watch(selectedNodeId, () => {
 .ce-req {
   display: inline-block;
   margin-left: 6px;
+  margin-top: 2px;
   padding: 1px 6px;
   border-radius: 4px;
   font-size: 11px;
@@ -765,14 +843,13 @@ watch(selectedNodeId, () => {
 .ce-type {
   font-size: 12px;
   color: var(--vp-c-text-2);
-  word-break: break-word;
 }
 
 .ce-choices {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  margin-top: 5px;
+  margin-top: 6px;
 }
 
 .ce-choice {
@@ -794,9 +871,9 @@ watch(selectedNodeId, () => {
 }
 
 .ce-desc-text {
-  margin: 0 0 6px !important;
-  font-size: 13px;
-  line-height: 1.5;
+  margin: 0 0 6px;
+  font-size: 13.5px;
+  line-height: 1.55;
   color: var(--vp-c-text-2);
 }
 
@@ -810,7 +887,7 @@ watch(selectedNodeId, () => {
 .ce-chip {
   display: inline-flex;
   align-items: center;
-  padding: 3px 10px;
+  padding: 4px 11px;
   border: 1px solid var(--vp-c-brand-1);
   border-radius: 999px;
   background: var(--vp-c-brand-soft);
@@ -827,7 +904,7 @@ watch(selectedNodeId, () => {
 }
 
 .ce-yaml-box {
-  margin-top: 22px;
+  margin-top: 24px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 10px;
   overflow: hidden;
@@ -838,7 +915,7 @@ watch(selectedNodeId, () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 14px;
+  padding: 9px 16px;
   font-size: 12px;
   font-weight: 600;
   color: var(--vp-c-text-2);
@@ -846,12 +923,13 @@ watch(selectedNodeId, () => {
 }
 
 .ce-copy-btn {
-  padding: 3px 10px;
+  padding: 4px 12px;
   border: 1px solid var(--vp-c-divider);
   border-radius: 6px;
   background: var(--vp-c-bg);
   color: var(--vp-c-text-1);
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
 
@@ -861,21 +939,31 @@ watch(selectedNodeId, () => {
 }
 
 .ce-yaml-pre {
-  margin: 0 !important;
-  padding: 14px 16px !important;
+  margin: 0;
+  padding: 16px 18px;
   overflow-x: auto;
-  font-size: 12.5px;
-  line-height: 1.55;
-  background: transparent !important;
+  font-family: var(--vp-font-family-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--vp-c-text-1);
 }
 
-@media (max-width: 900px) {
+.ce-yaml-pre code {
+  padding: 0;
+  background: transparent;
+  font-size: inherit;
+}
+
+@media (max-width: 960px) {
   .ce-layout {
     grid-template-columns: 1fr;
   }
   .ce-sidebar {
     position: static;
     max-height: 260px;
+  }
+  .ce-table {
+    table-layout: auto;
   }
 }
 </style>
