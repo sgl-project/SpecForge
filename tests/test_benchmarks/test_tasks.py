@@ -220,6 +220,27 @@ class DatasetTaskTest(unittest.TestCase):
         self.assertFalse(MTBenchTask().scored)
         self.assertTrue(GSM8KTask().scored)
 
+    def test_mtbench_filters_categories_before_limiting(self):
+        rows = [
+            {"category": name, "prompt": [name, "follow-up"]}
+            for name in ("writing", "math", "coding", "reasoning")
+        ]
+        for subset, expected in (
+            (["coding", "math"], ["math", "coding"]),
+            (["all"], ["writing", "math"]),
+        ):
+            with self.subTest(subset=subset), mock.patch(
+                "datasets.load_dataset", return_value=rows
+            ):
+                samples = MTBenchTask(subset=subset, num_samples=2).samples()
+                self.assertEqual(
+                    samples, [Sample(turns=[name, "follow-up"]) for name in expected]
+                )
+
+    def test_mtbench_rejects_unknown_category_at_init(self):
+        with self.assertRaisesRegex(ValueError, "matth"):
+            MTBenchTask(subset=["math", "matth"])
+
     def test_mmstar_loads_multimodal_messages_and_cleans_up(self):
         class _FakeImage:
             def convert(self, mode):

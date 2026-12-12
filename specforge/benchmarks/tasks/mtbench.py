@@ -15,14 +15,35 @@ from typing import Iterable
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
 
 
+CATEGORIES = {
+    "coding",
+    "extraction",
+    "humanities",
+    "math",
+    "reasoning",
+    "roleplay",
+    "stem",
+    "writing",
+}
+
+
 @TASKS.register
 class MTBenchTask(BenchmarkTask):
     name = "mtbench"
     description = "MT-Bench 80 two-turn prompts; throughput and acceptance only"
+    supports_subsets = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        unknown = sorted(set(self.subset or ()) - CATEGORIES - {"all"})
+        if unknown:
+            raise ValueError(f"unknown MT-Bench categories {unknown}")
 
     def load(self) -> Iterable[Sample]:
         from datasets import load_dataset
 
         rows = load_dataset("HuggingFaceH4/mt_bench_prompts", split="train")
+        if self.subset and "all" not in self.subset:
+            rows = (row for row in rows if row["category"] in self.subset)
         for row in self.limit(rows):
             yield Sample(turns=list(row["prompt"]))

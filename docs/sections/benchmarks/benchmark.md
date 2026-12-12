@@ -105,7 +105,7 @@ YAML entry above. `--list-tasks` prints the registry.
 | `mmlu` | cais/mmlu test, `subset` = HF config names | choice letter |
 | `gpqa` | Idavidrein/gpqa main, seeded choice order | choice letter |
 | `mmstar` | Lin-Chen/MMStar val (image input) | choice letter |
-| `mtbench` | HuggingFaceH4/mt_bench_prompts, two turns | no |
+| `mtbench` | HuggingFaceH4/mt_bench_prompts, two turns; select categories with e.g. `--task mtbench:10:math,coding` | no |
 | `simpleqa` | basicv8vc/SimpleQA | no |
 | `financeqa` | AfterQuery/FinanceQA | no |
 | `livecodebench` | livecodebench/code_generation | no |
