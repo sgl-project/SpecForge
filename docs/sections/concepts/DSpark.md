@@ -29,17 +29,18 @@ Each DSpark block runs in three steps:
    `spec_config.target_features.target_layer_ids` are projected into the draft
    width as context KV. Each block of `block_size` draft slots attends to its
    context prefix and bidirectionally within the block.
-2. **Optional Markov head.** When `spec_config.markov` is enabled, each slot
-   combines its post-norm backbone state with the previous slot's token
-   embedding through a low-rank projection (`vanilla`, `gated`, or `rnn`). The
-   result then goes into the shared frozen `lm_head`.
+2. **Optional Markov head.** The frozen `lm_head` projects the backbone output
+   to base logits. The Markov head adds a bias to those logits at each predicted
+   slot. The `vanilla` variant uses only the previous token's embedding. The
+   `gated` and `rnn` variants also use the slot's hidden state, and `rnn` carries
+   recurrent state across slots within the block.
 3. **Optional confidence head.** When `spec_config.confidence` is enabled,
    `AcceptRatePredictor` scores each predicted slot to estimate target
    acceptance. It can also take the Markov embedding as extra input.
 
 ### Configuration (`spec_config`)
 
-DSpark options live under `spec_config` in the draft YAML:
+These `spec_config` settings match the Qwen3-4B draft preset.
 
 ```yaml
 spec_config:
@@ -47,9 +48,9 @@ spec_config:
     block_size: 7
   context_window: null          # optional int: last N context rows before each block anchor
   target_features:
-    hidden_size: 4096
-    mask_token_id: 128799
-    target_layer_ids: [1, 11, 21, 31, 41]
+    hidden_size: 2560
+    mask_token_id: 151669
+    target_layer_ids: [1, 9, 17, 25, 33]
   mtp: null                     # optional DMTP conditioning
   markov:
     type: vanilla               # vanilla | gated | rnn
@@ -66,8 +67,8 @@ spec_config:
 | `context_window` | `null` (`int \| null`) | Block-anchored context window $W$. Every slot in a block anchored at $a$ attends only to context positions $[\max(0, a - W), a)$ plus its own block. Unlike per-token `attention_configs.*.sliding_window`, all slots in the block share the same $W$ context tokens. Keep `attention_configs.*.sliding_window: null` when using `context_window`. |
 | `target_features` | required | Target `hidden_size`, `mask_token_id`, and `target_layer_ids` captured from the target model. |
 | `mtp` | `null` | Optional external first-candidate conditioning. See [DMTP](./DMTP.md). |
-| `markov` | `null` | Optional Markov head with `type` (`vanilla`, `gated`, or `rnn`) and positive integer `rank`. |
-| `confidence` | `null` | Optional acceptance predictor. `with_markov` requires `markov`. `input` can be `post_norm` (backbone output after `final_norm`) or `pre_norm` (backbone readout before `final_norm`, projected in FP32 while `lm_head` and `markov_head` stay on `post_norm`). `bias` toggles the linear bias (`true` or `false`). |
+| `markov` | required, nullable | Set `null` to disable the head. Otherwise specify `type` (`vanilla`, `gated`, or `rnn`) and a positive integer `rank`. |
+| `confidence` | required, nullable | Set `null` to disable the predictor. Otherwise specify `with_markov` (must be `false` if `markov` is `null`). By default the predictor scores the output of `final_norm` (`input: post_norm`, `bias: true`). With `input: pre_norm`, it scores the input to `final_norm` using an FP32 projection. |
 
 Other draft components stay independent of `spec_config`, including
 `attention_configs` (`gqa`, `mha`, `mla`, `deepseek_v4`), `mlp_configs`
@@ -92,7 +93,8 @@ teacher logits from `target_last_hidden_states` and the frozen `lm_head`:
 `training.objective_options` supports:
 
 - `num_anchors` (default `512`): sampled block anchors per sequence.
-- `loss_decay_gamma` (default `null`): optional exponential decay across slots.
+- `loss_decay_gamma` (default `null`) enables exponential decay across slots.
+  Use it only when `training.weighting` is unset.
 
 DSpark supports `eager`, `sdpa`, `flex_attention`, and `usp` attention
 backends. If you use `deepseek_v4` attention, choose `eager`, `flex_attention`,
@@ -112,6 +114,7 @@ the draft config up front and rejects unsupported options instead of dropping
 them:
 
 - `spec_config.markov` must be set.
+- `spec_config.mtp` must be `null`.
 - `spec_config.context_window` must be `null`.
 - If `spec_config.confidence` is set, it must use `input: post_norm` and
   `bias: true`.

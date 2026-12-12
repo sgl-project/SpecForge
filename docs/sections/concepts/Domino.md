@@ -8,10 +8,9 @@ a block from one parallel pass. Because later slots do not see earlier draft
 tokens, acceptance drops further into the block.
 
 [Domino](https://arxiv.org/abs/2605.29707) (`DominoDraftModel`) keeps the
-parallel backbone and adds a small **GRU correction head** (`gru_head`) on the
-block suffix. Early slots use the backbone output directly. Later slots run
-through the GRU with predecessor token embeddings, which improves consistency
-at very low compute cost.
+parallel backbone and adds a small **GRU correction head** (`gru_head`). The
+GRU reads predecessor token embeddings across the block and corrects the
+logits only for the suffix.
 
 ## How it works?
 
@@ -26,16 +25,16 @@ Each Domino block runs in two steps:
    backbone runs one parallel pass over `block_size` slots (attending to the
    valid prefix and bidirectionally within the block) to produce backbone
    hidden states and `base_logits`.
-2. **Prefix and GRU suffix.** The first `pure_draft_prefix_len` predicted slots
-   keep the backbone output as-is. Starting at
-   `suffix_start = pure_draft_prefix_len + prediction_start`, a compact GRU
-   (`gru.hidden_size`, `gru.projection_size`) steps over the remaining slots.
-   At each step, it fuses the backbone state with the previous token embedding
-   to produce the corrected `logits`.
+2. **GRU correction.** Starting at `prediction_start`, the GRU reads each
+   predicted slot's predecessor embedding. The first `pure_draft_prefix_len`
+   slots build recurrent state and keep their base logits. From
+   `suffix_start = prediction_start + pure_draft_prefix_len` onward, the head
+   concatenates each GRU state with the corresponding backbone state and
+   projects the result to a correction that it adds to `base_logits`.
 
 ### Configuration (`spec_config`)
 
-Domino options live under `spec_config` in the draft YAML:
+These `spec_config` settings match the Qwen3-8B draft preset.
 
 ```yaml
 spec_config:
@@ -44,14 +43,20 @@ spec_config:
     shift_label: true
   target_features:
     hidden_size: 4096
-    mask_token_id: 151643
+    mask_token_id: 151669
     target_layer_ids: [1, 9, 17, 25, 33]
   mtp: null                     # optional DMTP conditioning
   gru:
-    hidden_size: 512
-    projection_size: 512
+    hidden_size: 1024
+    projection_size: 256
   pure_draft_prefix_len: 1
 ```
+
+The slot counts and offsets below assume `mtp: null`. In this example, the GRU
+reads 16 embeddings and corrects slots 1–15. Training supervises all 16 slots,
+and serving uses slots 0–14 as draft candidates. With dual-anchor [DMTP](./DMTP.md),
+the first prediction moves to slot 1 and the draft supplies 14 candidates in
+addition to the external first token.
 
 | Field | Default / Type | Description |
 | --- | --- | --- |
@@ -60,7 +65,7 @@ spec_config:
 | `target_features` | required | Target `hidden_size`, `mask_token_id`, and `target_layer_ids` captured from the target model. |
 | `mtp` | `null` | Optional external first-candidate conditioning. See [DMTP](./DMTP.md). |
 | `gru.hidden_size` | required positive `int` | Hidden width of the GRU cell. |
-| `gru.projection_size` | required positive `int` | Width of the token-embedding projection feeding the GRU. |
+| `gru.projection_size` | required positive `int` | Intermediate width of the projection from the concatenated backbone and GRU states to the vocabulary correction. |
 | `pure_draft_prefix_len` | required non-negative `int` | Number of leading predicted slots kept on the raw backbone output before the GRU suffix starts. Must leave at least one slot for the GRU suffix. |
 
 ## Training
@@ -81,7 +86,9 @@ full supervision to the GRU-corrected output.
 `training.objective_options` supports:
 
 - `num_anchors` (default `512`): sampled block anchors per sequence.
-- `loss_decay_gamma` (default `null`): optional exponential decay across slots.
+- `loss_decay_gamma` (default `null`) enables exponential decay across slots.
+  Use it only when `training.weighting` is unset. The Qwen3-8B offline recipe
+  already sets exponential weighting, so adjust `training.weighting.gamma` there.
 - `lambda_base_start` (default `1.0`): initial weight on `base_logits` loss.
 - `lambda_base_decay_ratio` (default `0.5`): fraction of `total_steps` over
   which `lambda_base` decays to `0`.
@@ -101,9 +108,10 @@ specforge export --checkpoint ./outputs/qwen3-8b-domino-offline \
 
 `--converter sglang` writes a `DFlashDraftModel` with `projector_type="domino"`.
 It also writes `shift_label`, `pure_draft_prefix_len`, `gru_hidden_dim`, and
-`emb_dim` into `dflash_config`. The SGLang converter rejects
-`MuPLogitTransformSpec` and `mhc` residuals. Standalone export preserves the
-full canonical layout. See the [export guide](/draft_export.md) for details.
+`emb_dim` into `dflash_config`. The SGLang converter requires `spec_config.mtp`
+to be `null` and rejects `MuPLogitTransformSpec` and `mhc` residuals.
+Standalone export preserves the full canonical layout.
+See the [export guide](/draft_export.md) for details.
 
 ## Using Domino in SpecForge
 
