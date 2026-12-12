@@ -737,6 +737,8 @@ class LossRoutingTest(unittest.TestCase):
         from specforge.losses import fused as fused_loss
 
         npu_kinds = (
+            "ce",
+            "ce_l1",
             "soft_ce",
             "kl",
             "reverse_kl",
@@ -747,7 +749,7 @@ class LossRoutingTest(unittest.TestCase):
             "neg_log_overlap",
             "lk",
         )
-        cuda_only_kinds = ("ce", "ce_l1", "lk_alpha", "lk_tv", "lk_lambda")
+        cuda_only_kinds = ("lk_alpha", "lk_tv", "lk_lambda")
         all_token_kinds = npu_kinds + cuda_only_kinds
 
         with patch.dict(
@@ -779,12 +781,27 @@ class LossRoutingTest(unittest.TestCase):
             for kind in npu_kinds:
                 with self.subTest(npu_supported=kind):
                     req = self._device_request(TokenLoss(kind), device_type="npu")
+                    if kind in ("ce", "ce_l1"):
+                        self.assertEqual(
+                            select_implementation(req, fused=None).name, "reference"
+                        )
+                        req = replace(req, unreduced=False)
                     self.assertEqual(
                         select_implementation(req, fused=None).name, f"token_{kind}"
                     )
                     self.assertEqual(
                         select_implementation(req, fused=True).name, f"token_{kind}"
                     )
+
+            for kind in ("ce", "ce_l1"):
+                req = self._device_request(TokenLoss(kind), device_type="npu")
+                self.assertTrue(fused_loss.supports_fused_ce_l1_loss(req.input_tensor))
+                candidates = replace(req, requested_outputs={"top_k": 2})
+                self.assertEqual(
+                    select_implementation(candidates, fused=None).name, "reference"
+                )
+                with self.assertRaisesRegex(ValueError, "top-k candidates"):
+                    select_implementation(candidates, fused=True)
 
             kl_req = self._device_request(TokenLoss("kl"), device_type="npu")
             npu_logits = kl_req.tensor(0)

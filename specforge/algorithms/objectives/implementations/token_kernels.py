@@ -92,6 +92,16 @@ def register_token_kernel(kind, compute, *, devices=("cuda",), check_dependency=
                 ce_l1_output_options(request.requested_outputs)
             else:
                 return "token kernel does not provide requested extra outputs"
+            if tensor.device.type == "npu" and request.requested_outputs.get("top_k"):
+                return "NPU token kernel does not provide top-k candidates"
+        # Keep intermediate losses such as DFlash2 selector scores on the
+        # reference path until the candidate-producing loss can fuse too.
+        if (
+            tensor.device.type == "npu"
+            and kind in ("ce", "ce_l1")
+            and request.unreduced
+        ):
+            return "NPU CE requires a reduced token loss"
         if (
             kind in ("lk_alpha", "lk_tv", "lk_lambda")
             and request.terms[group[0]].loss.options.get("target") == "teacher"
@@ -139,8 +149,12 @@ def register_token_kernel(kind, compute, *, devices=("cuda",), check_dependency=
     return execute
 
 
-register_token_kernel("ce", _ce, check_dependency=_require_triton("ce"))
-register_token_kernel("ce_l1", _ce_l1, check_dependency=_require_triton("ce_l1"))
+register_token_kernel(
+    "ce", _ce, devices=("cuda", "npu"), check_dependency=_require_triton("ce")
+)
+register_token_kernel(
+    "ce_l1", _ce_l1, devices=("cuda", "npu"), check_dependency=_require_triton("ce_l1")
+)
 for _kind, _compute in {
     "soft_ce": fused_loss.fused_soft_ce_loss,
     "kl": fused_loss.fused_kl_div_loss,
