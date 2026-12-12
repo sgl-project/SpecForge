@@ -6,11 +6,16 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""Prompt rendering and the SGLang ``/generate`` client.
+"""Prompt rendering and the SGLang ``/generate`` and chat completion clients.
 
 Prompts are rendered client-side with the target tokenizer's chat template so
-that the raw ``/generate`` endpoint can be used; it is the one that returns
-speculative-decoding telemetry (``spec_verify_ct``, ``spec_accept_length``).
+that the raw ``/generate`` endpoint can be used; it returns speculative-decoding
+telemetry (``spec_verify_ct``, ``spec_accept_length``) in ``meta_info``.
+
+Live multi-turn conversations use ``/v1/chat/completions`` instead. The server
+renders the template and, when launched with ``--reasoning-parser``, returns the
+reply's reasoning and final answer as separate fields, so the next turn's
+history matches what the model's own chat template expects.
 
 The server tokenizes ``/generate`` text with the tokenizer's default special
 tokens, so a template that already writes the BOS token (Llama 3, Gemma) would
@@ -79,7 +84,7 @@ def _server_added_bos(tokenizer: Any) -> Optional[str]:
 
 @dataclass(frozen=True)
 class Generation:
-    """One ``/generate`` response reduced to what the runner needs."""
+    """One ``/generate`` or chat completion response reduced to what the runner needs."""
 
     text: str
     completion_tokens: int
@@ -87,6 +92,34 @@ class Generation:
     spec_verify_count: Optional[int] = None
     #: Server-reported mean accepted tokens per verify; ``None`` without speculation.
     spec_accept_length: Optional[float] = None
+    #: Parsed reasoning of a chat reply; ``None`` from ``/generate`` or without a parser.
+    reasoning: Optional[str] = None
+
+    def assistant_message(self) -> Dict[str, Any]:
+        """The reply as a chat history message, keeping reasoning in its own field."""
+        message: Dict[str, Any] = {"role": "assistant", "content": self.text}
+        if self.reasoning is not None:
+            message["reasoning_content"] = self.reasoning
+        return message
+
+    @classmethod
+    def from_chat_response(cls, payload: Dict[str, Any]) -> "Generation":
+        message = payload["choices"][0]["message"]
+        sglext = payload.get("sglext") or {}
+        details = sglext.get("spec_tokens_details") or {}
+        # SGLang reports 0 for a metric the request did not produce. A request
+        # with at least one verify step reports a positive count and length, so
+        # 0 here means the field was absent, as a missing key does for /generate.
+        verify = details.get("spec_verify_ct") or None
+        accept = details.get("spec_accept_length") or None
+        usage = payload.get("usage") or {}
+        return cls(
+            text=message.get("content") or "",
+            completion_tokens=int(usage.get("completion_tokens", 0)),
+            spec_verify_count=int(verify) if verify is not None else None,
+            spec_accept_length=float(accept) if accept is not None else None,
+            reasoning=message.get("reasoning_content"),
+        )
 
     @classmethod
     def from_response(cls, payload: Dict[str, Any]) -> "Generation":
@@ -150,6 +183,38 @@ class SGLangClient:
         if isinstance(payload, list):
             payload = payload[0]
         return Generation.from_response(payload)
+
+    def chat(
+        self,
+        messages: List[Dict[str, Any]],
+        sampling_params: Dict[str, Any],
+        enable_thinking: bool = False,
+    ) -> Generation:
+        import requests
+
+        body: Dict[str, Any] = {
+            "messages": messages,
+            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+            "return_spec_tokens_details": True,
+            # The chat endpoint fills unset sampling fields from the model's
+            # generation_config; /generate leaves these two neutral. Pinning
+            # them keeps both endpoints sampling the same distribution.
+            "min_p": 0.0,
+            "repetition_penalty": 1.0,
+        }
+        for name, value in sampling_params.items():
+            body[_CHAT_SAMPLING_FIELDS.get(name, name)] = value
+        response = requests.post(
+            f"{self.base_url}/v1/chat/completions",
+            json=body,
+            timeout=self.timeout_seconds,
+        )
+        response.raise_for_status()
+        return Generation.from_chat_response(response.json())
+
+
+#: ``/generate`` sampling parameter names that the chat endpoint spells differently.
+_CHAT_SAMPLING_FIELDS = {"max_new_tokens": "max_completion_tokens"}
 
 
 __all__ = ["Generation", "PromptRenderer", "SGLangClient"]

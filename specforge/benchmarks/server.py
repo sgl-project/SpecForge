@@ -70,6 +70,8 @@ def build_server_args(config: BenchmarkConfig, entry: SpeculativeConfig) -> List
                 args += ["--speculative-num-draft-tokens", str(entry.draft_tokens)]
     if config.trust_remote_code:
         args.append("--trust-remote-code")
+    if config.server.reasoning_parser is not None:
+        args += ["--reasoning-parser", config.server.reasoning_parser]
     return args + list(config.server.args) + list(entry.args)
 
 

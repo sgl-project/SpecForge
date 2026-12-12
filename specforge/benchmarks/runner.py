@@ -82,6 +82,7 @@ class TaskRunner:
     concurrency: int
     warmup: bool = True
     progress: bool = True
+    enable_thinking: bool = False
 
     def run(self) -> TaskMetrics:
         samples = self.task.samples()
@@ -155,16 +156,25 @@ class TaskRunner:
             )
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
+            # A live conversation sends each reply back as the next turn's history.
+            # The chat endpoint returns it in the fields the chat template renders,
+            # keeping reasoning separate from the answer.
+            live_conversation = len(sample.turns) > 1
             for turn in sample.turns:
                 if stop_event is not None and stop_event.is_set():
                     return outcome
                 messages.append({"role": "user", "content": turn})
-                generation = self.client.generate(
-                    self.renderer.render(messages),
-                    self.sampling_params,
-                    image_path=sample.image,
-                )
-                messages.append({"role": "assistant", "content": generation.text})
+                if live_conversation:
+                    generation = self.client.chat(
+                        messages, self.sampling_params, self.enable_thinking
+                    )
+                else:
+                    generation = self.client.generate(
+                        self.renderer.render(messages),
+                        self.sampling_params,
+                        image_path=sample.image,
+                    )
+                messages.append(generation.assistant_message())
                 outcome.final_output = generation.text
                 outcome.requests.append(
                     RequestStats(
@@ -308,6 +318,7 @@ def run_tasks(
                 concurrency=concurrency,
                 warmup=config.warmup,
                 progress=progress,
+                enable_thinking=config.enable_thinking,
             ).run()
         client.flush_cache()
         report.runs.append(
