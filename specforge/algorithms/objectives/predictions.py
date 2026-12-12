@@ -72,6 +72,23 @@ class Teacher:
         return replace(self, values=self.values[units])
 
 
+@dataclass(frozen=True)
+class OrderedUnitChains:
+    """Declare complete, slot-ordered chains in the prediction-unit dimension.
+
+    This is a structural guarantee from the objective that constructs the blocks,
+    not a property inferred by scanning IDs at execution time. Every unit is one
+    chain in increasing slot order and belongs to one dense, zero-based sequence
+    ID. ``sequence_count`` includes sequences with no supervised proposal.
+    """
+
+    sequence_count: int
+
+    def __post_init__(self):
+        if type(self.sequence_count) is not int or self.sequence_count < 0:
+            raise ValueError("ordered-unit sequence_count must be a nonnegative int")
+
+
 @dataclass(frozen=True, kw_only=True)
 class Predictions:
     """Each row is an indivisible projection unit: a block or independent token.
@@ -87,9 +104,11 @@ class Predictions:
     the algorithm decides where supervision must be detached.
 
     ``acceptance_slots`` (bool over a unit's positions) marks the slots the
-    verifier accepts in order as one chain. Objectives whose chains span
-    prediction units (EAGLE3, P-EAGLE) leave it None and report per-depth
-    ``acc_<depth>`` pairs instead.
+    verifier accepts in order as one chain. ``ordered_unit_chains`` additionally
+    certifies complete slot-ordered chains and their dense source-sequence count,
+    allowing chain loss execution to avoid generic ID canonicalization.
+    Objectives whose chains span prediction units (EAGLE3, P-EAGLE) leave both
+    as None and report per-depth ``acc_<depth>`` pairs instead.
     """
 
     hidden: Tensor
@@ -111,6 +130,7 @@ class Predictions:
     denominator: Tensor | None = None
     accuracy_name: str = "acc"
     acceptance_slots: Tensor | None = None
+    ordered_unit_chains: OrderedUnitChains | None = None
     chunk_safe: bool = True
     reduce_statistics: Callable | None = None
 
@@ -140,6 +160,15 @@ class Predictions:
                 value.shape != shape or value.dtype != torch.long
             ):
                 raise ValueError("chain and sequence IDs must be aligned int64 tensors")
+        if self.ordered_unit_chains is not None:
+            if not isinstance(self.ordered_unit_chains, OrderedUnitChains):
+                raise TypeError(
+                    "ordered_unit_chains requires an OrderedUnitChains layout"
+                )
+            if self.chain_ids is None or self.sequence_ids is None:
+                raise ValueError(
+                    "ordered unit chains still require chain and sequence IDs"
+                )
         for term in self.plan.terms:
             if term.mask is not None and term.mask.shape != shape:
                 raise ValueError("Loss masks must align with prediction units")

@@ -140,6 +140,7 @@ class DSparkObjective:
             ),
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,
+            ordered_unit_chains=True,
         )
         chunk_size = block_chunk_size(batch)
         aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)

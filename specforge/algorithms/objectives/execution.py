@@ -1,15 +1,19 @@
 """Shared eager and chunked loss execution over deferred predictions."""
 
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import torch
+
+from specforge.losses.position_weights import DPACE_LOSS_TYPES
 
 from .base import ObjectiveResult
 from .computation import LossComputation
 from .execution_options import LossExecution
 from .implementations.registry import ExecutionRequest, ExecutionSelection, TermInputs
 from .losses import LossContext, PositionWeighting
+from .projection import LinearProjection
 from .reductions import PlanResult, combine_results
 
 
@@ -142,6 +146,7 @@ def evaluate_predictions(
     selection=None,
     prediction_index=0,
     context_counts=None,
+    chain_weighting=None,
 ):
     """Execute a prediction set and retain separate statistics per term.
 
@@ -156,6 +161,8 @@ def evaluate_predictions(
         execution: Options controlling optimized implementation selection.
         selection: Run-local resolved implementations and resume checks.
         prediction_index: Stable index of this set within the protocol batch.
+        chain_weighting: Optional local ordered-chain plan. The first CE/CE-L1
+            forward supplies detached weights for its own and all shared terms.
 
     Returns:
         PlanResult with weighted, unnormalized term sums and metric counts.
@@ -173,9 +180,13 @@ def evaluate_predictions(
         p, loss, weighting if weights is None else PositionWeighting(), execution
     )
     losses = selected_losses(p, loss)
-    default_weights = (
-        weighting(projected.mask.float(), p.positions) if weights is None else weights
-    )
+    if weights is not None:
+        default_weights = weights
+    elif chain_weighting is not None:
+        # A shape-correct placeholder is replaced immediately after raw CE runs.
+        default_weights = projected.mask.float()
+    else:
+        default_weights = weighting(projected.mask.float(), p.positions)
     inputs = []
     for index, (term, selected) in enumerate(zip(p.plan.terms, losses)):
         mask = projected.mask
@@ -218,11 +229,19 @@ def evaluate_predictions(
         p, tuple(inputs), projected.labels, projected.teacher, outputs, projected.output
     )
 
-    computation = LossComputation(request, selection, execution, prediction_index)
+    computation = LossComputation(
+        request,
+        selection,
+        execution,
+        prediction_index,
+        chain_weighting=chain_weighting,
+    )
     if p.compute is None:
         computation.run()
     else:
         p.compute(computation)
+    if chain_weighting is not None and computation.chain_weights is None:
+        raise ValueError("Ordered-chain execution did not evaluate its raw-CE term")
     if set(computation.numerators) != set(range(len(p.plan.terms))):
         raise ValueError("Chunk computation must execute every declared loss term")
     numerators = computation.numerators
@@ -288,6 +307,36 @@ class ChainStatistics:
 
     mask: torch.Tensor
     probability: torch.Tensor
+
+
+@dataclass(frozen=True)
+class OrderedChainWeighting:
+    """Apply D-PACE credit inside units, then scale by valid anchors per sequence.
+
+    ``scale`` is a detached ``[units, 1]`` tensor computed once over the complete
+    original prediction set. Invalid units have scale zero; a valid unit in a
+    sequence with ``n`` valid units has scale ``1 / n``. This makes the sum of
+    unit weights and denominator contributions independent of chunk boundaries.
+
+    Hard-target probabilities come from the CE already used by the selected loss.
+    No logits, full-vocabulary softmax, chain IDs, or position IDs are read here.
+    """
+
+    alpha: float
+    credit: Callable[..., torch.Tensor]
+    scale: torch.Tensor
+
+    def select(self, units):
+        """Select whole units while retaining the whole-set normalization scale."""
+        return replace(self, scale=self.scale[units])
+
+    @torch.no_grad()
+    def weights(self, cross_entropy, mask):
+        """Return detached normalized weights from raw CE and eligible supervision."""
+        probability = cross_entropy.detach().neg().exp()
+        supervision = mask.detach().float()
+        credit = self.credit(probability, supervision, alpha=self.alpha)
+        return (credit * supervision * self.scale).detach()
 
 
 @torch.no_grad()
@@ -375,6 +424,64 @@ def chain_weights(predictions, projected, weighting):
     return list(zip(weights.split(sizes), denominator.split(sizes)))
 
 
+def _ordered_chain_weighting(predictions, loss, weighting, execution):
+    """Build a whole-set normalization plan for eligible unit-contained D-PACE.
+
+    The declaration supplies a host-side sequence count, so this plan needs no
+    device-to-host maximum, unique, sorting, or dense chain-table construction.
+    Any chain spanning units, D-PAL, vocabulary mapping, non-shared reduction,
+    or token loss without a raw-CE contract keeps the generic implementation.
+    """
+    if len(predictions) != 1 or weighting.kind not in DPACE_LOSS_TYPES:
+        return None
+    p = predictions[0]
+    layout = p.ordered_unit_chains
+    selected = selected_losses(p, loss)
+    if (
+        layout is None
+        or not p.plan.shared_reduction
+        # Re-check term-local contracts explicitly: applying one CE-derived
+        # tensor to shared terms must never replace an intentional override.
+        or any(
+            term.weighting is not None
+            or term.mask is not None
+            or term.denominator is not None
+            or term.reduction != "positions"
+            for term in p.plan.terms
+        )
+        or p.plan.joint_groups
+        or p.plan.terms[0].output != "logits"
+        or selected[0].kind not in ("ce", "ce_l1")
+        or p.vocab_mask is not None
+        or p.draft_to_target is not None
+        # Do not silently replace an explicitly requested projection-fused CE
+        # with token CE: its current result contract has no per-position raw CE.
+        or (execution.fused is True and isinstance(p.projection, LinearProjection))
+    ):
+        return None
+
+    with torch.no_grad():
+        supervision = p.mask.detach().float()
+        valid = supervision.any(-1)
+        sequence = p.sequence_ids[:, 0]
+        counts = supervision.new_zeros(layout.sequence_count).scatter_add(
+            0, sequence, valid.float()
+        )
+        scale = valid.float() / counts[sequence].clamp_min(1)
+        # One contribution per valid chain. Chunk sums reconstruct the number of
+        # sequences with at least one valid chain, including zero-anchor sequences.
+        denominator = torch.zeros_like(supervision)
+        denominator[:, 0] = scale
+    return (
+        OrderedChainWeighting(
+            weighting.alpha,
+            weighting.chain_spec.credit,
+            scale.detach()[:, None],
+        ),
+        denominator.detach(),
+    )
+
+
 def prediction_slices(predictions, chunk_size):
     """Return unit-axis slices, including one slice for an empty input.
 
@@ -402,6 +509,7 @@ def evaluate_chunks(
     denominator=None,
     selection=None,
     prediction_index=0,
+    chain_weighting=None,
 ):
     """Evaluate chunks and merge each term before denominator normalization.
 
@@ -416,6 +524,8 @@ def evaluate_chunks(
             within each chunk and then merged across chunks.
         selection: Run-local resolved implementations and resume checks.
         prediction_index: Stable index of this set within the protocol batch.
+        chain_weighting: Optional whole-set ordered-chain plan, sliced by unit
+            for each chunk while preserving shared sequence normalization.
 
     Returns:
         PlanResult with additive chunk statistics merged and fixed whole-set
@@ -525,6 +635,8 @@ def evaluate_chunks(
             weights=None if weights is None else weights[part],
             denominator=None if denominator is None else denominator[part].sum(),
         )
+        if chain_weighting is not None:
+            kwargs["chain_weighting"] = chain_weighting.select(part)
         if (
             split
             and execution.checkpoint
@@ -671,7 +783,24 @@ def execute_batch(
                     stacklevel=2,
                 )
             chunk_size = 0
-        if not chunk_size:
+        ordered = _ordered_chain_weighting(predictions, loss, weighting, execution)
+        if ordered is not None:
+            chain_weighting, denominator = ordered
+            results = [
+                evaluate_chunks(
+                    p,
+                    loss,
+                    weighting,
+                    chunk_size,
+                    execution=execution,
+                    selection=selection,
+                    prediction_index=index,
+                    denominator=denominator,
+                    chain_weighting=chain_weighting,
+                )
+                for index, p in enumerate(predictions)
+            ]
+        elif not chunk_size:
             if requested_split and execution.checkpoint:
                 warnings.warn(
                     f"Loss checkpointing is disabled for unchunked {method}: "
