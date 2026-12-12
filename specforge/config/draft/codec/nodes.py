@@ -6,7 +6,7 @@ from types import UnionType
 from typing import Union, get_args, get_origin, get_type_hints
 
 from .._validation import finite_number
-from ..registry import component_kind
+from ..registry import component_kind, component_schema, component_type_field
 from ._schema import _construct, serialized_fields
 
 
@@ -59,18 +59,6 @@ def _describe(value) -> str:
     return type(value).__name__
 
 
-def _unwrap_dataclass(annotation) -> type | None:
-    origin = get_origin(annotation)
-    if origin in (Union, UnionType):
-        choices = [item for item in get_args(annotation) if item is not type(None)]
-        if len(choices) == 1:
-            return _unwrap_dataclass(choices[0])
-        return None
-    if isinstance(annotation, type) and is_dataclass(annotation):
-        return annotation
-    return None
-
-
 def fill_absent_node_defaults(schema: type, payload: Mapping) -> dict:
     """Fill omitted fields declared by ``schema`` and its nested dataclass nodes."""
     updated = dict(payload)
@@ -81,12 +69,41 @@ def fill_absent_node_defaults(schema: type, payload: Mapping) -> dict:
                 updated[name] = default
     annotations = get_type_hints(schema)
     for field in serialized_fields(schema):
-        sub_schema = _unwrap_dataclass(annotations.get(field.name))
-        if sub_schema is not None and isinstance(updated.get(field.name), Mapping):
-            updated[field.name] = fill_absent_node_defaults(
-                sub_schema, updated[field.name]
+        if field.name in updated:
+            updated[field.name] = _fill_absent(
+                annotations.get(field.name), updated[field.name]
             )
     return updated
+
+
+def fill_absent_component_defaults(kind: str, payload):
+    """A component payload filled by the schema its type field names."""
+    try:
+        schema = component_schema(kind, payload[component_type_field(kind)])
+    except (KeyError, TypeError, ValueError):
+        return payload  # decoding reports the malformed component
+    return fill_absent_node_defaults(schema, payload)
+
+
+def _fill_absent(annotation, value):
+    """Fill a field's value where it holds nested nodes or components."""
+    args = get_args(annotation)
+    choices = [item for item in args if item is not type(None)]
+    if get_origin(annotation) in (Union, UnionType) and len(choices) == 1:
+        return _fill_absent(choices[0], value)
+    if get_origin(annotation) is tuple and isinstance(value, (list, tuple)):
+        if len(args) != 2 or args[1] is not Ellipsis:
+            return value
+        items = [_fill_absent(args[0], item) for item in value]
+        return items if isinstance(value, list) else tuple(items)
+    if not (isinstance(annotation, type) and is_dataclass(annotation)):
+        return value
+    if not isinstance(value, Mapping):
+        return value
+    kind = component_kind(annotation)
+    if kind is None:
+        return fill_absent_node_defaults(annotation, value)
+    return fill_absent_component_defaults(kind, value)
 
 
 def decode_node(schema: type, payload: Mapping, path: str):

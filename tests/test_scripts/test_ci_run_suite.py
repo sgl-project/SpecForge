@@ -1,6 +1,6 @@
 """Unit tests for the parallel CI test runner (tests/ci/run_suite.py)."""
 
-nCI_TIER = "parallel"
+CI_TIER = "parallel"
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +41,10 @@ class CIRunSuiteTest(unittest.TestCase):
             dc.write_text("import torch\nN = torch.cuda.device_count()\n")
             self.assertEqual(rs.classify_module(dc), "multi_gpu")
 
+            dc_mock = root / "test_dc_mock.py"
+            dc_mock.write_text("accelerator.device_count.return_value = 4\n")
+            self.assertEqual(rs.classify_module(dc_mock), "parallel")
+
             traj = root / "test_traj.py"
             traj.write_text("from tests.test_runtime.trajectories import record\n")
             self.assertEqual(rs.classify_module(traj), "multi_gpu")
@@ -80,6 +84,12 @@ class CIRunSuiteTest(unittest.TestCase):
         self.assertEqual(
             modules["test_scripts.test_regenerate_train_data"].tier, "exclusive_gpu"
         )
+        # Self-test and CPU-mocked device_count tests stay in parallel.
+        self.assertEqual(modules["test_scripts.test_ci_run_suite"].tier, "parallel")
+        self.assertEqual(modules["test_runtime.test_npu_portability"].tier, "parallel")
+        self.assertEqual(
+            modules["test_runtime.test_trajectory_topologies"].tier, "parallel"
+        )
         # Non-package test_training is excluded just like `unittest discover -s ./tests`.
         self.assertNotIn("test_training.test_liger_kernel", modules)
 
@@ -96,6 +106,41 @@ class CIRunSuiteTest(unittest.TestCase):
             self.assertEqual([m.name for m in shard], sorted(m.name for m in shard))
         totals = sorted(sum(m.size for m in s) for s in shards)
         self.assertEqual(totals, [1100, 1100])
+
+    def test_build_multi_gpu_shards_keeps_colocated_modules_together(self):
+        mods = [
+            rs.TestModule(
+                "test_runtime.test_conformance", Path("c.py"), 500, "multi_gpu"
+            ),
+            rs.TestModule(
+                "test_runtime.test_trajectories", Path("t.py"), 800, "multi_gpu"
+            ),
+            rs.TestModule(
+                "test_runtime.test_fsdp2_cuda", Path("f.py"), 600, "multi_gpu"
+            ),
+            rs.TestModule("test_layers.test_decoder", Path("d.py"), 300, "multi_gpu"),
+        ]
+        shards = rs.build_multi_gpu_shards(mods, num_shards=2)
+        self.assertEqual(len(shards), 2)
+        self.assertEqual(
+            [m.name for m in shards[0]],
+            ["test_runtime.test_trajectories", "test_runtime.test_conformance"],
+        )
+        self.assertEqual(
+            [m.name for m in shards[1]],
+            ["test_layers.test_decoder", "test_runtime.test_fsdp2_cuda"],
+        )
+        single = rs.build_multi_gpu_shards(mods, num_shards=1)
+        self.assertEqual(len(single), 1)
+        self.assertEqual(
+            [m.name for m in single[0]],
+            [
+                "test_runtime.test_trajectories",
+                "test_runtime.test_conformance",
+                "test_layers.test_decoder",
+                "test_runtime.test_fsdp2_cuda",
+            ],
+        )
 
     def test_run_suite_executes_all_tiers_and_propagates_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -124,6 +169,86 @@ class CIRunSuiteTest(unittest.TestCase):
             )
             with mock.patch.object(rs, "_visible_gpus", return_value=[]):
                 self.assertEqual(rs.run_suite(root, workers=2), 1)
+
+    def test_run_suite_validates_positive_worker_and_shard_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tests"
+            root.mkdir()
+            with self.assertRaisesRegex(ValueError, "workers"):
+                rs.run_suite(root, workers=0)
+            with self.assertRaisesRegex(ValueError, "shards_per_worker"):
+                rs.run_suite(root, shards_per_worker=0)
+            with self.assertRaisesRegex(ValueError, "multi_gpu_workers"):
+                rs.run_suite(root, multi_gpu_workers=0)
+
+    def test_run_suite_two_gpu_exclusive_drain_and_concurrent_multi_gpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tests"
+            pkg = root / "pkg"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").touch()
+            (pkg / "test_excl.py").write_text(
+                'CI_TIER = "exclusive_gpu"\n'
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_e(self): self.assertTrue(True)\n"
+            )
+            for idx in range(4):
+                (pkg / f"test_par_{idx}.py").write_text(
+                    "import unittest\n"
+                    "class T(unittest.TestCase):\n"
+                    f"    def test_p{idx}(self): self.assertTrue(True)\n"
+                )
+            for idx in range(2):
+                (pkg / f"test_mgpu_{idx}.py").write_text(
+                    'CI_TIER = "multi_gpu"\n'
+                    "import unittest\n"
+                    "class T(unittest.TestCase):\n"
+                    f"    def test_m{idx}(self): self.assertTrue(True)\n"
+                )
+
+            recorded = []
+            orig_run_shard = rs._run_shard
+
+            def spy_run_shard(label, modules, **kwargs):
+                res = orig_run_shard(label, modules, **kwargs)
+                recorded.append((label, res.gpu, res.modules))
+                return res
+
+            with (
+                mock.patch.object(rs, "_visible_gpus", return_value=["0", "1"]),
+                mock.patch.object(rs, "_run_shard", side_effect=spy_run_shard),
+            ):
+                rc = rs.run_suite(
+                    root, workers=2, shards_per_worker=2, multi_gpu_workers=2
+                )
+            self.assertEqual(rc, 0)
+
+            by_label = {label: (gpu, mods) for label, gpu, mods in recorded}
+            self.assertEqual(
+                by_label["exclusive-0-pkg.test_excl"], ("1", ("pkg.test_excl",))
+            )
+            par_labels = [l for l in by_label if l.startswith("shard-")]
+            self.assertEqual(len(par_labels), 4)
+            for label in par_labels:
+                self.assertIn(by_label[label][0], ("0", "1"))
+            mgpu_labels = sorted(l for l in by_label if l.startswith("multi-gpu-"))
+            self.assertEqual(mgpu_labels, ["multi-gpu-0", "multi-gpu-1"])
+            for label in mgpu_labels:
+                self.assertEqual(by_label[label][0], "0,1")
+
+            # Failure in a concurrent multi_gpu shard must propagate.
+            (pkg / "test_mgpu_1.py").write_text(
+                'CI_TIER = "multi_gpu"\n'
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_boom(self): self.fail('mgpu boom')\n"
+            )
+            with mock.patch.object(rs, "_visible_gpus", return_value=["0", "1"]):
+                rc = rs.run_suite(
+                    root, workers=2, shards_per_worker=2, multi_gpu_workers=2
+                )
+            self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":
