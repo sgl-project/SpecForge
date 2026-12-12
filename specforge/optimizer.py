@@ -185,13 +185,53 @@ def _fsdp1_param_ndims(module: nn.Module) -> Dict[int, int]:
     return ndims
 
 
-def _no_decay_1d_param_groups(
+_PARAM_WRAPPER_SEGMENTS = frozenset({"_fsdp_wrapped_module", "_orig_mod", "module"})
+
+_NO_DECAY_EXACT_LEAVES = frozenset({"base_kernel", "bias"})
+
+_NO_DECAY_EXACT_SEGMENTS = frozenset({"embed_tokens", "lm_head"})
+
+_NO_DECAY_SEGMENT_SUFFIXES = (
+    "codebook",
+    "codebooks",
+    "embedding",
+    "embeddings",
+)
+
+
+def _is_no_decay_norm_or_embedding(name: str, ndim: int) -> bool:
+    """Return True for <2-D tensors, biases, norms, token tables, and conv base kernels."""
+    if ndim < 2:
+        return True
+    parts = [
+        part
+        for raw in name.split(".")
+        if (part := raw.lower()) and part not in _PARAM_WRAPPER_SEGMENTS
+    ]
+    if not parts:
+        return False
+    if parts[-1] in _NO_DECAY_EXACT_LEAVES:
+        return True
+    for part in parts:
+        if part in _NO_DECAY_EXACT_SEGMENTS:
+            return True
+        if any(
+            part == suffix or part.endswith(f"_{suffix}")
+            for suffix in _NO_DECAY_SEGMENT_SUFFIXES
+        ):
+            return True
+        if part.rstrip("0123456789").endswith("norm"):
+            return True
+    return False
+
+
+def _partition_weight_decay_groups(
     named_params: Sequence[Tuple[str, nn.Parameter]],
     spec: OptimizerSpec,
     *,
     param_ndims: Optional[Mapping[int, int]] = None,
+    no_decay_fn: Callable[[str, int], bool],
 ) -> List[Dict[str, Any]]:
-    """Apply ``weight_decay`` only to >=2-D non-bias tensors."""
     decay, no_decay = [], []
     for name, param in named_params:
         ndim = (
@@ -199,7 +239,7 @@ def _no_decay_1d_param_groups(
             if param_ndims is not None
             else param.ndim
         )
-        if is_no_decay_1d(name, ndim):
+        if no_decay_fn(name, ndim):
             no_decay.append(param)
         else:
             decay.append(param)
@@ -211,10 +251,43 @@ def _no_decay_1d_param_groups(
     return groups
 
 
+def _no_decay_1d_param_groups(
+    named_params: Sequence[Tuple[str, nn.Parameter]],
+    spec: OptimizerSpec,
+    *,
+    param_ndims: Optional[Mapping[int, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Apply ``weight_decay`` only to >=2-D non-bias tensors."""
+    return _partition_weight_decay_groups(
+        named_params,
+        spec,
+        param_ndims=param_ndims,
+        no_decay_fn=is_no_decay_1d,
+    )
+
+
+def _no_decay_norms_and_embeddings_param_groups(
+    named_params: Sequence[Tuple[str, nn.Parameter]],
+    spec: OptimizerSpec,
+    *,
+    param_ndims: Optional[Mapping[int, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Apply ``weight_decay`` to dense >=2-D weights, excluding norms, biases,
+    token embeddings/codebooks/output heads, and depthwise ``base_kernel`` tensors.
+    """
+    return _partition_weight_decay_groups(
+        named_params,
+        spec,
+        param_ndims=param_ndims,
+        no_decay_fn=_is_no_decay_norm_or_embedding,
+    )
+
+
 _PARAM_GROUP_POLICIES: Dict[str, Callable[..., List[Dict[str, Any]]]] = {
     "default": _default_param_groups,
     "muon_matrix": muon_matrix_param_groups,
     "no_decay_1d": _no_decay_1d_param_groups,
+    "no_decay_norms_and_embeddings": _no_decay_norms_and_embeddings_param_groups,
 }
 
 
