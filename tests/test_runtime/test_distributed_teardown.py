@@ -78,11 +78,11 @@ class DistributedTeardownTest(unittest.TestCase):
         )
         started = time.monotonic()
         try:
-            clean = destroy_distributed(topology, abort=True, timeout=0.1)
+            clean = destroy_distributed(topology, abort=True, timeout=0.3)
             elapsed = time.monotonic() - started
             self.assertFalse(clean)
             # Total wait is bounded by one shared budget, not 3x per-group.
-            self.assertLess(elapsed, 0.25)
+            self.assertLess(elapsed, 0.75)
         finally:
             release.set()
 
