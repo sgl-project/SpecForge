@@ -185,17 +185,17 @@ class RolloutDiagnosticsTest(unittest.TestCase):
     def test_eagle3_usp_acceptance_uses_full_sequence_counts(self):
         from types import SimpleNamespace
 
+        from specforge.algorithms.metrics.rollout import expected_acceptance
         from specforge.algorithms.objectives.base import ObjectiveResult
         from specforge.algorithms.objectives.diagnostics import measure_predictions
         from specforge.algorithms.objectives.execution_options import LossExecution
         from specforge.algorithms.objectives.predictions import Predictions, Teacher
         from specforge.algorithms.objectives.projection import Projection
-        from specforge.algorithms.objectives.reductions import PlanResult
         from specforge.algorithms.objectives.protocols.eagle3 import (
             depth_acceptance,
             depth_metrics,
         )
-        from specforge.algorithms.metrics.rollout import expected_acceptance
+        from specforge.algorithms.objectives.reductions import PlanResult
         from specforge.training.sequence_parallel import SequenceParallel
 
         class TwoRanks:
