@@ -205,10 +205,10 @@ def init_rank_distributed(
     rank,
     world_size,
     *,
+    port,
     tp_size=1,
     sp_ulysses_size=1,
     sp_ring_size=1,
-    port="29571",
 ):
     """Initialize one rank with the canonical target/draft topology; return it.
 
