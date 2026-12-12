@@ -407,6 +407,10 @@ class USPAttentionBackend(AttentionBackend):
         return self.ulysses_size * self.ring_size
 
     @property
+    def supports_lse_grad(self) -> bool:
+        return self.ring_size == 1 and self.local_backend.supports_lse_grad
+
+    @property
     def _active_executor(self) -> SequenceAttentionExecutor:
         return self._ring_executor if self.ring_size > 1 else self._local_executor
 
