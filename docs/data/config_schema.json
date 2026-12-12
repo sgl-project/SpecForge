@@ -1,0 +1,5261 @@
+{
+  "version": 1,
+  "roots": {
+    "run": "run.Config",
+    "draft": "draft.DraftConfig"
+  },
+  "nodes": {
+    "draft.DraftConfig": {
+      "id": "draft.DraftConfig",
+      "scope": "draft",
+      "name": "Draft Config",
+      "className": "DraftConfig",
+      "category": "Root",
+      "summary": "DraftConfig(*, architecture: str, hidden_size: int, vocab_size: int, draft_vocab_size: int, max_position_embeddings: int, initializer_range: float, tie_word_embeddings: bool, attention_configs: specforge.config.draft.immutable.FrozenMap[specforge.config.draft.attention.base.AttentionSpec], mlp_configs: specforge.config.draft.immutable.FrozenMap[specforge.config.draft.mlp.base.FFNSpec], conv_configs: specforge.config.draft.immutable.FrozenMap[specforge.config.draft.conv.base.ConvSpec], layer_configs: specforge.config.draft.immutable.FrozenMap[specforge.config.draft.layer.LayerSpec], layer_types: tuple[str, ...], norm_config: specforge.config.draft.norm.base.NormSpec, residual_config: specforge.config.draft.residual.base.ResidualSpec, rope_parameters: specforge.config.draft.rope.base.RopeSpec, spec_config: specforge.config.draft.architecture.base.ArchitectureSpec, target_bindings: tuple[str, ...], target_logit_transform: specforge.config.draft.logits.base.TargetLogitSpec | None)",
+      "sourcePath": "specforge/config/draft/model.py",
+      "fields": [
+        {
+          "name": "architecture",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "Registered draft architecture name (determines spec_config schema).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "hidden_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "vocab_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "draft_vocab_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "max_position_embeddings",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "initializer_range",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "tie_word_embeddings",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_configs",
+          "type": "specforge.config.draft.immutable.FrozenMap[specforge.config.draft.attention.base.AttentionSpec]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "deepseek_v4",
+              "nodeId": "draft.component.attention.deepseek_v4"
+            },
+            {
+              "label": "gqa",
+              "nodeId": "draft.component.attention.gqa"
+            },
+            {
+              "label": "mha",
+              "nodeId": "draft.component.attention.mha"
+            },
+            {
+              "label": "mla",
+              "nodeId": "draft.component.attention.mla"
+            }
+          ]
+        },
+        {
+          "name": "mlp_configs",
+          "type": "specforge.config.draft.immutable.FrozenMap[specforge.config.draft.mlp.base.FFNSpec]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "dense",
+              "nodeId": "draft.component.mlp.dense"
+            },
+            {
+              "label": "moe",
+              "nodeId": "draft.component.mlp.moe"
+            }
+          ]
+        },
+        {
+          "name": "conv_configs",
+          "type": "specforge.config.draft.immutable.FrozenMap[specforge.config.draft.conv.base.ConvSpec]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "grouped_causal",
+              "nodeId": "draft.component.conv.grouped_causal"
+            }
+          ]
+        },
+        {
+          "name": "layer_configs",
+          "type": "specforge.config.draft.immutable.FrozenMap[specforge.config.draft.layer.LayerSpec]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.LayerSpec",
+          "variants": []
+        },
+        {
+          "name": "layer_types",
+          "type": "list[str]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "norm_config",
+          "type": "NormSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "rms",
+              "nodeId": "draft.component.norm.rms"
+            }
+          ]
+        },
+        {
+          "name": "residual_config",
+          "type": "ResidualSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "gated_hc",
+              "nodeId": "draft.component.residual.gated_hc"
+            },
+            {
+              "label": "mhc",
+              "nodeId": "draft.component.residual.mhc"
+            },
+            {
+              "label": "standard",
+              "nodeId": "draft.component.residual.standard"
+            }
+          ]
+        },
+        {
+          "name": "rope_parameters",
+          "type": "RopeSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "default",
+              "nodeId": "draft.component.rope.default"
+            },
+            {
+              "label": "dynamic",
+              "nodeId": "draft.component.rope.dynamic"
+            },
+            {
+              "label": "linear",
+              "nodeId": "draft.component.rope.linear"
+            },
+            {
+              "label": "llama3",
+              "nodeId": "draft.component.rope.llama3"
+            },
+            {
+              "label": "mrope",
+              "nodeId": "draft.component.rope.mrope"
+            },
+            {
+              "label": "none",
+              "nodeId": "draft.component.rope.none"
+            },
+            {
+              "label": "yarn",
+              "nodeId": "draft.component.rope.yarn"
+            }
+          ]
+        },
+        {
+          "name": "spec_config",
+          "type": "ArchitectureSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "DFlash2DraftModel",
+              "nodeId": "draft.arch.DFlash2DraftModel"
+            },
+            {
+              "label": "DFlashDraftModel",
+              "nodeId": "draft.arch.DFlashDraftModel"
+            },
+            {
+              "label": "DSparkDraftModel",
+              "nodeId": "draft.arch.DSparkDraftModel"
+            },
+            {
+              "label": "DSpineDraftModel",
+              "nodeId": "draft.arch.DSpineDraftModel"
+            },
+            {
+              "label": "DominoDraftModel",
+              "nodeId": "draft.arch.DominoDraftModel"
+            },
+            {
+              "label": "Eagle3DraftModel",
+              "nodeId": "draft.arch.Eagle3DraftModel"
+            },
+            {
+              "label": "MTPDraftModel",
+              "nodeId": "draft.arch.MTPDraftModel"
+            },
+            {
+              "label": "PEagleDraftModel",
+              "nodeId": "draft.arch.PEagleDraftModel"
+            }
+          ]
+        },
+        {
+          "name": "target_bindings",
+          "type": "list[str]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "target_logit_transform",
+          "type": "TargetLogitSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "mup",
+              "nodeId": "draft.component.logits.mup"
+            },
+            {
+              "label": "none",
+              "nodeId": "draft.component.logits.none"
+            }
+          ]
+        }
+      ]
+    },
+    "draft.arch.DFlash2DraftModel": {
+      "id": "draft.arch.DFlash2DraftModel",
+      "scope": "draft",
+      "name": "DFlash2DraftModel",
+      "className": "DFlash2Spec",
+      "category": "Architecture · spec_config",
+      "summary": "DFlash2Spec(*, block: specforge.config.draft.architecture.block.AnchoredBlockSpec, target_features: specforge.config.draft.architecture.features.TargetFeatureSpec, mtp: specforge.config.draft.architecture.mtp_conditioning.MTPConditioningSpec | None, selector_rank: int, selector_top_k: int, output_multiplier: float, final_logit_softcapping: float | None)",
+      "sourcePath": "specforge/config/draft/architecture/dflash2.py",
+      "fields": [
+        {
+          "name": "block",
+          "type": "AnchoredBlockSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.AnchoredBlockSpec",
+          "variants": []
+        },
+        {
+          "name": "target_features",
+          "type": "TargetFeatureSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.TargetFeatureSpec",
+          "variants": []
+        },
+        {
+          "name": "mtp",
+          "type": "MTPConditioningSpec | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.MTPConditioningSpec",
+          "variants": []
+        },
+        {
+          "name": "selector_rank",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "selector_top_k",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "output_multiplier",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "final_logit_softcapping",
+          "type": "float | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.arch.DFlashDraftModel": {
+      "id": "draft.arch.DFlashDraftModel",
+      "scope": "draft",
+      "name": "DFlashDraftModel",
+      "className": "DFlashSpec",
+      "category": "Architecture · spec_config",
+      "summary": "DFlashSpec(*, block: specforge.config.draft.architecture.block.AnchoredBlockSpec, target_features: specforge.config.draft.architecture.features.TargetFeatureSpec, mtp: specforge.config.draft.architecture.mtp_conditioning.MTPConditioningSpec | None)",
+      "sourcePath": "specforge/config/draft/architecture/dflash.py",
+      "fields": [
+        {
+          "name": "block",
+          "type": "AnchoredBlockSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.AnchoredBlockSpec",
+          "variants": []
+        },
+        {
+          "name": "target_features",
+          "type": "TargetFeatureSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.TargetFeatureSpec",
+          "variants": []
+        },
+        {
+          "name": "mtp",
+          "type": "MTPConditioningSpec | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.MTPConditioningSpec",
+          "variants": []
+        }
+      ]
+    },
+    "draft.arch.DSparkDraftModel": {
+      "id": "draft.arch.DSparkDraftModel",
+      "scope": "draft",
+      "name": "DSparkDraftModel",
+      "className": "DSparkSpec",
+      "category": "Architecture · spec_config",
+      "summary": "DSparkSpec(*, block: specforge.config.draft.architecture.block.DraftOnlyBlockSpec, context_window: int | None, target_features: specforge.config.draft.architecture.features.TargetFeatureSpec, mtp: specforge.config.draft.architecture.mtp_conditioning.MTPConditioningSpec | None, markov: specforge.config.draft.architecture.dspark.MarkovHeadSpec | None, confidence: specforge.config.draft.architecture.dspark.ConfidenceHeadSpec | None)",
+      "sourcePath": "specforge/config/draft/architecture/dspark.py",
+      "fields": [
+        {
+          "name": "block",
+          "type": "DraftOnlyBlockSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.DraftOnlyBlockSpec",
+          "variants": []
+        },
+        {
+          "name": "context_window",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "Each block reads only its last this many context rows (DeepSeek-V4); None reads all.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "target_features",
+          "type": "TargetFeatureSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.TargetFeatureSpec",
+          "variants": []
+        },
+        {
+          "name": "mtp",
+          "type": "MTPConditioningSpec | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.MTPConditioningSpec",
+          "variants": []
+        },
+        {
+          "name": "markov",
+          "type": "MarkovHeadSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.MarkovHeadSpec",
+          "variants": []
+        },
+        {
+          "name": "confidence",
+          "type": "ConfidenceHeadSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.ConfidenceHeadSpec",
+          "variants": []
+        }
+      ]
+    },
+    "draft.arch.DSpineDraftModel": {
+      "id": "draft.arch.DSpineDraftModel",
+      "scope": "draft",
+      "name": "DSpineDraftModel",
+      "className": "DSpineSpec",
+      "category": "Architecture · spec_config",
+      "summary": "DSpineSpec(*, block: 'AnchoredBlockSpec', target_features: 'TargetFeatureSpec', injection: 'AdjacentInjectionSpec')",
+      "sourcePath": "specforge/config/draft/architecture/dspine.py",
+      "fields": [
+        {
+          "name": "block",
+          "type": "AnchoredBlockSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.AnchoredBlockSpec",
+          "variants": []
+        },
+        {
+          "name": "target_features",
+          "type": "TargetFeatureSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.TargetFeatureSpec",
+          "variants": []
+        },
+        {
+          "name": "injection",
+          "type": "AdjacentInjectionSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.AdjacentInjectionSpec",
+          "variants": []
+        }
+      ]
+    },
+    "draft.arch.DominoDraftModel": {
+      "id": "draft.arch.DominoDraftModel",
+      "scope": "draft",
+      "name": "DominoDraftModel",
+      "className": "DominoSpec",
+      "category": "Architecture · spec_config",
+      "summary": "DominoSpec(*, block: specforge.config.draft.architecture.domino.DominoBlockSpec, target_features: specforge.config.draft.architecture.features.TargetFeatureSpec, mtp: specforge.config.draft.architecture.mtp_conditioning.MTPConditioningSpec | None, gru: specforge.config.draft.architecture.domino.GRUHeadSpec, pure_draft_prefix_len: int)",
+      "sourcePath": "specforge/config/draft/architecture/domino.py",
+      "fields": [
+        {
+          "name": "block",
+          "type": "DominoBlockSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.DominoBlockSpec",
+          "variants": []
+        },
+        {
+          "name": "target_features",
+          "type": "TargetFeatureSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.TargetFeatureSpec",
+          "variants": []
+        },
+        {
+          "name": "mtp",
+          "type": "MTPConditioningSpec | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.MTPConditioningSpec",
+          "variants": []
+        },
+        {
+          "name": "gru",
+          "type": "GRUHeadSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.GRUHeadSpec",
+          "variants": []
+        },
+        {
+          "name": "pure_draft_prefix_len",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.arch.Eagle3DraftModel": {
+      "id": "draft.arch.Eagle3DraftModel",
+      "scope": "draft",
+      "name": "Eagle3DraftModel",
+      "className": "Eagle3Spec",
+      "category": "Architecture · spec_config",
+      "summary": "Eagle3Spec(*, target_features: specforge.config.draft.architecture.eagle_fusion.AuxiliaryFeatureSpec, normalize_features: bool, norm_output: bool, attention_fusion: bool, post_mlp_norm: bool, retrieval_head: specforge.config.draft.architecture.eagle3.RetrievalHeadSpec | None)",
+      "sourcePath": "specforge/config/draft/architecture/eagle3.py",
+      "fields": [
+        {
+          "name": "target_features",
+          "type": "AuxiliaryFeatureSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.AuxiliaryFeatureSpec",
+          "variants": []
+        },
+        {
+          "name": "normalize_features",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "norm_output",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_fusion",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "post_mlp_norm",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "retrieval_head",
+          "type": "RetrievalHeadSpec | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.RetrievalHeadSpec",
+          "variants": []
+        }
+      ]
+    },
+    "draft.arch.MTPDraftModel": {
+      "id": "draft.arch.MTPDraftModel",
+      "scope": "draft",
+      "name": "MTPDraftModel",
+      "className": "MTPSpec",
+      "category": "Architecture · spec_config",
+      "summary": "Normalize embedding and target feature separately, concatenate, project.",
+      "sourcePath": "specforge/config/draft/architecture/mtp.py",
+      "fields": [
+        {
+          "name": "target_features",
+          "type": "FinalHiddenFeatureSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.FinalHiddenFeatureSpec",
+          "variants": []
+        }
+      ]
+    },
+    "draft.arch.PEagleDraftModel": {
+      "id": "draft.arch.PEagleDraftModel",
+      "scope": "draft",
+      "name": "PEagleDraftModel",
+      "className": "PEagleSpec",
+      "category": "Architecture · spec_config",
+      "summary": "PEagleSpec(*, target_features: specforge.config.draft.architecture.eagle_fusion.AuxiliaryFeatureSpec, norm_before_residual: bool, pad_token_id: int | None, mask_token_id: int)",
+      "sourcePath": "specforge/config/draft/architecture/peagle.py",
+      "fields": [
+        {
+          "name": "target_features",
+          "type": "AuxiliaryFeatureSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.AuxiliaryFeatureSpec",
+          "variants": []
+        },
+        {
+          "name": "norm_before_residual",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "pad_token_id",
+          "type": "int | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mask_token_id",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.attention.deepseek_v4": {
+      "id": "draft.component.attention.deepseek_v4",
+      "scope": "draft",
+      "name": "attention: deepseek_v4",
+      "className": "DeepseekV4AttentionSpec",
+      "category": "Component · attention",
+      "summary": "Every query head reads one KV head as key and value; RoPE covers each head's last dims.",
+      "sourcePath": "specforge/config/draft/attention/deepseek_v4.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"deepseek_v4\"",
+          "required": true,
+          "default": "deepseek_v4",
+          "choices": [
+            "deepseek_v4"
+          ],
+          "description": "Component type discriminator (deepseek_v4).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_parameters",
+          "type": "RopeSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "default",
+              "nodeId": "draft.component.rope.default"
+            },
+            {
+              "label": "dynamic",
+              "nodeId": "draft.component.rope.dynamic"
+            },
+            {
+              "label": "linear",
+              "nodeId": "draft.component.rope.linear"
+            },
+            {
+              "label": "llama3",
+              "nodeId": "draft.component.rope.llama3"
+            },
+            {
+              "label": "mrope",
+              "nodeId": "draft.component.rope.mrope"
+            },
+            {
+              "label": "none",
+              "nodeId": "draft.component.rope.none"
+            },
+            {
+              "label": "yarn",
+              "nodeId": "draft.component.rope.yarn"
+            }
+          ]
+        },
+        {
+          "name": "num_attention_heads",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "head_dim",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_rope_head_dim",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "q_lora_rank",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "o_groups",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "o_lora_rank",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "q_head_norm",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "DeepSeek-V4 normalizes each query head without a weight; V4.1 does not.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "is_causal",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sliding_window",
+          "type": "int | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_dropout",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.attention.gqa": {
+      "id": "draft.component.attention.gqa",
+      "scope": "draft",
+      "name": "attention: gqa",
+      "className": "GQASpec",
+      "category": "Component · attention",
+      "summary": "GQASpec(*, rope_parameters: specforge.config.draft.rope.base.RopeSpec | None, num_attention_heads: int, num_key_value_heads: int, head_dim: int, qk_norm: bool, attention_bias: bool, output_gate: bool, is_causal: bool, sliding_window: int | None, attention_dropout: float, qk_norm_position: str, qk_norm_scope: str, qk_norm_config: specforge.config.draft.norm.base.NormSpec | None)",
+      "sourcePath": "specforge/config/draft/attention/gqa.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"gqa\"",
+          "required": true,
+          "default": "gqa",
+          "choices": [
+            "gqa"
+          ],
+          "description": "Component type discriminator (gqa).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_parameters",
+          "type": "RopeSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "default",
+              "nodeId": "draft.component.rope.default"
+            },
+            {
+              "label": "dynamic",
+              "nodeId": "draft.component.rope.dynamic"
+            },
+            {
+              "label": "linear",
+              "nodeId": "draft.component.rope.linear"
+            },
+            {
+              "label": "llama3",
+              "nodeId": "draft.component.rope.llama3"
+            },
+            {
+              "label": "mrope",
+              "nodeId": "draft.component.rope.mrope"
+            },
+            {
+              "label": "none",
+              "nodeId": "draft.component.rope.none"
+            },
+            {
+              "label": "yarn",
+              "nodeId": "draft.component.rope.yarn"
+            }
+          ]
+        },
+        {
+          "name": "num_attention_heads",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "num_key_value_heads",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "head_dim",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_norm",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_bias",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "output_gate",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "is_causal",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sliding_window",
+          "type": "int | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_dropout",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_norm_position",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_norm_scope",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_norm_config",
+          "type": "NormSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "rms",
+              "nodeId": "draft.component.norm.rms"
+            }
+          ]
+        }
+      ]
+    },
+    "draft.component.attention.mha": {
+      "id": "draft.component.attention.mha",
+      "scope": "draft",
+      "name": "attention: mha",
+      "className": "MHASpec",
+      "category": "Component · attention",
+      "summary": "MHASpec(*, rope_parameters: specforge.config.draft.rope.base.RopeSpec | None, num_attention_heads: int, num_key_value_heads: int, head_dim: int, qk_norm: bool, attention_bias: bool, output_gate: bool, is_causal: bool, sliding_window: int | None, attention_dropout: float, qk_norm_position: str, qk_norm_scope: str, qk_norm_config: specforge.config.draft.norm.base.NormSpec | None)",
+      "sourcePath": "specforge/config/draft/attention/gqa.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"mha\"",
+          "required": true,
+          "default": "mha",
+          "choices": [
+            "mha"
+          ],
+          "description": "Component type discriminator (mha).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_parameters",
+          "type": "RopeSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "default",
+              "nodeId": "draft.component.rope.default"
+            },
+            {
+              "label": "dynamic",
+              "nodeId": "draft.component.rope.dynamic"
+            },
+            {
+              "label": "linear",
+              "nodeId": "draft.component.rope.linear"
+            },
+            {
+              "label": "llama3",
+              "nodeId": "draft.component.rope.llama3"
+            },
+            {
+              "label": "mrope",
+              "nodeId": "draft.component.rope.mrope"
+            },
+            {
+              "label": "none",
+              "nodeId": "draft.component.rope.none"
+            },
+            {
+              "label": "yarn",
+              "nodeId": "draft.component.rope.yarn"
+            }
+          ]
+        },
+        {
+          "name": "num_attention_heads",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "num_key_value_heads",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "head_dim",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_norm",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_bias",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "output_gate",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "is_causal",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sliding_window",
+          "type": "int | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_dropout",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_norm_position",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_norm_scope",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_norm_config",
+          "type": "NormSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "rms",
+              "nodeId": "draft.component.norm.rms"
+            }
+          ]
+        }
+      ]
+    },
+    "draft.component.attention.mla": {
+      "id": "draft.component.attention.mla",
+      "scope": "draft",
+      "name": "attention: mla",
+      "className": "MLASpec",
+      "category": "Component · attention",
+      "summary": "Latent projections and rotary subspace; no GQA head/cache assumptions.",
+      "sourcePath": "specforge/config/draft/attention/mla.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"mla\"",
+          "required": true,
+          "default": "mla",
+          "choices": [
+            "mla"
+          ],
+          "description": "Component type discriminator (mla).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_parameters",
+          "type": "RopeSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": [
+            {
+              "label": "default",
+              "nodeId": "draft.component.rope.default"
+            },
+            {
+              "label": "dynamic",
+              "nodeId": "draft.component.rope.dynamic"
+            },
+            {
+              "label": "linear",
+              "nodeId": "draft.component.rope.linear"
+            },
+            {
+              "label": "llama3",
+              "nodeId": "draft.component.rope.llama3"
+            },
+            {
+              "label": "mrope",
+              "nodeId": "draft.component.rope.mrope"
+            },
+            {
+              "label": "none",
+              "nodeId": "draft.component.rope.none"
+            },
+            {
+              "label": "yarn",
+              "nodeId": "draft.component.rope.yarn"
+            }
+          ]
+        },
+        {
+          "name": "num_attention_heads",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "q_lora_rank",
+          "type": "int | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "kv_lora_rank",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_nope_head_dim",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "qk_rope_head_dim",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "v_head_dim",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_bias",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "is_causal",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sliding_window",
+          "type": "int | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_dropout",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.conv.grouped_causal": {
+      "id": "draft.component.conv.grouped_causal",
+      "scope": "draft",
+      "name": "conv: grouped_causal",
+      "className": "GroupedCausalConvSpec",
+      "category": "Component · conv",
+      "summary": "GroupedCausalConvSpec(*, kernel_size: int, group_size: int)",
+      "sourcePath": "specforge/config/draft/conv/grouped_causal.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"grouped_causal\"",
+          "required": true,
+          "default": "grouped_causal",
+          "choices": [
+            "grouped_causal"
+          ],
+          "description": "Component type discriminator (grouped_causal).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "kernel_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "group_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.logits.mup": {
+      "id": "draft.component.logits.mup",
+      "scope": "draft",
+      "name": "logits: mup",
+      "className": "MuPLogitTransformSpec",
+      "category": "Component · logits",
+      "summary": "MuPLogitTransformSpec(*, multiplier: float)",
+      "sourcePath": "specforge/config/draft/logits/mup.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"mup\"",
+          "required": true,
+          "default": "mup",
+          "choices": [
+            "mup"
+          ],
+          "description": "Component type discriminator (mup).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "multiplier",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.logits.none": {
+      "id": "draft.component.logits.none",
+      "scope": "draft",
+      "name": "logits: none",
+      "className": "NoLogitTransformSpec",
+      "category": "Component · logits",
+      "summary": "NoLogitTransformSpec()",
+      "sourcePath": "specforge/config/draft/logits/none.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"none\"",
+          "required": true,
+          "default": "none",
+          "choices": [
+            "none"
+          ],
+          "description": "Component type discriminator (none).",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.mlp.dense": {
+      "id": "draft.component.mlp.dense",
+      "scope": "draft",
+      "name": "mlp: dense",
+      "className": "DenseFFNSpec",
+      "category": "Component · mlp",
+      "summary": "DenseFFNSpec(*, intermediate_size: int, hidden_act: str)",
+      "sourcePath": "specforge/config/draft/mlp/dense.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"dense\"",
+          "required": true,
+          "default": "dense",
+          "choices": [
+            "dense"
+          ],
+          "description": "Component type discriminator (dense).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "intermediate_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "hidden_act",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.mlp.moe": {
+      "id": "draft.component.mlp.moe",
+      "scope": "draft",
+      "name": "mlp: moe",
+      "className": "MoEFFNSpec",
+      "category": "Component · mlp",
+      "summary": "Top-k routed experts plus an optional shared expert.",
+      "sourcePath": "specforge/config/draft/mlp/moe.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"moe\"",
+          "required": true,
+          "default": "moe",
+          "choices": [
+            "moe"
+          ],
+          "description": "Component type discriminator (moe).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "num_experts",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "num_experts_per_tok",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "experts",
+          "type": "MoEExpertSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.MoEExpertSpec",
+          "variants": []
+        },
+        {
+          "name": "shared_expert",
+          "type": "MoEExpertSpec | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.MoEExpertSpec",
+          "variants": []
+        },
+        {
+          "name": "shared_expert_gate",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "router",
+          "type": "MoERouterSpec",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "draft.nested.MoERouterSpec",
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.norm.rms": {
+      "id": "draft.component.norm.rms",
+      "scope": "draft",
+      "name": "norm: rms",
+      "className": "RMSNormSpec",
+      "category": "Component · norm",
+      "summary": "RMSNormSpec(*, eps: float, weight_offset: int, has_weight: bool)",
+      "sourcePath": "specforge/config/draft/norm/rms.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"rms\"",
+          "required": true,
+          "default": "rms",
+          "choices": [
+            "rms"
+          ],
+          "description": "Component type discriminator (rms).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "eps",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "weight_offset",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "has_weight",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.residual.gated_hc": {
+      "id": "draft.component.residual.gated_hc",
+      "scope": "draft",
+      "name": "residual: gated_hc",
+      "className": "GatedHCResidualSpec",
+      "category": "Component · residual",
+      "summary": "Multi-stream residual with low-rank gated mixing and branch injection (Qwen4).",
+      "sourcePath": "specforge/config/draft/residual/gated_hc.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"gated_hc\"",
+          "required": true,
+          "default": "gated_hc",
+          "choices": [
+            "gated_hc"
+          ],
+          "description": "Component type discriminator (gated_hc).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "num_streams",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "lowrank",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rms_eps",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "per_branch_norm",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "weight_offset",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "final_mixer",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.residual.mhc": {
+      "id": "draft.component.residual.mhc",
+      "scope": "draft",
+      "name": "residual: mhc",
+      "className": "MHCResidualSpec",
+      "category": "Component · residual",
+      "summary": "DeepSeek-V4 mHC, or V4.1's when pre_from_prev is set.",
+      "sourcePath": "specforge/config/draft/residual/mhc.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"mhc\"",
+          "required": true,
+          "default": "mhc",
+          "choices": [
+            "mhc"
+          ],
+          "description": "Component type discriminator (mhc).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "num_streams",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sinkhorn_iters",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "eps",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "read floor and Sinkhorn epsilon",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rms_eps",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "epsilon of the mix input's RMS",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "pre_from_prev",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "read with the mix the previous sublayer computed",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.residual.standard": {
+      "id": "draft.component.residual.standard",
+      "scope": "draft",
+      "name": "residual: standard",
+      "className": "StandardResidualSpec",
+      "category": "Component · residual",
+      "summary": "StandardResidualSpec()",
+      "sourcePath": "specforge/config/draft/residual/standard.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "\"standard\"",
+          "required": true,
+          "default": "standard",
+          "choices": [
+            "standard"
+          ],
+          "description": "Component type discriminator (standard).",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.rope.default": {
+      "id": "draft.component.rope.default",
+      "scope": "draft",
+      "name": "rope: default",
+      "className": "DefaultRoPESpec",
+      "category": "Component · rope",
+      "summary": "DefaultRoPESpec(*, rope_theta: float, partial_rotary_factor: float, interleaved: bool)",
+      "sourcePath": "specforge/config/draft/rope/default.py",
+      "fields": [
+        {
+          "name": "rope_type",
+          "type": "\"default\"",
+          "required": true,
+          "default": "default",
+          "choices": [
+            "default"
+          ],
+          "description": "Component type discriminator (default).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_theta",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "partial_rotary_factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "interleaved",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.rope.dynamic": {
+      "id": "draft.component.rope.dynamic",
+      "scope": "draft",
+      "name": "rope: dynamic",
+      "className": "DynamicNTKRoPESpec",
+      "category": "Component · rope",
+      "summary": "DynamicNTKRoPESpec(*, rope_theta: float, partial_rotary_factor: float, interleaved: bool, factor: float, original_max_position_embeddings: int)",
+      "sourcePath": "specforge/config/draft/rope/dynamic.py",
+      "fields": [
+        {
+          "name": "rope_type",
+          "type": "\"dynamic\"",
+          "required": true,
+          "default": "dynamic",
+          "choices": [
+            "dynamic"
+          ],
+          "description": "Component type discriminator (dynamic).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_theta",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "partial_rotary_factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "interleaved",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "original_max_position_embeddings",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.rope.linear": {
+      "id": "draft.component.rope.linear",
+      "scope": "draft",
+      "name": "rope: linear",
+      "className": "LinearRoPESpec",
+      "category": "Component · rope",
+      "summary": "LinearRoPESpec(*, rope_theta: float, partial_rotary_factor: float, interleaved: bool, factor: float)",
+      "sourcePath": "specforge/config/draft/rope/linear.py",
+      "fields": [
+        {
+          "name": "rope_type",
+          "type": "\"linear\"",
+          "required": true,
+          "default": "linear",
+          "choices": [
+            "linear"
+          ],
+          "description": "Component type discriminator (linear).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_theta",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "partial_rotary_factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "interleaved",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.rope.llama3": {
+      "id": "draft.component.rope.llama3",
+      "scope": "draft",
+      "name": "rope: llama3",
+      "className": "Llama3RoPESpec",
+      "category": "Component · rope",
+      "summary": "Llama3RoPESpec(*, rope_theta: float, partial_rotary_factor: float, interleaved: bool, factor: float, low_freq_factor: float, high_freq_factor: float, original_max_position_embeddings: int)",
+      "sourcePath": "specforge/config/draft/rope/llama3.py",
+      "fields": [
+        {
+          "name": "rope_type",
+          "type": "\"llama3\"",
+          "required": true,
+          "default": "llama3",
+          "choices": [
+            "llama3"
+          ],
+          "description": "Component type discriminator (llama3).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_theta",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "partial_rotary_factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "interleaved",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "low_freq_factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "high_freq_factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "original_max_position_embeddings",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.rope.mrope": {
+      "id": "draft.component.rope.mrope",
+      "scope": "draft",
+      "name": "rope: mrope",
+      "className": "MultiAxisRoPESpec",
+      "category": "Component · rope",
+      "summary": "MultiAxisRoPESpec(*, rope_theta: float, partial_rotary_factor: float, interleaved: bool, mrope_section: tuple[int, ...], mrope_interleaved: bool)",
+      "sourcePath": "specforge/config/draft/rope/multiaxis.py",
+      "fields": [
+        {
+          "name": "rope_type",
+          "type": "\"mrope\"",
+          "required": true,
+          "default": "mrope",
+          "choices": [
+            "mrope"
+          ],
+          "description": "Component type discriminator (mrope).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_theta",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "partial_rotary_factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "interleaved",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mrope_section",
+          "type": "list[int]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mrope_interleaved",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.rope.none": {
+      "id": "draft.component.rope.none",
+      "scope": "draft",
+      "name": "rope: none",
+      "className": "NoRoPESpec",
+      "category": "Component · rope",
+      "summary": "NoRoPESpec()",
+      "sourcePath": "specforge/config/draft/rope/none.py",
+      "fields": [
+        {
+          "name": "rope_type",
+          "type": "\"none\"",
+          "required": true,
+          "default": "none",
+          "choices": [
+            "none"
+          ],
+          "description": "Component type discriminator (none).",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.component.rope.yarn": {
+      "id": "draft.component.rope.yarn",
+      "scope": "draft",
+      "name": "rope: yarn",
+      "className": "YaRNSpec",
+      "category": "Component · rope",
+      "summary": "YaRNSpec(*, rope_theta: float, partial_rotary_factor: float, interleaved: bool, factor: float, original_max_position_embeddings: int, attention_factor: float, beta_fast: float, beta_slow: float, truncate: bool, mscale_all_dim: float)",
+      "sourcePath": "specforge/config/draft/rope/yarn.py",
+      "fields": [
+        {
+          "name": "rope_type",
+          "type": "\"yarn\"",
+          "required": true,
+          "default": "yarn",
+          "choices": [
+            "yarn"
+          ],
+          "description": "Component type discriminator (yarn).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rope_theta",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "partial_rotary_factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "interleaved",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "original_max_position_embeddings",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_factor",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "beta_fast",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "beta_slow",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "truncate",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mscale_all_dim",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.AdjacentInjectionSpec": {
+      "id": "draft.nested.AdjacentInjectionSpec",
+      "scope": "draft",
+      "name": "AdjacentInjectionSpec",
+      "className": "AdjacentInjectionSpec",
+      "category": "Draft Node",
+      "summary": "AdjacentInjectionSpec(*, transfer_rank: 'int', message_size: 'int')",
+      "sourcePath": "specforge/config/draft/architecture/dspine.py",
+      "fields": [
+        {
+          "name": "transfer_rank",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "message_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.AnchoredBlockSpec": {
+      "id": "draft.nested.AnchoredBlockSpec",
+      "scope": "draft",
+      "name": "AnchoredBlockSpec",
+      "className": "AnchoredBlockSpec",
+      "category": "Draft Node",
+      "summary": "DFlash/DFlash2: [anchor, draft predictions...].",
+      "sourcePath": "specforge/config/draft/architecture/block.py",
+      "fields": [
+        {
+          "name": "block_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.AuxiliaryFeatureSpec": {
+      "id": "draft.nested.AuxiliaryFeatureSpec",
+      "scope": "draft",
+      "name": "AuxiliaryFeatureSpec",
+      "className": "AuxiliaryFeatureSpec",
+      "category": "Draft Node",
+      "summary": "AuxiliaryFeatureSpec(*, target_layer_ids: tuple[int, ...], hidden_size: int)",
+      "sourcePath": "specforge/config/draft/architecture/eagle_fusion.py",
+      "fields": [
+        {
+          "name": "target_layer_ids",
+          "type": "list[int]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "hidden_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.ConfidenceHeadSpec": {
+      "id": "draft.nested.ConfidenceHeadSpec",
+      "scope": "draft",
+      "name": "ConfidenceHeadSpec",
+      "className": "ConfidenceHeadSpec",
+      "category": "Draft Node",
+      "summary": "ConfidenceHeadSpec(*, with_markov: bool, input: str, bias: bool)",
+      "sourcePath": "specforge/config/draft/architecture/dspark.py",
+      "fields": [
+        {
+          "name": "with_markov",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "input",
+          "type": "str",
+          "required": false,
+          "default": "post_norm",
+          "choices": [],
+          "description": "What the head scores: the backbone output, or its final norm's input (DeepSeek-V4).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "bias",
+          "type": "bool",
+          "required": false,
+          "default": true,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.DominoBlockSpec": {
+      "id": "draft.nested.DominoBlockSpec",
+      "scope": "draft",
+      "name": "DominoBlockSpec",
+      "className": "DominoBlockSpec",
+      "category": "Draft Node",
+      "summary": "DominoBlockSpec(*, block_size: int, shift_label: bool)",
+      "sourcePath": "specforge/config/draft/architecture/domino.py",
+      "fields": [
+        {
+          "name": "block_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "shift_label",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.DraftOnlyBlockSpec": {
+      "id": "draft.nested.DraftOnlyBlockSpec",
+      "scope": "draft",
+      "name": "DraftOnlyBlockSpec",
+      "className": "DraftOnlyBlockSpec",
+      "category": "Draft Node",
+      "summary": "DSpark's draft-only layout: every model slot predicts a candidate.",
+      "sourcePath": "specforge/config/draft/architecture/block.py",
+      "fields": [
+        {
+          "name": "block_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.FinalHiddenFeatureSpec": {
+      "id": "draft.nested.FinalHiddenFeatureSpec",
+      "scope": "draft",
+      "name": "FinalHiddenFeatureSpec",
+      "className": "FinalHiddenFeatureSpec",
+      "category": "Draft Node",
+      "summary": "Target final hidden states after its final normalization.",
+      "sourcePath": "specforge/config/draft/architecture/features.py",
+      "fields": [
+        {
+          "name": "hidden_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.GRUHeadSpec": {
+      "id": "draft.nested.GRUHeadSpec",
+      "scope": "draft",
+      "name": "GRUHeadSpec",
+      "className": "GRUHeadSpec",
+      "category": "Draft Node",
+      "summary": "GRUHeadSpec(*, hidden_size: int, projection_size: int)",
+      "sourcePath": "specforge/config/draft/architecture/domino.py",
+      "fields": [
+        {
+          "name": "hidden_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "projection_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.LayerSpec": {
+      "id": "draft.nested.LayerSpec",
+      "scope": "draft",
+      "name": "LayerSpec",
+      "className": "LayerSpec",
+      "category": "Draft Node",
+      "summary": "LayerSpec(*, attention: str, mlp: str, sublayer_conv: str | None = None, mlp_output_clip: float | None = None)",
+      "sourcePath": "specforge/config/draft/layer.py",
+      "fields": [
+        {
+          "name": "attention",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mlp",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sublayer_conv",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mlp_output_clip",
+          "type": "float | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.MTPConditioningSpec": {
+      "id": "draft.nested.MTPConditioningSpec",
+      "scope": "draft",
+      "name": "MTPConditioningSpec",
+      "className": "MTPConditioningSpec",
+      "category": "Draft Node",
+      "summary": "External native-MTP T1 conditioning attached to a block-parallel draft.",
+      "sourcePath": "specforge/config/draft/architecture/mtp_conditioning.py",
+      "fields": [
+        {
+          "name": "hidden_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "conditioning",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "residual_rank",
+          "type": "int | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "residual_eps",
+          "type": "float | null",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "drop_anchor",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.MarkovHeadSpec": {
+      "id": "draft.nested.MarkovHeadSpec",
+      "scope": "draft",
+      "name": "MarkovHeadSpec",
+      "className": "MarkovHeadSpec",
+      "category": "Draft Node",
+      "summary": "MarkovHeadSpec(*, type: str, rank: int)",
+      "sourcePath": "specforge/config/draft/architecture/dspark.py",
+      "fields": [
+        {
+          "name": "type",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rank",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.MoEExpertSpec": {
+      "id": "draft.nested.MoEExpertSpec",
+      "scope": "draft",
+      "name": "MoEExpertSpec",
+      "className": "MoEExpertSpec",
+      "category": "Draft Node",
+      "summary": "One expert FFN; `gated` selects `act(gate) * up`, else `act(up)`.",
+      "sourcePath": "specforge/config/draft/mlp/moe.py",
+      "fields": [
+        {
+          "name": "intermediate_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "hidden_act",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "gated",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "swiglu_limit",
+          "type": "float | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.MoERouterSpec": {
+      "id": "draft.nested.MoERouterSpec",
+      "scope": "draft",
+      "name": "MoERouterSpec",
+      "className": "MoERouterSpec",
+      "category": "Draft Node",
+      "summary": "Top-k routing on `scoring` affinities; `expert_bias` shifts selection only.",
+      "sourcePath": "specforge/config/draft/mlp/moe.py",
+      "fields": [
+        {
+          "name": "scoring",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "normalize_top_k",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "route_scale",
+          "type": "float",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "expert_bias",
+          "type": "bool",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.RetrievalHeadSpec": {
+      "id": "draft.nested.RetrievalHeadSpec",
+      "scope": "draft",
+      "name": "RetrievalHeadSpec",
+      "className": "RetrievalHeadSpec",
+      "category": "Draft Node",
+      "summary": "Low-rank candidate retrieval head for full-vocabulary serving export.",
+      "sourcePath": "specforge/config/draft/architecture/eagle3.py",
+      "fields": [
+        {
+          "name": "rank",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "num_candidates",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "draft.nested.TargetFeatureSpec": {
+      "id": "draft.nested.TargetFeatureSpec",
+      "scope": "draft",
+      "name": "TargetFeatureSpec",
+      "className": "TargetFeatureSpec",
+      "category": "Draft Node",
+      "summary": "Target intermediate feature tap contract.",
+      "sourcePath": "specforge/config/draft/architecture/features.py",
+      "fields": [
+        {
+          "name": "hidden_size",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mask_token_id",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "target_layer_ids",
+          "type": "list[int]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "hidden_source",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.Config": {
+      "id": "run.Config",
+      "scope": "run",
+      "name": "Run Config",
+      "className": "Config",
+      "category": "Root",
+      "summary": "!!! abstract \"Usage Documentation\" [Models](../concepts/models.md)",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "draft",
+          "type": "dict | str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "Canonical draft mapping or YAML/JSON path, including preset files. Its architecture selects the default objective.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "initialization",
+          "type": "InitializationConfig | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "Canonical weights-only loading: `checkpoint`, or `weights_from` (`checkpoint`, `mapping`, `allow_new`) with optional disjoint `from_target` copies. See [canonical training](../../docs/draft_training.md).",
+          "targetNode": "run.InitializationConfig",
+          "variants": []
+        },
+        {
+          "name": "resume",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "Canonical full training resume; restores structure from the checkpoint. A canonical checkpoint given in `training.resume_from` resumes the same way; if both fields are set they must agree. Excludes initialization.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "model",
+          "type": "ModelConfig",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "run.ModelConfig",
+          "variants": []
+        },
+        {
+          "name": "data",
+          "type": "DataConfig",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "run.DataConfig",
+          "variants": []
+        },
+        {
+          "name": "training",
+          "type": "TrainingConfig",
+          "required": false,
+          "default": {
+            "objective": null,
+            "objective_options": {},
+            "loss": {},
+            "weighting": null,
+            "frozen": [],
+            "num_epochs": 1,
+            "max_steps": null,
+            "total_steps": null,
+            "batch_size": 1,
+            "accumulation_steps": 1,
+            "fsdp_sharding": "SHARD_GRAD_OP",
+            "runtime": null,
+            "gradient_dtype": null,
+            "ddp_bucket_cap_mb": null,
+            "replica_check_interval": 0,
+            "optimizer": "adamw",
+            "optimizer_options": {},
+            "param_group_policy": "default",
+            "learning_rate": 0.0001,
+            "weight_decay": 0.0,
+            "lr_scheduler": "cosine",
+            "lr_scheduler_options": {},
+            "warmup_ratio": 0.015,
+            "min_lr_ratio": 0.0,
+            "max_grad_norm": 0.5,
+            "optimizer_cpu_offload": false,
+            "attention_backend": "flex_attention",
+            "tp_size": 1,
+            "sp_ulysses_size": 1,
+            "sp_ring_size": 1,
+            "dist_timeout": 10,
+            "save_interval": 0,
+            "eval_interval": 0,
+            "log_interval": 50,
+            "max_checkpoints": 0,
+            "resume_from": null,
+            "role": "all",
+            "seed": 42,
+            "anchor_sampling": "device",
+            "prompt_seed": null
+          },
+          "choices": [],
+          "description": "",
+          "targetNode": "run.TrainingConfig",
+          "variants": []
+        },
+        {
+          "name": "tracking",
+          "type": "TrackingConfig",
+          "required": false,
+          "default": {
+            "report_to": "none",
+            "wandb_project": null,
+            "wandb_name": null,
+            "wandb_key": null,
+            "wandb_offline": false,
+            "wandb_dir": null,
+            "swanlab_project": null,
+            "swanlab_name": null,
+            "swanlab_key": null,
+            "mlflow_tracking_uri": null,
+            "mlflow_experiment_name": null,
+            "mlflow_run_name": null
+          },
+          "choices": [],
+          "description": "",
+          "targetNode": "run.TrackingConfig",
+          "variants": []
+        },
+        {
+          "name": "profiling",
+          "type": "ProfilingConfig",
+          "required": false,
+          "default": {
+            "enabled": false,
+            "start_step": 30,
+            "num_steps": 4,
+            "record_shapes": false
+          },
+          "choices": [],
+          "description": "",
+          "targetNode": "run.ProfilingConfig",
+          "variants": []
+        },
+        {
+          "name": "runtime",
+          "type": "RuntimeConfig",
+          "required": false,
+          "default": {
+            "producer_lease": 8,
+            "consumer_dispatch": "round_robin",
+            "producer_concurrency": 1,
+            "in_flight_high_watermark": 256,
+            "in_flight_low_watermark": 192,
+            "resident_high_watermark_bytes": null,
+            "resident_low_watermark_bytes": null,
+            "feature_store_max_resident_bytes": null,
+            "feature_store_max_quarantined_bytes": 8589934592
+          },
+          "choices": [],
+          "description": "",
+          "targetNode": "run.RuntimeConfig",
+          "variants": []
+        },
+        {
+          "name": "deployment",
+          "type": "DeploymentConfig",
+          "required": false,
+          "default": {
+            "mode": "local_colocated",
+            "trainer": {
+              "nnodes": 1,
+              "nproc_per_node": 1,
+              "node_rank": null,
+              "master_addr": null,
+              "master_port": 29500
+            },
+            "disaggregated": null
+          },
+          "choices": [],
+          "description": "",
+          "targetNode": "run.DeploymentConfig",
+          "variants": []
+        },
+        {
+          "name": "run_id",
+          "type": "str",
+          "required": false,
+          "default": "specforge-run",
+          "choices": [],
+          "description": "Stable identifier for the run. It names checkpoints and is also the default disaggregated store namespace. Use a new value for a fresh attempt.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "output_dir",
+          "type": "str",
+          "required": false,
+          "default": "./output",
+          "choices": [],
+          "description": "Shared checkpoint, profiler, and tracker output directory. Every trainer rank must resolve it to the same location.",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.DataConfig": {
+      "id": "run.DataConfig",
+      "scope": "run",
+      "name": "DataConfig",
+      "className": "DataConfig",
+      "category": "Run Section",
+      "summary": "!!! abstract \"Usage Documentation\" [Models](../concepts/models.md)",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "train_data_path",
+          "type": "str",
+          "required": false,
+          "default": "",
+          "choices": [],
+          "description": ": online mode — raw conversation JSON/JSONL.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "prompts_path",
+          "type": "str",
+          "required": false,
+          "default": "",
+          "choices": [],
+          "description": ": online mode — already-tokenized JSONL records.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "hidden_states_path",
+          "type": "str",
+          "required": false,
+          "default": "",
+          "choices": [],
+          "description": ": offline mode — directory of precomputed hidden-state .ckpt files.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "eval_data_path",
+          "type": "str",
+          "required": false,
+          "default": "",
+          "choices": [],
+          "description": ": Reserved migration field. Online evaluation is unsupported; keep empty.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "eval_hidden_states_path",
+          "type": "str",
+          "required": false,
+          "default": "",
+          "choices": [],
+          "description": ": offline evaluation — directory of precomputed hidden-state .ckpt files.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "max_length",
+          "type": "int",
+          "required": false,
+          "default": 2048,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "chat_template",
+          "type": "str",
+          "required": false,
+          "default": "llama3",
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "is_preformatted",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "train_only_last_turn",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "build_dataset_num_proc",
+          "type": "int",
+          "required": false,
+          "default": 8,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "dataloader_num_workers",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Ordered background feature-loader workers. ``None`` uses the shared : default (4) when unspecified.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "cache_dir",
+          "type": "str",
+          "required": false,
+          "default": "./cache",
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "cache_key",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "max_prompts",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.DeploymentConfig": {
+      "id": "run.DeploymentConfig",
+      "scope": "run",
+      "name": "DeploymentConfig",
+      "className": "DeploymentConfig",
+      "category": "Run Section",
+      "summary": "User-facing launch topology for ``specforge train``.",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "mode",
+          "type": "\"local_colocated\" | \"disaggregated\"",
+          "required": false,
+          "default": "local_colocated",
+          "choices": [
+            "local_colocated",
+            "disaggregated"
+          ],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "trainer",
+          "type": "TrainerDeploymentConfig",
+          "required": false,
+          "default": {
+            "nnodes": 1,
+            "nproc_per_node": 1,
+            "node_rank": null,
+            "master_addr": null,
+            "master_port": 29500
+          },
+          "choices": [],
+          "description": "",
+          "targetNode": "run.TrainerDeploymentConfig",
+          "variants": []
+        },
+        {
+          "name": "disaggregated",
+          "type": "DisaggregatedDeploymentConfig | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "run.DisaggregatedDeploymentConfig",
+          "variants": []
+        }
+      ]
+    },
+    "run.DisaggregatedDeploymentConfig": {
+      "id": "run.DisaggregatedDeploymentConfig",
+      "scope": "run",
+      "name": "DisaggregatedDeploymentConfig",
+      "className": "DisaggregatedDeploymentConfig",
+      "category": "Run Section",
+      "summary": "Shared, non-secret topology for producer/consumer launch planning.",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "control_dir",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": ": Attempt-scoped shared directory. The launcher derives refs, manifest, : and lifecycle markers beneath it.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "consumer_state_dir",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Optional node-local root for the online consumer SQLite/WAL. When : omitted, the historical control_dir-derived path remains in use.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "inbox_server_url",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Optional rank-0 HTTP relay for per-rank online inboxes.  This removes the : shared-filesystem requirement between trainer nodes while keeping the : authority-owned source channel and SQLite/WAL on trainer node 0.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "backend",
+          "type": "\"shared_dir\" | \"mooncake\"",
+          "required": true,
+          "default": null,
+          "choices": [
+            "shared_dir",
+            "mooncake"
+          ],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "store_root",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "store_id",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "server_urls",
+          "type": "list[str]",
+          "required": false,
+          "default": [],
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "server_capture",
+          "type": "\"auto\" | \"plugin\"",
+          "required": false,
+          "default": "auto",
+          "choices": [
+            "auto",
+            "plugin"
+          ],
+          "description": ": SGLang capture uses the : ``specforge-sglang-capture`` plugin on an SGLang build with forward : observers, deferred outputs and ``--enable-return-aux-hidden-states``. : ``auto`` takes ``DISAGG_SERVER_CAPTURE`` when set, else detects the : backend: managed_local probes each capture server's interpreter while : planning; the producer reads an external server's ``/server_info``.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mooncake_metadata_server",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mooncake_master_server_addr",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mooncake_local_hostname",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mooncake_protocol",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mooncake_rdma_devices",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "producer_segment_size",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Offline Mooncake producers own ingested feature objects until the : consumer acknowledges them, so they require a positive segment. Online : capture remains server-owned and the launcher forces client segments to : zero for both SpecForge roles.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "client_buffer_size",
+          "type": "int",
+          "required": false,
+          "default": 268435456,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "receive_buffers",
+          "type": "\"pageable\" | \"pinned\" | \"cuda\"",
+          "required": false,
+          "default": "pinned",
+          "choices": [
+            "pageable",
+            "pinned",
+            "cuda"
+          ],
+          "description": ": Consumer receive buffers for Mooncake ``get_into``: ``pageable`` allocates : a fresh host tensor per feature (registered and unregistered around each : read, then copied to the device on the training stream); ``pinned`` keeps : a bounded pool of page-locked, once-registered host buffers and copies to : the device on a side stream; ``cuda`` keeps the pool on the trainer device : for device reads (Mooncake 0.3.x stages these through its client buffer).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "receive_pool_bytes",
+          "type": "int",
+          "required": false,
+          "default": 8589934592,
+          "choices": [],
+          "description": ": Retained receive-pool budget per rank; excludes output copies and overflow.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "idle_timeout_s",
+          "type": "float | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "peer_wait_timeout_s",
+          "type": "float | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "producer_hold_s",
+          "type": "float | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "async_ack",
+          "type": "bool",
+          "required": false,
+          "default": true,
+          "choices": [],
+          "description": ": Online consumer: run each optimizer boundary's durable ack (ledger : commit, feature removes, DP ack collectives over a dedicated Gloo group) : on a background thread while the next step computes. The durable marker : lags by at most one optimizer step and is flushed before every : checkpoint. Exported as ``DISAGG_ASYNC_ACK``; an explicit env value wins. : Off keeps acks synchronous on the default group (no Gloo group).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "shutdown_grace_s",
+          "type": "float",
+          "required": false,
+          "default": 30.0,
+          "choices": [],
+          "description": ": SIGTERM-to-SIGKILL grace for a plain (non-managed) supervisor teardown. : Workers translate SIGTERM into cleanup (Mooncake drains, checkpoint : flush, failure sentinels), so this window must cover that work. : managed_local supervisors use managed_local.shutdown_grace_s instead.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "managed_local",
+          "type": "ManagedLocalStackConfig | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "run.ManagedLocalStackConfig",
+          "variants": []
+        }
+      ]
+    },
+    "run.InitializationConfig": {
+      "id": "run.InitializationConfig",
+      "scope": "run",
+      "name": "InitializationConfig",
+      "className": "InitializationConfig",
+      "category": "Run Section",
+      "summary": "!!! abstract \"Usage Documentation\" [Models](../concepts/models.md)",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "checkpoint",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "weights_from",
+          "type": "WeightsFromConfig | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "run.WeightsFromConfig",
+          "variants": []
+        },
+        {
+          "name": "from_target",
+          "type": "dict | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "adapter",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.ManagedLocalCaptureServerConfig": {
+      "id": "run.ManagedLocalCaptureServerConfig",
+      "scope": "run",
+      "name": "ManagedLocalCaptureServerConfig",
+      "className": "ManagedLocalCaptureServerConfig",
+      "category": "Run Section",
+      "summary": "One SGLang capture server owned by the local supervisor.",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "port",
+          "type": "int",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "cuda_visible_devices",
+          "type": "list[str]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "python_executable",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Python from a separate SGLang environment; None uses the trainer's Python.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "tp_size",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mem_fraction_static",
+          "type": "float | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Optional server-specific override. When omitted, inherit the canonical : model.sglang_mem_fraction_static setting instead of silently shadowing it.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_backend",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "startup_timeout_s",
+          "type": "float",
+          "required": false,
+          "default": 1800.0,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "gpu_put",
+          "type": "bool | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": None selects CUDA publication in the capture worker when : mooncake.protocol is rdma explicitly, and host publication when the : protocol is left unset (CUDA publication also needs GPUDirect RDMA).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "probe_timeout_s",
+          "type": "float",
+          "required": false,
+          "default": 5.0,
+          "choices": [],
+          "description": ": SGLang's generation-based /health waits at least one second internally.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "extra_args",
+          "type": "list[str]",
+          "required": false,
+          "default": [],
+          "choices": [],
+          "description": ": SGLang CLI tokens for this server only, appended after : ``model.sglang_extra_args``.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "env",
+          "type": "dict[str, str]",
+          "required": false,
+          "default": {},
+          "choices": [],
+          "description": ": Extra environment for this server process, such as the capture : plugin's ``SGLANG_SPEC_CAPTURE_*`` knobs. Keys the launcher sets : (Mooncake, transport and device visibility) are rejected.",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.ManagedLocalMooncakeConfig": {
+      "id": "run.ManagedLocalMooncakeConfig",
+      "scope": "run",
+      "name": "ManagedLocalMooncakeConfig",
+      "className": "ManagedLocalMooncakeConfig",
+      "category": "Run Section",
+      "summary": "One loopback Mooncake master owned by the local CLI supervisor.",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "rpc_port",
+          "type": "int",
+          "required": false,
+          "default": 35551,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "metadata_port",
+          "type": "int",
+          "required": false,
+          "default": 35880,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "metrics_port",
+          "type": "int",
+          "required": false,
+          "default": 35903,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "local_hostname",
+          "type": "str",
+          "required": false,
+          "default": "127.0.0.1",
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "protocol",
+          "type": "\"tcp\" | \"rdma\" | \"nvlink\" | null",
+          "required": false,
+          "default": null,
+          "choices": [
+            "tcp",
+            "rdma",
+            "nvlink"
+          ],
+          "description": ": Transport for every owned Mooncake client. None is resolved once when : the launch plan is built: tcp on Ascend hosts and rdma everywhere else; : the launch fails when no usable HCA is found. tcp opts out of RDMA.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "rdma_devices",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": nvlink keeps captures in server GPU arenas; see arena_bytes. : Comma-separated HCAs for rdma. None selects every usable HCA of one link : layer; a listed device that is not usable is an error.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "global_segment_size_bytes",
+          "type": "int",
+          "required": false,
+          "default": 34359738368,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "arena_bytes",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Arena size: HBM each capture server reserves for capture objects. : Required with ``nvlink``. Leave room for it below ``mem_fraction_static``.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "local_buffer_size_bytes",
+          "type": "int",
+          "required": false,
+          "default": 1073741824,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "startup_timeout_s",
+          "type": "float",
+          "required": false,
+          "default": 60.0,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "probe_timeout_s",
+          "type": "float",
+          "required": false,
+          "default": 5.0,
+          "choices": [],
+          "description": ": Budget for one readiness probe, capped by the remaining startup timeout.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "default_kv_lease_ttl_ms",
+          "type": "int | null",
+          "required": false,
+          "default": 500,
+          "choices": [],
+          "description": ": Master key-lease TTL (ms) forwarded to ``mooncake_master : --default_kv_lease_ttl``. The consumer's teardown drain allows about : 19.5s for leases to settle. Keep the managed-local default at 500ms so : normal shutdown does not spend several seconds waiting for an expired : read lease; set null to inherit Mooncake's server default.",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.ManagedLocalStackConfig": {
+      "id": "run.ManagedLocalStackConfig",
+      "scope": "run",
+      "name": "ManagedLocalStackConfig",
+      "className": "ManagedLocalStackConfig",
+      "category": "Run Section",
+      "summary": "Opt-in ownership of a complete single-node online capture stack.",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "trainer_cuda_visible_devices",
+          "type": "list[str]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mooncake",
+          "type": "ManagedLocalMooncakeConfig",
+          "required": false,
+          "default": {
+            "rpc_port": 35551,
+            "metadata_port": 35880,
+            "metrics_port": 35903,
+            "local_hostname": "127.0.0.1",
+            "protocol": null,
+            "rdma_devices": null,
+            "global_segment_size_bytes": 34359738368,
+            "arena_bytes": null,
+            "local_buffer_size_bytes": 1073741824,
+            "startup_timeout_s": 60.0,
+            "probe_timeout_s": 5.0,
+            "default_kv_lease_ttl_ms": 500
+          },
+          "choices": [],
+          "description": "",
+          "targetNode": "run.ManagedLocalMooncakeConfig",
+          "variants": []
+        },
+        {
+          "name": "capture_servers",
+          "type": "list[ManagedLocalCaptureServerConfig]",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": "run.ManagedLocalCaptureServerConfig",
+          "variants": []
+        },
+        {
+          "name": "shutdown_grace_s",
+          "type": "float",
+          "required": false,
+          "default": 30.0,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.ModelConfig": {
+      "id": "run.ModelConfig",
+      "scope": "run",
+      "name": "ModelConfig",
+      "className": "ModelConfig",
+      "category": "Run Section",
+      "summary": "!!! abstract \"Usage Documentation\" [Models](../concepts/models.md)",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "target_model_path",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "target_backend",
+          "type": "\"sglang\"",
+          "required": false,
+          "default": "sglang",
+          "choices": [
+            "sglang"
+          ],
+          "description": ": Online capture always runs on an external SGLang server; the in-process : HF/custom target backends were removed with the server-only cutover, so : configs naming them fail at load instead of being silently ignored.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "shard_target_output",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": ": Retained for offline/config migration only. The server-only online path : transports complete feature records and does not shard target outputs in : the trainer.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "input_modality",
+          "type": "str",
+          "required": false,
+          "default": "text",
+          "choices": [],
+          "description": ": Input family consumed by the capture provider. Built-in algorithms support : text only; unsupported modalities fail during application resolution.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "trust_remote_code",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "use_liger_kernel",
+          "type": "bool | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Liger kernels for RMSNorm and SwiGLU. ``None`` (auto) uses them on a : CUDA/ROCm trainer when the objective declares ``liger_by_default`` and : the draft's dense FFNs use silu/swish; ``true`` uses them for any : objective and fails when the trainer device or the activation cannot : run them; ``false`` keeps the PyTorch modules.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "use_fused_conv",
+          "type": "bool | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Triton kernel for grouped causal convolutions (DFlash2). ``None`` (auto) : uses it when the draft has such a convolution and the trainer supports : it (CUDA/ROCm, FP16/BF16/FP32, power-of-two group size up to 1024); : ``true`` fails when it cannot be used; ``false`` keeps the eager one.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "embedding_key",
+          "type": "str",
+          "required": false,
+          "default": "model.embed_tokens.weight",
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "lm_head_key",
+          "type": "str",
+          "required": false,
+          "default": "lm_head.weight",
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "vocab_mapping_path",
+          "type": "str",
+          "required": false,
+          "default": "",
+          "choices": [],
+          "description": ": t2d/d2t vocab-mapping tensor file for the draft (\"\" = model has none).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "load_target_embedding",
+          "type": "bool",
+          "required": false,
+          "default": true,
+          "choices": [],
+          "description": ": copy the frozen target embedding into the draft before training.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "torch_dtype",
+          "type": "\"bfloat16\" | \"float16\" | \"float32\"",
+          "required": false,
+          "default": "bfloat16",
+          "choices": [
+            "bfloat16",
+            "float16",
+            "float32"
+          ],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "cache_dir",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "tokenizer_pad_token_id",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": DFlash-family and P-EAGLE mask token. ``None`` resolves it from the : draft config, then the target tokenizer. : Explicit tokenizer padding ID for released targets whose tokenizer : metadata omits it or whose padding row is outside the unpadded vocab.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_attention_backend",
+          "type": "str",
+          "required": false,
+          "default": "flashinfer",
+          "choices": [],
+          "description": ": SGLang target-engine tuning. Ignored by hf/custom backends.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_mem_fraction_static",
+          "type": "float",
+          "required": false,
+          "default": 0.4,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_disable_radix_cache",
+          "type": "bool",
+          "required": false,
+          "default": true,
+          "choices": [],
+          "description": ": Keep the historical managed-local behavior by default. Hybrid targets : such as Inkling require the radix tree and can opt back in explicitly. : Disabling it is also required for hybrid linear-attention/Mamba targets : on ROCm, whose mamba radix-cache ``extra_buffer`` strategy asserts : CUDA/MUSA/NPU (FLA) at server init.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_context_length",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_enable_nccl_nvls",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_enable_symm_mem",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_enable_torch_compile",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_enable_dp_attention",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_enable_dp_lm_head",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_ep_size",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_max_running_requests",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_max_total_tokens",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_dp_size",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_moe_a2a_backend",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_moe_runner_backend",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_page_size",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_quantization",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_fp4_gemm_runner_backend",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_mamba_radix_cache_strategy",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_max_mamba_cache_size",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_swa_full_tokens_ratio",
+          "type": "float | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_mamba_full_memory_ratio",
+          "type": "float | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_max_prefill_tokens",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Positive token budget of one SGLang prefill batch.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_linear_attn_prefill_backend",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Kernel backend for linear-attention (GDN/KDA) prefill in hybrid targets.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_fp8_gemm_backend",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Blockwise FP8 GEMM runner, rendered as ``--fp8-gemm-backend``.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_disable_cuda_graph",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": ": Pass SGLang's ``--disable-cuda-graph`` (decode and prefill graphs).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sglang_extra_args",
+          "type": "list[str]",
+          "required": false,
+          "default": [],
+          "choices": [],
+          "description": ": Further SGLang CLI tokens appended to every managed-local capture : server, one flag or value per item. Flags the launcher or another : ``sglang_*`` field already renders are rejected.",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.ProfilingConfig": {
+      "id": "run.ProfilingConfig",
+      "scope": "run",
+      "name": "ProfilingConfig",
+      "className": "ProfilingConfig",
+      "category": "Run Section",
+      "summary": "Per-rank PyTorch trace window in completed optimizer steps.",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "enabled",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "start_step",
+          "type": "int",
+          "required": false,
+          "default": 30,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "num_steps",
+          "type": "int",
+          "required": false,
+          "default": 4,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "record_shapes",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.RuntimeConfig": {
+      "id": "run.RuntimeConfig",
+      "scope": "run",
+      "name": "RuntimeConfig",
+      "className": "RuntimeConfig",
+      "category": "Run Section",
+      "summary": "Streaming bounds shared by unified disaggregated producer roles.",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "producer_lease",
+          "type": "int",
+          "required": false,
+          "default": 8,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "consumer_dispatch",
+          "type": "\"round_robin\" | \"cost_balanced\" | \"two_window_bucketed\" | \"two_window_joint_balanced\"",
+          "required": false,
+          "default": "round_robin",
+          "choices": [
+            "round_robin",
+            "cost_balanced",
+            "two_window_bucketed",
+            "two_window_joint_balanced"
+          ],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "producer_concurrency",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "in_flight_high_watermark",
+          "type": "int",
+          "required": false,
+          "default": 256,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "in_flight_low_watermark",
+          "type": "int",
+          "required": false,
+          "default": 192,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "resident_high_watermark_bytes",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "resident_low_watermark_bytes",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "feature_store_max_resident_bytes",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "feature_store_max_quarantined_bytes",
+          "type": "int",
+          "required": false,
+          "default": 8589934592,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.TrackingConfig": {
+      "id": "run.TrackingConfig",
+      "scope": "run",
+      "name": "TrackingConfig",
+      "className": "TrackingConfig",
+      "category": "Run Section",
+      "summary": "Optional experiment tracking behind the trainer's logger seam.",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "report_to",
+          "type": "\"none\" | \"wandb\" | \"tensorboard\" | \"swanlab\" | \"mlflow\"",
+          "required": false,
+          "default": "none",
+          "choices": [
+            "none",
+            "wandb",
+            "tensorboard",
+            "swanlab",
+            "mlflow"
+          ],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "wandb_project",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "wandb_name",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "wandb_key",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "wandb_offline",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "wandb_dir",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "swanlab_project",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "swanlab_name",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "swanlab_key",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mlflow_tracking_uri",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mlflow_experiment_name",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mlflow_run_name",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.TrainerDeploymentConfig": {
+      "id": "run.TrainerDeploymentConfig",
+      "scope": "run",
+      "name": "TrainerDeploymentConfig",
+      "className": "TrainerDeploymentConfig",
+      "category": "Run Section",
+      "summary": "Process topology used by the unified CLI launcher.",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "nnodes",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "nproc_per_node",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "node_rank",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Node-local identity. Shared multi-node configs normally provide this : through ``specforge train --node-rank`` instead.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "master_addr",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "master_port",
+          "type": "int",
+          "required": false,
+          "default": 29500,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.TrainingConfig": {
+      "id": "run.TrainingConfig",
+      "scope": "run",
+      "name": "TrainingConfig",
+      "className": "TrainingConfig",
+      "category": "Run Section",
+      "summary": "!!! abstract \"Usage Documentation\" [Models](../concepts/models.md)",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "objective",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "objective_options",
+          "type": "dict",
+          "required": false,
+          "default": {},
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "loss",
+          "type": "dict",
+          "required": false,
+          "default": {},
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "weighting",
+          "type": "dict | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "frozen",
+          "type": "list[str]",
+          "required": false,
+          "default": [],
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "num_epochs",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "max_steps",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "total_steps",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "batch_size",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "accumulation_steps",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "fsdp_sharding",
+          "type": "\"SHARD_GRAD_OP\" | \"FULL_SHARD\" | \"NO_SHARD\"",
+          "required": false,
+          "default": "SHARD_GRAD_OP",
+          "choices": [
+            "SHARD_GRAD_OP",
+            "FULL_SHARD",
+            "NO_SHARD"
+          ],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "runtime",
+          "type": "\"fsdp\" | \"fsdp2\" | null",
+          "required": false,
+          "default": null,
+          "choices": [
+            "fsdp",
+            "fsdp2"
+          ],
+          "description": ": The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which : stores the trainable draft in fp32 (the masters), computes in : ``model.torch_dtype``, and accumulates and reduces gradients in fp32 by : default (or ``model.torch_dtype`` via ``training.gradient_dtype``), : driving registry-built optimizers directly. ``fsdp`` (DDP for : ``NO_SHARD``, FSDP1 otherwise) is the previous runtime: it stores the : trainable draft in ``model.torch_dtype``, accumulates and reduces : gradients in it, and keeps fp32 masters in the optimizer. A run that : resumes an ``fsdp`` checkpoint has to name one of the two.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "gradient_dtype",
+          "type": "\"bfloat16\" | \"float16\" | \"float32\" | null",
+          "required": false,
+          "default": null,
+          "choices": [
+            "bfloat16",
+            "float16",
+            "float32"
+          ],
+          "description": ": Optional gradient accumulation and reduction dtype override. ``None`` : follows the runtime default (``model.torch_dtype`` for ``fsdp``, : ``float32`` for ``fsdp2``). Under ``fsdp2``, setting this to : ``model.torch_dtype`` (e.g. ``bfloat16``) avoids 2x unsharded fp32 : gradient buffers across micro-batches and gives FSDP1 parity.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "ddp_bucket_cap_mb",
+          "type": "float | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "replica_check_interval",
+          "type": "int",
+          "required": false,
+          "default": 0,
+          "choices": [],
+          "description": ": ``fsdp2`` with ``NO_SHARD`` only: every that many optimizer steps, stop : the run when the ranks' copies of a trainable parameter differ. ``NO_SHARD`` : never resynchronizes the copies, so they stay equal only while every rank : computes bit-identical updates. 0 never checks.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "optimizer",
+          "type": "str",
+          "required": false,
+          "default": "adamw",
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "optimizer_options",
+          "type": "dict",
+          "required": false,
+          "default": {},
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "param_group_policy",
+          "type": "str",
+          "required": false,
+          "default": "default",
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "learning_rate",
+          "type": "float",
+          "required": false,
+          "default": 0.0001,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "weight_decay",
+          "type": "float",
+          "required": false,
+          "default": 0.0,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "lr_scheduler",
+          "type": "str",
+          "required": false,
+          "default": "cosine",
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "lr_scheduler_options",
+          "type": "dict",
+          "required": false,
+          "default": {},
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "warmup_ratio",
+          "type": "float",
+          "required": false,
+          "default": 0.015,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "min_lr_ratio",
+          "type": "float",
+          "required": false,
+          "default": 0.0,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "max_grad_norm",
+          "type": "float",
+          "required": false,
+          "default": 0.5,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "optimizer_cpu_offload",
+          "type": "bool",
+          "required": false,
+          "default": false,
+          "choices": [],
+          "description": ": Keep FP32 Adam masters and moments on CPU while the trainable draft : remains on the accelerator.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "attention_backend",
+          "type": "\"eager\" | \"sdpa\" | \"flex_attention\" | \"fa\" | \"usp\"",
+          "required": false,
+          "default": "flex_attention",
+          "choices": [
+            "eager",
+            "sdpa",
+            "flex_attention",
+            "fa",
+            "usp"
+          ],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "tp_size",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": ": Trainer tensor parallelism. The unified runtime currently requires one; : target-model TP belongs to external or managed capture servers.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sp_ulysses_size",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "sp_ring_size",
+          "type": "int",
+          "required": false,
+          "default": 1,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "dist_timeout",
+          "type": "int",
+          "required": false,
+          "default": 10,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "save_interval",
+          "type": "int",
+          "required": false,
+          "default": 0,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "eval_interval",
+          "type": "int",
+          "required": false,
+          "default": 0,
+          "choices": [],
+          "description": ": Run a full evaluation pass every N optimizer steps (0 = disabled).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "log_interval",
+          "type": "int",
+          "required": false,
+          "default": 50,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "max_checkpoints",
+          "type": "int",
+          "required": false,
+          "default": 0,
+          "choices": [],
+          "description": ": CheckpointManager rotation: keep the newest N checkpoints (0 = keep all).",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "resume_from",
+          "type": "str | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": resume target: a checkpoint dir / file:// URI / run root.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "role",
+          "type": "\"auto\" | \"all\" | \"producer\" | \"consumer\"",
+          "required": false,
+          "default": "all",
+          "choices": [
+            "auto",
+            "all",
+            "producer",
+            "consumer"
+          ],
+          "description": ": ``all`` is an offline colocated run. Online runs launch producer and : consumer as separate ``specforge train`` processes with the same config : and different roles.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "seed",
+          "type": "int",
+          "required": false,
+          "default": 42,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "anchor_sampling",
+          "type": "\"device\" | \"host\"",
+          "required": false,
+          "default": "device",
+          "choices": [
+            "device",
+            "host"
+          ],
+          "description": ": Where block objectives (DFlash, DFlash2, Domino, DSpark, DSpine) : draw their anchors. ``device`` samples in the forward from the global : generator. ``host`` samples before the batch is placed, from ``seed``, : the sample's id and the epoch, so a sample's anchors do not depend on its : rank, its padding or the data-parallel size. Same sampling law; other : draws, so switching changes a run's trajectory, and a resume must keep : the mode and the seed (the checkpoint records both). Reproducible across : launches only where sample ids are.",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "prompt_seed",
+          "type": "int | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": ": Deterministic online prompt ordering. ``None`` preserves the historical : behavior of using the run RNG seed for both model and prompt sampling.",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    },
+    "run.WeightsFromConfig": {
+      "id": "run.WeightsFromConfig",
+      "scope": "run",
+      "name": "WeightsFromConfig",
+      "className": "WeightsFromConfig",
+      "category": "Run Section",
+      "summary": "!!! abstract \"Usage Documentation\" [Models](../concepts/models.md)",
+      "sourcePath": "specforge/config/schema.py",
+      "fields": [
+        {
+          "name": "checkpoint",
+          "type": "str",
+          "required": true,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "mapping",
+          "type": "dict | null",
+          "required": false,
+          "default": null,
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        },
+        {
+          "name": "allow_new",
+          "type": "list[str]",
+          "required": false,
+          "default": [],
+          "choices": [],
+          "description": "",
+          "targetNode": null,
+          "variants": []
+        }
+      ]
+    }
+  }
+}
