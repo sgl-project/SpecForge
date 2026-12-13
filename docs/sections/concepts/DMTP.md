@@ -20,6 +20,7 @@ Start with [speculative decoding](./speculative_decoding.md) for the common
 verification procedure. [DFlash2](./DFlash2.md) describes one of the parallel
 draft architectures that can be used inside DMTP.
 
+[Paper](https://arxiv.org/html/2611.37561) ·
 [Method blog](https://sylvan820.github.io/D-MTP/) ·
 [Training implementation](#training) ·
 [Inference implementation](https://github.com/Sylvan820/sglang-dmtp/tree/dmtp-qsa-four-slot-20261113) ·
