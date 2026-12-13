@@ -8,7 +8,11 @@ from dataclasses import fields
 from transformers import PreTrainedConfig
 
 from specforge.config.draft import DraftConfig
-from specforge.config.draft.codec import decode_config, encode_config
+from specforge.config.draft.codec import (
+    decode_config,
+    encode_config,
+    fill_absent_spec_defaults,
+)
 
 # HF and artifact metadata are separated from the canonical payload. Unknown saved keys
 # still reach the strict codec rather than becoming arbitrary HF attributes.
@@ -173,5 +177,6 @@ class SpecForgeDraftConfig(PreTrainedConfig):
                 metadata[key] = kwargs.pop(key)
         if kwargs and not return_unused:
             raise ValueError(f"unknown configuration overrides: {sorted(kwargs)}")
+        values = fill_absent_spec_defaults(values)
         config = cls(decode_config(values), **metadata)
         return (config, kwargs) if return_unused else config

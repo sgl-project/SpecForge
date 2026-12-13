@@ -346,11 +346,15 @@ def dmtp_config_to_draft_config(raw: Mapping[str, Any]) -> DraftConfig:
             drop_anchor=False,
         )
 
-    shift_label = _pick(("sample_from_anchor", "shift_label"), dc, raw, default=False)
-    if shift_label is not False:
-        raise ValueError(
-            f"sglang-dmtp does not support shift_label=True (got {shift_label!r})"
-        )
+    # A false flag must not mask a true alias at either level.
+    for prefix, section in (("dflash_config.", dc), ("", raw)):
+        for key in ("sample_from_anchor", "shift_label"):
+            value = section.get(key)
+            if value is not None and value is not False:
+                raise ValueError(
+                    "sglang-dmtp does not support shift_label=True "
+                    f"(got {prefix}{key}={value!r})"
+                )
     spec_config = DFlash2Spec(
         block=AnchoredBlockSpec(block_size=block_size, shift_label=False),
         target_features=TargetFeatureSpec(

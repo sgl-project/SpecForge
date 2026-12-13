@@ -278,6 +278,23 @@ class SGLangDMTPConverterTest(unittest.TestCase):
                         atol=0,
                     )
 
+    def test_import_checks_all_shift_flags(self):
+        raw = _qwen4_golden()
+        raw["dflash_config"].update(sample_from_anchor=False, shift_label=False)
+        raw.update(sample_from_anchor=False, shift_label=False)
+        self.assertFalse(dmtp_config_to_draft_config(raw).spec_config.block.shift_label)
+        for path in (
+            "dflash_config.sample_from_anchor",
+            "dflash_config.shift_label",
+            "sample_from_anchor",
+            "shift_label",
+        ):
+            with self.subTest(path=path):
+                bad = copy.deepcopy(raw)
+                _set_path(bad, path, True)
+                with self.assertRaisesRegex(ValueError, "shift_label=True"):
+                    dmtp_config_to_draft_config(bad)
+
     def test_qwen4_golden_contract_and_key_guards(self):
         q4 = _qwen4_golden()
         q4_cfg = dmtp_config_to_draft_config(q4)
