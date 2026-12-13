@@ -39,7 +39,7 @@ The supported capture setup uses this SGLang revision with
 Torch 2.14.1 and Transformers 5.19.0. SpecForge does not install SGLang as a
 package dependency. They can run in the same environment;
 the server remains a separate process. Separate environments are also supported
-through `capture_servers[].python_executable`. The plugin itself does not import the main SpecForge package. Optional
+through `capture_servers[].python_executable`. Ordinary capture does not import the main SpecForge package. Optional
 `mtp_hidden` capture consumes SGLang's native
 `--enable-return-mtp-hidden-states` output (`LogitsProcessorOutput.mtp_hidden_states`)
 directly. See [DMTP training](../../docs/sections/concepts/DMTP.md#training)

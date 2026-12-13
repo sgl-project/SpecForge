@@ -212,6 +212,8 @@ class CaptureObserver:
         aux = logits_output.hidden_states
         last_hidden = logits_output.last_hidden_states
         mtp_hidden = getattr(logits_output, "mtp_hidden_states", None)
+        frozen_mtp = self.runtime.mtp_capture
+        reqs = {req.rid: req for req in batch.reqs}
         batch_error = None
         if logits_output.hidden_states_token_indices is not None:
             batch_error = "the forward kept a subset of hidden-state rows"
@@ -225,7 +227,8 @@ class CaptureObserver:
         available = {
             ARTIFACT_AUX: aux is not None,
             ARTIFACT_LAST_HIDDEN: last_hidden is not None,
-            ARTIFACT_MTP_HIDDEN: mtp_hidden is not None,
+            ARTIFACT_MTP_HIDDEN: mtp_hidden is not None
+            or (frozen_mtp is not None and last_hidden is not None),
         }
         checked = []
         for item in items:
@@ -240,8 +243,27 @@ class CaptureObserver:
                             "--enable-return-aux-hidden-states and "
                             "--return-hidden-states-mode full; mtp_hidden additionally "
                             "requires --enable-return-mtp-hidden-states and "
-                            "--disable-radix-cache"
+                            "--disable-radix-cache, or SPECFORGE_MTP_MODEL_PATH"
                         ),
+                    )
+                elif (
+                    mtp_hidden is None
+                    and frozen_mtp is not None
+                    and ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
+                    and (item.prefix_len != 0 or item.length != item.prompt_len)
+                ):
+                    item = dataclasses.replace(
+                        item,
+                        error="frozen MTP capture requires one complete, uncached prefill",
+                    )
+                elif (
+                    mtp_hidden is None
+                    and frozen_mtp is not None
+                    and ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
+                    and getattr(reqs[item.rid], "multimodal_inputs", None) is not None
+                ):
+                    item = dataclasses.replace(
+                        item, error="frozen MTP capture supports text-only requests"
                     )
             checked.append(item)
         has_mtp_request = any(
@@ -249,6 +271,19 @@ class CaptureObserver:
             and ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
             for item in checked
         )
+        if has_mtp_request and mtp_hidden is None and frozen_mtp is not None:
+            mtp_hidden = torch.zeros_like(last_hidden)
+            for item in checked:
+                if item.error is not None or ARTIFACT_MTP_HIDDEN not in (
+                    item.spec.get("features") or {}
+                ):
+                    continue
+                req = reqs[item.rid]
+                ids = torch.tensor(
+                    req.origin_input_ids, device=last_hidden.device, dtype=torch.long
+                )
+                rows = slice(item.start, item.start + item.length)
+                mtp_hidden[rows] = frozen_mtp(ids, last_hidden[rows])
         return CaptureDeviceOutput.from_rows(
             self.runtime,
             checked,
@@ -693,6 +728,7 @@ class CaptureRuntime:
         self._partials: Dict[str, _PartialCapture] = {}
         self.pending = PendingCaptures(self, max_pending_batches)
         self.mtp_hidden_enabled = False
+        self.mtp_capture = None
         self.observer = CaptureObserver(self)
 
     def _clear_partial(self, rid: str) -> None:
@@ -759,6 +795,26 @@ def install(scheduler) -> CaptureRuntime:
     runtime.mtp_hidden_enabled = bool(
         getattr(features, "enable_return_mtp_hidden_states", False)
     )
+    mtp_path = os.environ.get("SPECFORGE_MTP_MODEL_PATH")
+    if mtp_path and runtime.is_writer and not runtime.mtp_hidden_enabled:
+        if chunked_prefill_size != -1:
+            raise RuntimeError(
+                "SPECFORGE_MTP_MODEL_PATH requires --chunked-prefill-size -1; "
+                "native --enable-return-mtp-hidden-states supports contiguous chunks"
+            )
+        from specforge.inference.mtp_capture import FrozenMTPCapture
+
+        target_path = model_runner.model_config.model_path
+        if os.path.realpath(mtp_path) != os.path.realpath(target_path):
+            raise ValueError(
+                "SPECFORGE_MTP_MODEL_PATH must match the served target checkpoint"
+            )
+        runtime.mtp_capture = FrozenMTPCapture.from_pretrained(
+            mtp_path,
+            device=model_runner.device,
+            dtype=model_runner.dtype,
+        )
+        runtime.mtp_hidden_enabled = True
     model_runner.forward_observer = runtime.observer
     scheduler.output_streamer.spec_capture_results = runtime.results
     scheduler._specforge_capture_runtime = runtime

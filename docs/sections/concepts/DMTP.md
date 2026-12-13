@@ -101,8 +101,8 @@ SGLang natively computes the shifted post-norm MTP states when launched with
 model's shared embeddings, `lm_head`, KV pool allocator, TP sharding, MoE, and
 quantization support without enabling speculative decoding. The
 `specforge-sglang-capture` plugin reads `logits_output.mtp_hidden_states`
-directly inside `CaptureObserver` with zero dependency on the main `specforge`
-package.
+directly inside `CaptureObserver`; native capture has zero dependency on the
+main `specforge` package.
 
 ### Capture server setup
 
@@ -209,6 +209,29 @@ and example configuration (`examples/configs/online/disaggregated/external/qwen3
 ```bash
 specforge train -c examples/configs/online/disaggregated/external/qwen3.6-27b-dmtp.yaml
 ```
+
+#### Ascend NPU
+
+In your online training configuration, select FSDP1, SDPA, eager loss, and
+pageable host receive buffers over TCP. Keep the control and consumer-state
+directories on local POSIX storage.
+
+For an Ascend SGLang build without `--enable-return-mtp-hidden-states`, put the
+SpecForge checkout and `plugins/sglang-spec-capture` on the server's `PYTHONPATH`.
+Then replace that flag in the launch above with:
+
+```bash
+export SPECFORGE_MTP_MODEL_PATH=/path/to/Qwen3.6-27B
+export MC_FORCE_TCP=1
+```
+
+Add `--device npu --dtype bfloat16 --attention-backend ascend
+--mamba-ssm-dtype bfloat16 --disable-cuda-graph` to the server command, then run
+`specforge train` with that configuration.
+The frozen fallback supports text-only, dense Qwen3.5/3.6 checkpoints with one
+native MTP layer and default RoPE; it requires unchunked prefill and takes no
+effect when native MTP output is available. BF16 GDN state is needed on 910B3;
+validate numerical parity before changing it.
 
 ### Offline preparation and training
 

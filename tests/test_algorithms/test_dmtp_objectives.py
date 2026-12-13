@@ -25,6 +25,14 @@ from specforge.modeling.draft.models import build_draft_model
 from tests.test_modeling.test_canonical_dmtp import model_config as dmtp_model_config
 
 
+def _npu_available():
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(torch, "npu") and torch.npu.is_available()
+
+
 def _dmtp_server_capture_draft():
     """DMTP draft whose mtp_features width matches target_directory hidden_size=32."""
     draft = dmtp_model_config()
@@ -496,6 +504,49 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
                                 rtol=tol,
                                 msg=name,
                             )
+
+
+class DMTPNPUOnlineTest(unittest.TestCase):
+    @unittest.skipUnless(_npu_available(), "requires an Ascend NPU")
+    def test_dflash2_mtp_objective_forward_backward(self):
+        torch.manual_seed(3)
+        draft = _dual_anchor_dflash2_dmtp_draft(block_size=5)
+        model = build_draft_model(
+            draft, backend="sdpa", device="npu", dtype=torch.bfloat16
+        )
+        runtime = build_objective_model(
+            model,
+            options={
+                "num_anchors": 3,
+                "selector_warmup_ratio": 0.0,
+                "selector_ramp_ratio": 0.0,
+            },
+            loss={"fused": False},
+        )
+        seq_len = 12
+        batch = {
+            "input_ids": torch.arange(seq_len, device="npu").unsqueeze(0),
+            "loss_mask": torch.ones((1, seq_len), device="npu", dtype=torch.long),
+            "hidden_states": torch.randn(
+                1, seq_len, 64, device="npu", dtype=torch.bfloat16
+            ),
+            "mtp_hidden_states": torch.randn(
+                1, seq_len, 32, device="npu", dtype=torch.bfloat16
+            ),
+        }
+        batch["loss_mask"][:, 0] = 0
+        result = runtime(batch, step=0, total_steps=2)
+        self.assertTrue(torch.isfinite(result.loss))
+        result.loss.backward()
+        for name in (
+            "mtp_fusion.up.weight",
+            "candidate_selector.successor_codebook",
+            "backbone.layers.0.attention_conv.kernel_projection.weight",
+        ):
+            grad = model.get_parameter(name).grad
+            self.assertIsNotNone(grad, name)
+            self.assertTrue(torch.isfinite(grad).all(), name)
+            self.assertGreater(grad.abs().sum().item(), 0.0, name)
 
 
 if __name__ == "__main__":
