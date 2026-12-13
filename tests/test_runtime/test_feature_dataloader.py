@@ -1012,6 +1012,88 @@ class TestFeatureDataLoader(unittest.TestCase):
         self.assertEqual(queue.depth(), 2)
         self.assertEqual(store.health()["active_leases"], 0)
 
+    def test_prefetch_wait_producer_records_full_wait(self):
+        import specforge.runtime.data_plane.feature_dataloader as loader_module
+
+        class _GatedQueue(SampleRefQueue):
+            def __init__(self, entered, release):
+                super().__init__()
+                self._entered, self._release, self._calls = entered, release, 0
+
+            def get_interruptible(self, n, *, stop_event):
+                self._calls += 1
+                if self._calls == 2:
+                    self._entered.set()
+                    self._release.wait(timeout=2.0)
+                if stop_event.is_set():
+                    return []
+                return super().get(n, timeout_s=0.0)
+
+        store = LocalFeatureStore("st")
+
+        def put_pair(prefix):
+            return [
+                store.put(
+                    {"x": torch.tensor([i])},
+                    sample_id=f"{prefix}_{i}",
+                    metadata={"run_id": "run"},
+                )
+                for i in range(2)
+            ]
+
+        for name, poll_s, delay_s, min_s in (
+            ("sub_poll", 0.30, 0.03, 0.015),
+            ("multi_poll", 0.04, 0.075, 0.06),
+        ):
+            with self.subTest(case=name):
+                entered, release = threading.Event(), threading.Event()
+                queue = _GatedQueue(entered, release)
+                queue.put(put_pair(name))
+                loader = FeatureDataLoader(store, queue, batch_size=1, num_workers=1)
+                timer = threading.Timer(delay_s, release.set)
+                with mock.patch.object(loader_module, "_PREFETCH_POLL_S", poll_s):
+                    it = iter(loader)
+                    try:
+                        next(it)  # warm up worker and fetch pool
+                        self.assertTrue(entered.wait(timeout=2.0))
+                        loader.perf_counters_snapshot(reset=True)
+                        timer.start()
+                        started = time.perf_counter()
+                        next(it)
+                        elapsed = time.perf_counter() - started
+                        snap = loader.perf_counters_snapshot(reset=True)
+                    finally:
+                        timer.cancel()
+                        release.set()
+                        loader.close()
+                        it.close()
+                self.assertGreaterEqual(snap["wait_producer_s"], min_s)
+                self.assertLess(
+                    abs(elapsed - (snap["wait_producer_s"] + snap["wait_fetch_s"])),
+                    0.015,
+                )
+
+        # Warm buffer hit (already prefetched) records 0 producer wait.
+        warm_queue = SampleRefQueue()
+        warm_queue.put(put_pair("warm"))
+        warm_loader = FeatureDataLoader(store, warm_queue, batch_size=1, num_workers=2)
+        it = iter(warm_loader)
+        try:
+            next(it)
+            state = warm_loader._prefetch_state
+            deadline = time.monotonic() + 2.0
+            while state.buffer.qsize() < 1 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertGreaterEqual(state.buffer.qsize(), 1)
+            warm_loader.perf_counters_snapshot(reset=True)
+            next(it)
+            self.assertEqual(
+                warm_loader.perf_counters_snapshot()["wait_producer_s"], 0.0
+            )
+        finally:
+            warm_loader.close()
+            it.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
