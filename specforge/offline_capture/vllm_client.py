@@ -3,9 +3,9 @@
 vLLM can save a target model's intermediate hidden states with its
 ``extract_hidden_states`` speculative method and ``ExampleHiddenStatesConnector``
 (see vLLM's ``docs/features/speculative_decoding/extract_hidden_states.md``).
-Each completion request then writes one safetensors file holding
-``hidden_states`` ``[num_tokens, num_layers, hidden_size]`` and ``token_ids``,
-and returns its path in ``kv_transfer_params["hidden_states_path"]``.
+Each completion request writes one safetensors file holding ``hidden_states``
+``[num_tokens, num_layers, hidden_size]`` and ``token_ids``, and returns its
+path in ``kv_transfer_params["hidden_states_path"]``.
 
 This client sends one ``max_tokens=1`` completion per sample, reads the file
 from the shared storage path, and yields the same ``aux_hidden_states`` source
@@ -17,8 +17,12 @@ Layer ids: SpecForge's ``target_layer_ids`` name the output of target layer
 ``eagle_aux_hidden_state_layer_ids`` name the residual stream before layer
 ``i``, so the server is launched with ``k + 1`` (:func:`vllm_aux_layer_ids`).
 
-vLLM saves pre-norm states only, so algorithms that also persist the post-norm
-final hidden state (EAGLE3, DSpark) are not supported here.
+Supported scenarios: offline preparation of pure pre-norm auxiliary-feature
+drafts (standard DFlash, DFlash2, Domino, and DSpine with
+``hidden_source=None`` and without MTP conditioning or last-hidden losses).
+Algorithms requiring post-norm final hidden states (EAGLE3, EAGLE4, P-EAGLE,
+DSpark, or KL loss), native MTP states (MTP, DMTP), or hyper-connection
+``hidden_source`` taps require the SGLang capture plugin.
 """
 
 from __future__ import annotations
@@ -26,11 +30,13 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 __all__ = [
     "VllmOfflineCaptureClient",
+    "validate_vllm_capture_support",
     "vllm_aux_layer_ids",
     "vllm_server_args",
 ]
@@ -41,14 +47,52 @@ def vllm_aux_layer_ids(capture_layers):
     layers = [int(layer) for layer in capture_layers]
     if not layers or any(layer < 0 for layer in layers):
         raise ValueError(f"capture layers must be non-negative, got {layers}")
+    if any(a >= b for a, b in zip(layers, layers[1:])):
+        raise ValueError(f"capture layers must be strictly increasing, got {layers}")
     return [layer + 1 for layer in layers]
+
+
+def validate_vllm_capture_support(
+    layout,
+    *,
+    capture_layers,
+    mtp_hidden_size=None,
+    target_hidden_source=None,
+):
+    """Validate that an offline capture plan is supported by the vLLM backend."""
+    unsupported = [
+        name
+        for name, value in (
+            ("last_hidden_feature", layout.last_hidden_feature),
+            ("mtp_hidden_feature", layout.mtp_hidden_feature),
+        )
+        if value is not None
+    ]
+    if unsupported or mtp_hidden_size is not None:
+        raise ValueError(
+            "the vLLM capture backend only provides auxiliary hidden states, "
+            f"while capture method {layout.capture_method!r} also needs "
+            f"{unsupported or ['mtp_hidden_feature']}. Use the SGLang capture "
+            "plugin for this algorithm."
+        )
+    if target_hidden_source is not None:
+        raise ValueError(
+            "the vLLM capture backend only captures standard pre-layer "
+            "residual states (hidden_source=None), got "
+            f"target_hidden_source={target_hidden_source!r}. Use the SGLang "
+            "capture plugin for hyper-connection hidden sources."
+        )
+    if layout.aux_feature is None:
+        raise ValueError("the vLLM capture backend needs an aux_feature layout")
+    vllm_aux_layer_ids(capture_layers)
+    return tuple(int(layer) for layer in capture_layers)
 
 
 def vllm_server_args(capture_layers, shared_storage_path, served_model_name=None):
     """``vllm serve`` arguments that capture ``capture_layers``.
 
     vLLM may report a resolved local path instead of a hub id in
-    ``/v1/models``; ``served_model_name`` keeps the name the client checks.
+    ``/v1/models``. ``served_model_name`` keeps the name the client checks.
     """
     speculative = {
         "method": "extract_hidden_states",
@@ -83,12 +127,33 @@ def _get_models(url, timeout):
     return response.json()
 
 
-def _post(url, body, timeout):
-    import requests
+class _SessionPost:
+    """One keep-alive ``requests.Session`` per worker thread."""
 
-    response = requests.post(f"{url}/v1/completions", json=body, timeout=timeout)
-    response.raise_for_status()
-    return response.json()
+    def __init__(self) -> None:
+        self._local = threading.local()
+        self._sessions: list = []
+        self._lock = threading.Lock()
+
+    def __call__(self, url, body, timeout):
+        if "session" not in self._local.__dict__:
+            import requests
+
+            session = requests.Session()
+            self._local.session = session
+            with self._lock:
+                self._sessions.append(session)
+        response = self._local.session.post(
+            f"{url}/v1/completions", json=body, timeout=timeout
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def close(self) -> None:
+        with self._lock:
+            sessions, self._sessions = self._sessions, []
+        for session in sessions:
+            session.close()
 
 
 def _load(path):
@@ -99,24 +164,48 @@ def _load(path):
     """
     from safetensors.torch import load_file
 
-    with open(path + ".lock") as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)
-        return load_file(path, device="cpu")
+    lock_path = path + ".lock"
+    try:
+        with open(lock_path) as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            return load_file(path, device="cpu")
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"cannot open {exc.filename or lock_path!r} returned by vLLM. "
+            "Ensure the client shares the server's shared_storage_path mount "
+            "and keep ExampleHiddenStatesConnector's default "
+            "use_synchronization_lock=True."
+        ) from exc
 
 
 def _remove(path):
-    for name in (path, path + ".lock"):
-        try:
-            os.remove(name)
-        except FileNotFoundError:
-            pass
+    """Delete a connector file and its lock after waiting for any active writer."""
+    lock_path = path + ".lock"
+    try:
+        with open(lock_path) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            try:
+                os.remove(lock_path)
+            except FileNotFoundError:
+                pass
+            return
+    except FileNotFoundError:
+        pass
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 class VllmOfflineCaptureClient:
-    """Capture DFlash-style auxiliary features from vLLM servers.
+    """Capture DFlash-style auxiliary features from external ``vllm serve`` servers.
 
     The client must see the server's ``shared_storage_path`` (same host, or a
-    shared filesystem): it reads and then deletes each returned file.
+    shared filesystem). Each returned file is read and then deleted.
     """
 
     def __init__(
@@ -128,6 +217,8 @@ class VllmOfflineCaptureClient:
         layout,
         target_hidden_size,
         mtp_hidden_size=None,
+        target_hidden_source=None,
+        max_input_length=None,
         timeout_s=300.0,
         max_concurrency=64,
         models_fn=None,
@@ -142,32 +233,33 @@ class VllmOfflineCaptureClient:
             raise ValueError("capture timeout must be positive")
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be positive")
-        unsupported = [
-            name
-            for name, value in (
-                ("last_hidden_feature", layout.last_hidden_feature),
-                ("mtp_hidden_feature", layout.mtp_hidden_feature),
-            )
-            if value is not None
-        ]
-        if unsupported or mtp_hidden_size is not None:
-            raise ValueError(
-                f"the vLLM capture backend only provides auxiliary hidden states; "
-                f"capture method {layout.capture_method!r} also needs "
-                f"{unsupported or ['mtp_hidden_feature']}. Use the SGLang capture "
-                "plugin for this algorithm."
-            )
-        if layout.aux_feature is None:
-            raise ValueError("the vLLM capture backend needs an aux_feature layout")
+        if int(target_hidden_size) <= 0:
+            raise ValueError("target_hidden_size must be positive")
+        if max_input_length is not None and int(max_input_length) <= 0:
+            raise ValueError("max_input_length must be positive")
+        self.max_input_length = (
+            None if max_input_length is None else int(max_input_length)
+        )
+        self.layers = validate_vllm_capture_support(
+            layout,
+            capture_layers=capture_layers,
+            mtp_hidden_size=mtp_hidden_size,
+            target_hidden_source=target_hidden_source,
+        )
         self.layout = layout
-        self.layers = tuple(int(layer) for layer in capture_layers)
         self.hidden_size = int(target_hidden_size)
         self.timeout_s = timeout_s
-        self._post = post_fn or _post
+        if post_fn is None:
+            self._session_post = _SessionPost()
+            self._post = self._session_post
+        else:
+            self._session_post = None
+            self._post = post_fn
         self._load = load_fn or _load
         self._remove = remove_fn or _remove
         models_fn = models_fn or _get_models
         self.model_names = []
+        self.max_model_lens = []
         for url in self.urls:
             models = models_fn(url, timeout_s).get("data") or []
             match = [
@@ -176,10 +268,25 @@ class VllmOfflineCaptureClient:
             if not match:
                 served = [(m.get("id"), m.get("root")) for m in models]
                 raise ValueError(
-                    f"{url}: serves {served}, expected {target_model_path!r}; "
-                    f"launch vLLM with --served-model-name {target_model_path}"
+                    f"{url}: serves {served}, expected {target_model_path!r}. "
+                    f"Launch vLLM with --served-model-name {target_model_path}"
                 )
-            self.model_names.append(match[0]["id"])
+            card = match[0]
+            raw_max_len = card.get("max_model_len")
+            server_max_len = None if raw_max_len is None else int(raw_max_len)
+            if (
+                self.max_input_length is not None
+                and server_max_len is not None
+                and server_max_len <= self.max_input_length
+            ):
+                raise ValueError(
+                    f"{url}: max_model_len={server_max_len} cannot fit "
+                    f"max_length={self.max_input_length} with max_tokens=1. "
+                    "Launch vLLM with --max-model-len at least "
+                    f"{self.max_input_length + 2}."
+                )
+            self.model_names.append(card["id"])
+            self.max_model_lens.append(server_max_len)
         self._executor = ThreadPoolExecutor(
             max_workers=max_concurrency, thread_name_prefix="vllm-capture"
         )
@@ -188,6 +295,12 @@ class VllmOfflineCaptureClient:
 
     def _capture_one(self, server, ids):
         url, model = self.urls[server], self.model_names[server]
+        limit = self.max_model_lens[server]
+        if limit is not None and len(ids) >= limit:
+            raise ValueError(
+                f"{url}: prompt length {len(ids)} requires max_model_len > "
+                f"{len(ids)} for max_tokens=1, got max_model_len={limit}"
+            )
         body = {
             "model": model,
             "prompt": list(ids),
@@ -198,9 +311,9 @@ class VllmOfflineCaptureClient:
         path = (response.get("kv_transfer_params") or {}).get("hidden_states_path")
         if not path:
             raise RuntimeError(
-                f"{url}: response has no kv_transfer_params.hidden_states_path; "
-                "launch vLLM with the extract_hidden_states speculative method and "
-                "ExampleHiddenStatesConnector (see vllm_server_args)"
+                f"{url}: response has no kv_transfer_params.hidden_states_path. "
+                "Launch vLLM with the extract_hidden_states speculative method and "
+                "ExampleHiddenStatesConnector (see vllm_server_args)."
             )
         return path
 
@@ -217,7 +330,7 @@ class VllmOfflineCaptureClient:
         if tuple(hidden.shape) != expected:
             raise RuntimeError(
                 f"{url}: hidden_states shape {tuple(hidden.shape)}, expected "
-                f"{expected}; launch vLLM with eagle_aux_hidden_state_layer_ids="
+                f"{expected}. Launch vLLM with eagle_aux_hidden_state_layer_ids="
                 f"{vllm_aux_layer_ids(self.layers)}"
             )
         # [T, layers, H] -> [1, T, layers * H], layers in capture order.
@@ -225,7 +338,7 @@ class VllmOfflineCaptureClient:
 
     @contextmanager
     def capture_rows(self, input_ids, *, sample_ids):
-        """Yield one feature dict per row; files are deleted after reading."""
+        """Yield one feature dict per row and remove temporary files afterwards."""
         if self._closed:
             raise RuntimeError("offline capture client is closed")
         if len(input_ids) != len(sample_ids) or len(set(sample_ids)) != len(sample_ids):
@@ -235,19 +348,20 @@ class VllmOfflineCaptureClient:
             return
         if any(not row for row in input_ids):
             raise ValueError("capture rows must contain at least one token")
-        server = self._next_server % len(self.urls)
-        self._next_server += 1
-        futures = [
-            self._executor.submit(self._capture_one, server, ids) for ids in input_ids
-        ]
-        paths, errors = [], []
-        for future in futures:
-            try:
-                paths.append(future.result())
-            except Exception as exc:  # collect all, then clean up what exists
-                paths.append(None)
-                errors.append(exc)
+        base = self._next_server
+        servers = [(base + idx) % len(self.urls) for idx in range(len(input_ids))]
+        self._next_server = (base + len(input_ids)) % len(self.urls)
+        futures = []
         try:
+            for server, ids in zip(servers, input_ids):
+                futures.append(self._executor.submit(self._capture_one, server, ids))
+            paths, errors = [], []
+            for future in futures:
+                try:
+                    paths.append(future.result())
+                except Exception as exc:  # collect all, then clean up what exists
+                    paths.append(None)
+                    errors.append(exc)
             if errors:
                 raise RuntimeError(
                     f"vLLM capture failed for {len(errors)} of {len(input_ids)} "
@@ -255,17 +369,25 @@ class VllmOfflineCaptureClient:
                 ) from errors[0]
             rows = [
                 self._features(self.urls[server], path, ids)
-                for path, ids in zip(paths, input_ids)
+                for server, path, ids in zip(servers, paths, input_ids)
             ]
             yield rows
         finally:
-            for path in paths:
+            for future in futures:
+                future.cancel()
+            active = [f for f in futures if not f.cancelled()]
+            for future in sorted(active, key=lambda f: not f.done()):
+                if future.exception() is not None:
+                    continue
+                path = future.result()
                 if path is not None:
                     self._remove(path)
 
     def close(self):
         if not self._closed:
             self._executor.shutdown(wait=True)
+            if self._session_post is not None:
+                self._session_post.close()
             self._closed = True
 
     def __enter__(self):

@@ -99,19 +99,26 @@ The service still runs SGLang's normal prefill/logits path with
 
 ## Capture with vLLM
 
-For algorithms whose offline features are auxiliary hidden states only
-(`dflash`, `dflash2` and `domino`), a stock vLLM server can produce the same
-files without SGLang or Mooncake. vLLM's `extract_hidden_states` speculative
-method and `ExampleHiddenStatesConnector` save each request's hidden states to
-a safetensors file; the client reads it from the shared storage path, checks
-the tokens and shape, writes the usual `.ckpt` record and deletes the file.
-EAGLE3 and DSpark also persist the post-norm final hidden state, which vLLM
-does not export, so they still need the SGLang plugin.
+For offline algorithms that only consume standard pre-norm auxiliary hidden
+states (`dflash`, `dflash2`, `domino`, and `dspine` with `hidden_source: null`
+and without `mtp` conditioning or last-hidden losses such as KL), an external
+`vllm serve` endpoint can produce the same `.ckpt` records without SGLang or
+Mooncake. vLLM's `extract_hidden_states` speculative method and
+`ExampleHiddenStatesConnector` write each request's hidden states to a
+safetensors file. The client reads it from the shared storage path, verifies
+the token IDs and tensor shape, writes the offline `.ckpt` record, and deletes
+the temporary file.
 
-`target_layer_ids` name the output of layer `k`; vLLM's
-`eagle_aux_hidden_state_layer_ids` name the input of layer `i`, so the server is
-launched with `k + 1`. The preparation script prints the exact flags. For
-`specforge/config/draft/presets/qwen3-4b-dflash.yaml` (layers 1, 9, 17, 25, 33):
+Algorithms that require the post-norm final hidden state (`eagle3`, `eagle4`,
+`peagle`, `dspark`, or KL loss), native MTP states (`mtp` and `dmtp`), or
+hyper-connection `hidden_source` taps are not exported by stock vLLM and still
+require the SGLang capture plugin.
+
+`target_layer_ids` name the output of layer `k`, whereas vLLM's
+`eagle_aux_hidden_state_layer_ids` name the input before layer `i`, so the
+server is launched with `k + 1`. The preparation script prints the exact flags.
+For `specforge/config/draft/presets/qwen3-4b-dflash.yaml` (layers 1, 9, 17, 25,
+33):
 
 ```bash
 vllm serve Qwen/Qwen3-4B --port 8000 --served-model-name Qwen/Qwen3-4B \
@@ -129,14 +136,21 @@ python scripts/prepare_hidden_states.py --capture-backend vllm \
   --chat-template qwen --max-length 3072 --batch-size 32
 ```
 
-- `--served-model-name` must equal `--target-model-path`: the client checks
-  `/v1/models`, and vLLM may otherwise report a resolved local path.
-- The client must see `shared_storage_path` (same host, or a shared
-  filesystem). A RAM filesystem such as `/dev/shm` is fastest. Keep the
-  connector's default `use_synchronization_lock`; the client waits on each
-  file's lock until the server has finished writing it.
-- vLLM cannot report which layers it captures, so the client checks the layer
-  count, hidden size and token ids of every file. Use the printed flags.
-- Each batch is sent as concurrent `max_tokens=1` completions, so vLLM's
-  scheduler batches the prefills. Resume, worker sharding and output layout are
-  the same as above.
+- `--served-model-name` must match `--target-model-path`. The client checks
+  `/v1/models`, and vLLM may otherwise report a resolved local snapshot path.
+- The client must access `shared_storage_path` on the same host or a shared
+  filesystem. A RAM filesystem such as `/dev/shm` is fastest. Keep the
+  connector's default `use_synchronization_lock` enabled so the client waits on
+  each file's lock until the server finishes writing it.
+- vLLM does not report which layer indices it captures over HTTP, so the client
+  validates the layer count, hidden size, and token IDs of every file. Launch
+  the server with the flags printed by the script.
+- If you pass `--max-model-len` to `vllm serve`, set it strictly above
+  `--max-length` (at least `--max-length + 2`, for example `3088` for
+  `--max-length 3072`). Unlike SGLang's `max_new_tokens=0` prefill path, vLLM
+  completions require `max_tokens=1` with `num_speculative_tokens=1`, and the
+  client rejects servers whose `/v1/models` `max_model_len` cannot fit a
+  full-length sample.
+- Each batch is sent as concurrent `max_tokens=1` completions and distributed
+  across all configured `--server-urls`, allowing vLLM's scheduler to batch
+  prefills. Resume, worker sharding, and output layout match the SGLang path.

@@ -1,10 +1,11 @@
-"""Dependency-lazy access to plugin-based offline feature preparation."""
+"""Client-side offline hidden-state preparation against capture servers."""
 
 from importlib import import_module
 
 _MODULES = {
     "OfflineCaptureClient": "client",
     "VllmOfflineCaptureClient": "vllm_client",
+    "validate_vllm_capture_support": "vllm_client",
     "vllm_server_args": "vllm_client",
 }
 __all__ = list(_MODULES)

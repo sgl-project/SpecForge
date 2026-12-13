@@ -319,6 +319,8 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
         args = SimpleNamespace(
             server_urls=["http://capture"],
             target_model_path="target",
+            capture_backend="sglang",
+            max_length=2048,
             capture_timeout=30.0,
         )
         # Mismatched mtp_features.hidden_size (48 != target 32) raises before connecting.
