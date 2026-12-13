@@ -223,10 +223,14 @@ class TestRegenerationGuards(TestCase):
                 )
             ]
         )
+        calls = []
+
+        def create(**kwargs):
+            calls.append(kwargs)
+            return response
+
         client = SimpleNamespace(
-            chat=SimpleNamespace(
-                completions=SimpleNamespace(create=lambda **kwargs: response)
-            )
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
         )
 
         with patch("scripts.regenerate_train_data.OpenAI", return_value=client):
@@ -238,6 +242,10 @@ class TestRegenerationGuards(TestCase):
 
         self.assertEqual(result["status"], "skipped")
         self.assertIn("thinking marker", result["error"])
+        self.assertEqual(
+            calls[0]["extra_body"]["chat_template_kwargs"],
+            {"enable_thinking": False, "thinking": False},
+        )
 
     def test_save_reasoning_sets_contract_and_strips_history_reasoning(self):
         args = SimpleNamespace(
@@ -297,8 +305,8 @@ class TestRegenerationGuards(TestCase):
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(
-            calls[0]["extra_body"]["chat_template_kwargs"]["enable_thinking"],
-            True,
+            calls[0]["extra_body"]["chat_template_kwargs"],
+            {"enable_thinking": True, "thinking": True},
         )
         history_assistant = calls[1]["messages"][1]
         self.assertEqual(history_assistant["content"], "first answer")
