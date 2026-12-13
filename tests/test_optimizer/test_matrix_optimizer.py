@@ -767,9 +767,11 @@ class CanonicalGoldenPartitionManifestTest(unittest.TestCase):
         moe_spec = MoEFFNSpec(
             num_experts=4,
             num_experts_per_tok=2,
-            experts=MoEExpertSpec(intermediate_size=16, hidden_act="silu", gated=True),
+            experts=MoEExpertSpec(
+                intermediate_size=16, hidden_act="silu", gated=True, swiglu_limit=None
+            ),
             shared_expert=MoEExpertSpec(
-                intermediate_size=16, hidden_act="silu", gated=True
+                intermediate_size=16, hidden_act="silu", gated=True, swiglu_limit=None
             ),
             shared_expert_gate=True,
             router=MoERouterSpec(

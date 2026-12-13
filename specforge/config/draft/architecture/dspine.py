@@ -34,6 +34,8 @@ class DSpineSpec(ArchitectureSpec):
 
     def __post_init__(self):
         validate_anchored_inputs(self.block, self.target_features)
+        if self.block.shift_label:
+            raise ValueError("DSpine requires block.shift_label=False")
         if type(self.injection) is not AdjacentInjectionSpec:
             raise ValueError("injection must be an AdjacentInjectionSpec")
 
