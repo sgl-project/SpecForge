@@ -14,6 +14,7 @@ from specforge.checkpoint.formats.sglang.models.qwen3_5 import (
 from specforge.config.draft.codec import parse_draft
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.logits import MuPLogitTransformSpec
+from specforge.config.draft.residual import GatedHCResidualSpec
 from specforge.config.draft.rope import MultiAxisRoPESpec
 from tests.test_config.draft_fixtures import draft_config
 from tests.test_config.test_draft_mtp_spec import mtp_config
@@ -265,3 +266,42 @@ class ServingBoundariesTest(unittest.TestCase):
                 )
                 for key, value in payload["dflash_config"].items():
                     self.assertEqual(fields["dflash_config"][key], value, key)
+
+    def test_rejects_gated_hc_and_mlp_output_clip(self):
+        base = dflash2_config(bound=True)
+        hc = replace(
+            base,
+            residual_config=GatedHCResidualSpec(
+                num_streams=4,
+                lowrank=8,
+                rms_eps=1e-6,
+                per_branch_norm=True,
+                weight_offset=1,
+                final_mixer=True,
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "gated_hc"):
+            convert_config(hc)
+
+        clipped = replace(
+            base,
+            layer_configs={
+                name: replace(layer, mlp_output_clip=1000.0)
+                for name, layer in base.layer_configs.items()
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "mlp_output_clip"):
+            convert_config(clipped)
+
+        with_source = replace(
+            base,
+            spec_config=replace(
+                base.spec_config,
+                target_features=replace(
+                    base.spec_config.target_features,
+                    hidden_source="post_next_hc_mix",
+                ),
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "hidden_source"):
+            convert_config(with_source)

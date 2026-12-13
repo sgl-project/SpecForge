@@ -114,9 +114,9 @@ def _gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
     dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     try:
         sp_group = dist.group.WORLD
-        ring_group = dist.new_group(ranks=[rank])
+        ring_groups = [dist.new_group(ranks=[member]) for member in range(world_size)]
         sp = SequenceParallel(
-            ring_group=ring_group,
+            ring_group=ring_groups[rank],
             ulysses_group=sp_group,
             sequence_group=sp_group,
         )
@@ -153,8 +153,13 @@ def _gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
             rope_theta=10000.0, partial_rotary_factor=1.0, interleaved=False
         )
 
-        if mode in ("gqa_std", "gqa_kv_repeat"):
-            num_kv_heads = 2 if mode == "gqa_std" else 1
+        if mode in (
+            "gqa_std",
+            "gqa_kv_repeat",
+            "gqa_head_mask",
+            "gqa_tensor_head_mask",
+        ):
+            num_kv_heads = 1 if mode == "gqa_kv_repeat" else 2
             attn_cfg = GQASpec(
                 num_attention_heads=4,
                 num_key_value_heads=num_kv_heads,
@@ -252,6 +257,34 @@ def _gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
                 active_blocks=keep,
             ),
         )
+        ref_layout = layout
+        if mode in ("gqa_head_mask", "gqa_tensor_head_mask"):
+            # Heads 0 and 3 see context. Only the second shard sees slot 0.
+            blocks = layout.context_blocks
+
+            def visible(b, h, q, k):
+                return (
+                    blocks(b, h, q, k)
+                    & ((h == 0) | (h == 3) | (k >= ctx_full))
+                    & ((h >= 2) | (q % block_size != 0))
+                )
+
+            full_mask = blocks.compute_visibility().expand(-1, 4, -1, -1).clone()
+            full_mask[:, 1:3, :, :ctx_full] = False
+            full_mask[:, :2, ::block_size, :] = False
+            ref_layout = AttentionLayout(
+                query_positions=q_pos, key_positions=k_pos, visibility=full_mask
+            )
+            layout = (
+                ref_layout
+                if mode == "gqa_tensor_head_mask"
+                else AttentionLayout(
+                    query_positions=q_pos,
+                    key_positions=k_pos,
+                    visibility=visible,
+                    active_queries=blocks.compute_active_queries(),
+                )
+            )
         grad_out_full = torch.randn(batch, q_full, hidden_size)
 
         # Reference full-sequence forward & backward
@@ -262,7 +295,7 @@ def _gloo_worker(rank: int, world_size: int, port: int, mode: str) -> None:
             torch.cat((full_sin_ctx, full_sin_q), dim=1),
         )
         with AttentionPreparationScope() as scope:
-            ref_prep = ref_attn.prepare(layout, scope, batch_size=batch)
+            ref_prep = ref_attn.prepare(ref_layout, scope, batch_size=batch)
         ref_out = ref_attn(
             ref_h,
             attention=ref_prep,
@@ -431,7 +464,14 @@ class USPAttentionBackendUnitTest(unittest.TestCase):
             )
 
     def test_gloo_2rank_gqa_mla_kv_repeat_and_sharded_gather_parity(self):
-        for mode in ("gather_rows", "gqa_std", "gqa_kv_repeat", "mla"):
+        for mode in (
+            "gather_rows",
+            "gqa_std",
+            "gqa_kv_repeat",
+            "gqa_head_mask",
+            "gqa_tensor_head_mask",
+            "mla",
+        ):
             with self.subTest(mode=mode):
                 mp.spawn(
                     _gloo_worker,

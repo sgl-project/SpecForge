@@ -52,13 +52,17 @@ class DraftBackbone(nn.Module):
         self,
         layers: Sequence[nn.Module],
         *,
-        final_norm: nn.Module,
+        final_norm: nn.Module | None,
         rotary: Sequence[nn.Module | None],
         residual: ResidualStreams,
     ):
         super().__init__()
         if not layers or len(rotary) != len(layers):
             raise ValueError("backbone requires layers and one rotary entry per layer")
+        if final_norm is None and not residual.skips_final_norm:
+            raise ValueError(
+                "backbone requires final_norm unless residual skips final norm"
+            )
         self.layers = nn.ModuleList(layers)
         self.final_norm = final_norm
         self.rotary = nn.ModuleList(rotary)
@@ -136,11 +140,16 @@ class DraftBackbone(nn.Module):
             layer_output=output,
         )
 
-    def finalize(self, state: BackboneState) -> Tensor:
+    def finalize(
+        self, state: BackboneState, *, return_readout: bool = False
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """Final hidden states; `return_readout` adds the final norm's input."""
         self._check_state(state)
         if state.next_layer != self.num_layers:
             raise ValueError("finalize requires every layer to have run")
-        return self.final_norm(self.residual.reduce(state.hidden))
+        readout = self.residual.reduce(state.hidden)
+        output = readout if self.final_norm is None else self.final_norm(readout)
+        return (output, readout) if return_readout else output
 
     def forward(
         self,
@@ -148,7 +157,9 @@ class DraftBackbone(nn.Module):
         layer_inputs: Sequence[LayerInputs],
         *,
         return_routing: bool = False,
-    ) -> Tensor | tuple[Tensor, tuple[ExpertRouting, ...]]:
+        return_readout: bool = False,
+    ) -> Tensor | tuple:
+        """Hidden states, then the readout and the routing in that order when requested."""
         state = self.begin(hidden, layer_inputs)
         routing: list[ExpertRouting] = []
         for layer in self.layers:
@@ -160,5 +171,8 @@ class DraftBackbone(nn.Module):
             state = self.run_next_layer(state, **layer_kwargs)
             if return_routing and isinstance(state.layer_output, MoELayerOutput):
                 routing.append(state.layer_output.routing)
-        output = self.finalize(state)
-        return (output, tuple(routing)) if return_routing else output
+        output = self.finalize(state, return_readout=return_readout)
+        if not return_routing:
+            return output
+        outputs = output if return_readout else (output,)
+        return (*outputs, tuple(routing))

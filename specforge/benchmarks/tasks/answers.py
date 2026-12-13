@@ -24,6 +24,12 @@ REASON_STEP_BY_STEP = (
 )
 
 _NUMBER = re.compile(r"[-+]?\d*\.?\d+(?:e[-+]?\d+)?", re.IGNORECASE)
+_GROUPED_NUMBER = re.compile(
+    # A complete scalar or a numeric TeX argument; commas in a tuple delimit entries.
+    r"(?:^|(?<=\{))[-+]?\d{1,3}(?:,\d{3})+(?:\.\d*)?(?:e[-+]?\d+)?"
+    r"(?=(?:_(?:\d+|\{\d+\}))?(?:\}|$))",
+    re.IGNORECASE,
+)
 _CODE_BLOCK = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
 _FUNCTION = re.compile(r"(def\s+\w+\s*\(.*?)(?=\n\S|\Z)", re.DOTALL)
 
@@ -67,12 +73,19 @@ def extract_final_number(text: str) -> Optional[str]:
     return extract_last_number(text)
 
 
+def _normalize_number(answer: str) -> str:
+    answer = answer.strip().rstrip(".")
+    if "," not in answer:
+        return answer
+    return _GROUPED_NUMBER.sub(lambda match: match[0].replace(",", ""), answer)
+
+
 def numbers_equal(prediction: Optional[str], label: Optional[str]) -> bool:
     """Compare two answers as numbers, falling back to normalized strings."""
     if prediction is None or label is None:
         return False
-    pred = prediction.strip().replace(",", "").rstrip(".")
-    ref = label.strip().replace(",", "").rstrip(".")
+    pred = _normalize_number(prediction)
+    ref = _normalize_number(label)
     if pred == ref:
         return True
     try:
@@ -87,18 +100,19 @@ def normalize_math(answer: str) -> str:
     text = re.sub(r"\\text\{([^}]*)\}", r"\1", text)
     text = text.replace("\\left", "").replace("\\right", "")
     text = text.replace("\\!", "").replace("\\,", "").replace("\\;", "")
-    text = text.replace("$", "").replace(" ", "")
+    # Drop an escaped dollar sign whole; removing only "$" leaves a backslash.
+    text = text.replace("\\$", "").replace("$", "").replace(" ", "")
+    # Degree markers, as in the reference MATH answer normalization.
+    text = re.sub(r"\^\{\\circ\}|\^\\circ", "", text)
     text = re.sub(r"\\dfrac|\\tfrac", r"\\frac", text)
-    text = text.rstrip(".")
+    text = _normalize_number(text)
     return text.lower()
 
 
 def math_answers_equal(prediction: Optional[str], label: Optional[str]) -> bool:
     if prediction is None or label is None:
         return False
-    if numbers_equal(prediction, label):
-        return True
-    return normalize_math(prediction) == normalize_math(label)
+    return numbers_equal(normalize_math(prediction), normalize_math(label))
 
 
 def extract_choice(text: str, choices: str = "ABCD") -> Optional[str]:

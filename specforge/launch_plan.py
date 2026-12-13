@@ -649,6 +649,10 @@ def _capture_flags(server_capture: str, contract) -> tuple[str, ...]:
         "--return-hidden-states-mode",
         "full",
     ]
+    if contract.target_hidden_source is not None:
+        flags.extend(
+            ("--return-aux-hidden-state-source", contract.target_hidden_source)
+        )
     if contract.mtp_hidden_size is not None:
         flags.append("--enable-return-mtp-hidden-states")
     return tuple(flags)

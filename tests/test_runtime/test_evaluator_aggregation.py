@@ -188,6 +188,61 @@ class TestEvaluatorAggregation(unittest.TestCase):
         self.assertEqual(_evaluate([]), {})
         self.assertEqual(_evaluate([], batches=None), {})
 
+    def test_integer_loss_denominators_keep_float64_precision(self):
+        large = 2**24
+        results = [
+            ObjectiveResult(
+                numerator=torch.tensor(loss * count, dtype=torch.int64),
+                denominator=torch.tensor(count, dtype=torch.int64),
+            )
+            for loss, count in ((1, large + 1), (0, large))
+        ]
+        self.assertEqual(
+            _evaluate(results)["eval/avg_loss"], (large + 1) / (2 * large + 1)
+        )
+
+    def test_runner_npu_float64_sum_gathers_bytes_and_sums_on_host(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import torch.distributed as dist
+
+        from specforge.training.runner import DataParallelRunner
+
+        runner = object.__new__(DataParallelRunner)
+        runner.backend = SimpleNamespace(process_group=object())
+        runner._world_size = lambda: 2
+        runner._device = lambda: SimpleNamespace(type="npu")
+
+        local = torch.tensor([float(2**24 + 1), 1.5], dtype=torch.float64)
+        peer = torch.tensor([float(2**24), 2.25], dtype=torch.float64)
+        peer_bytes = peer.contiguous().view(torch.uint8).flatten()
+
+        def fake_gather(gathered, packed, *, group):
+            self.assertIs(group, runner.backend.process_group)
+            n = packed.numel()
+            gathered[:n].copy_(packed)
+            gathered[n:].copy_(peer_bytes)
+
+        with (
+            mock.patch.object(torch.Tensor, "to", lambda self, *_, **__: self),
+            mock.patch.object(
+                dist, "all_gather_into_tensor", side_effect=fake_gather
+            ) as gather_mock,
+            mock.patch.object(dist, "all_reduce") as reduce_mock,
+        ):
+            reduced = runner.reduce_sum(local)
+
+        gather_mock.assert_called_once()
+        reduce_mock.assert_not_called()
+        self.assertEqual(reduced.dtype, torch.float64)
+        torch.testing.assert_close(
+            reduced,
+            torch.tensor([float(2 * 2**24 + 1), 3.75], dtype=torch.float64),
+            rtol=0,
+            atol=0,
+        )
+
     def test_counts_accumulate_in_float64(self):
         # float32 accumulation stalls at 2**24 (x+1 == x), which would report a
         # perfect 1.0 here; float64 keeps the counts exact.

@@ -571,12 +571,14 @@ class Trainer:
             sharding_strategy=fsdp_sharding,
             ddp_bucket_cap_mb=ddp_bucket_cap_mb,
         )
+        runtime_options: dict[str, object] = {}
         if runtime.name == "fsdp":
             backend_class = FSDPTrainingBackend
         elif runtime.name == "fsdp2":
             from specforge.training.backends.fsdp2 import FSDP2TrainingBackend
 
             backend_class = FSDP2TrainingBackend
+            runtime_options["replica_check_interval"] = runtime.replica_check_interval
         else:
             raise ValueError(f"unknown training runtime {runtime.name!r}")
         backend = backend_class(
@@ -586,6 +588,7 @@ class Trainer:
             optimizer_spec=optimizer_spec,
             scheduler_spec=scheduler_spec,
             max_grad_norm=max_grad_norm,
+            **runtime_options,
         )
         # FSDP-wrap the composite model and build the optimizer over the inner draft
         # AFTER wrapping; the runner MUST run forward through the wrapped module so

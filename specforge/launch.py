@@ -564,6 +564,7 @@ def _assemble_server_rollout_workers(
     num_rollout_workers: int,
     feature_source,
     mtp_hidden_size: Optional[int] = None,
+    target_hidden_source: Optional[str] = None,
 ):
     """Build workers over injected SGLang-server ref sources only."""
 
@@ -596,6 +597,7 @@ def _assemble_server_rollout_workers(
         draft_vocab_size=draft_vocab_size,
         vocab_map_version=vocab_map_version,
         mtp_hidden_size=mtp_hidden_size,
+        target_hidden_source=target_hidden_source,
     )
     return [
         RolloutWorker(
@@ -915,6 +917,7 @@ def build_disagg_online_producer(
     aux_hidden_state_layer_ids=None,
     vocab_map_version: Optional[str] = None,
     mtp_hidden_size: Optional[int] = None,
+    target_hidden_source: Optional[str] = None,
     num_rollout_workers: int = 1,
     feature_source=None,
     lease: int = 8,
@@ -1088,6 +1091,7 @@ def build_disagg_online_producer(
         aux_hidden_state_layer_ids=aux_hidden_state_layer_ids,
         vocab_map_version=vocab_map_version,
         mtp_hidden_size=mtp_hidden_size,
+        target_hidden_source=target_hidden_source,
         num_rollout_workers=num_rollout_workers,
     )
     if not workers:

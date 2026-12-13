@@ -20,7 +20,10 @@ def dflash2(**overrides):
         **dict(
             block=AnchoredBlockSpec(block_size=16),
             target_features=TargetFeatureSpec(
-                hidden_size=32, mask_token_id=31, target_layer_ids=(1, 4, 7)
+                hidden_size=32,
+                mask_token_id=31,
+                target_layer_ids=(1, 4, 7),
+                hidden_source=None,
             ),
             selector_rank=8,
             selector_top_k=4,
@@ -186,24 +189,36 @@ class ArchitectureSpecsTest(unittest.TestCase):
 
     def test_target_feature_order_and_width(self):
         node = TargetFeatureSpec(
-            hidden_size=32, mask_token_id=0, target_layer_ids=(1, 4, 7)
+            hidden_size=32,
+            mask_token_id=0,
+            target_layer_ids=(1, 4, 7),
+            hidden_source=None,
         )
         self.assertEqual(node.target_layer_ids, (1, 4, 7))
         self.assertEqual(node.input_width(), 96)
         for value in ([], (), (True,), (-1,), ("1",), [1, 2], (7, 1, 7)):
             with self.assertRaisesRegex(ValueError, "target_layer_ids"):
                 TargetFeatureSpec(
-                    hidden_size=32, mask_token_id=0, target_layer_ids=value
+                    hidden_size=32,
+                    mask_token_id=0,
+                    target_layer_ids=value,
+                    hidden_source=None,
                 )
         for value in (True, -1, 0.0, "0", None):
             with self.assertRaisesRegex(ValueError, "mask_token_id"):
                 TargetFeatureSpec(
-                    hidden_size=32, mask_token_id=value, target_layer_ids=(1,)
+                    hidden_size=32,
+                    mask_token_id=value,
+                    target_layer_ids=(1,),
+                    hidden_source=None,
                 )
         for value in (True, 0, -1, 32.0, "32", None):
             with self.assertRaisesRegex(ValueError, "target_features.hidden_size"):
                 TargetFeatureSpec(
-                    hidden_size=value, mask_token_id=0, target_layer_ids=(1,)
+                    hidden_size=value,
+                    mask_token_id=0,
+                    target_layer_ids=(1,),
+                    hidden_source=None,
                 )
 
     def test_architectures_compose_nodes_without_inheriting_each_other(self):
@@ -226,7 +241,10 @@ class ArchitectureSpecsTest(unittest.TestCase):
         fields.update(
             block=AnchoredBlockSpec(block_size=16),
             target_features=TargetFeatureSpec(
-                hidden_size=32, mask_token_id=31, target_layer_ids=(1,)
+                hidden_size=32,
+                mask_token_id=31,
+                target_layer_ids=(1,),
+                hidden_source=None,
             ),
         )
         for name in ("conv_kernel_size", "ce_weight", "replacement_probability"):
@@ -245,7 +263,10 @@ class ArchitectureSpecsTest(unittest.TestCase):
                 DFlashSpec(
                     block=block,
                     target_features=TargetFeatureSpec(
-                        hidden_size=32, mask_token_id=0, target_layer_ids=(1,)
+                        hidden_size=32,
+                        mask_token_id=0,
+                        target_layer_ids=(1,),
+                        hidden_source=None,
                     ),
                     mtp=None,
                 )

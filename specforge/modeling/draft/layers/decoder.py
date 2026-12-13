@@ -2,7 +2,7 @@
 
 from torch import Tensor, nn
 
-from specforge.config.draft._validation import positive_int
+from specforge.config.draft._validation import positive_int, positive_number
 from specforge.config.draft.norm import NormSpec
 
 from .attention.backends import PreparedAttention
@@ -31,6 +31,7 @@ class DecoderLayer(nn.Module):
         attention_connection: ResidualConnection,
         mlp_connection: ResidualConnection,
         sublayer_conv: tuple[nn.Module, nn.Module] | None = None,
+        mlp_output_clip: float | None = None,
         device=None,
         dtype=None,
     ):
@@ -62,15 +63,28 @@ class DecoderLayer(nn.Module):
                     )
             if sublayer_conv[0] is sublayer_conv[1]:
                 raise ValueError("attention and mlp require independent convolutions")
+        if mlp_output_clip is not None:
+            positive_number("mlp_output_clip", mlp_output_clip)
+        self.mlp_output_clip = (
+            None if mlp_output_clip is None else float(mlp_output_clip)
+        )
         self.attention_conv, self.mlp_conv = sublayer_conv or (None, None)
         self.hidden_size = hidden_size
         self.self_attn = attention
         self.mlp = mlp
-        self.input_layernorm = build_component(
-            "norm", norm, hidden_size=hidden_size, device=device, dtype=dtype
+        self.input_layernorm = (
+            None
+            if attention_connection.normalizes_input
+            else build_component(
+                "norm", norm, hidden_size=hidden_size, device=device, dtype=dtype
+            )
         )
-        self.post_attention_layernorm = build_component(
-            "norm", norm, hidden_size=hidden_size, device=device, dtype=dtype
+        self.post_attention_layernorm = (
+            None
+            if mlp_connection.normalizes_input
+            else build_component(
+                "norm", norm, hidden_size=hidden_size, device=device, dtype=dtype
+            )
         )
 
     def forward(
@@ -110,7 +124,9 @@ class DecoderLayer(nn.Module):
     def _attention_update(self, hidden: Tensor, inputs: LayerInputs) -> Tensor:
         self._check_stream(hidden)
         # Position IDs are consumed by the backbone, not individual layers.
-        update = self.input_layernorm(hidden)
+        update = (
+            hidden if self.input_layernorm is None else self.input_layernorm(hidden)
+        )
         if self.attention_conv is not None:
             update, coefficients = self.attention_conv.prepare(update)
         update = self.self_attn(
@@ -127,7 +143,11 @@ class DecoderLayer(nn.Module):
         self, hidden: Tensor, routing_out: list[ExpertRouting] | None
     ) -> Tensor:
         self._check_stream(hidden)
-        update = self.post_attention_layernorm(hidden)
+        update = (
+            hidden
+            if self.post_attention_layernorm is None
+            else self.post_attention_layernorm(hidden)
+        )
         if self.mlp_conv is not None:
             update, coefficients = self.mlp_conv.prepare(update)
         if routing_out is not None and isinstance(self.mlp, MoEFFN):
@@ -138,4 +158,6 @@ class DecoderLayer(nn.Module):
             update = self.mlp(update)
         if self.mlp_conv is not None:
             update = self.mlp_conv.finish(update, coefficients)
+        if self.mlp_output_clip is not None:
+            update = update.clamp(-self.mlp_output_clip, self.mlp_output_clip)
         return self._check_update(update, hidden, "mlp")

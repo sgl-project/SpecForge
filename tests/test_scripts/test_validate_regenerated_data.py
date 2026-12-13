@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,9 +10,13 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from scripts.regenerate_train_data import call_sglang
+from scripts.regenerate_train_data import build_query_kwargs, call_sglang
 from scripts.regenerate_train_data import main as regenerate_main
-from scripts.regenerate_train_data import set_skipped, validate_regen_input
+from scripts.regenerate_train_data import (
+    parse_arguments,
+    set_skipped,
+    validate_regen_input,
+)
 from scripts.validate_regenerated_data import validate_dataset, validate_row
 
 
@@ -151,6 +156,48 @@ class TestRegenerationGuards(TestCase):
         self.assertIn("role order", validate_regen_input(bad_order))
         self.assertIn("non-empty string", validate_regen_input(empty_content))
 
+    def test_penalty_flags_reach_their_own_sampling_parameters(self):
+        base_argv = [
+            "regenerate_train_data.py",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--input-file-path",
+            "in.jsonl",
+            "--output-file-path",
+            "out.jsonl",
+        ]
+        messages = [{"role": "user", "content": "question"}]
+
+        with patch.object(sys, "argv", [*base_argv, "--repetition-penalty", "1.05"]):
+            kwargs = build_query_kwargs(parse_arguments(), messages)
+        # repetition_penalty is multiplicative (1.0 = none); presence_penalty
+        # is additive (0.0 = none), so 1.05 must not become a presence penalty.
+        self.assertNotIn("presence_penalty", kwargs)
+        self.assertEqual(kwargs["extra_body"]["repetition_penalty"], 1.05)
+
+        with patch.object(sys, "argv", [*base_argv, "--presence-penalty", "0.5"]):
+            kwargs = build_query_kwargs(parse_arguments(), messages)
+        self.assertEqual(kwargs["presence_penalty"], 0.5)
+        self.assertNotIn("extra_body", kwargs)
+
+    def test_rejects_nonpositive_repetition_penalty(self):
+        argv = [
+            "regenerate_train_data.py",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--input-file-path",
+            "in.jsonl",
+            "--output-file-path",
+            "out.jsonl",
+            "--repetition-penalty",
+            "0",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            self.assertRaisesRegex(ValueError, "Repetition penalty"),
+        ):
+            regenerate_main()
+
     def test_non_object_input_can_be_recorded_as_skipped(self):
         skipped = set_skipped([], "Expected a JSON object")
 
@@ -164,6 +211,7 @@ class TestRegenerationGuards(TestCase):
             temperature=0,
             top_p=None,
             repetition_penalty=None,
+            presence_penalty=None,
             top_k=None,
             reasoning="disable",
             is_gpt_oss=False,
@@ -198,6 +246,7 @@ class TestRegenerationGuards(TestCase):
             temperature=0,
             top_p=None,
             repetition_penalty=None,
+            presence_penalty=None,
             top_k=None,
             reasoning="save",
             is_gpt_oss=False,
@@ -265,6 +314,7 @@ class TestRegenerationGuards(TestCase):
             temperature=0,
             top_p=None,
             repetition_penalty=None,
+            presence_penalty=None,
             top_k=None,
             reasoning="save",
             is_gpt_oss=False,
@@ -344,6 +394,100 @@ class TestRegenerationGuards(TestCase):
             self.assertEqual(submitted, 2)
             self.assertEqual(len(output_path.read_text().splitlines()), 2)
             self.assertEqual(len(skipped_path.read_text().splitlines()), 1)
+
+    def test_resume_after_interruption_keeps_every_row_once(self):
+        class Preempted(Exception):
+            pass
+
+        class InterruptingProgress:
+            interrupt_after = None
+
+            def __init__(self, *args, **kwargs):
+                self.updates = 0
+
+            def update(self, n=1):
+                self.updates += n
+                if self.interrupt_after and self.updates >= self.interrupt_after:
+                    raise Preempted()
+
+        with TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "input.jsonl"
+            output_path = Path(tmpdir) / "output.jsonl"
+            rows = [
+                {
+                    "id": str(index),
+                    "conversations": (
+                        []
+                        if index == 2
+                        else [{"role": "user", "content": f"question {index}"}]
+                    ),
+                }
+                for index in range(6)
+            ]
+            input_path.write_text(
+                "".join(json.dumps(row) + "\n" for row in rows),
+                encoding="utf-8",
+            )
+            # The first row is a long generation that is still running when
+            # the job stops; later rows finish first.
+            first_row_released = threading.Event()
+
+            def fake_call(args, server_address, data, max_tokens=None):
+                if max_tokens is not None:
+                    return {"status": "success", "conversations": []}
+                if data["id"] == "0":
+                    first_row_released.wait(timeout=30)
+                return {
+                    **data,
+                    "status": "success",
+                    "conversations": [
+                        *data["conversations"],
+                        {"role": "assistant", "content": f"answer {data['id']}"},
+                    ],
+                }
+
+            argv = [
+                "regenerate_train_data.py",
+                "--model",
+                "Qwen/Qwen3-8B",
+                "--server-address",
+                "localhost:30000",
+                "--input-file-path",
+                str(input_path),
+                "--output-file-path",
+                str(output_path),
+                "--concurrency",
+                "2",
+            ]
+            with (
+                patch("scripts.regenerate_train_data.call_sglang", fake_call),
+                patch("scripts.regenerate_train_data.tqdm", InterruptingProgress),
+            ):
+                InterruptingProgress.interrupt_after = 5
+                try:
+                    with patch("sys.argv", argv), self.assertRaises(Preempted):
+                        regenerate_main()
+                finally:
+                    first_row_released.set()
+
+                skipped_path = Path(
+                    str(output_path).replace(".jsonl", "_skipped.jsonl")
+                )
+                # Invalid row 2 must not be written ahead of in-flight row 0.
+                self.assertEqual(skipped_path.read_text().splitlines(), [])
+
+                InterruptingProgress.interrupt_after = None
+                with patch("sys.argv", [*argv, "--resume"]):
+                    regenerate_main()
+
+            written_ids = [
+                json.loads(line)["id"] for line in output_path.read_text().splitlines()
+            ]
+            skipped_ids = [
+                json.loads(line)["id"] for line in skipped_path.read_text().splitlines()
+            ]
+            self.assertEqual(written_ids, ["0", "1", "3", "4", "5"])
+            self.assertEqual(skipped_ids, ["2"])
 
 
 class TestQwenRegenerationRecipe(TestCase):

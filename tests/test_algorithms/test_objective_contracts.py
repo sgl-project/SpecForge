@@ -162,6 +162,68 @@ class ObjectiveContractTest(unittest.TestCase):
         self.assertEqual(captured[0].weights.flatten().tolist(), [1.0, 0.0, 0.0, 0.0])
         self.assertEqual(result.denominator.item(), 1)
         self.assertIn("acc", result.ratios)
+        layout = captured[0].layer_inputs[0].attention_layout
+        self.assertIsNone(layout.context_blocks.context_window)
+        # The spec's block-anchored window reaches the layout the layers attend with.
+        windowed = replace(
+            config, spec_config=replace(config.spec_config, context_window=2)
+        )
+        runtime = build_objective_model(
+            build_draft_model(windowed),
+            options={"num_anchors": 1},
+            target_head=nn.Linear(32, config.vocab_size),
+        )
+        with patch(
+            "specforge.algorithms.objectives.protocols.dspark.prepare_blocks",
+            side_effect=prepare,
+        ):
+            self.assertTrue(
+                torch.isfinite(runtime(batch, step=0, total_steps=None).loss)
+            )
+        layout = captured[1].layer_inputs[0].attention_layout
+        self.assertEqual(layout.context_blocks.context_window, 2)
+
+    def test_dspark_pre_norm_confidence_matches_under_chunked_checkpointing(self):
+        base = dspark_config()
+        head = replace(base.spec_config.confidence, input="pre_norm", bias=False)
+        config = replace(base, spec_config=replace(base.spec_config, confidence=head))
+        torch.manual_seed(0)
+        batch = training_batch(config)
+        results = []
+        for execution in ({"chunk_size": 0}, {"chunk_size": 1, "checkpoint": True}):
+            torch.manual_seed(1)
+            model = build_draft_model(config)
+            with torch.no_grad():
+                model.confidence_head.proj.weight.normal_()
+            runtime = build_objective_model(
+                model,
+                options={"num_anchors": 2},
+                loss={"execution": execution},
+                target_head=nn.Linear(32, config.vocab_size),
+            )
+            calls, project = [], model.project
+
+            def capture(*args, project=project, calls=calls, **kwargs):
+                calls.append(kwargs)
+                return project(*args, **kwargs)
+
+            model.project = capture
+            result = runtime(batch, step=0, total_steps=None)
+            result.loss.backward()
+            self.assertTrue(calls and all("pre_norm_hidden" in call for call in calls))
+            grads = {
+                name: parameter.grad
+                for name, parameter in model.named_parameters()
+                if parameter.grad is not None
+            }
+            self.assertGreater(grads["confidence_head.proj.weight"].abs().sum(), 0)
+            results.append((result.loss.detach(), grads))
+        torch.testing.assert_close(results[0][0], results[1][0], rtol=1e-6, atol=1e-6)
+        self.assertEqual(results[0][1].keys(), results[1][1].keys())
+        for name, grad in results[0][1].items():
+            torch.testing.assert_close(
+                results[1][1][name], grad, rtol=1e-5, atol=1e-6, msg=name
+            )
 
     def test_common_loss_and_weighting_keep_selector(self):
         config = dflash2_config()

@@ -34,9 +34,13 @@ plus a frozen head. Omitting a term preserves its algorithm default. Selector,
 confidence, refinement and alignment supervision remain owned by the algorithm.
 Weighting accepts `uniform`, `exponential` (gamma), `geometric` (factor),
 `dpace`, `dpace-cumulative-confidence-only`, `dpace-continuation-value-only`
-(alpha, default 0.5), or [D-PAL](/concepts/dpal) (`kind: dpal`,
+(alpha, default 0.5), [D-PAL](/concepts/dpal) (`kind: dpal`,
 alpha default 0.3, requiring `acceptance_chain` and `teacher_logits`, validated
-on DFlash).
+on DFlash), or end-to-end TV weighting (`kind: e2e_tv`, alpha default 0.0,
+requiring `acceptance_chain` and `teacher_logits`; pairs with linear `tv` or
+`lk_tv` (`target: teacher`) for the exact first-order gradient of negative
+expected accepted length, or with teacher-overlap hybrids `lk`, `lk_lambda`
+(`target: teacher`), or `ce_l1` for cold-start bootstrapping).
 Omitting it preserves block loss decay and EAGLE's geometric factor of 0.8.
 An explicit weighting replaces that default; EAGLE does not apply another depth
 factor, and `loss_decay_gamma` or `depth_decay` given with it is rejected, rather than silently ignored. EAGLE/P-EAGLE apply weighting to rollout depth; MTP proposes one token per
@@ -240,10 +244,12 @@ and fails with that rule rather than falling back.
 
 A draft's FFN may be a mixture of experts. The `mlp_configs` node `type: moe`
 holds the expert count, top-k, an `experts` sub-node (per-expert
-`intermediate_size`, `hidden_act`, `gated`), an optional `shared_expert` sub-node
+`intermediate_size`, `hidden_act`, `gated`, and `swiglu_limit`: a clamp of a SwiGLU
+expert, the gate from above and the up branch on both sides, or `null`), an
+optional `shared_expert` sub-node
 of the same shape (gated as in Qwen and DeepSeek, or Nemotron's non-gated `relu2`
-MLP) with an optional sigmoid `shared_expert_gate`, and a `router` sub-node: `softmax` or
-`sigmoid` scoring, top-k renormalization (rejected with top-1, where it would fix
+MLP) with an optional sigmoid `shared_expert_gate`, and a `router` sub-node: `softmax`,
+`sigmoid` or DeepSeek-V4's `sqrtsoftplus` scoring, top-k renormalization (rejected with top-1, where it would fix
 every weight at 1 and leave the router no task-loss gradient), `route_scale`, and
 a fp32 `expert_bias` that shifts the choice only. Experts are stored and exported fused (`experts.gate_up_proj`,
 `experts.down_proj`).

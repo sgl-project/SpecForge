@@ -169,10 +169,13 @@ class MTPConditioningSpecTest(unittest.TestCase):
                 "dspark_dropped",
                 DSparkSpec(
                     block=DraftOnlyBlockSpec(block_size=5),
+                    context_window=None,
                     target_features=tf,
                     mtp=mtp_spec(drop_anchor=True),
                     markov=MarkovHeadSpec(type="rnn", rank=8),
-                    confidence=ConfidenceHeadSpec(with_markov=True),
+                    confidence=ConfidenceHeadSpec(
+                        with_markov=True, input="post_norm", bias=True
+                    ),
                 ),
                 dict(
                     input_offset=1,
@@ -193,10 +196,13 @@ class MTPConditioningSpecTest(unittest.TestCase):
                 "dspark_dual",
                 DSparkSpec(
                     block=DraftOnlyBlockSpec(block_size=5),
+                    context_window=None,
                     target_features=tf,
                     mtp=mtp_spec(drop_anchor=False),
                     markov=MarkovHeadSpec(type="rnn", rank=8),
-                    confidence=ConfidenceHeadSpec(with_markov=True),
+                    confidence=ConfidenceHeadSpec(
+                        with_markov=True, input="post_norm", bias=True
+                    ),
                 ),
                 dict(
                     input_offset=0,
@@ -311,3 +317,16 @@ class MTPConditioningSpecTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "mtp.hidden_size"):
             mismatch.validate_target(target)
+
+    def test_lowrank_linear_and_rmsnorm_conditioning_modes(self):
+        for mode in ("residual_lowrank_linear", "residual_lowrank_linear_rmsnorm"):
+            spec = mtp_spec(conditioning=mode, residual_rank=16, residual_eps=1e-6)
+            base = dmtp_config()
+            cfg = dataclasses.replace(
+                base, spec_config=dataclasses.replace(base.spec_config, mtp=spec)
+            )
+            self.assertEqual(decode_config(encode_config(cfg)), cfg)
+            with self.assertRaisesRegex(ValueError, "residual_rank"):
+                mtp_spec(conditioning=mode, residual_rank=None, residual_eps=1e-6)
+            with self.assertRaisesRegex(ValueError, "residual_eps"):
+                mtp_spec(conditioning=mode, residual_rank=16, residual_eps=None)

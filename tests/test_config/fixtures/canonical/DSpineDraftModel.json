@@ -41,7 +41,8 @@
     "full_dense": {
       "attention": "full",
       "mlp": "dense",
-      "sublayer_conv": null
+      "sublayer_conv": null,
+      "mlp_output_clip": null
     }
   },
   "layer_types": [
@@ -74,7 +75,8 @@
       "target_layer_ids": [
         1,
         3
-      ]
+      ],
+      "hidden_source": null
     },
     "injection": {
       "transfer_rank": 8,

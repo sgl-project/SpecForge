@@ -5,8 +5,6 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from specforge.losses.position_weights import dpace_weights
-
 from .base import ObjectiveResult
 from .computation import LossComputation
 from .execution_options import LossExecution
@@ -357,11 +355,10 @@ def chain_weights(predictions, projected, weighting):
     dense_mask[sorted_chain, offsets] = mask[order]
     dense_supervised[sorted_chain, offsets] = supervised[order]
     dense_probability[sorted_chain, offsets] = probability[order]
-    credit = dpace_weights(
+    credit = weighting.chain_spec.credit(
         dense_probability,
         dense_supervised,
         alpha=weighting.alpha,
-        mode=weighting.chain_spec.credit_mode,
     )
     valid = dense_mask.any(-1)
     _, sequence_index = chain_sequence.unique(return_inverse=True)

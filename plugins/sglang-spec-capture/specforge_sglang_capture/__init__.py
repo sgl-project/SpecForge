@@ -70,6 +70,10 @@ def _capture_internal_state(result, scheduler, *args, **kwargs):
         result.internal_state["spec_capture_backend"] = "plugin"
         result.internal_state["spec_capture_method"] = runtime.capture_method
         result.internal_state["spec_capture_aux_layer_ids"] = runtime.sink.aux_layer_ids
+        if runtime.sink.aux_hidden_source is not None:
+            result.internal_state["spec_capture_aux_hidden_source"] = (
+                runtime.sink.aux_hidden_source
+            )
         if runtime.mtp_hidden_enabled:
             result.internal_state["spec_capture_mtp_hidden"] = True
         if runtime.is_writer:

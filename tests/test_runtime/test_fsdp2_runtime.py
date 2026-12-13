@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import warnings
 from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 import torch
@@ -28,12 +29,17 @@ from specforge.optimizer import (
 )
 from specforge.runtime.contracts import TrainBatch
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
-from specforge.training.backends.fsdp2 import FSDP2TrainingBackend, _store_in_fp32
+from specforge.training.backends.fsdp2 import (
+    FSDP2TrainingBackend,
+    _bitwise_checksum,
+    _store_in_fp32,
+)
 from specforge.training.contracts import (
     OptimizerSpec,
     PrecisionSpec,
     SchedulerSpec,
     StepContext,
+    TrainingRuntime,
 )
 from specforge.training.frame import run_window
 from specforge.training.program import program_spec
@@ -50,6 +56,12 @@ from tests.test_runtime.conformance import (
     ProtocolChecks,
     batch,
     reference_runner,
+)
+from tests.test_runtime.test_canonical_end_to_end import (
+    drafts,
+    process_group,
+    train,
+    write_run,
 )
 
 _GLOO = dist.is_available() and dist.is_gloo_available()
@@ -625,6 +637,149 @@ class FSDP2LayoutTest(unittest.TestCase):
                     for name, value in reports[0]["local"].items():
                         self.assertTrue(torch.equal(reports[1]["local"][name], value))
                     self.assertIn("every rank of the job", reports[0]["part_refused"])
+
+
+def _replica_drift_worker(rank, world, out_dir, device="cpu"):
+    del world, out_dir
+    program = _Uneven().to(device, torch.bfloat16)
+    backend = FSDP2TrainingBackend(
+        ParallelConfig(
+            sharding_strategy="NO_SHARD", fsdp_process_group=dist.group.WORLD
+        ),
+        optimizer_spec=_opt_spec(),
+        scheduler_spec=_sched_spec(),
+        max_grad_norm=1.0,
+        precision=_FSDP2_BF16,
+        replica_check_interval=1,
+    )
+    try:
+        backend.prepare_model(
+            program, frozen_modules=(program.block.table,), blocks=("_Block",)
+        )
+        x = torch.ones(3, 4, dtype=torch.bfloat16, device=device)
+        _toy_step(program, backend, x)  # identical copies pass the check
+        if rank == 1:
+            with torch.no_grad():
+                program.head.weight.to_local()[0, 0] += 1.0
+        try:
+            _toy_step(program, backend, x)
+        except RuntimeError as error:
+            return {"refused": str(error)}
+        return {"refused": ""}
+    finally:
+        backend.close()
+
+
+class ReplicaCheckTest(unittest.TestCase):
+    def test_the_checksum_tells_one_ulp_in_one_element(self):
+        torch.manual_seed(0)
+        weights = torch.randn(7, 5)
+        nudged = weights.clone()
+        nudged[3, 2] = torch.nextafter(nudged[3, 2], torch.tensor(float("inf")))
+        same = torch.stack(_bitwise_checksum(weights.clone()))
+        self.assertTrue(torch.equal(torch.stack(_bitwise_checksum(weights)), same))
+        for word, other in zip(_bitwise_checksum(weights), _bitwise_checksum(nudged)):
+            self.assertNotEqual(word.item(), other.item())
+        with self.assertRaisesRegex(ValueError, "float32"):
+            _bitwise_checksum(weights.to(torch.bfloat16))
+
+    def test_chunked_checksum_matches_full_tensor_and_handles_empty(self):
+        torch.manual_seed(1)
+        weights = torch.randn(23, 29)  # 667 elements, spans multiple mod-251 cycles
+        full = torch.stack(_bitwise_checksum(weights, chunk_size=weights.numel()))
+        for chunk_size in (1, 7, 131, 251, 257, 1000):
+            with self.subTest(chunk_size=chunk_size):
+                chunked = torch.stack(_bitwise_checksum(weights, chunk_size=chunk_size))
+                self.assertTrue(torch.equal(chunked, full))
+        nudged = weights.clone()
+        nudged[20, 17] = torch.nextafter(nudged[20, 17], torch.tensor(float("inf")))
+        for word, other in zip(
+            _bitwise_checksum(weights, chunk_size=37),
+            _bitwise_checksum(nudged, chunk_size=37),
+        ):
+            self.assertNotEqual(word.item(), other.item())
+        empty_sum, empty_weighted = _bitwise_checksum(torch.empty(0, 4))
+        self.assertEqual((empty_sum.item(), empty_weighted.item()), (0, 0))
+
+    @unittest.skipUnless(_GLOO, "needs gloo")
+    def test_differing_no_shard_replicas_stop_every_rank(self):
+        for report in spawn_gloo(_replica_drift_worker):
+            self.assertIn("replicas differ", report["refused"])
+            self.assertIn("head.weight", report["refused"])
+            self.assertNotIn("block.proj.weight", report["refused"])
+
+    def test_the_interval_is_refused_where_each_parameter_has_one_copy(self):
+        with self.assertRaisesRegex(ValueError, "replica_check_interval"):
+            FSDP2TrainingBackend(
+                ParallelConfig(sharding_strategy="SHARD_GRAD_OP"),
+                precision=_FSDP2_BF16,
+                replica_check_interval=1,
+            )
+        for bad_interval in (-1, -5, True, False, 1.5):
+            with self.subTest(replica_check_interval=bad_interval):
+                with self.assertRaisesRegex(ValueError, "replica_check_interval"):
+                    FSDP2TrainingBackend(
+                        ParallelConfig(sharding_strategy="NO_SHARD"),
+                        precision=_FSDP2_BF16,
+                        replica_check_interval=bad_interval,
+                    )
+                with self.assertRaisesRegex(ValueError, "replica_check_interval"):
+                    TrainingRuntime.resolve(
+                        "fsdp2",
+                        model_dtype=torch.bfloat16,
+                        sharding_strategy="NO_SHARD",
+                        replica_check_interval=bad_interval,
+                    )
+        with self.assertRaisesRegex(ValueError, "replica_check_interval"):
+            TrainingRuntime.resolve(
+                "fsdp",
+                model_dtype=torch.bfloat16,
+                sharding_strategy="NO_SHARD",
+                replica_check_interval=1,
+            )
+        base = {
+            "model": {"target_model_path": "target"},
+            "data": {"hidden_states_path": "features"},
+            "draft": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
+        }
+        accepted = Config.model_validate(
+            {
+                **base,
+                "training": {"fsdp_sharding": "NO_SHARD", "replica_check_interval": 5},
+            }
+        )
+        self.assertEqual(accepted.training.replica_check_interval, 5)
+        for training in (
+            {"replica_check_interval": 5},
+            {
+                "runtime": "fsdp",
+                "fsdp_sharding": "NO_SHARD",
+                "replica_check_interval": 5,
+            },
+        ):
+            with self.assertRaisesRegex(ValueError, "replica_check_interval"):
+                Config.model_validate({**base, "training": training})
+
+    @unittest.skipUnless(_GLOO, "needs gloo")
+    def test_the_configured_interval_reaches_the_backend(self):
+        draft = next(d for d in drafts() if d.architecture == "Eagle3DraftModel")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                FSDP2TrainingBackend, "_assert_replicas_identical", autospec=True
+            ) as check,
+        ):
+            root = Path(tmp)
+            config = write_run(root, draft, records=3)
+            with process_group(root):
+                train(
+                    config,
+                    "training.fsdp_sharding=NO_SHARD",
+                    "training.replica_check_interval=2",
+                    "training.save_interval=2",
+                    "training.max_steps=4",
+                )
+        self.assertEqual(check.call_count, 2)
 
 
 class _Aliased(nn.Module):

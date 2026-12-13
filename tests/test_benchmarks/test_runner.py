@@ -809,7 +809,7 @@ class ManagedServerLifecycleTest(unittest.TestCase):
 
 class PromptRendererTest(unittest.TestCase):
     def _renderer(self, apply_fn, enable_thinking=False):
-        tok = mock.Mock()
+        tok = mock.Mock(bos_token=None)
         tok.apply_chat_template.side_effect = apply_fn
         with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=tok):
             return PromptRenderer("fake-model", enable_thinking=enable_thinking), tok
@@ -842,6 +842,53 @@ class PromptRendererTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "mapping"):
             renderer.render([{"role": "user", "content": "hi"}])
         self.assertEqual(len(calls), 1)
+
+
+class FakeBosTokenizer:
+    """A tokenizer whose template writes BOS, like Llama 3's."""
+
+    def __init__(self, bos_token="<|begin_of_text|>", adds_bos=True):
+        self.bos_token = bos_token
+        self.bos_token_id = 1 if bos_token is not None else None
+        self.adds_bos = adds_bos
+
+    def encode(self, text):
+        return ([self.bos_token_id] if self.adds_bos else []) + [2] * len(text)
+
+    def apply_chat_template(self, messages, **kwargs):
+        body = "".join(f"<{m['role']}>{m['content']}" for m in messages)
+        return (self.bos_token or "") + body + "<assistant>"
+
+
+class PromptRendererBosTest(unittest.TestCase):
+    def _render(self, tokenizer):
+        with mock.patch(
+            "transformers.AutoTokenizer.from_pretrained", return_value=tokenizer
+        ):
+            renderer = PromptRenderer("fake-model")
+        return renderer.render([{"role": "user", "content": "hi"}])
+
+    def test_drops_the_template_bos_the_server_adds_again(self):
+        self.assertEqual(self._render(FakeBosTokenizer()), "<user>hi<assistant>")
+
+    def test_keeps_the_template_bos_when_the_tokenizer_does_not_add_one(self):
+        self.assertEqual(
+            self._render(FakeBosTokenizer(adds_bos=False)),
+            "<|begin_of_text|><user>hi<assistant>",
+        )
+
+    def test_keeps_prompts_of_tokenizers_without_bos(self):
+        self.assertEqual(
+            self._render(FakeBosTokenizer(bos_token=None, adds_bos=False)),
+            "<user>hi<assistant>",
+        )
+
+    def test_drops_only_one_bos(self):
+        tokenizer = FakeBosTokenizer()
+        tokenizer.apply_chat_template = (
+            lambda messages, **kwargs: "<|begin_of_text|><|begin_of_text|>x"
+        )
+        self.assertEqual(self._render(tokenizer), "<|begin_of_text|>x")
 
 
 class ReportTest(unittest.TestCase):

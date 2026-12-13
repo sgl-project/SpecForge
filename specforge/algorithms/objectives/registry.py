@@ -333,6 +333,7 @@ def resolve_objective(
         raise ValueError(
             f"protocol {name!r} lacks required capabilities: {sorted(missing)}"
         )
+    position_weighting.validate_losses(loss_configuration)
     entry = replace(
         entry,
         inputs=tuple(
