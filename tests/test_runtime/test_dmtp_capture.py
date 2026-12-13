@@ -66,7 +66,7 @@ def _dual_anchor_dflash2_dmtp_draft(*, block_size: int = 5):
         },
         spec_config=replace(
             base.spec_config,
-            block=AnchoredBlockSpec(block_size=block_size),
+            block=AnchoredBlockSpec(block_size=block_size, shift_label=False),
             mtp=MTPConditioningSpec(
                 hidden_size=base.spec_config.target_features.hidden_size,
                 conditioning="residual_lowrank",
