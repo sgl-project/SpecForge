@@ -8,10 +8,14 @@ export interface ConfigField {
   type: string
   required: boolean
   default: unknown
+  /** What an omitted key resolves to when that is not a fixed value. */
+  derivedDefault: string | null
   choices: unknown[]
   description: string
   targetNode: string | null
   variants: ConfigVariant[]
+  /** How YAML holds several targetNode/variant nodes; null for a single node. */
+  container: 'list' | 'map' | null
 }
 
 export interface ConfigNode {
@@ -82,6 +86,13 @@ function yamlScalar(value: unknown, fieldType: string): string {
   return 'null'
 }
 
+function indentBlock(block: string, firstPrefix: string, restPrefix: string): string {
+  return block
+    .split('\n')
+    .map((line, idx) => (idx === 0 ? firstPrefix : restPrefix) + line)
+    .join('\n')
+}
+
 export function renderYamlSnippet(
   node: ConfigNode,
   nodes: Record<string, ConfigNode>,
@@ -91,15 +102,33 @@ export function renderYamlSnippet(
   const pad = '  '.repeat(indent)
   const lines: string[] = []
   for (const field of node.fields) {
-    if (field.targetNode && depth < 1 && nodes[field.targetNode]) {
+    const target = field.targetNode ? nodes[field.targetNode] : undefined
+    if (target && depth < 1) {
+      const body = renderYamlSnippet(target, nodes, 0, depth + 1)
       lines.push(`${pad}${field.name}:`)
-      lines.push(renderYamlSnippet(nodes[field.targetNode], nodes, indent + 1, depth + 1))
+      if (field.container === 'list') {
+        lines.push(indentBlock(body, `${pad}  - `, `${pad}    `))
+      } else if (field.container === 'map') {
+        lines.push(`${pad}  <name>:`)
+        lines.push(indentBlock(body, `${pad}    `, `${pad}    `))
+      } else {
+        lines.push(indentBlock(body, `${pad}  `, `${pad}  `))
+      }
+      continue
+    }
+    if (field.derivedDefault !== null) {
+      lines.push(`${pad}# ${field.name}: <${field.type}>  # omitted: ${field.derivedDefault}`)
       continue
     }
     if (field.variants.length > 0) {
       const sample = field.variants.map((v) => v.label).slice(0, 4).join(' | ')
       const more = field.variants.length > 4 ? ' | ...' : ''
-      lines.push(`${pad}${field.name}: # ${sample}${more}`)
+      if (field.container === 'map') {
+        lines.push(`${pad}${field.name}:`)
+        lines.push(`${pad}  <name>: # ${sample}${more}`)
+      } else {
+        lines.push(`${pad}${field.name}: # ${sample}${more}`)
+      }
       continue
     }
     const val = field.required

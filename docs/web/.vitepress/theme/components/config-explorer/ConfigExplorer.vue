@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import rawSchema from '../../../../data/config_schema.json'
 import {
   formatDefault,
@@ -22,6 +22,7 @@ const searchQuery = ref('')
 const highlightedField = ref<string | null>(null)
 const copied = ref(false)
 const showYaml = ref(true)
+const tableWrap = ref<HTMLElement | null>(null)
 
 const currentNode = computed<ConfigNode>(() => schema.nodes[selectedNodeId.value])
 
@@ -153,12 +154,14 @@ function goBack() {
   }
 }
 
-function selectSearchHit(hit: SearchHit) {
+async function selectSearchHit(hit: SearchHit) {
   activeScope.value = hit.scope
   const target = schema.nodes[hit.nodeId]
   selectFromSidebar(target)
   highlightedField.value = hit.fieldName
   searchQuery.value = ''
+  await nextTick()
+  tableWrap.value?.querySelector('tr.highlighted')?.scrollIntoView({ block: 'center' })
 }
 
 async function copyYaml() {
@@ -313,7 +316,7 @@ watch(selectedNodeId, () => {
           </div>
         </div>
 
-        <div class="ce-table-wrap">
+        <div ref="tableWrap" class="ce-table-wrap">
           <table class="ce-table">
             <thead>
               <tr>
@@ -346,7 +349,8 @@ watch(selectedNodeId, () => {
                   </div>
                 </td>
                 <td class="ce-col-nowrap">
-                  <code v-if="!field.required" class="ce-default">{{ formatDefault(field.default) }}</code>
+                  <span v-if="field.derivedDefault !== null" class="ce-muted">← {{ field.derivedDefault }}</span>
+                  <code v-else-if="!field.required" class="ce-default">{{ formatDefault(field.default) }}</code>
                   <span v-else class="ce-muted">—</span>
                 </td>
                 <td class="ce-col-desc">
