@@ -25,6 +25,7 @@ Optional torchrun workers shard samples on CPU. Model TP belongs to the server.
 import argparse
 import gzip
 import hashlib
+import json
 import os
 import tempfile
 import uuid
@@ -195,6 +196,62 @@ def parse_args():
     elif args.target_model_path is None:
         parser.error("--target-model-path is required without --config")
     return args
+
+
+def _file_sha256(path: str) -> str:
+    """Hash a data file's bytes so caches follow its content, not its path."""
+
+    hasher = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _conversations_generator(file_path: str, content_sha256: str):
+    """``safe_conversations_generator`` keyed by the file content.
+
+    ``Dataset.from_generator`` fingerprints the generator and its
+    ``gen_kwargs``. A path alone would let an edited or regenerated file at
+    the same path reuse the Arrow table built from its old content.
+    """
+
+    del content_sha256  # only part of the datasets fingerprint
+    yield from safe_conversations_generator(file_path)
+
+
+def load_conversation_dataset(
+    data_path: str, *, cache_dir: str, num_proc: int, content_sha256: str
+) -> Dataset:
+    return Dataset.from_generator(
+        generator=_conversations_generator,
+        gen_kwargs={"file_path": data_path, "content_sha256": content_sha256},
+        cache_dir=cache_dir,
+        num_proc=num_proc,
+    )
+
+
+def processed_dataset_cache_key(
+    args: argparse.Namespace, *, tokenizer, content_sha256: str
+) -> str:
+    """Name the tokenized dataset by everything that changes its rows."""
+
+    template = getattr(tokenizer, "chat_template", None)
+    identity = {
+        "data_path": args.data_path,
+        "content_sha256": content_sha256,
+        "max_length": args.max_length,
+        "chat_template": args.chat_template,
+        "tokenizer_chat_template": (
+            hashlib.sha256(str(template).encode("utf-8")).hexdigest()
+            if template
+            else None
+        ),
+        "target_model_path": args.target_model_path,
+        "num_samples": args.num_samples,
+        "is_preformatted": args.is_preformatted,
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
 def _resolve_draft_vocab_size(draft_config: object) -> int:
@@ -608,8 +665,6 @@ def main():
         print_args_with_dots(args)
         if _rank() == 0:
             print("Resolved draft model config:")
-            import json
-
             from specforge.config.draft.codec import encode_config
 
             print(json.dumps(encode_config(capture_plan.draft_config), indent=2))
@@ -648,18 +703,19 @@ def main():
         assert os.path.exists(
             args.data_path
         ), f"Dataset path {args.data_path} does not exist"
+        data_sha256 = _file_sha256(args.data_path)
 
         with rank_0_priority():
             print_with_rank("Loading/building dataset cache...")
-            dataset = Dataset.from_generator(
-                generator=safe_conversations_generator,
-                gen_kwargs={"file_path": args.data_path},
+            dataset = load_conversation_dataset(
+                args.data_path,
                 cache_dir=os.path.join(
                     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                     "cache",
                     "hf_dataset",
                 ),
                 num_proc=min(args.build_dataset_num_proc, 32),
+                content_sha256=data_sha256,
             )
         if args.num_samples is not None and capture_plan.loss_mask_filter is None:
             dataset = dataset.select(range(min(args.num_samples, len(dataset))))
@@ -667,8 +723,9 @@ def main():
         tokenizer = load_tokenizer(
             args.target_model_path, trust_remote_code=args.trust_remote_code
         )
-        cache_params_string = f"{args.data_path}-{args.max_length}-{args.chat_template}-{args.target_model_path}-{args.num_samples}-{args.is_preformatted}"
-        cache_key = hashlib.md5(cache_params_string.encode()).hexdigest()
+        cache_key = processed_dataset_cache_key(
+            args, tokenizer=tokenizer, content_sha256=data_sha256
+        )
 
         # Preprocess on complete, un-sharded dataset
         with rank_0_priority():

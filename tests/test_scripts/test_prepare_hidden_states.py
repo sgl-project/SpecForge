@@ -382,5 +382,127 @@ class CanonicalCaptureTest(unittest.TestCase):
                 self.assertEqual(sample["input_ids"].tolist(), [[1, 2, 3]])
 
 
+class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
+    """Rewriting the data file at the same path must not reuse old rows."""
+
+    @staticmethod
+    def _tokenizer():
+        from tests.test_data.test_parser_and_preprocessing_contracts import (
+            _offline_hf_tokenizer,
+        )
+
+        return _offline_hf_tokenizer()
+
+    def _capture_once(self, root, data_path, answer):
+        import json
+        from contextlib import nullcontext
+
+        from datasets import Dataset
+
+        import scripts.prepare_hidden_states as script
+
+        with open(data_path, "w", encoding="utf-8") as stream:
+            row = {
+                "id": "0",
+                "conversations": [
+                    {"role": "user", "content": "Where?"},
+                    {"role": "assistant", "content": answer},
+                ],
+            }
+            stream.write(json.dumps(row) + "\n")
+
+        args = SimpleNamespace(
+            num_io_threads=1,
+            output_path=str(Path(root) / "out"),
+            cache_dir=str(Path(root) / "cache"),
+            target_model_path="target",
+            dist_timeout=1,
+            capture_backend="sglang",
+            data_path=data_path,
+            build_dataset_num_proc=1,
+            num_samples=None,
+            trust_remote_code=False,
+            chat_template="qwen",
+            max_length=512,
+            is_preformatted=False,
+            batch_size=1,
+            num_workers=0,
+            io_queue_size=1,
+            file_group_size=1,
+            compress=False,
+            compression_level=1,
+        )
+        plan = SimpleNamespace(
+            draft_config=SimpleNamespace(draft_vocab_size=8, vocab_size=128),
+            strategy="eagle3",
+            capture_method="eagle3",
+            capture_layers=(1,),
+            loss_mask_filter=None,
+            layout=None,
+        )
+        captured = []
+
+        class Generator:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def generate(self, data_loader, **kwargs):
+                captured.extend(data_loader.dataset)
+
+        from_generator = Dataset.from_generator
+        hf_cache = str(Path(root) / "hf_dataset")
+
+        def isolated_from_generator(*args, **kwargs):
+            kwargs["cache_dir"] = hf_cache  # keep the repository cache untouched
+            return from_generator(*args, **kwargs)
+
+        with (
+            mock.patch.object(script, "parse_args", return_value=args),
+            mock.patch(
+                "specforge.checkpoint.resolve.read_target_config", return_value={}
+            ),
+            mock.patch.object(
+                script, "resolve_offline_capture_plan", return_value=plan
+            ),
+            mock.patch("specforge.config.draft.codec.encode_config", return_value={}),
+            mock.patch.object(script, "load_tokenizer", return_value=self._tokenizer()),
+            mock.patch.object(script, "_generate_shared_vocab_mapping"),
+            mock.patch.object(
+                script, "build_capture_client", return_value=nullcontext()
+            ),
+            mock.patch.object(script, "HiddenStatesGenerator", Generator),
+            mock.patch.object(
+                script.Dataset, "from_generator", isolated_from_generator
+            ),
+            mock.patch.dict("os.environ", {"WORLD_SIZE": "1"}),
+        ):
+            script.main()
+        self.assertEqual(len(captured), 1)
+        return captured[0]["input_ids"].flatten().tolist()
+
+    def test_rewritten_data_file_is_tokenized_again(self):
+        tokenizer = self._tokenizer()
+
+        def contains(ids, text):
+            word = tokenizer.encode(text, add_special_tokens=False)
+            return any(
+                ids[i : i + len(word)] == word for i in range(len(ids) - len(word) + 1)
+            )
+
+        with tempfile.TemporaryDirectory() as root:
+            data_path = str(Path(root) / "train.jsonl")
+            first = self._capture_once(root, data_path, "Paris")
+            second = self._capture_once(root, data_path, "Berlin")
+        self.assertTrue(contains(first, "Paris"))
+        self.assertTrue(contains(second, "Berlin"))
+        self.assertFalse(contains(second, "Paris"))
+
+
 if __name__ == "__main__":
     unittest.main()
