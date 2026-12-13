@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import math
 import os
-import socket
 import tempfile
 import unittest
 import uuid
@@ -48,12 +47,6 @@ CUDA = torch.cuda.is_available()
 NGPU = torch.cuda.device_count() if CUDA else 0
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _has_flash_attention() -> bool:
     try:
         from flash_attn import flash_attn_varlen_func  # noqa: F401
@@ -72,11 +65,11 @@ def _has_liger() -> bool:
     return True
 
 
-def _nccl_worker_entry(rank, world, port, out_dir, prefix, worker, args):
+def _nccl_worker_entry(rank, world, out_dir, prefix, worker, args):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{os.path.join(out_dir, 'rendezvous')}",
         rank=rank,
         world_size=world,
         device_id=torch.device("cuda", rank),
@@ -95,7 +88,7 @@ def _spawn_nccl(worker, *args, world=2):
         prefix = f"nccl_{worker.__name__}_{uuid.uuid4().hex[:8]}"
         mp.spawn(
             _nccl_worker_entry,
-            args=(world, _free_port(), directory, prefix, worker, args),
+            args=(world, directory, prefix, worker, args),
             nprocs=world,
             join=True,
         )
