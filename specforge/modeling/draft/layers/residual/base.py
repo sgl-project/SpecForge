@@ -8,6 +8,11 @@ from torch import Tensor, nn
 
 
 class ResidualConnection(nn.Module, ABC):
+    @property
+    def normalizes_input(self) -> bool:
+        """Whether this connection already normalizes the stream passed to the sublayer."""
+        return False
+
     @abstractmethod
     def forward(self, hidden: Tensor, sublayer: Callable[[Tensor], Tensor]) -> Tensor:
         """Read residual streams, call the sublayer once, then merge its update.
@@ -20,6 +25,13 @@ class ResidualConnection(nn.Module, ABC):
 
 
 class ResidualStreams(nn.Module, ABC):
+    """Residual layout; its builders take hidden_size, device and dtype."""
+
+    @property
+    def skips_final_norm(self) -> bool:
+        """Whether reduce() produces the final readout without a trailing backbone norm."""
+        return False
+
     @abstractmethod
     def expand(self, hidden: Tensor) -> Tensor:
         """Enter the residual layout consumed by decoder layers."""

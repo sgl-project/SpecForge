@@ -131,6 +131,10 @@ class TrainingBackend(abc.ABC):
         """The optimizer's current rate, or None when it does not report one."""
         return None
 
+    def learning_rate_metrics(self) -> Dict[str, float]:
+        """Additional per-group learning rates when groups use distinct rates."""
+        return {}
+
     def close(self) -> None:
         """Release runtime-owned resources (e.g. auxiliary process groups).
 
@@ -263,6 +267,12 @@ class FSDPTrainingBackend(TrainingBackend):
         if isinstance(self.optimizer, torch.optim.Optimizer):
             return self.optimizer.param_groups[0]["lr"]
         return None
+
+    def learning_rate_metrics(self) -> Dict[str, float]:
+        lr_metrics = getattr(self.optimizer, "learning_rate_metrics", None)
+        if not callable(lr_metrics):
+            return {}
+        return {name: float(value) for name, value in lr_metrics().items()}
 
     @property
     def optimizer_state_is_replicated(self) -> bool:

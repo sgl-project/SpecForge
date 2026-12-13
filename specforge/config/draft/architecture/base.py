@@ -24,6 +24,11 @@ class ArchitectureSpec(ABC):
         """Width consumed by attention at this layer, after architecture fusion."""
         return hidden_size
 
+    @classmethod
+    def absent_field_defaults(cls) -> Mapping[str, object]:
+        """Optional spec_config fields filled on YAML parse or older artifacts."""
+        return {}
+
     @abstractmethod
     def validate_target(self, target: Mapping) -> None:
         """Check this architecture's target-derived fields against the text config."""

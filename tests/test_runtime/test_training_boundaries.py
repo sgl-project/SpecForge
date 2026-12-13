@@ -145,9 +145,32 @@ EXCEPTED_COLLECTIVES = {
     # The sequence-parallel axis: ranks of one group share a sequence, never
     # samples.
     "specforge/modeling/draft/models/eagle_rollout.py": Excepted(
+        "sequence-parallel axis: delegates USP rollout to usp_cached_attention",
+        reads=(f"{_T}.get_world_size",),
+    ),
+    "specforge/modeling/draft/layers/attention/backends/usp_kernels/__init__.py": Excepted(
+        "sequence-parallel axis: exchange heads/sequences across ulysses_group "
+        "for cached EAGLE rollout",
+        {f"{_T}.all_to_all_single": 1},
+        reads=(_T, f"{_T}.ProcessGroup", f"{_T}.get_world_size"),
+    ),
+    "specforge/modeling/draft/layers/attention/backends/usp_kernels/cuda.py": Excepted(
         "sequence-parallel axis: asks whether the rollout's ring group has more "
         "than one rank",
         reads=(_T, f"{_T}.get_world_size"),
+    ),
+    "specforge/modeling/draft/layers/attention/backends/usp.py": Excepted(
+        "sequence-parallel axis: exchange heads and pool active queries across "
+        "head shards of the same sequence in ulysses_group",
+        {f"{_T}.all_to_all_single": 2, f"{_T}.all_reduce": 1},
+        reads=(
+            _T,
+            f"{_T}.ReduceOp.MAX",
+            f"{_T}.get_rank",
+            f"{_T}.get_world_size",
+            f"{_T}.is_available",
+            f"{_T}.is_initialized",
+        ),
     ),
     "specforge/layers/ring/utils.py": Excepted(
         "sequence-parallel axis: ring attention's exchange between neighbours",

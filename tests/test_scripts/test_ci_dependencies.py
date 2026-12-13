@@ -15,6 +15,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/test.yaml"
 ENSURE_FA = ROOT / ".github/workflows/scripts/ensure_flash_attention.sh"
+CI_CACHE = ROOT / ".github/workflows/scripts/ci_cache.sh"
 
 
 class CIDependencyTest(unittest.TestCase):
@@ -24,6 +25,7 @@ class CIDependencyTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.cache = self.root / "persistent cache"
         self.cache.mkdir()
+        self.model_cache = self.root / "model_cache"
         self.modules = self.root / "modules"
         self.modules.mkdir()
         self.bin = self.root / "bin"
@@ -32,29 +34,53 @@ class CIDependencyTest(unittest.TestCase):
         python = self.bin / "python"
         python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
         python.chmod(0o755)
+        self.job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["unit-test"]
+        self.steps = {step["name"]: step for step in self.job["steps"]}
+        self.github_env = self.root / "github_env"
         self.env = {
             **os.environ,
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "PYTHONPATH": str(self.modules),
             "SPECFORGE_CI_CACHE": str(self.cache),
-            "FLASH_ATTN_VERSION": "2.8.3.post2",
+            "SPECFORGE_MODEL_CACHE": str(self.model_cache),
+            "TORCH_VERSION": self.job["env"]["TORCH_VERSION"],
+            "FLASH_ATTN_VERSION": self.job["env"]["FLASH_ATTN_VERSION"],
+            "SGLANG_COMMIT": self.job["env"]["SGLANG_COMMIT"],
+            "GITHUB_ENV": str(self.github_env),
             "TEST_ROOT": str(self.root),
         }
-        self.job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["unit-test"]
-        self.steps = {step["name"]: step for step in self.job["steps"]}
 
-    def run_shell(self, script):
+    def run_shell(self, script, *, env=None):
         return subprocess.run(
             ["bash", "-ec", script],
             cwd=self.root,
-            env=self.env,
+            env=env or self.env,
             capture_output=True,
             text=True,
         )
 
-    def run_step(self, name):
-        result = self.run_shell(self.steps[name]["run"])
+    def run_step(self, name, *, env=None):
+        result = self.run_shell(self.steps[name]["run"], env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def run_ci_cache(self, subcommand, *, extra_env=None, check=True):
+        self.github_env.write_text("")
+        env = {**self.env, **(extra_env or {})}
+        result = subprocess.run(
+            ["bash", str(CI_CACHE), subcommand],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if check:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        exported = {}
+        for line in self.github_env.read_text().splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                exported[k] = v
+        return result, exported
 
     def setup_fa(self):
         # Fake uv manages only fixture metadata, not the host's real FA install.
@@ -171,43 +197,71 @@ class CIDependencyTest(unittest.TestCase):
             json.loads(line) for line in (self.root / "calls").read_text().splitlines()
         ]
 
-    def test_save_and_restore_remove_stale_versions(self):
-        for environment in ("sf", "sf-capture"):
-            (self.cache / environment / "old.dist-info").mkdir(parents=True)
-            current = self.root / environment
-            current.mkdir()
-            (current / "current.dist-info").write_text(environment)
-            (current / "python").symlink_to(sys.executable)
-        self.run_step("Save dependency cache")
-        for environment in ("sf", "sf-capture"):
-            self.assertFalse((self.cache / environment / "old.dist-info").exists())
-            (self.root / environment / "stale.dist-info").touch()
-        # Exercise only the venv restore; the model cache is unrelated to this test.
-        restore = self.steps["Restore cache"]["run"]
-        restore = restore[restore.index("for environment in sf sf-capture; do") :]
-        result = self.run_shell(restore)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for environment in ("sf", "sf-capture"):
-            with self.subTest(environment=environment):
-                restored = self.root / environment
-                self.assertEqual(
-                    {p.name for p in restored.iterdir()},
-                    {"current.dist-info", "python"},
-                )
-                self.assertEqual(
-                    (restored / "current.dist-info").read_text(), environment
-                )
-                self.assertTrue((restored / "python").is_symlink())
+    def test_keyed_cache_restore_commit_hit_and_prune(self):
+        (self.root / "pyproject.toml").write_text("[project]\nname = 'specforge'\n")
+        # 1. Cold miss: stages in .staging.*, symlinks ./cache -> model_cache.
+        _, exported = self.run_ci_cache("restore")
+        self.assertEqual(exported["CI_ENV_HIT"], "0")
+        self.assertTrue((self.root / "cache").is_symlink())
+        self.assertEqual((self.root / "cache").resolve(), self.model_cache.resolve())
+        staging = Path(exported["CI_STAGING_DIR"])
+        for env_name in ("sf", "sf-capture"):
+            (staging / env_name).mkdir()
+            (staging / env_name / "marker").write_text(env_name)
+        self.run_ci_cache("commit", extra_env=exported)
+        first_env = Path(exported["CI_ENV_DIR"])
+        self.assertTrue((first_env / ".ready").is_file())
+        self.assertTrue((self.root / "sf").is_symlink())
+        self.assertEqual((self.root / "sf").resolve(), (first_env / "sf").resolve())
 
-    def test_failed_copy_preserves_previous_snapshot(self):
-        for environment in ("sf", "sf-capture"):
-            (self.cache / environment).mkdir()
-            (self.cache / environment / "valid").touch()
-        result = self.run_shell(self.steps["Save dependency cache"]["run"])
-        self.assertNotEqual(result.returncode, 0)
-        for environment in ("sf", "sf-capture"):
-            self.assertTrue((self.cache / environment / "valid").exists())
-        self.assertEqual(list(self.cache.glob("sf.*")), [])
+        # 2. Second restore with identical inputs is a zero-copy hit.
+        _, hit_exported = self.run_ci_cache("restore")
+        self.assertEqual(hit_exported["CI_ENV_HIT"], "1")
+        self.assertEqual(hit_exported["CI_ENV_DIR"], str(first_env))
+        self.run_ci_cache("commit", extra_env=hit_exported)
+
+        # 3. Changing pyproject.toml creates a new keyed env without touching first_env.
+        (self.root / "pyproject.toml").write_text("[project]\nname = 'specforge-v2'\n")
+        _, miss2 = self.run_ci_cache("restore")
+        self.assertEqual(miss2["CI_ENV_HIT"], "0")
+        self.assertNotEqual(miss2["CI_ENV_DIR"], str(first_env))
+        self.run_ci_cache("commit", extra_env=miss2)
+        self.assertTrue((first_env / ".ready").is_file())
+        self.assertTrue((Path(miss2["CI_ENV_DIR"]) / ".ready").is_file())
+
+        # 4. A third distinct key prunes the oldest env when SPECFORGE_CI_MAX_ENVS=2.
+        (self.root / "pyproject.toml").write_text("[project]\nname = 'specforge-v3'\n")
+        _, miss3 = self.run_ci_cache("restore")
+        self.run_ci_cache(
+            "commit",
+            extra_env={**miss3, "SPECFORGE_CI_MAX_ENVS": "2"},
+        )
+        ready_envs = list((self.cache / "envs").glob("*/.ready"))
+        self.assertEqual(len(ready_envs), 2)
+
+    def test_failed_commit_preserves_previous_snapshot(self):
+        (self.root / "pyproject.toml").write_text("[project]\nname = 'specforge'\n")
+        _, exported = self.run_ci_cache("restore")
+        staging = Path(exported["CI_STAGING_DIR"])
+        for env_name in ("sf", "sf-capture"):
+            (staging / env_name).mkdir()
+        self.run_ci_cache("commit", extra_env=exported)
+        valid_env = Path(exported["CI_ENV_DIR"])
+
+        # A failed build on a new dependency key must clean staging and keep valid_env.
+        (self.root / "pyproject.toml").write_text("[project]\nname = 'broken'\n")
+        _, broken = self.run_ci_cache("restore")
+        broken_staging = Path(broken["CI_STAGING_DIR"])
+        # Simulate failed install leaving sf missing.
+        for env_name in ("sf", "sf-capture"):
+            if (broken_staging / env_name).exists():
+                import shutil
+
+                shutil.rmtree(broken_staging / env_name)
+        res, _ = self.run_ci_cache("commit", extra_env=broken, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue((valid_env / ".ready").is_file())
+        self.assertFalse(broken_staging.exists())
 
     def test_fa_install_then_healthy_environment_skips_install(self):
         self.setup_fa()
@@ -264,21 +318,24 @@ class CIDependencyTest(unittest.TestCase):
         self.run_fa(success=False)
 
     def test_workflow_orders_install_check_and_snapshot_before_tests(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        self.assertEqual(list(workflow["jobs"]), ["unit-test"])
         names = list(self.steps)
         ordered = [
+            "Restore cache",
             "Install dependencies",
             "Install pinned plugin capture environment",
             "Ensure FlashAttention ABI",
             "Save dependency cache",
             "Run live server-capture numerics gate",
             "Run test",
+            "Prune stale Docker networks",
         ]
         self.assertEqual(sorted(ordered, key=names.index), ordered)
         self.assertNotIn("flash-attn", self.steps["Install dependencies"]["run"])
-        self.assertNotIn("/github/home/sf", self.steps["Restore cache"]["run"])
+        self.assertNotIn("Save cache", self.steps)
 
     def test_both_environments_install_ci_pin_without_package_manifest(self):
-        self.env["SGLANG_COMMIT"] = self.job["env"]["SGLANG_COMMIT"]
         uv = self.bin / "uv"
         uv.write_text(
             f"#!{sys.executable}\n"
@@ -296,8 +353,9 @@ class CIDependencyTest(unittest.TestCase):
             python = bin_dir / "python"
             python.write_text("#!/bin/sh\nexit 0\n")
             python.chmod(0o755)
-        self.run_step("Install dependencies")
-        self.run_step("Install pinned plugin capture environment")
+        miss_env = {**self.env, "CI_ENV_HIT": "0", "CI_VENV_ROOT": str(self.root)}
+        self.run_step("Install dependencies", env=miss_env)
+        self.run_step("Install pinned plugin capture environment", env=miss_env)
         requirement = (
             "sglang @ git+https://github.com/sgl-project/sglang.git@"
             f"{self.env['SGLANG_COMMIT']}#subdirectory=python"
@@ -305,7 +363,16 @@ class CIDependencyTest(unittest.TestCase):
         installs = [args for args in self.calls() if requirement in args]
         self.assertEqual(len(installs), 2)
         self.assertIn(".", installs[0])
-        self.assertIn("sf-capture/bin/python", installs[1])
+        self.assertIn(f"{self.root}/sf-capture/bin/python", installs[1])
+
+        # On cache hit, Install dependencies only reinstalls the current checkout.
+        (self.root / "calls").unlink()
+        hit_env = {**self.env, "CI_ENV_HIT": "1", "CI_VENV_ROOT": str(self.root)}
+        self.run_step("Install dependencies", env=hit_env)
+        hit_calls = self.calls()
+        self.assertEqual(len(hit_calls), 1)
+        self.assertIn("--no-deps", hit_calls[0])
+        self.assertIn(".", hit_calls[0])
 
 
 if __name__ == "__main__":

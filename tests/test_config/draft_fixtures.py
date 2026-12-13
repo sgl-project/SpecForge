@@ -67,9 +67,12 @@ def draft_config(**overrides):
                 interleaved=False, rope_theta=10000, partial_rotary_factor=1.0
             ),
             "spec_config": DFlashSpec(
-                block=AnchoredBlockSpec(block_size=8),
+                block=AnchoredBlockSpec(block_size=8, shift_label=False),
                 target_features=TargetFeatureSpec(
-                    hidden_size=hidden_size, mask_token_id=63, target_layer_ids=(1, 3)
+                    hidden_size=hidden_size,
+                    mask_token_id=63,
+                    target_layer_ids=(1, 3),
+                    hidden_source=None,
                 ),
                 mtp=None,
             ),

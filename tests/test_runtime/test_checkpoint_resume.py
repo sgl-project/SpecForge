@@ -584,9 +584,8 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
         # exact fp32 masters restored, not re-cloned from the trained weights
         for restored, saved in zip(t2.backend.optimizer.fp32_params, masters_cut):
             self.assertTrue(torch.equal(restored.detach().cpu(), saved))
-        # scheduler position survived — a reset would read 0 (warmup 0: the
-        # cosine after_scheduler carries the position, not the outer wrapper)
-        self.assertEqual(t2.backend.optimizer.scheduler.after_scheduler.last_epoch, 2)
+        # scheduler position survived — a reset would read 0
+        self.assertEqual(t2.backend.optimizer.scheduler.last_epoch, 2)
         ctrl = t2._controller
         self.assertEqual(
             (ctrl.global_step, ctrl._epoch_batch, ctrl._epoch_samples), (2, 2, 4)
@@ -1716,9 +1715,8 @@ class TestCheckpointResume(unittest.TestCase):
             backend_b.optimizer.fp32_params, backend_a.optimizer.fp32_params
         ):
             self.assertTrue(torch.equal(mb.detach().cpu(), ma.detach().cpu()))
-        # scheduler position restored — a reset would read 0 (warmup 0: the
-        # cosine after_scheduler carries the position, not the outer wrapper)
-        self.assertEqual(backend_b.optimizer.scheduler.after_scheduler.last_epoch, CUT)
+        # scheduler position restored — a reset would read 0
+        self.assertEqual(backend_b.optimizer.scheduler.last_epoch, CUT)
         self.assertAlmostEqual(
             backend_b.optimizer.get_learning_rate(), lrs_ref[CUT - 1], places=12
         )
@@ -1767,8 +1765,8 @@ class TestCheckpointResume(unittest.TestCase):
             )
         # both runs end at the same schedule position and lr
         self.assertEqual(
-            backend_b.optimizer.scheduler.after_scheduler.last_epoch,
-            backend_r.optimizer.scheduler.after_scheduler.last_epoch,
+            backend_b.optimizer.scheduler.last_epoch,
+            backend_r.optimizer.scheduler.last_epoch,
         )
         self.assertAlmostEqual(
             backend_b.optimizer.get_learning_rate(),

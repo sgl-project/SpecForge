@@ -23,6 +23,8 @@ from .dflash import COMMON_MODULES
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
+        supports_sequence_parallel=True,
+        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
         capture_method="dspark",
         dataloader_workers=8,
         reduction="microbatch",
@@ -36,6 +38,7 @@ from .dflash import COMMON_MODULES
         "teacher_logits",
         "chain_positions",
         "acceptance_chain",
+        "expert_routing",
     ),
     trains=COMMON_MODULES + ("mtp_fusion", "markov_head", "confidence_head"),
 )
@@ -50,6 +53,9 @@ class DSparkObjective:
             "token": LossDefinition(self.default_loss),
             "confidence": LossDefinition(
                 TokenLoss("bce"), modules=("confidence_head",)
+            ),
+            "moe_balance": LossDefinition(
+                TokenLoss("value"), coefficient=0.0, in_plan=False
             ),
         }
 
@@ -69,12 +75,15 @@ class DSparkObjective:
 
     def __call__(self, runtime, batch, **context):
         model = runtime.draft_model
-        protocol = model.config.draft.spec_config.protocol
+        spec = model.config.draft.spec_config
+        protocol = spec.protocol
         blocks = prepare_blocks(
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
             prefix=True,
+            context_window=spec.context_window,
+            sequence_parallel=runtime.sequence_parallel,
         )
         output = model(
             blocks.input_ids,
@@ -107,11 +116,19 @@ class DSparkObjective:
             values = calc.evaluate_term(1, confidence, acceptance).values
             calc.add(1, values)
 
+        projection_inputs = {"predecessor_ids": blocks.predecessors}
+        if output.pre_norm_hidden_states is not None:
+            # [batch, blocks, slots, hidden]: chunks keep whole blocks, as the hidden states do.
+            projection_inputs["pre_norm_hidden"] = (
+                output.pre_norm_hidden_states.unflatten(
+                    1, blocks.predecessors.shape[1:]
+                )
+            )
         predictions = runtime.block_predictions(
             output,
             blocks,
             batch,
-            projection_inputs={"predecessor_ids": blocks.predecessors},
+            projection_inputs=projection_inputs,
             compute=compute,
             plan=LossPlan(
                 (
@@ -125,8 +142,11 @@ class DSparkObjective:
             default_loss=self.default_loss,
         )
         chunk_size = block_chunk_size(batch)
+        aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)
         return PredictionBatch(
             (predictions,),
+            aux_losses=aux_losses,
+            statistics=statistics,
             reduction="global_microbatch",
             diagnostics=prediction_diagnostics(
                 runtime,

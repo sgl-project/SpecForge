@@ -88,11 +88,73 @@ tracking are also config features rather than custom launchers; see the
 ## Draft components and architectures
 
 Copy a YAML file from `specforge/config/draft/presets/` and pass its path as
-`draft` in the run config. Named `attention_configs` select GQA, MHA or MLA;
+`draft` in the run config. Named `attention_configs` select GQA, MHA, MLA or
+DeepSeek-V4's attention;
 `mlp_configs` define FFNs; `layer_configs` composes these nodes and `layer_types`
 selects one named layer per position. Attention direction and sliding windows are
 explicit on each attention node. Changing components does not require a new
 training launcher.
+
+`type: deepseek_v4` is the attention of DeepSeek-V4 and V4.1: low-rank queries
+(`q_lora_rank`), one key/value head shared by every query head, a learned sink per
+head inside the softmax, RoPE on the trailing `qk_rope_head_dim` of each head, and an
+output projection in `o_groups` groups of rank `o_lora_rank`.
+
+```yaml
+attention_configs:
+  deepseek_v4:
+    type: deepseek_v4
+    rope_parameters: null
+    num_attention_heads: 64
+    head_dim: 512
+    qk_rope_head_dim: 64
+    q_lora_rank: 1280
+    o_groups: 8
+    o_lora_rank: 1024
+    q_head_norm: false    # true: DeepSeek-V4's per-head query norm; false: DeepSeek-V4.1
+    is_causal: false
+    sliding_window: null
+    attention_dropout: 0.0
+```
+
+The sink needs a differentiable attention log-sum-exp, so this node trains on
+`eager`, `flex_attention`, or Ulysses `usp` (`sp_ring_size=1` with an LSE-capable
+local backend), and refuses `sdpa` and `fa`.
+
+Architecture-specific `spec_config` fields are documented in their concept
+guides: [EAGLE3](../concepts/EAGLE3.md), [EAGLE4](../concepts/EAGLE4.md),
+[DFlash2](../concepts/DFlash2.md), [DSpark](../concepts/DSpark.md),
+[Domino](../concepts/Domino.md), and [DMTP](../concepts/DMTP.md).
+
+`residual_config` sets the residual layout of the whole model. `standard` is one
+stream. `mhc` is DeepSeek's manifold-constrained hyper-connections: every sublayer
+reads `num_streams` parallel streams as one weighted sum, then writes its update back
+while a Sinkhorn-normalized matrix mixes the streams.
+
+```yaml
+residual_config:
+  type: mhc
+  num_streams: 4
+  sinkhorn_iters: 20
+  eps: 1.0e-06          # read floor and Sinkhorn epsilon
+  rms_eps: 1.0e-06      # epsilon of the mix input's RMS
+  pre_from_prev: true   # true: DeepSeek-V4.1; false: DeepSeek-V4
+```
+
+With `pre_from_prev: true` each sublayer reads with the mix the previous sublayer
+computed and the last mix collapses the streams; with `false` it reads with the mix of
+its own input and a learned head collapses them. DFlash, DFlash2, DSpark and Domino
+accept `mhc`; DSpine, EAGLE3, P-EAGLE and MTP need a single stream and reject it
+during validation. The coefficient parameters are stored in the draft dtype and
+computed in FP32.
+
+Attention and FFN still run on one stream, so `mhc` adds few parameters, but carrying
+the streams costs about 1.6x the step time and 1.3x to 1.5x the peak memory of
+`standard` (measured on the DeepSeek-V4-Flash DSpark preset: one 8192-token sequence,
+BF16, flex attention with Liger kernels, one B200).
+The SGLang converter targets SGLang's generic draft models, which have no
+hyper-connections, so `specforge export --converter sglang` refuses an `mhc` draft; the
+standalone export works.
 
 The canonical codec parses complete configurations into frozen nodes before model
 construction. Architecture schemas register in `config.draft`; model classes use

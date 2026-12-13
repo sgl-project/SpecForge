@@ -20,6 +20,7 @@ Start with [speculative decoding](./speculative_decoding.md) for the common
 verification procedure. [DFlash2](./DFlash2.md) describes one of the parallel
 draft architectures that can be used inside DMTP.
 
+[Paper](https://arxiv.org/html/2611.37561) ·
 [Method blog](https://sylvan820.github.io/D-MTP/) ·
 [Training implementation](#training) ·
 [Inference implementation](https://github.com/Sylvan820/sglang-dmtp/tree/dmtp-qsa-four-slot-20261113) ·
@@ -159,7 +160,14 @@ trains the plain draft.
 - `spec_config.mtp.conditioning` selects the T1 adapter:
   - `residual_lowrank` (with `residual_rank: 256`, `residual_eps: 1.0e-06`):
     weightless RMSNorm on `h_MTP` followed by `up(silu(down(·)))` with
-    zero-initialized `up`, added as a residual to `e_T1` (27B style).
+    zero-initialized `up`, added as a residual to `e_T1` (Qwen3.6-27B style).
+  - `residual_lowrank_linear` (with `residual_rank`, `residual_eps`):
+    weightless RMSNorm on `h_MTP` followed by `up(down(·))` without SiLU and
+    zero-initialized `up`, added as a residual to `e_T1`.
+  - `residual_lowrank_linear_rmsnorm` (with `residual_rank`, `residual_eps`):
+    learnable RMSNorm (`weight_offset: 0`) on `h_MTP` followed by `up(down(·))`
+    without SiLU and zero-initialized `up`, added as a residual to `e_T1`
+    (Qwen4-35B-A3B style, see `specforge/config/draft/presets/qwen4-35b-a3b-dmtp.yaml`).
   - `residual_fusion` (`residual_rank: null`, `residual_eps: null`): normalized
     `[e_T1, h_MTP]` projection with zero-initialized `fc`, added as a residual
     to `e_T1` (120B style).
@@ -182,6 +190,12 @@ spec_config:
 ```
 
 > [!NOTE]
+> The bundled `qwen4-35b-a3b-dmtp.yaml` and `qwen3.8-next-120b-dmtp.yaml` presets
+> train under SpecForge's unshifted (`label_offset=0`), shared-`mask_token_id`
+> DFlash2 + MTP protocol with strict `distance < sliding_window` attention
+> masks, rather than the shifted `sample_from_anchor` / consecutive-mask layout
+> used by external `Piggy12` serving checkpoints.
+>
 > SGLang serving export (`specforge export --format sglang`) rejects drafts with
 > `spec_config.mtp` until upstream DMTP serving support
 > ([SGLang PR #50270](https://github.com/sgl-project/sglang/pull/50270)) is

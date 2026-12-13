@@ -236,9 +236,12 @@ class DMTPLiveTest(unittest.TestCase):
             residual_config=StandardResidualSpec(),
             rope_parameters=DefaultRoPESpec(rope_theta=10000000.0),
             spec_config=DFlash2Spec(
-                block=AnchoredBlockSpec(block_size=4),
+                block=AnchoredBlockSpec(block_size=4, shift_label=False),
                 target_features=TargetFeatureSpec(
-                    hidden_size=5120, mask_token_id=248070, target_layer_ids=(1,)
+                    hidden_size=5120,
+                    mask_token_id=248070,
+                    target_layer_ids=(1,),
+                    hidden_source=None,
                 ),
                 mtp=MTPConditioningSpec(
                     hidden_size=5120,

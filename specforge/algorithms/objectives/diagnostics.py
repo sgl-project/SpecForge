@@ -20,6 +20,24 @@ def accepted_length_tag(protocol) -> str:
     return "t1_conditioned_" if protocol.num_external_candidates else ""
 
 
+def _walk_terms(runtime, accepted, anchors, valid, *, step_offset=1):
+    """Compute walk accepted length over the full sorted anchor sequence under SP."""
+    from specforge.algorithms.metrics.blocks import compute_walk_accepted_length_terms
+
+    sp = runtime.sequence_parallel
+    if sp is not None and sp.size > 1:
+        accepted = sp.all_gather_sequence(accepted, dim=1)
+        anchors = sp.all_gather_sequence(anchors, dim=1)
+        valid = sp.all_gather_sequence(valid, dim=1)
+        total, visits = compute_walk_accepted_length_terms(
+            accepted, anchors, valid, step_offset=step_offset
+        )
+        return total / sp.size, visits / sp.size
+    return compute_walk_accepted_length_terms(
+        accepted, anchors, valid, step_offset=step_offset
+    )
+
+
 def block_diagnostics(
     runtime,
     predictions,
@@ -131,9 +149,9 @@ def collect_block_metrics(
         unary = dflash_unary_diagnostics(logits, labels, top_k=width)
         loss_weights = weights[part].unsqueeze(0)
         position_den = mask.sum((0, 1))
+        predecessors = blocks.predecessors.reshape(units, size)[part].unsqueeze(0)
         selected = None
         if selector is not None:
-            predecessors = blocks.predecessors.reshape(units, size)[part].unsqueeze(0)
             selected = dflash2_selector_diagnostics(
                 candidate_selector=selector,
                 unary=unary,
@@ -148,6 +166,7 @@ def collect_block_metrics(
             unary=unary,
             hidden=hidden,
             target_ids=labels,
+            predecessor_ids=predecessors,
             weight_mask=mask,
             position_den=position_den,
             prediction_start=prediction_start,
@@ -207,7 +226,7 @@ def collect_block_metrics(
             token.options.get("kl_scale", 1.0),
             token.options.get("kl_decay", 1.0),
         )
-    return format_block_metrics(
+    ratios, sums = format_block_metrics(
         terms,
         blocks.weights,
         blocks.anchors,
@@ -219,7 +238,16 @@ def collect_block_metrics(
         length_tag=length_tag,
         step_offset=walk_step,
         prediction_start=prediction_start,
+        walk_fn=partial(_walk_terms, runtime),
     )
+    sp = runtime.sequence_parallel
+    if kl_weight is not None and sp is not None and sp.size > 1:
+        kl_scale, kl_decay = kl_weight
+        accepted, count = ratios["target_probability"]
+        g_accepted, g_count, _ = sp.reduce_statistics(accepted, count, None)
+        share = kl_scale * torch.exp(-kl_decay * g_accepted / g_count.clamp_min(1.0))
+        ratios["objective/lk_kl_weight"] = (share * count, count)
+    return ratios, sums
 
 
 def diagnostic_requirements(objective):
@@ -274,8 +302,6 @@ def collect_prediction_metrics(
     The measure callback receives projected outputs, labels, masks and optional
     teacher logits. It returns ratio pairs and named greedy token predictions.
     """
-    from specforge.algorithms.metrics.blocks import compute_walk_accepted_length_terms
-
     ratios, prefixes = {}, {}
     slices = diagnostic_slices(runtime, predictions, chunk_size)
     weights = diagnostic_weights(runtime, predictions, slices)
@@ -302,13 +328,12 @@ def collect_prediction_metrics(
             )
     valid = (predictions.mask[..., slots] > 0).any(-1).view_as(blocks.anchors)
     for name, chunks in prefixes.items():
-        ratios[f"{name}/{length_tag}walk_accepted_length"] = (
-            compute_walk_accepted_length_terms(
-                torch.cat(chunks).view_as(blocks.anchors),
-                blocks.anchors,
-                valid,
-                step_offset=step_offset,
-            )
+        ratios[f"{name}/{length_tag}walk_accepted_length"] = _walk_terms(
+            runtime,
+            torch.cat(chunks).view_as(blocks.anchors),
+            blocks.anchors,
+            valid,
+            step_offset=step_offset,
         )
     return ratios, {}
 

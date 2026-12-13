@@ -34,9 +34,13 @@ plus a frozen head. Omitting a term preserves its algorithm default. Selector,
 confidence, refinement and alignment supervision remain owned by the algorithm.
 Weighting accepts `uniform`, `exponential` (gamma), `geometric` (factor),
 `dpace`, `dpace-cumulative-confidence-only`, `dpace-continuation-value-only`
-(alpha, default 0.5), or [D-PAL](/concepts/dpal) (`kind: dpal`,
+(alpha, default 0.5), [D-PAL](/concepts/dpal) (`kind: dpal`,
 alpha default 0.3, requiring `acceptance_chain` and `teacher_logits`, validated
-on DFlash).
+on DFlash), or end-to-end TV weighting (`kind: e2e_tv`, alpha default 0.0,
+requiring `acceptance_chain` and `teacher_logits`; pairs with linear `tv` or
+`lk_tv` (`target: teacher`) for the exact first-order gradient of negative
+expected accepted length, or with teacher-overlap hybrids `lk`, `lk_lambda`
+(`target: teacher`), or `ce_l1` for cold-start bootstrapping).
 Omitting it preserves block loss decay and EAGLE's geometric factor of 0.8.
 An explicit weighting replaces that default; EAGLE does not apply another depth
 factor, and `loss_decay_gamma` or `depth_decay` given with it is rejected, rather than silently ignored. EAGLE/P-EAGLE apply weighting to rollout depth; MTP proposes one token per
@@ -233,6 +237,53 @@ objective and is described under Loss execution. This option does not change
 parameter names or canonical configuration and is recorded in the training resume
 contract.
 
+MoE drafts run their routed experts with one `F.grouped_mm` call per projection,
+which torch accepts only when `hidden_size` and the expert `intermediate_size`
+are multiples of 8 for bf16/fp16 or 4 for fp32. Startup probes every MoE layer
+and fails with that rule rather than falling back.
+
+A draft's FFN may be a mixture of experts. The `mlp_configs` node `type: moe`
+holds the expert count, top-k, an `experts` sub-node (per-expert
+`intermediate_size`, `hidden_act`, `gated`, and `swiglu_limit`: a clamp of a SwiGLU
+expert, the gate from above and the up branch on both sides, or `null`), an
+optional `shared_expert` sub-node
+of the same shape (gated as in Qwen and DeepSeek, or Nemotron's non-gated `relu2`
+MLP) with an optional sigmoid `shared_expert_gate`, and a `router` sub-node: `softmax`,
+`sigmoid` or DeepSeek-V4's `sqrtsoftplus` scoring, top-k renormalization (rejected with top-1, where it would fix
+every weight at 1 and leave the router no task-loss gradient), `route_scale`, and
+a fp32 `expert_bias` that shifts the choice only. Experts are stored and exported fused (`experts.gate_up_proj`,
+`experts.down_proj`).
+The preset `specforge/config/draft/presets/qwen3-8b-moe-dspark.yaml` with its
+recipe trains a DSpark draft whose every FFN is a MoE of 8 experts with top-1
+routing.
+
+Load balancing offers two independent knobs on DFlash and DSpark MoE drafts,
+both off (`0`) by default and both issuing no objective collectives:
+
+- **Aux-loss-free bias update** (`training.objective_options.bias_update_rate`,
+  recipe `0.001`): requires `router.expert_bias: true` and unfrozen routers.
+  Every training forward counts kept-block tokens routed to each expert per MoE
+  layer and emits `moe_expert_counts` as an after-step statistic; the step
+  runner sums counts across micro-batches and ranks and, after the optimizer
+  step, moves each router's fp32 `expert_bias` toward under-loaded experts with
+  a zero-mean sign step. The bias shifts expert selection only, not weights.
+- **Auxiliary load-balance loss** (`training.loss.terms.moe_balance.coefficient`,
+  recipe `0.005`): DeepSeek-V3's sequence/forward-local balance loss
+  `E * sum_e share_e * P_e` averaged across MoE layers (1 when uniform), using
+  L1-normalized router scores over kept tokens so `sigmoid` and `softmax`
+  routers normalize identically. Works with or without `expert_bias` and
+  composes with `bias_update_rate`. Folded once per forward at the tail of
+  `execute_batch` so chunking, trimming, and D-PACE stay intact: under `window`
+  reduction (DFlash) each micro-batch's scalar is weighted by the batch
+  denominator; under `microbatch` reduction (DSpark) it joins `result.terms`
+  with denominator 1. Logged as `moe_balance`.
+
+While either balancer is enabled, `moe/step_balance` reports the dispatch's
+pooled balance (1 when uniform, `E / K` when collapsed). Each knob joins the
+resume contract only while non-zero (`bias_update_rate` in
+`canonical_objective_options`, `moe_balance` in `canonical_loss`), leaving
+dense and disabled runs unchanged.
+
 ### Loss execution
 
 The preferred configuration names mathematical terms and uses one shared fusion
@@ -267,8 +318,9 @@ CE/L1 components. Omitted terms retain algorithm defaults.
 
 | Algorithm | Terms |
 | --- | --- |
-| DFlash, EAGLE3, P-EAGLE, MTP | token |
-| DSpark | token, confidence |
+| DFlash | token, moe_balance |
+| EAGLE3, P-EAGLE, MTP | token |
+| DSpark | token, confidence, moe_balance |
 | DFlash2 | token, selector |
 | DSpine | token, refinement, alignment |
 | Domino | base, final |
@@ -402,7 +454,10 @@ is selected. The selected path is logged during setup and recorded for resume.
 `model.use_liger_kernel` follows the same three settings. Unset enables Liger
 RMSNorm/SwiGLU on a CUDA/ROCm trainer for the objectives that declare it as
 their default (DFlash and DFlash2) when the draft's FFNs use `silu`/`swish`;
-`true` enables it for any objective and fails where it cannot run.
+`true` enables it for any objective and fails where it cannot run. Liger's
+SwiGLU never covers a MoE draft's routed experts, only dense FFNs and gated
+shared experts; on a draft without those, such as the bundled MoE preset
+(`shared_expert: null`), `use_liger_kernel` means Liger RMSNorm only.
 
 The block objectives (DFlash, DFlash2, Domino, DSpark, DSpine) project and
 checkpoint 128 blocks per batch row at a time unless
@@ -529,9 +584,15 @@ whole-set count only to rescale to a fixed denominator. A prediction set with a
 registered formula.
 
 
-All objective terms live in `LossPlan.terms`. By default the executor runs its
-groups directly. Algorithms with dependent computations supply
-`Predictions.compute(calc)`, executed inside each chunk and checkpoint replay:
+Per-position objective terms live in `LossPlan.terms` (`in_plan=True`).
+Pre-computed forward-level scalar terms (`in_plan=False`, such as `moe_balance`)
+travel in `PredictionBatch.aux_losses` as `AuxLoss(value, coefficient)` and are
+folded into `ObjectiveResult` once at the end of `execute_batch` after chunk
+reduction, keeping projection chunking, trimming, and chain weighting intact;
+`ObjectiveModel.forward` verifies that `aux_losses` matches the configured
+active non-plan terms. By default the executor runs `LossPlan` groups directly.
+Algorithms with dependent computations supply `Predictions.compute(calc)`,
+executed inside each chunk and checkpoint replay:
 
 - `calc.run((0,))` executes a declared term (or a joint group).
 - `calc.evaluate(key, loss, logits, labels, teacher=...)` requests per-position

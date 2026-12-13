@@ -8,11 +8,17 @@ from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 
 from .._validation import positive_int
+from ..layer import LayerSpec
 from ..model import DraftConfig
 from ..registry import architecture_spec
 from ._schema import _construct
 from .components import decode_component, decode_layer, encode_component, encode_layer
-from .nodes import decode_node, encode_node
+from .nodes import (
+    decode_node,
+    encode_node,
+    fill_absent_component_defaults,
+    fill_absent_node_defaults,
+)
 from .target import resolve_target_logits, validate_target
 
 # Canonical v1 is provisional until the format cutover (design step 6).
@@ -22,6 +28,12 @@ _GROUPS = {
     "attention_configs": "attention",
     "mlp_configs": "mlp",
     "conv_configs": "conv",
+}
+_COMPONENTS = {
+    "norm_config": "norm",
+    "residual_config": "residual",
+    "rope_parameters": "rope",
+    "target_logit_transform": "logits",
 }
 _DIMENSIONS = (
     "hidden_size",
@@ -207,15 +219,12 @@ def encode_config(config: DraftConfig) -> dict:
     return payload
 
 
-def fill_absent_mtp(payload: Mapping) -> dict:
-    """Mark a payload written before ``spec_config.mtp`` existed as unconditioned.
+def fill_absent_spec_defaults(payload: Mapping) -> dict:
+    """Fill omitted optional fields declared by the architecture schema or a nested node.
 
-    An architecture with an ``mtp`` field whose ``spec_config`` omits it gets
-    ``mtp: null``; any other payload (including unregistered architectures) is
-    returned unchanged so downstream ``decode_config`` produces the
-    authoritative schema/extension error. YAML parsing and canonical
-    checkpoint/resume loading call this explicitly; ``decode_config`` stays
-    strict.
+    Any other payload (including unregistered architectures) is returned
+    unchanged so downstream decode_config produces the authoritative
+    schema/extension error. decode_config itself stays strict.
     """
     values = dict(payload)
     architectures = values.get("architectures")
@@ -225,16 +234,43 @@ def fill_absent_mtp(payload: Mapping) -> dict:
         or len(architectures) != 1
         or type(architectures[0]) is not str
         or not isinstance(spec, Mapping)
-        or "mtp" in spec
     ):
         return values
     try:
         schema = architecture_spec(architectures[0]).schema
     except ValueError:
         return values
-    if "mtp" in {field.name for field in fields(schema)}:
-        values["spec_config"] = {**spec, "mtp": None}
+    updated_spec = fill_absent_node_defaults(schema, spec)
+    if updated_spec != spec:
+        values["spec_config"] = updated_spec
+    layer_configs = values.get("layer_configs")
+    if isinstance(layer_configs, Mapping):
+        updated_layers = {
+            name: (
+                fill_absent_node_defaults(LayerSpec, layer)
+                if isinstance(layer, Mapping)
+                else layer
+            )
+            for name, layer in layer_configs.items()
+        }
+        if updated_layers != layer_configs:
+            values["layer_configs"] = updated_layers
+    # Components hold nested nodes as well, such as an MoE's experts.
+    for field, kind in _GROUPS.items():
+        if isinstance(values.get(field), Mapping):
+            values[field] = {
+                name: fill_absent_component_defaults(kind, node)
+                for name, node in values[field].items()
+            }
+    for field, kind in _COMPONENTS.items():
+        if isinstance(values.get(field), Mapping):
+            values[field] = fill_absent_component_defaults(kind, values[field])
     return values
+
+
+def fill_absent_mtp(payload: Mapping) -> dict:
+    """Backward-compatible alias for fill_absent_spec_defaults."""
+    return fill_absent_spec_defaults(payload)
 
 
 def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConfig:
@@ -272,7 +308,7 @@ def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConf
     values.setdefault("model_type", MODEL_TYPE)
     values.setdefault("conv_configs", {})
     # YAML omission means no external MTP conditioning; canonical decode stays strict.
-    values = fill_absent_mtp(values)
+    values = fill_absent_spec_defaults(values)
     # YAML omission means inherit the explicitly supplied model-level RoPE.
     # Canonical decoding remains strict and requires the resolved choice.
     if isinstance(values.get("attention_configs"), Mapping):

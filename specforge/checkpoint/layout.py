@@ -9,6 +9,10 @@ from pathlib import Path
 
 _CANONICAL_WEIGHT_FILES = ("model.safetensors", "pytorch_model.bin")
 _HUB_CACHE_REPO_PREFIX = "models--"
+# huggingface_hub 2.5+ deduplicates Xet files across repos in a cache-wide store,
+# ``<cache>/blobs/<2 hex>/<xet hash>``, marked by this file; per-repo
+# ``blobs/<etag>`` entries are relative symlinks into it.
+_HUB_SHARED_BLOBS_MARKER = ".huggingface-shared-blobs"
 
 
 def _inside(path: str, root: str) -> bool:
@@ -35,11 +39,20 @@ def _hub_cache_repo_root(checkpoint_dir: str) -> str | None:
     return repo_root
 
 
+def _hub_shared_blob_store(repo_root: str) -> str | None:
+    """Return the cache-wide shared blob store next to ``repo_root``, if any."""
+    store = os.path.join(os.path.dirname(repo_root), "blobs")
+    if not os.path.isfile(os.path.join(store, _HUB_SHARED_BLOBS_MARKER)):
+        return None
+    return os.path.realpath(store)
+
+
 def _check_shard_name(checkpoint_dir: str, shard: str, index_path: str) -> None:
     """Reject a ``weight_map`` shard that escapes the checkpoint directory.
 
     Relative symlinks inside an HF Hub snapshot are allowed while their targets
-    stay within the same ``models--*`` cache repository.
+    stay within the same ``models--*`` cache repository, or within the cache's
+    marked shared blob store.
     """
     if os.path.isabs(shard):
         raise ValueError(
@@ -56,8 +69,12 @@ def _check_shard_name(checkpoint_dir: str, shard: str, index_path: str) -> None:
         if _inside(resolved, directory):
             return
         repo_root = _hub_cache_repo_root(directory)
-        if repo_root is not None and _inside(resolved, repo_root):
-            return
+        if repo_root is not None:
+            if _inside(resolved, repo_root):
+                return
+            store = _hub_shared_blob_store(repo_root)
+            if store is not None and _inside(resolved, store):
+                return
 
     raise ValueError(
         f"Checkpoint index {index_path} maps a tensor to the shard {shard!r}, "

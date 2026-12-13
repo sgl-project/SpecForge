@@ -15,6 +15,9 @@ from specforge.inference.adapters.server_capture import (
 )
 from specforge.inference.capture import CaptureConfig
 from specforge.runtime.contracts import PromptTask
+from specforge.runtime.data_plane.feature_store import (
+    retry_feature_store_sample_removals,
+)
 
 
 def _server_info(url, timeout):
@@ -37,6 +40,7 @@ class OfflineCaptureClient:
         layout,
         target_hidden_size,
         mtp_hidden_size=None,
+        target_hidden_source=None,
         timeout_s=300.0,
         store=None,
         server_info_fn=None,
@@ -81,6 +85,13 @@ class OfflineCaptureClient:
                         f"{url}: mtp_hidden capture requires launching the server "
                         "with --enable-return-mtp-hidden-states and --disable-radix-cache"
                     )
+                if state.get("spec_capture_aux_hidden_source") != target_hidden_source:
+                    raise ValueError(
+                        f"{url}: aux_hidden_source="
+                        f"{state.get('spec_capture_aux_hidden_source')!r}, "
+                        f"expected {target_hidden_source!r}; configure "
+                        "--return-aux-hidden-state-source to match the draft config"
+                    )
         aux = "aux_hidden_states" if layout.aux_feature is not None else None
         last = "last_hidden_states" if layout.last_hidden_feature is not None else None
         mtp = "mtp_hidden_states" if layout.mtp_hidden_feature is not None else None
@@ -90,6 +101,7 @@ class OfflineCaptureClient:
             target_repr="hidden_state" if last else None,
             target_hidden_size=target_hidden_size,
             mtp_hidden_size=mtp_hidden_size,
+            target_hidden_source=target_hidden_source,
         )
         self.store = store if store is not None else self._connect_store()
         adapter_info_fn = (
@@ -111,6 +123,8 @@ class OfflineCaptureClient:
                 server_capture="plugin",
                 server_info_fn=adapter_info_fn,
                 mtp_verified=layout.mtp_hidden_feature is not None,
+                target_hidden_source=target_hidden_source,
+                aux_hidden_source_verified=target_hidden_source is not None,
                 post_fn=post_fn,
             )
             for url in self.urls
@@ -172,14 +186,25 @@ class OfflineCaptureClient:
         ]
         adapter = self.adapters[self._next_server % len(self.adapters)]
         self._next_server += 1
+        sample_keys = [f"{self.run_id}:{task.task_id}" for task in tasks]
         with ExitStack() as cleanup:
             # Register cleanup before HTTP to cover lost responses and partial
             # adoption when validating a batched response raises midway.
+            # LIFO order: release -> abort -> discard_external_attempts ->
+            # force-remove -> gc.
+            cleanup.callback(self.store.gc)
+            # get() leaves each object under Mooncake's read lease, so plain
+            # removes in release()/abort() fail (-706) and gc() would spend its
+            # bounded retries inside that lease. The offline client is the sole
+            # reader, so force-remove once the batch exits (normal or error).
+            cleanup.callback(
+                retry_feature_store_sample_removals, self.store, sample_keys
+            )
             cleanup.callback(self.store.discard_external_attempts)
-            for task in tasks:
+            for key in sample_keys:
                 cleanup.callback(
                     self.store.abort,
-                    f"{self.run_id}:{task.task_id}",
+                    key,
                     reason="offline-finished",
                 )
             refs = adapter.produce_refs(tasks, capture=self.contract)
@@ -192,7 +217,6 @@ class OfflineCaptureClient:
                 cleanup.callback(self.store.release, handle, reason="offline-finished")
                 rows.append(tensors)
             yield rows
-        self.store.gc()
 
     def close(self):
         if self._closed:

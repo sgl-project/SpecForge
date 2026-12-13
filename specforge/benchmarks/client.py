@@ -11,6 +11,11 @@
 Prompts are rendered client-side with the target tokenizer's chat template so
 that the raw ``/generate`` endpoint can be used; it is the one that returns
 speculative-decoding telemetry (``spec_verify_ct``, ``spec_accept_length``).
+
+The server tokenizes ``/generate`` text with the tokenizer's default special
+tokens, so a template that already writes the BOS token (Llama 3, Gemma) would
+reach the model with two of them. The renderer drops that leading BOS so the
+server's own BOS is the only one, as in training and in chat completions.
 """
 
 from __future__ import annotations
@@ -34,8 +39,15 @@ class PromptRenderer:
             model, trust_remote_code=trust_remote_code
         )
         self._enable_thinking = enable_thinking
+        self._server_bos = _server_added_bos(self._tokenizer)
 
     def render(self, messages: List[Dict[str, Any]]) -> str:
+        prompt = self._apply_chat_template(messages)
+        if self._server_bos is not None:
+            return prompt.removeprefix(self._server_bos)
+        return prompt
+
+    def _apply_chat_template(self, messages: List[Dict[str, Any]]) -> str:
         kwargs: Dict[str, Any] = {
             "tokenize": False,
             "add_generation_prompt": True,
@@ -49,6 +61,20 @@ class PromptRenderer:
             # Templates without a thinking switch reject the extra kwarg.
             kwargs.pop("enable_thinking")
             return self._tokenizer.apply_chat_template(messages, **kwargs)
+
+
+def _server_added_bos(tokenizer: Any) -> Optional[str]:
+    """The BOS text the server prepends when it tokenizes ``/generate`` text.
+
+    ``None`` when the tokenizer has no BOS token or does not add it by default
+    (Qwen, for example), so nothing is stripped from the rendered prompt.
+    """
+    bos_token = tokenizer.bos_token
+    bos_token_id = tokenizer.bos_token_id
+    if not bos_token or bos_token_id is None:
+        return None
+    input_ids = tokenizer.encode("a")
+    return bos_token if input_ids and input_ids[0] == bos_token_id else None
 
 
 @dataclass(frozen=True)

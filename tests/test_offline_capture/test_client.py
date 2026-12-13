@@ -309,16 +309,70 @@ class OfflineCaptureTest(unittest.TestCase):
                 self.assertEqual(len(files), 2)
                 record = torch.load(files[0], weights_only=True)
                 torch.testing.assert_close(
-                    record["aux_hidden_state"],
+                    record[self.layout.aux_feature],
                     torch.arange(24, dtype=torch.float32).reshape(1, 3, 8),
                 )
-            client.close()
+            self.assertEqual(client.store.health()["release_pending"], 0)
             for spec in _request_specs(self.calls[0]):
                 for name in spec["features"].values():
                     key = (
                         f"{spec['store_id']}/{spec['sample_id']}/g{spec['gen']}/{name}"
                     )
                     self.assertNotEqual(self.sink._store.is_exist(key), 1)
+            client.close()
+
+    def test_capture_rows_force_removes_leased_keys_before_close(self):
+        class _LeasedFakeStore(_FakeMooncakeStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self._leased = set()
+
+            def get_into(self, key, ptr, size):
+                rc = super().get_into(key, ptr, size)
+                if rc >= 0 and key in self._d:
+                    self._leased.add(key)
+                return rc
+
+            def is_exist(self, key):
+                exists = super().is_exist(key)
+                if exists == 1:
+                    self._leased.add(key)
+                return exists
+
+            def remove(self, key, force=False):
+                if not force and key in self._leased:
+                    return -706
+                self._leased.discard(key)
+                return super().remove(key)
+
+        self.backend = _LeasedFakeStore()
+        self.sink._store = self.backend
+        self.store = MooncakeFeatureStore(
+            store=self.backend,
+            store_id="offline-lease-test",
+            receive_buffers="pageable",
+            retain_on_release=False,
+        )
+        client = self.client()
+        for batch_idx in range(5):
+            with client.capture_rows(
+                [[1, 2, 3], [4, 5]],
+                sample_ids=[batch_idx * 2, batch_idx * 2 + 1],
+            ) as rows:
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(self.backend._d)
+            health = self.store.health()
+            self.assertFalse(self.backend._d)
+            self.assertEqual(health["resident_samples"], 0)
+            self.assertEqual(health["release_pending"], 0)
+
+        with self.assertRaisesRegex(OSError, "disk full"):
+            with client.capture_rows([[1, 2]], sample_ids=[99]):
+                raise OSError("disk full")
+        health = self.store.health()
+        self.assertFalse(self.backend._d)
+        self.assertEqual(health["resident_samples"], 0)
+        self.assertEqual(health["release_pending"], 0)
 
     def test_shards_cover_each_sample_once_including_empty_workers(self):
         for total in (1, 7, 16):

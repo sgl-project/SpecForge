@@ -1,0 +1,45 @@
+model:
+  target_model_path: Qwen/Qwen4-35B-A3B
+  target_backend: sglang
+  trust_remote_code: true
+  embedding_key: model.language_model.embed_tokens.weight
+  torch_dtype: bfloat16
+
+draft: specforge/config/draft/presets/qwen4-35b-a3b-dmtp.yaml
+
+data:
+  hidden_states_path: ./cache/hidden_states/qwen4-35b-a3b-dmtp
+  max_length: 4096
+  chat_template: qwen3.5
+  cache_dir: ./cache
+
+training:
+  weighting:
+    kind: exponential
+    gamma: 7.0
+  num_epochs: 6
+  max_steps: 10000
+  batch_size: 1
+  learning_rate: 6.0e-4
+  warmup_ratio: 0.04
+  max_grad_norm: 1.0
+  attention_backend: flex_attention
+  objective_options:
+    num_anchors: 512
+  save_interval: 2000
+  log_interval: 10
+  dist_timeout: 30
+  seed: 42
+  # To warm-start from a pretrained DFlash2 checkpoint, set:
+  # warm_start:
+  #   from: /path/to/qwen4-35b-a3b-dflash2
+  #   allow_new: [mtp_fusion]
+
+run_id: qwen4-35b-a3b-dmtp-offline
+output_dir: ./outputs/qwen4-35b-a3b-dmtp-offline
+
+deployment:
+  mode: local_colocated
+  trainer:
+    nnodes: 1
+    nproc_per_node: 8

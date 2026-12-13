@@ -97,7 +97,14 @@ python -m sglang.launch_server --model-path <target> --skip-tokenizer-init \
   --return-hidden-states-mode full
 ```
 
-The scheduler refuses to start if capture is enabled without these flags.
+The scheduler refuses to start if capture is enabled without
+`--speculative-algorithm`, `--enable-return-aux-hidden-states`, and
+`--return-hidden-states-mode full`. Chunked prefill (a positive
+`--chunked-prefill-size`) is also supported: contiguous prefill chunks are
+assembled per request on the writer rank before publication to Mooncake. For
+long sequences on TCP/RDMA, prefer host staging
+(`SGLANG_SPEC_CAPTURE_GPU_PUT=0`) so full assembled features live in host RAM
+instead of GPU HBM (NVLink always stages on device).
 
 SpecForge selects the plugin with `deployment.disaggregated.server_capture`.
 The default, `auto`, finds it without configuration:

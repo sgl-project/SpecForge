@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, replace
 
+from specforge.config.draft.architecture.block import AnchoredBlockSpec
 from specforge.config.draft.attention import GQASpec, MHASpec, MLASpec
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.logits import MuPLogitTransformSpec, NoLogitTransformSpec
@@ -43,6 +44,15 @@ def common(config, *, eagle=False, native=False):
         not config.tie_word_embeddings, "tied draft token tables are not representable"
     )
     layers = [config.layer_configs[name] for name in config.layer_types]
+    require(
+        all(layer.mlp_output_clip is None for layer in layers),
+        "mlp_output_clip is not supported by pinned SGLang",
+    )
+    target_features = getattr(config.spec_config, "target_features", None)
+    require(
+        getattr(target_features, "hidden_source", None) is None,
+        "target_features.hidden_source is not supported by pinned SGLang",
+    )
     attentions = [config.attention_configs[layer.attention] for layer in layers]
     a = attentions[0]
     require(type(a) in (GQASpec, MHASpec, MLASpec), f"attention kind {a.type}")
@@ -242,6 +252,10 @@ def context(config):
     )
     result, a, conv = common(config)
     spec = config.spec_config
+    require(
+        not (type(spec.block) is AnchoredBlockSpec and spec.block.shift_label),
+        "pinned SGLang DFlash/DFlash2 does not support shift_label=True",
+    )
     protocol = spec.protocol
     window = result["sliding_window"]
     require(
@@ -330,6 +344,15 @@ def dspark(config):
         config.norm_config.weight_offset == 0,
         "pinned SGLang DSpark does not support offset (1 + w) RMSNorm",
     )
+    require(
+        config.spec_config.context_window is None,
+        "pinned SGLang DSpark has no block-anchored context_window",
+    )
+    confidence = config.spec_config.confidence
+    require(
+        confidence is None or (confidence.input == "post_norm" and confidence.bias),
+        "pinned SGLang DSpark scores confidence on the normed output with a bias",
+    )
     result = context(config)
     spec = config.spec_config
     require(spec.markov is not None, "pinned DSpark requires a Markov head")
@@ -365,6 +388,10 @@ def dspark(config):
 
 @register_converter("Eagle3DraftModel")
 def eagle3(config):
+    from .eagle4 import eagle4_serving_config, uses_eagle4_serving
+
+    if uses_eagle4_serving(config):
+        return eagle4_serving_config(config)
     require(
         config.target_bindings == ("embed_tokens",),
         "EAGLE3 requires only embed_tokens bound",
@@ -409,6 +436,11 @@ for name in ("DSpineDraftModel", "PEagleDraftModel"):
 
 
 def serving_weights(config, state):
+    if config.architecture == "Eagle3DraftModel":
+        from .eagle4 import eagle4_serving_weights, uses_eagle4_serving
+
+        if uses_eagle4_serving(config):
+            return eagle4_serving_weights(config, state)
     result = {}
     for name, value in state.items():
         for prefix, replacement in (
