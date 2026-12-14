@@ -10,14 +10,37 @@ import torch.nn.functional as F
 from specforge.algorithms.objectives import build_objective_model
 from specforge.algorithms.objectives.execution_options import LossExecution
 from specforge.config.schema import LossConfig
-from specforge.losses._quantized_frozen_head_triton import (
-    _WEIGHT_CACHE,
-    clear_quantized_head_cache,
-    quantized_frozen_head_ce_loss,
-    supports_blackwell_nvfp4_ptx,
-)
 from specforge.modeling import build_draft_model
 from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
+
+# (threshold, ties round up, code): round-to-nearest-even E2M1 decision boundaries.
+_E2M1_ROUNDING = (
+    (0.25, False, 1),
+    (0.75, True, 2),
+    (1.25, False, 3),
+    (1.75, True, 4),
+    (2.5, False, 5),
+    (3.5, True, 6),
+    (5.0, False, 7),
+)
+
+
+def _e2m1_codes(values):
+    """Reference FP32 -> 4-bit E2M1 code: saturating round-to-nearest-even, sign in bit 3."""
+    magnitude = values.abs()
+    codes = torch.zeros_like(values, dtype=torch.uint8)
+    for threshold, ties_up, code in _E2M1_ROUNDING:
+        codes[magnitude >= threshold if ties_up else magnitude > threshold] = code
+    return codes | ((values < 0).to(torch.uint8) << 3)
+
+
+def _e4m3_bytes(values):
+    return values.to(torch.float8_e4m3fn).view(torch.uint8)
+
+
+def _rounds_either_way(encode, values):
+    """Values on a rounding boundary, where last-bit differences may flip the result."""
+    return encode(values * (1 - 1e-5)) != encode(values * (1 + 1e-5))
 
 
 def _identity_dflash2_config():
@@ -96,9 +119,17 @@ class LossExecutionOptionValidationTest(unittest.TestCase):
 )
 class QuantizedFrozenHeadFP8Test(unittest.TestCase):
     def tearDown(self):
+        from specforge.losses._quantized_frozen_head_triton import (
+            clear_quantized_head_cache,
+        )
+
         clear_quantized_head_cache()
 
     def test_fp8_loss_and_gradients_match_bf16_reference(self):
+        from specforge.losses._quantized_frozen_head_triton import (
+            quantized_frozen_head_ce_loss,
+        )
+
         torch.manual_seed(13)
         for rows, top_k in ((64, 0), (19, 8), (33, 3)):
             with self.subTest(rows=rows, top_k=top_k):
@@ -150,6 +181,12 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
                 )
 
     def test_weight_cache_reuses_and_invalidates_on_inplace_reload(self):
+        from specforge.losses._quantized_frozen_head_triton import (
+            _WEIGHT_CACHE,
+            clear_quantized_head_cache,
+            quantized_frozen_head_ce_loss,
+        )
+
         clear_quantized_head_cache()
         torch.manual_seed(19)
         hidden = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
@@ -176,6 +213,10 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
         self.assertGreater((ce3 - ce1).abs().max().item(), 0.1)
 
     def test_objective_integration_and_loud_precondition_checks(self):
+        from specforge.losses._quantized_frozen_head_triton import (
+            quantized_frozen_head_ce_loss,
+        )
+
         _, model_ref, runtime_ref, batch = _build_cuda_dflash2(precision="none")
         _, model_fp8, runtime_fp8, batch_fp8 = _build_cuda_dflash2(precision="fp8")
 
@@ -233,16 +274,16 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
             h64 = torch.randn(16, 64, device="cuda", dtype=torch.bfloat16)
             w64 = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
             t64 = torch.randint(0, 128, (16,), device="cuda")
-            with self.assertRaisesRegex(ImportError, "flashinfer"):
+            with self.assertRaisesRegex(ModuleNotFoundError, "flashinfer"):
                 quantized_frozen_head_ce_loss(h64, w64, t64, precision="nvfp4")
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and supports_blackwell_nvfp4_ptx(torch.device("cuda")),
+    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (10, 0),
     "Blackwell NVFP4 PTX kernel tests require CUDA sm>=10.0",
 )
 class BlackwellNVFP4KernelsTest(unittest.TestCase):
-    def test_ptx_and_pure_triton_nvfp4_quant_and_swizzle_match_bit_for_bit(self):
+    def test_nvfp4_gradient_quantization_and_swizzle_match_torch_reference(self):
         import triton
 
         from specforge.losses._quantized_frozen_head_triton import (
@@ -265,66 +306,83 @@ class BlackwellNVFP4KernelsTest(unittest.TestCase):
         amax = (grad_ce.abs().max() + grad_topv.abs().max()).clamp(min=1e-12)
         gs = ((448.0 * 6.0) / amax).float()
 
-        outputs = {}
-        for use_ptx in (False, True):
-            out_fp4 = torch.zeros(
-                (rows_pad, vocab_size // 2), device="cuda", dtype=torch.uint8
-            )
-            out_sf_raw = torch.zeros(
-                (rows_pad, vocab_size // 16), device="cuda", dtype=torch.uint8
-            )
-            out_sf = torch.empty(
-                (rows_pad, vocab_size // 16), device="cuda", dtype=torch.uint8
-            )
-            _ce_grad_nvfp4_kernel[(rows, triton.cdiv(vocab_size // 16, 32 * 8))](
-                logits,
-                out_fp4,
-                out_sf_raw,
-                targets,
-                lse,
-                grad_ce,
-                gs,
-                vocab_size,
-                n_sub=32,
-                iters=8,
-                use_ptx=use_ptx,
-                num_warps=4,
-            )
-            _swizzle_sf_128x4_kernel[(rows_pad // 128, k_tiles)](
-                out_sf_raw, out_sf, vocab_size // 16, k_tiles, num_warps=4
-            )
-            _topk_requant_nvfp4_kernel[(rows,)](
-                logits,
-                out_fp4,
-                out_sf,
-                targets,
-                lse,
-                grad_ce,
-                topi,
-                grad_topv,
-                gs,
-                vocab_size,
-                k_tiles,
-                top_k,
-                block_k=_next_power_of_2(top_k),
-                use_ptx=use_ptx,
-                num_warps=4,
-            )
-            outputs[use_ptx] = (out_fp4, out_sf, out_sf_raw)
-
-        # Verify PTX hardware cvt.rn.satfinite.e2m1x2.f32 matches pure-Triton bit-for-bit.
-        self.assertTrue(torch.equal(outputs[True][0], outputs[False][0]))
-        self.assertTrue(torch.equal(outputs[True][1], outputs[False][1]))
-
-        # Verify 128x4 swizzle layout matches explicit cuDNN layout formula.
-        raw = outputs[True][2].view(rows_pad // 128, 4, 32, k_tiles, 4)
-        expected_swiz = raw.permute(0, 3, 2, 1, 4).reshape(rows_pad, vocab_size // 16)
-        # Re-run swizzle alone (before topk in-place update) to check pure swizzle identity.
-        swiz_only = torch.empty_like(expected_swiz)
-        _swizzle_sf_128x4_kernel[(rows_pad // 128, k_tiles)](
-            outputs[True][2], swiz_only, vocab_size // 16, k_tiles, num_warps=4
+        out_fp4 = torch.zeros(
+            (rows_pad, vocab_size // 2), device="cuda", dtype=torch.uint8
         )
-        self.assertTrue(torch.equal(swiz_only, expected_swiz))
+        out_sf_raw = torch.zeros(
+            (rows_pad, vocab_size // 16), device="cuda", dtype=torch.uint8
+        )
+        out_sf = torch.empty(
+            (rows_pad, vocab_size // 16), device="cuda", dtype=torch.uint8
+        )
+        _ce_grad_nvfp4_kernel[(rows, triton.cdiv(vocab_size // 16, 32 * 8))](
+            logits,
+            out_fp4,
+            out_sf_raw,
+            targets,
+            lse,
+            grad_ce,
+            gs,
+            vocab_size,
+            n_sub=32,
+            iters=8,
+            num_warps=4,
+        )
+        _swizzle_sf_128x4_kernel[(rows_pad // 128, k_tiles)](
+            out_sf_raw, out_sf, vocab_size // 16, k_tiles, num_warps=4
+        )
+        # Verify 128x4 swizzle layout matches explicit cuDNN layout formula
+        # (before the top-k kernel rewrites its blocks in place).
+        raw = out_sf_raw.view(rows_pad // 128, 4, 32, k_tiles, 4)
+        expected_swiz = raw.permute(0, 3, 2, 1, 4).reshape(rows_pad, vocab_size // 16)
+        self.assertTrue(torch.equal(out_sf, expected_swiz))
+        _topk_requant_nvfp4_kernel[(rows,)](
+            logits,
+            out_fp4,
+            out_sf,
+            targets,
+            lse,
+            grad_ce,
+            topi,
+            grad_topv,
+            gs,
+            vocab_size,
+            k_tiles,
+            top_k,
+            block_k=_next_power_of_2(top_k),
+            num_warps=4,
+        )
+
+        # Reference: g = grad_ce * (softmax - onehot) + grad_topv on top-k columns,
+        # one E4M3 scale per 16 columns, values encoded as E2M1.
+        g = grad_ce[:, None] * (
+            torch.exp(logits.float() - lse[:, None])
+            - F.one_hot(targets, vocab_size).float()
+        )
+        blocks = g.scatter_add(-1, topi, grad_topv).view(rows, vocab_size // 16, 16)
+        unrounded = (blocks.abs().amax(-1) * (gs * (1.0 / 6.0))).clamp(max=448.0)
+        sf = (
+            out_sf.view(rows_pad // 128, k_tiles, 32, 4, 4)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(rows_pad, vocab_size // 16)[:rows]
+        )
+        # Triton's approximate exp/div differ from torch in the last bits, so a
+        # value on a rounding boundary may round either way.
+        self.assertTrue(
+            (
+                (sf == _e4m3_bytes(unrounded))
+                | _rounds_either_way(_e4m3_bytes, unrounded)
+            ).all()
+        )
+        step = sf.view(torch.float8_e4m3fn).float()
+        q = (blocks * torch.where(step > 0, gs / step, 0.0)[..., None]).view(
+            rows, vocab_size
+        )
+        packed = out_fp4[:rows]
+        codes = torch.stack((packed & 0xF, packed >> 4), dim=-1).view(rows, vocab_size)
+        self.assertTrue(
+            ((codes == _e2m1_codes(q)) | _rounds_either_way(_e2m1_codes, q)).all()
+        )
 
 
 class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
