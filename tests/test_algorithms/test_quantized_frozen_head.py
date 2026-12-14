@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from specforge.algorithms.objectives import build_objective_model
 from specforge.algorithms.objectives.execution_options import LossExecution
 from specforge.config.schema import LossConfig
+from specforge.losses.quantized_frozen_head import quantized_frozen_head_ce_loss
 from specforge.modeling import build_draft_model
 from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
 
@@ -119,17 +120,11 @@ class LossExecutionOptionValidationTest(unittest.TestCase):
 )
 class QuantizedFrozenHeadFP8Test(unittest.TestCase):
     def tearDown(self):
-        from specforge.losses._quantized_frozen_head_triton import (
-            clear_quantized_head_cache,
-        )
+        from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
 
-        clear_quantized_head_cache()
+        _WEIGHT_CACHE.clear()
 
     def test_fp8_loss_and_gradients_match_bf16_reference(self):
-        from specforge.losses._quantized_frozen_head_triton import (
-            quantized_frozen_head_ce_loss,
-        )
-
         torch.manual_seed(13)
         for rows, top_k in ((64, 0), (19, 8), (33, 3)):
             with self.subTest(rows=rows, top_k=top_k):
@@ -181,13 +176,9 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
                 )
 
     def test_weight_cache_reuses_and_invalidates_on_inplace_reload(self):
-        from specforge.losses._quantized_frozen_head_triton import (
-            _WEIGHT_CACHE,
-            clear_quantized_head_cache,
-            quantized_frozen_head_ce_loss,
-        )
+        from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
 
-        clear_quantized_head_cache()
+        _WEIGHT_CACHE.clear()
         torch.manual_seed(19)
         hidden = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
         weight = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
@@ -213,10 +204,6 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
         self.assertGreater((ce3 - ce1).abs().max().item(), 0.1)
 
     def test_objective_integration_and_loud_precondition_checks(self):
-        from specforge.losses._quantized_frozen_head_triton import (
-            quantized_frozen_head_ce_loss,
-        )
-
         _, model_ref, runtime_ref, batch = _build_cuda_dflash2(precision="none")
         _, model_fp8, runtime_fp8, batch_fp8 = _build_cuda_dflash2(precision="fp8")
 
@@ -259,15 +246,11 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity LinearProjection"):
             rt_soft(b_soft, step=0, total_steps=10)
 
-        # Capability is validated before the 64-wide NVFP4 alignment requirement.
-        _, _, rt_nv4, b_nv4 = _build_cuda_dflash2(precision="nvfp4")
-        error = (
-            "divisible by 64"
-            if torch.cuda.get_device_capability() >= (10, 0)
-            else "requires Blackwell"
-        )
-        with self.assertRaisesRegex(ValueError, error):
-            rt_nv4(b_nv4, step=0, total_steps=10)
+        # NVFP4 fails at selection before Blackwell.
+        if torch.cuda.get_device_capability() < (10, 0):
+            _, _, rt_nv4, b_nv4 = _build_cuda_dflash2(precision="nvfp4")
+            with self.assertRaisesRegex(ValueError, "requires Blackwell"):
+                rt_nv4(b_nv4, step=0, total_steps=10)
 
         # NVFP4 with valid alignment but missing flashinfer must fail loudly.
         with patch.dict("sys.modules", {"flashinfer": None}):
@@ -386,6 +369,41 @@ class BlackwellNVFP4KernelsTest(unittest.TestCase):
 
 
 class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
+    def test_loss_rejects_bad_inputs_before_loading_kernels(self):
+        inputs = {
+            "hidden": torch.zeros(2, 3, 64),
+            "weight": torch.zeros(128, 64),
+            "targets": torch.zeros(2, 3, dtype=torch.long),
+            "precision": "fp8",
+        }
+        for changed, error in (
+            ({"precision": "int4"}, "precision must be one of"),
+            ({"targets": torch.zeros(2, 2, dtype=torch.long)}, r"hidden.shape\[:-1\]"),
+            ({"weight": torch.zeros(128, 48)}, r"must equal weight.shape\[1\]"),
+            (
+                {
+                    "hidden": torch.zeros(0, 64),
+                    "targets": torch.zeros(0, dtype=torch.long),
+                },
+                "at least one row",
+            ),
+            ({"weight": torch.zeros(120, 64)}, "divisible by 16"),
+            ({"precision": "nvfp4", "weight": torch.zeros(96, 64)}, "divisible by 64"),
+            (
+                {
+                    "precision": "nvfp4_fwd",
+                    "hidden": torch.zeros(2, 3, 48),
+                    "weight": torch.zeros(128, 48),
+                },
+                "divisible by 64",
+            ),
+        ):
+            with (
+                self.subTest(error=error),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                quantized_frozen_head_ce_loss(**{**inputs, **changed})
+
     def test_token_term_must_be_plain_ce_at_construction(self):
         execution = {"frozen_head_precision": "fp8"}
         for architecture, loss, found in (

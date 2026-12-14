@@ -1,9 +1,8 @@
 """Quantized frozen LM-head projection + CE kernels (FP8 and Blackwell NVFP4).
 
-Imported lazily by the quantized_frozen_head_ce implementation, whose support
-check validates every precondition; NVFP4 modes also need FlashInfer. Weight
-quantization is cached weakly per frozen weight tensor and automatically
-invalidated if ``weight._version`` or ``weight.data_ptr()`` changes.
+Package-private: call specforge.losses.quantized_frozen_head, which validates
+shapes. Weight quantization is cached weakly per frozen weight tensor and
+refreshed when ``weight._version`` or ``weight.data_ptr()`` changes.
 """
 
 from __future__ import annotations
@@ -18,8 +17,6 @@ from torch import Tensor
 from torch.autograd.function import once_differentiable
 
 from ._fused_logits_loss_triton import _statistics
-
-__all__ = ["clear_quantized_head_cache", "quantized_frozen_head_ce_loss"]
 
 _FP8_E4M3_MAX = 448.0
 _NVFP4_E2M1_MAX = 6.0
@@ -41,11 +38,6 @@ class _CachedQuantizedWeight:
 # Keyed by id(weight) rather than WeakKeyDictionary because Tensor.__eq__
 # returns a boolean tensor and raises on multi-element tensors during lookup.
 _WEIGHT_CACHE: dict[int, _CachedQuantizedWeight] = {}
-
-
-def clear_quantized_head_cache() -> None:
-    """Drop all cached quantized representations of frozen LM-head weights."""
-    _WEIGHT_CACHE.clear()
 
 
 def _next_power_of_2(value: int) -> int:
@@ -576,40 +568,3 @@ class _QuantizedFrozenHeadCEFunction(torch.autograd.Function):
             )
             dx = dx_full[:rows]
         return dx, None, None, None, None
-
-
-def quantized_frozen_head_ce_loss(
-    hidden: Tensor,
-    weight: Tensor,
-    targets: Tensor,
-    *,
-    precision: str,
-    top_k: int = 0,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Compute quantized frozen-head projection + CE loss + optional top-k statistics.
-
-    Args:
-        hidden: ``[..., hidden_size]`` CUDA FP16/BF16 hidden states.
-        weight: ``[vocab_size, hidden_size]`` frozen LM-head weight (``requires_grad=False``).
-        targets: ``[...]`` integer target token IDs aligned with ``hidden.shape[:-1]``.
-        precision: One of ``"fp8"``, ``"nvfp4_fwd"``, or ``"nvfp4"``.
-        top_k: Number of top logits to return alongside CE (``0`` disables top-k).
-
-    Returns:
-        Tuple ``(cross_entropy, topk_values, topk_ids, predicted_ids)`` reshaped to
-        match ``targets.shape``.
-
-    The quantized_frozen_head_ce support check validates these preconditions.
-    """
-    prefix = targets.shape
-    hidden_2d = hidden.reshape(-1, hidden.shape[-1])
-    targets_1d = targets.reshape(-1)
-    ce, topv, topi, predicted = _QuantizedFrozenHeadCEFunction.apply(
-        hidden_2d, weight, targets_1d, top_k, precision
-    )
-    return (
-        ce.reshape(prefix),
-        topv.reshape(*prefix, topv.shape[-1]),
-        topi.reshape(*prefix, topi.shape[-1]),
-        predicted.reshape(prefix),
-    )
