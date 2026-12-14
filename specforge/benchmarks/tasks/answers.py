@@ -32,6 +32,9 @@ _GROUPED_NUMBER = re.compile(
 )
 _CODE_BLOCK = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
 _FUNCTION = re.compile(r"(def\s+\w+\s*\(.*?)(?=\n\S|\Z)", re.DOTALL)
+_UNIT = re.compile(r"\\(?:text|mbox)\{\s")
+_BRACED_COMMAND = re.compile(r"\\(frac|sqrt)(?![A-Za-z])")
+_TEX_COMMAND = re.compile(r"\\(?:[A-Za-z]+|.)")
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 
@@ -115,10 +118,72 @@ def numbers_equal(prediction: Optional[str], label: Optional[str]) -> bool:
         return False
 
 
+def _drop_units(text: str) -> str:
+    """Drop a trailing unit such as ``5.4 \\text{ cents}`` or ``15\\mbox{ cm}^2``.
+
+    As in the reference MATH answer normalization, a ``\\text{`` or ``\\mbox{``
+    group that starts with a space is a unit; the answer is what precedes it.
+    """
+    match = _UNIT.search(text)
+    if match is None or not text[: match.start()].strip():
+        return text
+    return text[: match.start()]
+
+
+def _argument_end(text: str, start: int) -> Optional[int]:
+    """Return where the TeX argument starting at ``start`` ends, or ``None``."""
+    if start >= len(text) or text[start] == "}":
+        return None
+    if text[start] == "{":
+        depth = 0
+        for end in range(start, len(text)):
+            if text[end] == "{":
+                depth += 1
+            elif text[end] == "}":
+                depth -= 1
+                if depth == 0:
+                    return end + 1
+        return None
+    if text[start] == "\\":
+        command = _TEX_COMMAND.match(text, start)
+        return command.end() if command else None
+    return start + 1
+
+
+def _brace_arguments(text: str) -> str:
+    """Brace the shorthand arguments of ``\\frac`` and ``\\sqrt``.
+
+    TeX reads ``\\frac43`` as ``\\frac{4}{3}`` and ``\\sqrt2`` as ``\\sqrt{2}``;
+    MATH labels use both spellings, so they are compared in the braced form.
+    """
+    parts = []
+    index = 0
+    while (match := _BRACED_COMMAND.search(text, index)) is not None:
+        parts.append(text[index : match.end()])
+        index = match.end()
+        if match[1] == "sqrt" and text.startswith("[", index):
+            close = text.find("]", index)
+            if close < 0:
+                break
+            parts.append(text[index : close + 1])
+            index = close + 1
+        for _ in range(2 if match[1] == "frac" else 1):
+            end = _argument_end(text, index)
+            if end is None:
+                break
+            argument = text[index:end]
+            if argument.startswith("{"):
+                argument = argument[1:-1]
+            parts.append("{" + _brace_arguments(argument) + "}")
+            index = end
+    parts.append(text[index:])
+    return "".join(parts)
+
+
 def normalize_math(answer: str) -> str:
     """Canonicalize a LaTeX/plain math answer for string comparison."""
-    text = answer.strip()
-    text = re.sub(r"\\text\{([^}]*)\}", r"\1", text)
+    text = _drop_units(answer.strip())
+    text = re.sub(r"\\(?:text|mbox)\{([^}]*)\}", r"\1", text)
     text = text.replace("\\left", "").replace("\\right", "")
     text = text.replace("\\!", "").replace("\\,", "").replace("\\;", "")
     # Drop an escaped dollar sign whole; removing only "$" leaves a backslash.
@@ -126,6 +191,7 @@ def normalize_math(answer: str) -> str:
     # Degree markers, as in the reference MATH answer normalization.
     text = re.sub(r"\^\{\\circ\}|\^\\circ", "", text)
     text = re.sub(r"\\dfrac|\\tfrac", r"\\frac", text)
+    text = _brace_arguments(text)
     text = _normalize_number(text)
     return text.lower()
 

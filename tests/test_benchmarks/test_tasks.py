@@ -90,6 +90,35 @@ class AnswerHelpersTest(unittest.TestCase):
             with self.subTest(prediction=prediction, label=label):
                 self.assertFalse(answers.math_answers_equal(prediction, label))
 
+    def test_math_answers_equal_braces_shorthand_and_drops_units(self):
+        # MATH-500 labels write \frac43, \frac9{19} and 11\sqrt2 for the braced
+        # forms models box, and some carry a unit as \text{ cents} or \mbox{ cm}^2.
+        for prediction, label in [
+            (r"\frac{4}{3}", r"\frac43"),
+            (r"\dfrac{5}{9}", r"\frac 59"),
+            (r"\frac{9}{19}", r"\frac9{19}"),
+            (r"11\sqrt{2}", r"11\sqrt2"),
+            (r"\frac{\sqrt{3}}{2}", r"\frac{\sqrt3}2"),
+            (r"\frac{\pi}{2}", r"\frac\pi2"),
+            (r"\sqrt[3]{2}", r"\sqrt[3]2"),
+            (r"\frac{270}{7}", r"\frac{270}7\text{ degrees}"),
+            ("5.4", r"5.4 \text{ cents}"),
+            ("15", r"15\mbox{ cm}^2"),
+            (r"864 \text{ square inches}", r"864 \mbox{ inches}^2"),
+            ("east", r"\text{east}"),
+        ]:
+            with self.subTest(prediction=prediction, label=label):
+                self.assertTrue(answers.math_answers_equal(prediction, label))
+        for prediction, label in [
+            (r"\frac{4}{3}", r"\frac34"),
+            (r"\frac{1}{23}", r"\frac123"),
+            (r"\sqrt{23}", r"\sqrt23"),
+            ("5.5", r"5.4 \text{ cents}"),
+            ("16", r"15\mbox{ cm}^2"),
+        ]:
+            with self.subTest(prediction=prediction, label=label):
+                self.assertFalse(answers.math_answers_equal(prediction, label))
+
     def test_choice_prefers_explicit_markers(self):
         self.assertEqual(answers.extract_choice("A and B... Answer: C"), "C")
         self.assertEqual(answers.extract_choice("Option B fails.\n**Answer:** C"), "C")
