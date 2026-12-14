@@ -9,7 +9,11 @@ from torch.nn.attention.flex_attention import (
     flex_attention,
 )
 
-from .. import block_merge
+from ..block_merge import (
+    merge_context_and_block_attention,
+    supports_block_merge,
+    triton,
+)
 from ..masks import AttentionLayout, ContextBlocks
 from .base import AttentionBackend
 
@@ -71,7 +75,7 @@ class FlexAttentionBackend(AttentionBackend):
         is_causal: bool,
         sliding_window: int | None,
     ) -> bool:
-        if not self.split_context_blocks or is_causal or block_merge.triton is None:
+        if not self.split_context_blocks or is_causal or triton is None:
             return False
         blocks = layout.context_blocks
         if not isinstance(blocks, ContextBlocks) or blocks.num_context_rows <= 0:
@@ -163,7 +167,7 @@ class FlexAttentionBackend(AttentionBackend):
             compute = _compiled_attention
         if isinstance(mask, _ContextBlockMasks):
             blocks = mask.layout.context_blocks
-            if block_merge.supports_block_merge(
+            if supports_block_merge(
                 block_size=blocks.block_size,
                 head_dim=query.shape[-1],
                 value_head_dim=value.shape[-1],
@@ -190,7 +194,7 @@ class FlexAttentionBackend(AttentionBackend):
                     return_aux=AuxRequest(lse=True),
                     kernel_options={"BACKEND": self.kernel_backend},
                 )
-                return block_merge.merge_context_and_block_attention(
+                return merge_context_and_block_attention(
                     query,
                     key[:, :, num_ctx:],
                     value[:, :, num_ctx:],
