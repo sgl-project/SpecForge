@@ -250,19 +250,17 @@ class KernelChoiceTest(unittest.TestCase):
                     use_split_context_attention=True,
                 )
 
-    def test_split_context_attention_selects_a_split_flex_backend(self):
+    def test_split_context_attention_is_cuda_only_and_auto_off_on_cpu(self):
         with TemporaryDirectory() as temp:
             target = target_directory(Path(temp))
-            bundle = self._bundle(target, use_split_context_attention=True)
-            _, recorded, split = self._choices(bundle)
-            self.assertTrue(recorded)
-            self.assertTrue(split)
+            with self.assertRaisesRegex(ValueError, "requires a CUDA/ROCm trainer"):
+                self._bundle(target, use_split_context_attention=True)
+            # Auto turns it on only on a CUDA/ROCm trainer.
+            self.assertEqual(self._choices(self._bundle(target))[1:], (False, False))
             # The shared named backend keeps main's joint mask.
             self.assertFalse(
                 resolve_attention_backend("flex_attention").split_context_blocks
             )
-            # Auto turns it on only on a CUDA/ROCm trainer.
-            self.assertEqual(self._choices(self._bundle(target))[1:], (False, False))
 
     def test_unset_kernel_choices_follow_the_resumed_checkpoint(self):
         with (
@@ -287,14 +285,18 @@ class KernelChoiceTest(unittest.TestCase):
             torch.save(
                 {
                     "canonical_use_fused_qknorm_rope": True,
-                    "canonical_use_split_context_attention": True,
+                    "canonical_use_split_context_attention": False,
                 },
                 state,
             )
             self.assertEqual(
                 self._choices(self._bundle(target, resume=checkpoint)),
-                (True, True, True),
+                (True, False, False),
             )
+            # A recorded split cannot silently become the joint mask here.
+            torch.save({"canonical_use_split_context_attention": True}, state)
+            with self.assertRaisesRegex(ValueError, "recorded by the resumed"):
+                self._bundle(target, resume=checkpoint)
             # An explicit choice is kept; the trainer compares it strictly.
             self.assertEqual(
                 self._choices(

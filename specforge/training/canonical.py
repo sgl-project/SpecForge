@@ -579,6 +579,12 @@ def build_bundle(cfg, algorithm, topology):
             "model.use_split_context_attention requires training.attention_backend "
             "flex_attention, flex_flash, or usp with a Flex local backend"
         )
+    if use_split_context_attention and device.type != "cuda":
+        raise ValueError(
+            "model.use_split_context_attention (set, or recorded by the resumed "
+            "checkpoint) requires a CUDA/ROCm trainer; set it to false for the "
+            "joint mask"
+        )
     if use_split_context_attention is None:
         use_split_context_attention = flex_kernel is not None and device.type == "cuda"
     if flex_kernel is not None:
