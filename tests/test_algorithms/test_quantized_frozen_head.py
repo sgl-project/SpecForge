@@ -2,6 +2,7 @@
 
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -9,6 +10,17 @@ import torch.nn.functional as F
 
 from specforge.algorithms.objectives import build_objective_model
 from specforge.algorithms.objectives.execution_options import LossExecution
+from specforge.algorithms.objectives.implementations.registry import (
+    _IMPLEMENTATIONS,
+    ExecutionRequest,
+    TermInputs,
+    compute_loss,
+    implementation_registrations,
+    register_implementation,
+    select_implementation,
+)
+from specforge.algorithms.objectives.losses import LossContext, TokenLoss
+from specforge.algorithms.objectives.plan import LossPlan, LossTerm
 from specforge.config.schema import LossConfig
 from specforge.losses.quantized_frozen_head import quantized_frozen_head_ce_loss
 from specforge.modeling import build_draft_model
@@ -404,8 +416,13 @@ class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
             ):
                 quantized_frozen_head_ce_loss(**{**inputs, **changed})
 
-    def test_token_term_must_be_plain_ce_at_construction(self):
+    def setUp(self):
+        # Register the built-ins before a test patches the registry.
+        implementation_registrations()
+
+    def test_token_loss_needs_a_frozen_head_implementation_at_construction(self):
         execution = {"frozen_head_precision": "fp8"}
+        kl = {"terms": {"token": {"kind": "kl"}}, "execution": execution}
         for architecture, loss, found in (
             # Domino's logits term is part of a joint base/final group.
             ("DominoDraftModel", {}, r"terms \['base', 'final'\]"),
@@ -414,9 +431,73 @@ class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
         ):
             with self.subTest(architecture=architecture):
                 with self.assertRaisesRegex(
-                    ValueError, f"frozen_head_precision='fp8'.*{found}"
+                    ValueError, f"frozen_head_precision='fp8'.*'ce'.*{found}"
                 ):
                     build_runtime(architecture, loss={**loss, "execution": execution})
+        # Registering an implementation is enough to accept another loss.
+        with patch.dict(_IMPLEMENTATIONS):
+            register_implementation(
+                "test_quantized_kl",
+                supports=lambda request, group: None,
+                losses=("kl",),
+                quantizes_frozen_head=True,
+            )(lambda request, group: None)
+            build_runtime("DFlash2DraftModel", loss=kl)
+
+    def test_dispatch_reserves_the_logits_term_for_frozen_head_implementations(self):
+        labels = torch.tensor([[1], [3]])
+        weights = torch.ones_like(labels, dtype=torch.float32)
+        term = TermInputs(
+            TokenLoss("ce"), weights, weights, weights.sum(), LossContext(weights)
+        )
+        logits = torch.randn(2, 1, 5)
+        request = ExecutionRequest(
+            SimpleNamespace(
+                plan=LossPlan((LossTerm(), LossTerm("selector"))), projection=None
+            ),
+            (term, term),
+            labels,
+            None,
+            None,
+            {},
+            tensors={0: logits, 1: logits},
+            frozen_head_precision="fp8",
+        )
+        with patch.dict(_IMPLEMENTATIONS):
+            register_implementation(
+                "test_quantized",
+                supports=lambda request, group: None,
+                priority=100,
+                losses=("ce",),
+                quantizes_frozen_head=True,
+            )(lambda request, group: None)
+            self.assertEqual(
+                select_implementation(request, (0,), fused=None).name,
+                "test_quantized",
+            )
+            # The selector term and an unquantized run select as usual.
+            self.assertEqual(
+                select_implementation(request, (1,), fused=None).name, "reference"
+            )
+            unquantized = replace(request, frozen_head_precision="none")
+            self.assertEqual(
+                select_implementation(unquantized, (0,), fused=None).name,
+                "reference",
+            )
+            # Empty ranks resolve the quantized kernel but evaluate the reference.
+            empty_term = replace(term, mask=weights[:0], weights=weights[:0])
+            empty = replace(
+                request,
+                terms=(empty_term, empty_term),
+                labels=labels[:0],
+                tensors={0: logits[:0], 1: logits[:0]},
+            )
+            self.assertEqual(compute_loss(empty, (0,), fused=None).numerators[0], 0)
+            kl = replace(request, terms=(replace(term, loss=TokenLoss("kl")), term))
+            with self.assertRaisesRegex(
+                ValueError, r"frozen_head_precision='fp8' has no implementation.*\(kl\)"
+            ):
+                select_implementation(kl, (0,), fused=None)
 
     def test_cpu_request_fails_loudly(self):
         cfg = _identity_dflash2_config()

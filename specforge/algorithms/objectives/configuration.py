@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass, replace
 
 from .execution_options import LossExecution
+from .implementations.registry import implementation_registrations
 from .losses import TokenLoss
 
 
@@ -152,19 +153,27 @@ def resolve_loss_configuration(objective, payload):
             in_plan=definition.in_plan,
         )
     execution = LossExecution(fused=parsed.fused, **parsed.execution.model_dump())
-    # The quantized head replaces only the token term's plain hard-label CE.
-    token = resolved.get("token")
-    if execution.frozen_head_precision != "none" and (
-        token is None or token.loss != TokenLoss("ce")
-    ):
-        found = (
-            f"training.loss.terms.token={token.loss}"
-            if token is not None
-            else f"terms {sorted(resolved)}"
+    if execution.frozen_head_precision != "none":
+        # Implementations that quantize the frozen head declare the token losses
+        # they compute; their support checks own the losses' options.
+        kinds = sorted(
+            {
+                kind
+                for entry in implementation_registrations().values()
+                if entry.quantizes_frozen_head
+                for kind in entry.losses
+            }
         )
-        raise ValueError(
-            "training.loss.execution.frozen_head_precision="
-            f"{execution.frozen_head_precision!r} requires a 'token' term of kind "
-            f"'ce' without options; got {found}"
-        )
+        token = resolved.get("token")
+        if token is None or token.loss.kind not in kinds:
+            found = (
+                f"training.loss.terms.token={token.loss}"
+                if token is not None
+                else f"terms {sorted(resolved)}"
+            )
+            raise ValueError(
+                "training.loss.execution.frozen_head_precision="
+                f"{execution.frozen_head_precision!r} requires a 'token' term of "
+                f"kind {' or '.join(map(repr, kinds))}; got {found}"
+            )
     return LossConfiguration(resolved), execution
