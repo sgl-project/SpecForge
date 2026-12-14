@@ -559,7 +559,10 @@ Register formulas with `register_loss`; its optional `outputs` callback provides
 extra reference results without changing the formula. CE's L1/top-k outputs use
 the same reference and token CE paths, not separate statistics registrations.
 Register implementations with `register_implementation(category=..., losses=...)`,
-or use `register_token_kernel` for generic per-token optimization.
+or use `register_token_kernel` for generic per-token optimization. An
+implementation registered with `quantizes_frozen_head=True` alone serves the
+logits term under `frozen_head_precision`, and its `losses` are the token losses
+that setting accepts.
 `implementation_registrations()` exposes the names, categories, loss mapping and
 applicability callbacks for inspection without a second routing table.
 
