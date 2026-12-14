@@ -152,6 +152,7 @@ _OWNED_SERVER_ENV = {
     "CUDA_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ASCEND_RT_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ASCEND_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
+    "MUSA_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "HIP_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ROCR_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "SGLANG_SPEC_CAPTURE_GPU_PUT": "capture_servers[].gpu_put",

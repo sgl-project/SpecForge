@@ -1619,11 +1619,12 @@ class TestCheckpointResume(unittest.TestCase):
             self.assertEqual(t.dtype, torch.float32)
             self.assertEqual(t.device.type, "cpu")
         rng = ckpt["backend"]["rng"]
-        self.assertEqual(set(rng), {"torch", "device_type", "cuda", "npu"})
+        self.assertEqual(set(rng), {"torch", "device_type", "cuda", "npu", "musa"})
         # single bound-device CUDA state, not the legacy per-device list
         self.assertEqual(rng["device_type"], "cuda")
         self.assertIsInstance(rng["cuda"], torch.Tensor)
         self.assertIsNone(rng["npu"])
+        self.assertIsNone(rng["musa"])
 
         # Canonical checkpoints retain frozen embeddings as well as trainable
         # parameters, so reload does not depend on a separate target directory.

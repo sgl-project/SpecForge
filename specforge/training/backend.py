@@ -192,6 +192,9 @@ class TrainingBackend(abc.ABC):
     def load_state_dict(self, state: dict) -> None: ...
 
 
+_ACCELERATOR_RNG_DEVICES = ("cuda", "npu", "musa")
+
+
 class FSDPTrainingBackend(TrainingBackend):
     """The ``fsdp`` runtime: DDP for ``NO_SHARD``, FSDP1 (``use_orig_params``)
     otherwise, over the configured process group. Parameters, compute,
@@ -348,7 +351,7 @@ class FSDPTrainingBackend(TrainingBackend):
                 device_ids = None
                 output_device = None
                 model_device = next(model.parameters()).device
-                if model_device.type in ("cuda", "npu"):
+                if model_device.type in _ACCELERATOR_RNG_DEVICES:
                     device_ids = [model_device.index]
                     output_device = model_device.index
                 model = DDP(
@@ -855,14 +858,14 @@ class FSDPTrainingBackend(TrainingBackend):
     @staticmethod
     def _rng_state() -> dict:
         # Persist only the bound accelerator's RNG state so a checkpoint is
-        # independent of how many CUDA/NPU devices are visible at load time.
+        # independent of how many accelerator devices are visible at load time.
         from specforge.utils import get_device_type
 
         device_type = get_device_type()
         accelerator_state = None
         module = getattr(torch, device_type, None)
         if (
-            device_type in ("cuda", "npu")
+            device_type in _ACCELERATOR_RNG_DEVICES
             and module is not None
             and module.is_available()
         ):
@@ -870,8 +873,10 @@ class FSDPTrainingBackend(TrainingBackend):
         return {
             "torch": torch.get_rng_state(),
             "device_type": device_type,
-            "cuda": accelerator_state if device_type == "cuda" else None,
-            "npu": accelerator_state if device_type == "npu" else None,
+            **{
+                kind: (accelerator_state if device_type == kind else None)
+                for kind in _ACCELERATOR_RNG_DEVICES
+            },
         }
 
     @staticmethod
@@ -880,6 +885,10 @@ class FSDPTrainingBackend(TrainingBackend):
             raise ValueError("Checkpoint RNG state does not record device_type")
         device_type = rng["device_type"]
         torch.set_rng_state(rng["torch"])
+        if device_type is not None:
+            from specforge.utils import _maybe_import_external_device
+
+            _maybe_import_external_device(device_type)
         state = rng.get(device_type) if device_type is not None else None
         module = getattr(torch, device_type, None) if device_type is not None else None
         if state is None or module is None or not module.is_available():
