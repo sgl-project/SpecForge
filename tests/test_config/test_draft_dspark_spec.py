@@ -94,7 +94,7 @@ class DSparkSpecTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "boolean"):
                 confidence_spec(with_markov=value)
         for name, value in (
-            ("block", AnchoredBlockSpec(block_size=8)),
+            ("block", AnchoredBlockSpec(block_size=8, shift_label=False)),
             ("target_features", {}),
             ("markov", {}),
             ("confidence", {}),

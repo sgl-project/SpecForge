@@ -51,7 +51,7 @@ def _dual_anchor_dflash2_dmtp_draft(*, block_size: int = 5):
         },
         spec_config=replace(
             base.spec_config,
-            block=AnchoredBlockSpec(block_size=block_size),
+            block=AnchoredBlockSpec(block_size=block_size, shift_label=False),
             mtp=MTPConditioningSpec(
                 hidden_size=base.spec_config.target_features.hidden_size,
                 conditioning="residual_lowrank",
@@ -496,6 +496,112 @@ class DMTPObjectiveDiagnosticsAndAnchorTest(unittest.TestCase):
                                 rtol=tol,
                                 msg=name,
                             )
+
+    def test_dflash2_dmtp_shift_label_aligns_labels_and_trains(self):
+        from specforge.algorithms.objectives.inputs import prepare_blocks
+
+        torch.manual_seed(0)
+        base = _dual_anchor_dflash2_dmtp_draft(block_size=4)
+        cfg = replace(
+            base,
+            spec_config=replace(
+                base.spec_config,
+                block=AnchoredBlockSpec(block_size=4, shift_label=True),
+            ),
+        )
+        ids = torch.arange(10, 22, dtype=torch.long)[None]  # [1, 12]
+        batch = {
+            "input_ids": ids,
+            "loss_mask": torch.ones_like(ids, dtype=torch.float32),
+            "attention_mask": torch.ones_like(ids),
+            "hidden_states": torch.randn(
+                1, 12, cfg.spec_config.target_features.input_width()
+            ),
+            "mtp_hidden_states": torch.randn(1, 12, cfg.hidden_size),
+        }
+        blocks = prepare_blocks(cfg, batch, num_anchors=4, sequence_parallel=None)
+        # For each kept anchor a: slot 0 is A (unsupervised), slots 1..3 predict tokens a+2, a+3, a+4
+        kept = blocks.keep[0]
+        self.assertTrue(kept.any())
+        a = blocks.anchors[0, kept][0].item()
+        expected_labels = ids[0, a + 1 : a + 5]
+        torch.testing.assert_close(blocks.labels[0, kept][0], expected_labels)
+        torch.testing.assert_close(blocks.predecessors[0, kept][0], ids[0, a : a + 4])
+        # Slot 0 is not predicted; slots 1..3 are supervised
+        self.assertEqual(blocks.weights[0, kept][0, 0].item(), 0.0)
+        self.assertTrue(torch.all(blocks.weights[0, kept][0, 1:] == 1.0))
+
+        # Full objective forward/backward + diagnostics for both dual-anchor DMTP
+        # (prediction_start=1) and plain DFlash2 without MTP (prediction_start=0).
+        plain_cfg = replace(cfg, spec_config=replace(cfg.spec_config, mtp=None))
+        for label, draft_cfg in (
+            ("dmtp_shifted", cfg),
+            ("plain_dflash2_shifted", plain_cfg),
+        ):
+            with self.subTest(label=label):
+                model = build_draft_model(
+                    draft_cfg, backend="sdpa", dtype=torch.float32
+                )
+                runtime = build_objective_model(
+                    model,
+                    options={
+                        "num_anchors": 4,
+                        "selector_warmup_ratio": 0.0,
+                        "selector_ramp_ratio": 0.0,
+                    },
+                )
+                result = runtime(
+                    batch, step=0, total_steps=2, collect_detailed_metrics=True
+                )
+                self.assertTrue(torch.isfinite(result.loss))
+                result.loss.backward()
+                self.assertIsNotNone(
+                    model.candidate_selector.hidden_projection.weight.grad
+                )
+                self.assertIn("dflash/hard_label/block_count", result.sums)
+
+    def test_dflash_greedy_diagnostics_uses_predecessor_when_prediction_start_is_zero(
+        self,
+    ):
+        from specforge.algorithms.metrics.dflash import (
+            dflash_greedy_diagnostics,
+            dflash_unary_diagnostics,
+        )
+
+        recorded = {}
+
+        class _SpySelector:
+            top_k = 2
+
+            def greedy_path(
+                self, *, candidate_ids, unary_logits, hidden_states, anchor_token_ids
+            ):
+                recorded["anchor_token_ids"] = anchor_token_ids.clone()
+                return candidate_ids[:, :, 0]
+
+        # Block of 4 shifted slots: anchor=100, labels=[101, 102, 103, 104],
+        # predecessors=[100, 101, 102, 103]. prediction_start=0 must pass 100
+        # (not target_ids[:, :, -1] == 104).
+        logits = torch.zeros(1, 1, 4, 110)
+        target_ids = torch.tensor([[[101, 102, 103, 104]]])
+        predecessor_ids = torch.tensor([[[100, 101, 102, 103]]])
+        for slot, token in enumerate((101, 102, 103, 104)):
+            logits[0, 0, slot, token] = 5.0
+        unary = dflash_unary_diagnostics(logits, target_ids, top_k=2)
+        weight_mask = torch.ones(1, 1, 4)
+        greedy = dflash_greedy_diagnostics(
+            candidate_selector=_SpySelector(),
+            unary=unary,
+            hidden=torch.zeros(1, 1, 4, 8),
+            target_ids=target_ids,
+            predecessor_ids=predecessor_ids,
+            weight_mask=weight_mask,
+            position_den=weight_mask.sum((0, 1)),
+            prediction_start=0,
+        )
+        torch.testing.assert_close(recorded["anchor_token_ids"], torch.tensor([100]))
+        torch.testing.assert_close(greedy.selected_ids, target_ids)
+        torch.testing.assert_close(greedy.correct_num, torch.ones(4))
 
 
 if __name__ == "__main__":

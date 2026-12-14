@@ -126,24 +126,6 @@ class MTPBlockProtocol(BlockProtocol):
         return self.base.tail_unused_slots
 
     @property
-    def prediction_start(self) -> int:
-        return self.known_prefix_tokens - self.base.label_offset
-
-    @property
-    def prediction_positions(self) -> tuple[int, ...]:
-        return tuple(range(self.prediction_start, self.block_size))
-
-    @property
-    def candidate_positions(self) -> tuple[int, ...]:
-        return tuple(
-            range(self.prediction_start, self.block_size - self.tail_unused_slots)
-        )
-
-    @property
-    def num_draft_tokens(self) -> int:
-        return self.block_size - self.prediction_start - self.tail_unused_slots
-
-    @property
     def num_external_candidates(self) -> int:
         return 1
 

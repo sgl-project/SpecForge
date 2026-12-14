@@ -74,7 +74,7 @@ class DominoSpecTest(unittest.TestCase):
                         **({"hidden_size": 8, "projection_size": 4} | {field: value})
                     )
         for field, value in (
-            ("block", AnchoredBlockSpec(block_size=4)),
+            ("block", AnchoredBlockSpec(block_size=4, shift_label=False)),
             ("target_features", {}),
             ("gru", None),
         ):

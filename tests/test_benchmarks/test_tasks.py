@@ -123,6 +123,31 @@ class AnswerHelpersTest(unittest.TestCase):
         self.assertEqual(answers.extract_python_code(f"```python\n{body}```"), dedented)
         self.assertEqual(answers.extract_python_code(body), dedented)
 
+    def test_strip_reasoning_keeps_only_the_final_answer(self):
+        strip = answers.strip_reasoning
+        self.assertEqual(strip("plain 4"), "plain 4")
+        self.assertEqual(strip("<think>\na\n</think>\n\nfinal"), "final")
+        # a prompt-opened block leaves only the closing tag in the reply
+        self.assertEqual(strip("a</think>b</think>\nfinal", "<think>\n"), "final")
+        self.assertEqual(strip("<think>\ncut off at 4"), "")
+        self.assertEqual(strip("cut off at 4", "user | <think>\n"), "")
+        # a closed block earlier in the prompt (history, or thinking disabled)
+        self.assertEqual(strip("4", "<think>\n\n</think>\n\n"), "4")
+
+    def test_code_is_taken_from_the_answer_not_the_reasoning(self):
+        label = {
+            "prompt": 'def add(a, b):\n    """Add."""\n',
+            "test": "def check(f):\n    assert f(1, 2) == 3\n",
+            "entry_point": "add",
+        }
+        output = (
+            "<think>\nfirst try:\n```python\ndef add(a, b):\n    return a - b\n```\n"
+            "that is wrong\n</think>\n\n"
+            "```python\ndef add(a, b):\n    return a + b\n```"
+        )
+        task = humaneval.HumanEvalTask()
+        self.assertTrue(task.score(answers.strip_reasoning(output), label))
+
     def test_run_python_tests_reports_pass_fail_timeout_and_early_exit(self):
         self.assertTrue(answers.run_python_tests("assert 1 + 1 == 2\n"))
         self.assertFalse(answers.run_python_tests("assert 1 + 1 == 3\n"))
