@@ -60,3 +60,12 @@ class LossExecution:
             raise ValueError(
                 "frozen_head_precision cannot be enabled when training.loss.fused is false"
             )
+
+
+def fill_absent_execution(record: dict) -> dict:
+    """Fill fields a checkpoint's execution record predates.
+
+    Runs from before frozen_head_precision projected the head at full
+    precision; an explicit setting in the record is kept as written.
+    """
+    return {"frozen_head_precision": "none", **record}
