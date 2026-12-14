@@ -109,7 +109,12 @@ def _get_quantized_weight(weight: Tensor, precision: str) -> tuple:
             w4_t, sw4_t = flashinfer.nvfp4_quantize(w_t, gsw_nv)
             payload = (w4_nv, sw4_nv, gsw_nv, w4_t, sw4_t, gsw_nv)
 
-    weight_ref = weakref.ref(weight)
+    # Refreshing the same tensor keeps its reference and its one finalizer.
+    if cached is not None and cached.weight_ref() is weight:
+        weight_ref = cached.weight_ref
+    else:
+        weight_ref = weakref.ref(weight)
+        weakref.finalize(weight, _evict_weight_cache, key_id, weight_ref)
     _WEIGHT_CACHE[key_id] = _CachedQuantizedWeight(
         weight_ref=weight_ref,
         version=version,
@@ -119,7 +124,6 @@ def _get_quantized_weight(weight: Tensor, precision: str) -> tuple:
         precision=precision,
         payload=payload,
     )
-    weakref.finalize(weight, _evict_weight_cache, key_id, weight_ref)
     return payload
 
 

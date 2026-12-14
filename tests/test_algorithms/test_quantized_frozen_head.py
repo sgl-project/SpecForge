@@ -213,7 +213,13 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
             hidden, weight, targets, precision="fp8"
         )
         self.assertIsNot(_WEIGHT_CACHE[id(weight)], first_entry)
+        self.assertIs(_WEIGHT_CACHE[id(weight)].weight_ref, first_entry.weight_ref)
         self.assertGreater((ce3 - ce1).abs().max().item(), 0.1)
+
+        # The finalizer registered on first use still evicts the refreshed entry.
+        key = id(weight)
+        del weight
+        self.assertNotIn(key, _WEIGHT_CACHE)
 
     def test_objective_integration_and_loud_precondition_checks(self):
         _, model_ref, runtime_ref, batch = _build_cuda_dflash2(precision="none")
