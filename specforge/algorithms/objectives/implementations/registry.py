@@ -193,22 +193,6 @@ def select_implementation(request, group=(0,), *, rejections=None, fused=False):
 
     Support checks must not materialize predictions.
     """
-    if (
-        request.frozen_head_precision != "none"
-        and request.predictions is not None
-        and not request.unreduced
-        and any(request.predictions.plan.terms[i].output == "logits" for i in group)
-    ):
-        non_ce = [
-            request.terms[i].loss.kind
-            for i in group
-            if request.terms[i].loss.kind != "ce" or request.terms[i].loss.options
-        ]
-        if non_ce or len(group) != 1:
-            raise ValueError(
-                f"frozen_head_precision={request.frozen_head_precision!r} supports "
-                f"a single ordinary hard-label CE logits term only, got {non_ce or list(group)}"
-            )
     candidates = sorted(
         (
             entry

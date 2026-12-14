@@ -152,4 +152,19 @@ def resolve_loss_configuration(objective, payload):
             in_plan=definition.in_plan,
         )
     execution = LossExecution(fused=parsed.fused, **parsed.execution.model_dump())
+    # The quantized head replaces only the token term's plain hard-label CE.
+    token = resolved.get("token")
+    if execution.frozen_head_precision != "none" and (
+        token is None or token.loss != TokenLoss("ce")
+    ):
+        found = (
+            f"training.loss.terms.token={token.loss}"
+            if token is not None
+            else f"terms {sorted(resolved)}"
+        )
+        raise ValueError(
+            "training.loss.execution.frozen_head_precision="
+            f"{execution.frozen_head_precision!r} requires a 'token' term of kind "
+            f"'ce' without options; got {found}"
+        )
     return LossConfiguration(resolved), execution

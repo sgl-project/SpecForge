@@ -6,7 +6,6 @@ import torch
 from torch import nn
 
 from specforge.losses import fused as fused_loss
-from specforge.losses._quantized_frozen_head_triton import quantized_frozen_head_ce_loss
 
 from ..losses import ce_output_options
 from ..projection import LinearProjection
@@ -22,33 +21,24 @@ def _quantized_frozen_head_support(request, group):
     reason so default training paths are untouched. Once a user explicitly opts
     into ``"fp8"``, ``"nvfp4_fwd"``, or ``"nvfp4"``, any unmet precondition on
     the deferred logits CE term raises loudly instead of silently falling back
-    to full-precision projection.
+    to full-precision projection. resolve_loss_configuration already requires
+    that term to be plain CE.
     """
     precision = request.frozen_head_precision
     if precision == "none":
         return "frozen_head_precision is none"
 
     p = request.predictions
-    if (
-        p is None
-        or request.unreduced
-        or len(group) != 1
-        or p.plan.terms[group[0]].output != "logits"
-    ):
+    if p.plan.terms[group[0]].output != "logits":
         # Auxiliary / intermediate terms (e.g. DFlash2 candidate selector) use
         # ordinary token/reference implementations.
-        return "requires a single deferred logits prediction term"
+        return "requires the deferred logits prediction term"
 
-    if request.terms[group[0]].reduction != "positions":
-        raise ValueError("frozen_head_precision requires per-position loss reduction")
-    if (
-        request.terms[group[0]].loss.kind != "ce"
-        or request.terms[group[0]].loss.options
-    ):
-        raise ValueError("frozen_head_precision supports ordinary hard-label CE only")
     if request.materialized:
         raise ValueError(
-            "frozen_head_precision cannot run after logits are already materialized"
+            "frozen_head_precision cannot run after logits are already "
+            "materialized (unchunked chain weighting); set "
+            "training.loss.execution.chunk_size > 0"
         )
     if p.vocab_mask is not None:
         raise ValueError(
@@ -63,35 +53,18 @@ def _quantized_frozen_head_support(request, group):
             "frozen_head_precision requires an identity LinearProjection "
             "(no logit softcapping or custom output multiplier)"
         )
-    if not p.projection.chunk_safe or not p.projection.recompute_safe:
-        raise ValueError(
-            "frozen_head_precision requires a chunk-safe and recompute-safe projection"
-        )
-
-    options = (
-        ce_output_options(request.requested_outputs)
-        if request.requested_outputs
-        else {}
-    )
-    if options.get("teacher_l1"):
+    if ce_output_options(request.requested_outputs)["teacher_l1"]:
         raise ValueError("frozen_head_precision does not support return_teacher_l1")
 
-    from specforge.modeling.draft.bindings import BoundLMHead
-
+    weight, bias = p.projection.weight_and_bias()
     head = p.projection.head
-    if type(head) not in (nn.Linear, BoundLMHead):
-        raise ValueError(
-            "frozen_head_precision requires an unwrapped nn.Linear or BoundLMHead"
-        )
     if head._forward_hooks or head._forward_pre_hooks:
         raise ValueError(
             "frozen_head_precision cannot run when forward hooks are attached to lm_head"
         )
-    weight, bias = p.projection.weight_and_bias()
-    if type(weight) not in (torch.Tensor, nn.Parameter) or weight.ndim != 2:
-        raise ValueError(
-            "frozen_head_precision requires an unsharded 2D lm_head weight"
-        )
+    # A DTensor/FSDP shard holds only part of the vocabulary.
+    if type(weight) not in (torch.Tensor, nn.Parameter):
+        raise ValueError("frozen_head_precision requires an unsharded lm_head weight")
     if weight.requires_grad:
         raise ValueError(
             "frozen_head_precision requires a frozen lm_head (weight.requires_grad=False)"
@@ -120,9 +93,8 @@ def _quantized_frozen_head_support(request, group):
                 f"frozen_head_precision={precision!r} requires vocab_size ({vocab_size}) "
                 f"and hidden_size ({hidden_size}) divisible by 64"
             )
-        from specforge.losses._quantized_frozen_head_triton import _import_flashinfer
-
-        _import_flashinfer()
+        # Missing FlashInfer fails at selection, before any kernel work.
+        import flashinfer  # noqa: F401
     else:
         if (major, minor) < (8, 9):
             raise ValueError(
@@ -146,15 +118,14 @@ def _quantized_frozen_head_support(request, group):
 )
 def quantized_frozen_head_ce(request, group):
     """Project a frozen linear head in FP8/NVFP4 and compute CE (+ optional top-k)."""
+    from specforge.losses._quantized_frozen_head_triton import (
+        quantized_frozen_head_ce_loss,
+    )
+
     index = group[0]
     p = request.predictions
     weight, _ = p.projection.weight_and_bias()
-    options = (
-        ce_output_options(request.requested_outputs)
-        if request.requested_outputs
-        else {}
-    )
-    top_k = options.get("top_k")
+    top_k = ce_output_options(request.requested_outputs)["top_k"]
     ce, topv, topi, predicted = quantized_frozen_head_ce_loss(
         p.hidden,
         weight,

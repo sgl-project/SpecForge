@@ -34,9 +34,7 @@ def _identity_dflash2_config():
     )
 
 
-def _build_cuda_dflash2(
-    *, frozen_head=True, precision="none", loss_kind="ce", identity=True
-):
+def _build_cuda_dflash2(*, frozen_head=True, precision="none", identity=True):
     base, _ = build_runtime("DFlash2DraftModel", dtype=torch.bfloat16)
     cfg = replace(
         base,
@@ -65,14 +63,12 @@ def _build_cuda_dflash2(
         )
         for k, v in training_batch(cfg).items()
     }
-    loss_cfg = {
-        "terms": {"token": {"kind": loss_kind}},
-        "execution": {"frozen_head_precision": precision},
-    }
     runtime = build_objective_model(
         model,
-        loss=loss_cfg,
-        target_head=model.lm_head if loss_kind != "ce" else None,
+        loss={
+            "terms": {"token": {"kind": "ce"}},
+            "execution": {"frozen_head_precision": precision},
+        },
         frozen_modules=[model.lm_head] if frozen_head else (),
     )
     return cfg, model, runtime, batch
@@ -222,11 +218,6 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity LinearProjection"):
             rt_soft(b_soft, step=0, total_steps=10)
 
-        # Non-CE loss (KL) must fail loudly instead of silently falling back.
-        _, _, rt_kl, b_kl = _build_cuda_dflash2(loss_kind="kl", precision="fp8")
-        with self.assertRaisesRegex(ValueError, "hard-label CE"):
-            rt_kl(b_kl, step=0, total_steps=10)
-
         # Capability is validated before the 64-wide NVFP4 alignment requirement.
         _, _, rt_nv4, b_nv4 = _build_cuda_dflash2(precision="nvfp4")
         error = (
@@ -337,6 +328,20 @@ class BlackwellNVFP4KernelsTest(unittest.TestCase):
 
 
 class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
+    def test_token_term_must_be_plain_ce_at_construction(self):
+        execution = {"frozen_head_precision": "fp8"}
+        for architecture, loss, found in (
+            # Domino's logits term is part of a joint base/final group.
+            ("DominoDraftModel", {}, r"terms \['base', 'final'\]"),
+            ("DSparkDraftModel", {}, "kind='ce_l1'"),
+            ("DFlash2DraftModel", {"terms": {"token": {"kind": "kl"}}}, "kind='kl'"),
+        ):
+            with self.subTest(architecture=architecture):
+                with self.assertRaisesRegex(
+                    ValueError, f"frozen_head_precision='fp8'.*{found}"
+                ):
+                    build_runtime(architecture, loss={**loss, "execution": execution})
+
     def test_cpu_request_fails_loudly(self):
         cfg = _identity_dflash2_config()
         model = build_draft_model(cfg, dtype=torch.float32)
