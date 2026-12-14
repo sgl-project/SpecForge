@@ -690,7 +690,15 @@ must be converted to the canonical format first.
 Target computation mismatches
 fail instead of rewriting the target's settings to fit a draft.
 
-The MTP trainer uses the composed model and canonical objective. Set
+For a single-layer native MTP head such as Qwen3.5-4B, set
+`training.objective_options.num_steps` to the number of teacher-forced
+prediction steps (default 1). The head is reused at each step, feeding back
+its hidden state and attending to the first step's causal prefix and its own
+rollout history. Each step contributes its mean supervised loss scaled by
+`depth_decay ** depth` with zero-based depth and `depth_decay` defaulting to
+0.8. The offline Qwen3.5-4B example uses three steps.
+
+Set
 `training.objective_options.objective_chunk_size` (default 4096; 0 disables
 chunking) to bound the token positions passed through the LM head and loss at
 once. Chunked training recomputes these intermediates during backward. The

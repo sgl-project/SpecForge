@@ -444,7 +444,9 @@ class ObjectiveModel(nn.Module):
         if sp_active and training is not None and training.samples_anchors:
             # Global anchor capacity is determined after gathering the 1D mask across SP peers.
             return {}
-        prepare = training.host_inputs if training else None
+        prepare = getattr(self.objective, "prepare_host_inputs", None)
+        if prepare is None and training is not None:
+            prepare = training.host_inputs
         return (
             {} if prepare is None else prepare(tensors, self.draft_model.config.draft)
         )

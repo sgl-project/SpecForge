@@ -1,15 +1,23 @@
 """Compose pre-norm sublayers through independently owned residual connections."""
 
+from dataclasses import dataclass
+
 from torch import Tensor, nn
 
 from specforge.config.draft._validation import positive_int, positive_number
 from specforge.config.draft.norm import NormSpec
 
 from .attention.backends import PreparedAttention
-from .inputs import ExpertRouting, LayerInputs, MoELayerOutput
+from .attention.kv import AttentionKV
+from .inputs import ExpertRouting, LayerInputs, LayerOutput, MoELayerOutput
 from .mlp import MoEFFN
 from .registry import build_component
 from .residual import ResidualConnection
+
+
+@dataclass(frozen=True, eq=False)
+class DecoderKVOutput(LayerOutput):
+    kv: AttentionKV
 
 
 class DecoderLayer(nn.Module):
@@ -88,14 +96,29 @@ class DecoderLayer(nn.Module):
         )
 
     def forward(
-        self, hidden: Tensor, inputs: LayerInputs, *, return_routing: bool = False
-    ) -> Tensor | MoELayerOutput:
+        self,
+        hidden: Tensor,
+        inputs: LayerInputs,
+        *,
+        return_routing: bool = False,
+        kv_prefix: AttentionKV | None = None,
+        output_kv: bool = False,
+    ) -> Tensor | MoELayerOutput | DecoderKVOutput:
         if not isinstance(inputs, LayerInputs):
             raise TypeError("DecoderLayer requires LayerInputs")
         if not isinstance(inputs.attention, PreparedAttention):
             raise ValueError("DecoderLayer requires prepared attention")
+        if output_kv and return_routing:
+            raise ValueError("request either attention KV or expert routing")
+        kv_out = [] if output_kv else None
+        kv_options = (
+            {"kv_prefix": kv_prefix, "output_kv": output_kv}
+            if kv_prefix is not None or output_kv
+            else {}
+        )
         hidden = self.attention_connection(
-            hidden, lambda stream: self._attention_update(stream, inputs)
+            hidden,
+            lambda stream: self._attention_update(stream, inputs, kv_out, **kv_options),
         )
         routing_out: list[ExpertRouting] = []
         hidden = self.mlp_connection(
@@ -104,6 +127,8 @@ class DecoderLayer(nn.Module):
                 stream, routing_out if return_routing else None
             ),
         )
+        if kv_out is not None:
+            return DecoderKVOutput(hidden=hidden, kv=kv_out[0])
         if not routing_out:
             return hidden
         return MoELayerOutput(hidden=hidden, routing=routing_out[0])
@@ -121,7 +146,9 @@ class DecoderLayer(nn.Module):
             raise ValueError(f"{sublayer} output must preserve the stream shape")
         return update
 
-    def _attention_update(self, hidden: Tensor, inputs: LayerInputs) -> Tensor:
+    def _attention_update(
+        self, hidden: Tensor, inputs: LayerInputs, kv_out, **kv_options
+    ) -> Tensor:
         self._check_stream(hidden)
         # Position IDs are consumed by the backbone, not individual layers.
         update = (
@@ -134,7 +161,11 @@ class DecoderLayer(nn.Module):
             attention=inputs.attention,
             position_embeddings=inputs.position_embeddings,
             target_context=inputs.target_context,
+            **kv_options,
         )
+        if kv_out is not None:
+            update, kv = update
+            kv_out.append(kv)
         if self.attention_conv is not None:
             update = self.attention_conv.finish(update, coefficients)
         return self._check_update(update, hidden, "attention")
