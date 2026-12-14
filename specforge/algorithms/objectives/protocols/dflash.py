@@ -12,7 +12,11 @@ from ..diagnostics import (
 )
 from ..inputs import prepare_anchor_capacity, prepare_blocks
 from ..losses import TokenLoss, decay_weighting
-from ..predictions import PredictionBatch, block_chunk_size
+from ..predictions import (
+    PredictionBatch,
+    block_chunk_size,
+    trim_leading_unsupervised_slots,
+)
 from ..projection import LinearProjection
 from ..registry import TrainingRequirements, register_protocol
 
@@ -26,7 +30,9 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
         supports_sequence_parallel=True,
-        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
+        attention_backends=frozenset(
+            {"eager", "sdpa", "flex_attention", "flex_flash", "usp"}
+        ),
         capture_method="dflash",
         dataloader_workers=8,
         liger_by_default=True,
@@ -95,17 +101,28 @@ class DFlashObjective:
             calc.run()
             report_token_loss(calc)
 
+        projection = LinearProjection(model.project, model.lm_head)
         predictions = runtime.block_predictions(
             output,
             blocks,
             batch,
             compute=compute,
-            projection=LinearProjection(model.project, model.lm_head),
+            projection=projection,
+        )
+        can_trim_leading = (
+            predictions.projection is projection
+            and not model.lm_head._forward_hooks
+            and not model.lm_head._forward_pre_hooks
+        )
+        loss_predictions = (
+            trim_leading_unsupervised_slots(predictions, protocol)
+            if can_trim_leading
+            else predictions
         )
         chunk_size = block_chunk_size(batch)
         aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)
         return PredictionBatch(
-            (predictions,),
+            (loss_predictions,),
             aux_losses=aux_losses,
             statistics=statistics,
             diagnostics=block_diagnostics(

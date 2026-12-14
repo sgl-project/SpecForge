@@ -879,6 +879,53 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 strategy_kwargs=runtime(corrupt_model),
             )
 
+    def test_legacy_kernel_choices_resume_as_eager(self):
+        from specforge.algorithms.common.providers import StepRuntimeConfig
+        from specforge.training.checkpoint import CheckpointManager
+
+        key = "canonical_use_fused_qknorm_rope"
+        with tempfile.TemporaryDirectory() as root:
+            features = _write_feature_files(os.path.join(root, "features"), n=4)
+            out = os.path.join(root, "out")
+
+            def runtime(choices, **auto):
+                return StepRuntimeConfig(
+                    options={},
+                    resume_contract=choices,
+                    allowed_missing_checkpoint_keys=frozenset(),
+                    adopt_on_resume=auto,
+                )
+
+            trainer, _, _ = self._make_trainer(
+                out, feat_dir=features, max_steps=1, strategy_kwargs=runtime({})
+            )
+            trainer.fit()
+            checkpoint = os.path.realpath(os.path.join(out, "rz-latest"))
+            current = {key: True, "canonical_use_fused_rmsnorm": False}
+            with self.assertRaisesRegex(ValueError, key):
+                self._make_trainer(
+                    out,
+                    feat_dir=features,
+                    max_steps=2,
+                    resume_from=checkpoint,
+                    strategy_kwargs=runtime(current),
+                )
+            adopt = mock.Mock(return_value=False)
+            resumed, _, _ = self._make_trainer(
+                out,
+                feat_dir=features,
+                max_steps=2,
+                resume_from=checkpoint,
+                strategy_kwargs=runtime(current, **{key: adopt}),
+            )
+            adopt.assert_called_once_with(False)
+            resumed.fit()
+            state = CheckpointManager.read_resume_state(
+                os.path.realpath(os.path.join(out, "rz-latest"))
+            )
+            self.assertIs(state[key], False)
+            self.assertIs(state["canonical_use_fused_rmsnorm"], False)
+
     def test_bound_algorithm_resume_contract_is_saved_and_validated(self):
         from specforge.algorithms.common.providers import StepRuntimeConfig
 
