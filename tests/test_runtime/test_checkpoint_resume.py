@@ -901,17 +901,20 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
         from specforge.algorithms.common.providers import StepRuntimeConfig
         from specforge.training.checkpoint import CheckpointManager
 
-        key = "canonical_use_fused_qknorm_rope"
+        keys = (
+            "canonical_use_fused_qknorm_rope",
+            "canonical_use_fused_rmsnorm",
+            "canonical_use_split_context_attention",
+        )
         with tempfile.TemporaryDirectory() as root:
             features = _write_feature_files(os.path.join(root, "features"), n=4)
             out = os.path.join(root, "out")
 
-            def runtime(choices, **auto):
+            def runtime(choices):
                 return StepRuntimeConfig(
                     options={},
                     resume_contract=choices,
                     allowed_missing_checkpoint_keys=frozenset(),
-                    adopt_on_resume=auto,
                 )
 
             trainer, _, _ = self._make_trainer(
@@ -919,30 +922,30 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
             )
             trainer.fit()
             checkpoint = os.path.realpath(os.path.join(out, "rz-latest"))
-            current = {key: True, "canonical_use_fused_rmsnorm": False}
-            with self.assertRaisesRegex(ValueError, key):
-                self._make_trainer(
-                    out,
-                    feat_dir=features,
-                    max_steps=2,
-                    resume_from=checkpoint,
-                    strategy_kwargs=runtime(current),
-                )
-            adopt = mock.Mock(return_value=False)
+            for key in keys:
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                    self._make_trainer(
+                        out,
+                        feat_dir=features,
+                        max_steps=2,
+                        resume_from=checkpoint,
+                        strategy_kwargs=runtime(
+                            {other: other == key for other in keys}
+                        ),
+                    )
             resumed, _, _ = self._make_trainer(
                 out,
                 feat_dir=features,
                 max_steps=2,
                 resume_from=checkpoint,
-                strategy_kwargs=runtime(current, **{key: adopt}),
+                strategy_kwargs=runtime(dict.fromkeys(keys, False)),
             )
-            adopt.assert_called_once_with(False)
             resumed.fit()
-            state = CheckpointManager.read_resume_state(
+            state = CheckpointManager.recorded_state(
                 os.path.realpath(os.path.join(out, "rz-latest"))
             )
-            self.assertIs(state[key], False)
-            self.assertIs(state["canonical_use_fused_rmsnorm"], False)
+            for key in keys:
+                self.assertIs(state[key], False)
 
     def test_bound_algorithm_resume_contract_is_saved_and_validated(self):
         from specforge.algorithms.common.providers import StepRuntimeConfig

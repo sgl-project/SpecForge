@@ -73,7 +73,8 @@ class Teacher:
 
     def select_positions(self, positions):
         """Return teacher input indexed along the position dimension."""
-        return replace(self, values=self.values[:, positions])
+        # A strided view sends the frozen head's matmul to a slow batched GEMM.
+        return replace(self, values=self.values[:, positions].contiguous())
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -208,7 +209,8 @@ class Predictions:
         """
         return replace(
             self,
-            hidden=self.hidden[:, positions],
+            # A strided view sends the vocabulary matmul to a slow batched GEMM.
+            hidden=self.hidden[:, positions].contiguous(),
             plan=self.plan.select_positions(positions),
             mask=self.mask[:, positions],
             positions=self.positions[:, positions],
@@ -238,18 +240,13 @@ class Predictions:
 
 
 def trim_leading_unsupervised_slots(predictions: Predictions, protocol) -> Predictions:
-    """Drop statically unsupervised leading block slots before loss projection.
+    """Drop the block slots before ``protocol.prediction_start`` before loss projection.
 
-    Returns ``predictions`` unchanged unless every slot before
-    ``protocol.prediction_start`` is outside both ``prediction_positions`` and
-    ``candidate_positions``.
+    Prediction and candidate slots both start at ``prediction_start``, so the
+    dropped slots carry no supervision and no serving candidate.
     """
     start = protocol.prediction_start
-    if (
-        start <= 0
-        or min(protocol.prediction_positions) < start
-        or min(protocol.candidate_positions) < start
-    ):
+    if start == 0:
         return predictions
     return predictions.select_positions(slice(start, None))
 

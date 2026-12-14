@@ -9,22 +9,12 @@ from torch.nn.attention.flex_attention import (
     flex_attention,
 )
 
-from ..block_merge import (
-    merge_context_and_block_attention,
-    supports_block_merge,
-    triton,
-)
-from ..masks import AttentionLayout, ContextBlocks
+from ...kernel_limits import MAX_BLOCK_MERGE_SIZE, supports_block_merge
+from ..masks import AttentionLayout
 from .base import AttentionBackend
 
-_COMPILED_ATTENTION_IMPL = torch.compile(flex_attention)
+_compiled_attention = torch.compile(flex_attention)
 _compiled_block_mask = torch.compile(create_block_mask)
-
-
-def _compiled_attention(*args, **kwargs):
-    if kwargs.get("kernel_options", {}).get("BACKEND") == "FLASH":
-        _require_flash_cute()
-    return _COMPILED_ATTENTION_IMPL(*args, **kwargs)
 
 
 @dataclass(eq=False)
@@ -39,34 +29,31 @@ class _ContextBlockMasks:
     joint_mask: object | None = None
 
 
-def _require_flash_cute() -> None:
-    """Fail loudly when FlexAttention FLASH backend lacks flash_attn.cute."""
-    try:
-        import flash_attn.cute  # noqa: F401
-    except Exception as error:
-        raise ValueError(
-            "FlexAttention kernel_backend='FLASH' (attention_backend='flex_flash') "
-            "requires flash_attn.cute (Blackwell/Hopper FA4 CuTe-DSL)"
-        ) from error
-
-
 class FlexAttentionBackend(AttentionBackend):
     @property
     def supports_lse_grad(self) -> bool:
         return True
 
     def __init__(
-        self, *, kernel_backend: str = "TRITON", split_context_blocks: bool = True
+        self, *, kernel_backend: str = "TRITON", split_context_blocks: bool = False
     ):
         if kernel_backend not in {"TRITON", "FLASH"}:
             raise ValueError("Flex kernel_backend must be TRITON or FLASH")
         # AUTO can select flex-decoding, which rejects sparse short-query batches.
         self.kernel_backend = kernel_backend
-        self.split_context_blocks = bool(split_context_blocks)
+        self.split_context_blocks = split_context_blocks
 
     def validate(self, *, head_dim, value_head_dim, dropout_p):
         if dropout_p:
             raise ValueError("FlexAttention does not support attention dropout")
+        if self.kernel_backend == "FLASH":
+            try:
+                import flash_attn.cute  # noqa: F401
+            except ImportError as error:
+                raise ValueError(
+                    "FlexAttention kernel_backend='FLASH' (attention_backend="
+                    "'flex_flash') requires flash_attn.cute (FA4 CuTe-DSL)"
+                ) from error
 
     def _can_split_context_blocks(
         self,
@@ -75,21 +62,18 @@ class FlexAttentionBackend(AttentionBackend):
         is_causal: bool,
         sliding_window: int | None,
     ) -> bool:
-        if not self.split_context_blocks or is_causal or triton is None:
-            return False
         blocks = layout.context_blocks
-        if not isinstance(blocks, ContextBlocks) or blocks.num_context_rows <= 0:
+        if not self.split_context_blocks or is_causal or blocks is None:
             return False
-        if layout.query_positions.device.type != "cuda":
-            return False
-        if not (1 <= blocks.block_size <= 32):
-            return False
-        resolved_window = layout._resolve_window(sliding_window)
-        if resolved_window is not None and not (
-            blocks.contiguous_block_positions and resolved_window >= blocks.block_size
+        if (
+            layout.query_positions.device.type != "cuda"
+            or blocks.block_size > MAX_BLOCK_MERGE_SIZE
         ):
             return False
-        return True
+        # A block's queries sit at consecutive positions, so a window at least
+        # one block wide hides none of its own keys from the merge kernel.
+        resolved_window = layout._resolve_window(sliding_window)
+        return resolved_window is None or resolved_window >= blocks.block_size
 
     def _prepare_mask(
         self,
@@ -159,21 +143,16 @@ class FlexAttentionBackend(AttentionBackend):
             value_head_dim=value.shape[-1],
             dropout_p=dropout_p if training else 0.0,
         )
-        if torch.compiler.is_compiling():
-            if self.kernel_backend == "FLASH":
-                _require_flash_cute()
-            compute = flex_attention
-        else:
-            compute = _compiled_attention
+        compute = (
+            flex_attention if torch.compiler.is_compiling() else _compiled_attention
+        )
         if isinstance(mask, _ContextBlockMasks):
             blocks = mask.layout.context_blocks
             if supports_block_merge(
-                block_size=blocks.block_size,
-                head_dim=query.shape[-1],
-                value_head_dim=value.shape[-1],
-                device=query.device,
-                dtype=query.dtype,
+                head_dim=query.shape[-1], value_head_dim=value.shape[-1]
             ):
+                from ..block_merge import merge_context_and_block_attention
+
                 if mask.context_mask is None:
                     mask.context_mask = self._prepare_mask(
                         mask.layout,
