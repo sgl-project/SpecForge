@@ -1,5 +1,6 @@
 """Tests for opt-in quantized frozen LM-head CE (FP8 and Blackwell NVFP4)."""
 
+import importlib.util
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
@@ -54,6 +55,53 @@ def _e4m3_bytes(values):
 def _rounds_either_way(encode, values):
     """Values on a rounding boundary, where last-bit differences may flip the result."""
     return encode(values * (1 - 1e-5)) != encode(values * (1 + 1e-5))
+
+
+def _run_with_bf16_reference(precision, rows, top_k):
+    """Back-propagate the same upstream gradients through the quantized loss and
+    BF16 F.linear + F.cross_entropy."""
+    hidden_size, vocab_size = 128, 256
+    hidden = (
+        torch.randn(rows, hidden_size, device="cuda", dtype=torch.bfloat16) * 0.5
+    ).requires_grad_()
+    weight = (
+        torch.randn(vocab_size, hidden_size, device="cuda", dtype=torch.bfloat16) * 0.1
+    )
+    targets = torch.randint(0, vocab_size, (rows,), device="cuda")
+
+    ce, topv, topi, pred = quantized_frozen_head_ce_loss(
+        hidden, weight, targets, precision=precision, top_k=top_k
+    )
+    grad_ce = torch.randn_like(ce) / rows
+    if top_k:
+        grad_topv = torch.randn_like(topv) / (rows * top_k)
+        (ce * grad_ce).sum().add((topv * grad_topv).sum()).backward()
+    else:
+        (ce * grad_ce).sum().backward()
+
+    h_ref = hidden.detach().clone().requires_grad_()
+    logits_ref = F.linear(h_ref, weight).float()
+    ce_ref = F.cross_entropy(logits_ref, targets, reduction="none")
+    topv_ref = None
+    if top_k:
+        # Gather using the same selected top-k indices so near-tied Gaussian
+        # rank swaps do not conflate discontinuous argmax flips with kernel error.
+        topv_ref = logits_ref.gather(-1, topi)
+        (ce_ref * grad_ce).sum().add((topv_ref * grad_topv).sum()).backward()
+    else:
+        (ce_ref * grad_ce).sum().backward()
+    cos_dx = F.cosine_similarity(
+        hidden.grad.float().flatten(), h_ref.grad.float().flatten(), dim=0
+    ).item()
+    return SimpleNamespace(
+        ce=ce,
+        ce_ref=ce_ref.detach(),
+        topv=topv,
+        topv_ref=None if topv_ref is None else topv_ref.detach(),
+        pred=pred,
+        logits_ref=logits_ref.detach(),
+        cos_dx=cos_dx,
+    )
 
 
 def _identity_dflash2_config():
@@ -140,51 +188,15 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
         torch.manual_seed(13)
         for rows, top_k in ((64, 0), (19, 8), (33, 3)):
             with self.subTest(rows=rows, top_k=top_k):
-                hidden_size, vocab_size = 128, 256
-                hidden = (
-                    torch.randn(rows, hidden_size, device="cuda", dtype=torch.bfloat16)
-                    * 0.5
-                ).requires_grad_()
-                weight = (
-                    torch.randn(
-                        vocab_size, hidden_size, device="cuda", dtype=torch.bfloat16
+                run = _run_with_bf16_reference("fp8", rows, top_k)
+                torch.testing.assert_close(run.ce, run.ce_ref, rtol=5e-2, atol=5e-2)
+                self.assertGreater(run.cos_dx, 0.995)
+                if top_k:
+                    torch.testing.assert_close(
+                        run.topv, run.topv_ref, rtol=8e-2, atol=8e-2
                     )
-                    * 0.1
-                )
-                targets = torch.randint(0, vocab_size, (rows,), device="cuda")
-
-                ce, topv, topi, pred = quantized_frozen_head_ce_loss(
-                    hidden, weight, targets, precision="fp8", top_k=top_k
-                )
-                grad_ce = torch.randn_like(ce) / rows
-                if top_k:
-                    grad_topv = torch.randn_like(topv) / (rows * top_k)
-                    (ce * grad_ce).sum().add((topv * grad_topv).sum()).backward()
-                else:
-                    (ce * grad_ce).sum().backward()
-
-                h_ref = hidden.detach().clone().requires_grad_()
-                logits_ref = F.linear(h_ref, weight).float()
-                ce_ref = F.cross_entropy(logits_ref, targets, reduction="none")
-                if top_k:
-                    # Gather using the same selected top-k indices so near-tied Gaussian
-                    # rank swaps do not conflate discontinuous argmax flips with kernel error.
-                    topv_ref = logits_ref.gather(-1, topi)
-                    (ce_ref * grad_ce).sum().add(
-                        (topv_ref * grad_topv).sum()
-                    ).backward()
-                else:
-                    (ce_ref * grad_ce).sum().backward()
-
-                torch.testing.assert_close(ce, ce_ref, rtol=5e-2, atol=5e-2)
-                cos_dx = F.cosine_similarity(
-                    hidden.grad.float().flatten(), h_ref.grad.float().flatten(), dim=0
-                ).item()
-                self.assertGreater(cos_dx, 0.995)
-                if top_k:
-                    torch.testing.assert_close(topv, topv_ref, rtol=8e-2, atol=8e-2)
                 self.assertGreater(
-                    (pred == logits_ref.argmax(-1)).float().mean().item(), 0.9
+                    (run.pred == run.logits_ref.argmax(-1)).float().mean().item(), 0.9
                 )
 
     def test_weight_cache_reuses_and_invalidates_on_inplace_reload(self):
@@ -277,6 +289,50 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
             t64 = torch.randint(0, 128, (16,), device="cuda")
             with self.assertRaisesRegex(ModuleNotFoundError, "flashinfer"):
                 quantized_frozen_head_ce_loss(h64, w64, t64, precision="nvfp4")
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability() >= (10, 0)
+    and importlib.util.find_spec("flashinfer") is not None,
+    "NVFP4 quantized frozen head requires CUDA sm>=10.0 and FlashInfer",
+)
+class QuantizedFrozenHeadNVFP4Test(unittest.TestCase):
+    def tearDown(self):
+        from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
+
+        _WEIGHT_CACHE.clear()
+
+    def test_nvfp4_loss_and_gradients_track_bf16_reference(self):
+        # E2M1 with an E4M3 scale per 16 elements rounds Gaussian data with ~10%
+        # relative RMS error, so these logits are off by ~0.08 (~14% of their
+        # std). A CPU emulation of the rounding over 200 seeds peaked at 0.37
+        # per-row CE error, 1% mean CE error, 0.41 top-k value error and 0.39
+        # reference-logit gap for the predicted token. The NVFP4 W^T in the
+        # nvfp4 backward keeps dx cosine >= 0.994; nvfp4_fwd's FP8 backward
+        # keeps >= 0.999. Not yet run on Blackwell.
+        torch.manual_seed(29)
+        for precision, min_cos_dx in (("nvfp4_fwd", 0.995), ("nvfp4", 0.985)):
+            for rows, top_k in ((64, 0), (19, 5), (135, 5)):
+                with self.subTest(precision=precision, rows=rows, top_k=top_k):
+                    run = _run_with_bf16_reference(precision, rows, top_k)
+                    torch.testing.assert_close(run.ce, run.ce_ref, rtol=0, atol=0.5)
+                    self.assertLess(
+                        ((run.ce.mean() - run.ce_ref.mean()) / run.ce_ref.mean())
+                        .abs()
+                        .item(),
+                        0.02,
+                    )
+                    self.assertGreater(run.cos_dx, min_cos_dx)
+                    if top_k:
+                        torch.testing.assert_close(
+                            run.topv, run.topv_ref, rtol=0, atol=0.6
+                        )
+                    # Near-ties flip the argmax, so require a near-best token.
+                    gap = run.logits_ref.max(-1).values - run.logits_ref.gather(
+                        -1, run.pred[:, None]
+                    ).squeeze(-1)
+                    self.assertLess(gap.max().item(), 0.6)
 
 
 @unittest.skipUnless(
