@@ -497,6 +497,113 @@ class TestRegenerationGuards(TestCase):
             self.assertEqual(written_ids, ["0", "1", "3", "4", "5"])
             self.assertEqual(skipped_ids, ["2"])
 
+    def _run_regeneration(self, input_path, output_path, extra_args=()):
+        def fake_call(args, server_address, data, max_tokens=None):
+            if max_tokens is not None:
+                return {"status": "success", "conversations": []}
+            if data["id"] == "error":
+                return {**data, "status": "error", "error": "server error"}
+            return {
+                **data,
+                "status": "success",
+                "conversations": [
+                    *data["conversations"],
+                    {"role": "assistant", "content": f"answer {data['id']}"},
+                ],
+            }
+
+        argv = [
+            "regenerate_train_data.py",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--server-address",
+            "localhost:30000",
+            "--input-file-path",
+            str(input_path),
+            "--output-file-path",
+            str(output_path),
+            "--concurrency",
+            "1",
+            *extra_args,
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch("scripts.regenerate_train_data.call_sglang", fake_call),
+        ):
+            regenerate_main()
+
+    @staticmethod
+    def _write_rows(path, ids):
+        rows = [
+            {
+                "id": row_id,
+                "conversations": (
+                    []
+                    if row_id == "skip"
+                    else [{"role": "user", "content": f"question {row_id}"}]
+                ),
+            }
+            for row_id in ids
+        ]
+        path.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+
+    @staticmethod
+    def _ids(path):
+        return [json.loads(line)["id"] for line in path.read_text().splitlines()]
+
+    def test_output_without_jsonl_suffix_keeps_rows_in_separate_files(self):
+        with TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "input.jsonl"
+            output_path = Path(tmpdir) / "regen.json"
+            self._write_rows(input_path, ["0", "skip", "error", "1"])
+
+            self._run_regeneration(input_path, output_path)
+
+            self.assertEqual(self._ids(output_path), ["0", "1"])
+            self.assertEqual(self._ids(Path(tmpdir) / "regen_error.jsonl"), ["error"])
+            self.assertEqual(self._ids(Path(tmpdir) / "regen_skipped.jsonl"), ["skip"])
+
+            # Resume must skip the four finished rows, not count one file three times.
+            with open(input_path, "a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "id": "2",
+                            "conversations": [{"role": "user", "content": "q"}],
+                        }
+                    )
+                    + "\n"
+                )
+            self._run_regeneration(input_path, output_path, ["--resume"])
+            self.assertEqual(self._ids(output_path), ["0", "1", "2"])
+
+    def test_jsonl_in_a_directory_name_keeps_logs_next_to_the_output(self):
+        with TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "input.jsonl"
+            run_dir = Path(tmpdir) / "sharegpt.jsonl.runs"
+            run_dir.mkdir()
+            output_path = run_dir / "regen.jsonl"
+            self._write_rows(input_path, ["0", "skip", "error"])
+
+            self._run_regeneration(input_path, output_path)
+
+            self.assertEqual(self._ids(output_path), ["0"])
+            self.assertEqual(self._ids(run_dir / "regen_error.jsonl"), ["error"])
+            self.assertEqual(self._ids(run_dir / "regen_skipped.jsonl"), ["skip"])
+
+    def test_refuses_to_write_over_the_input_file(self):
+        with TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "data.jsonl"
+            self._write_rows(input_path, ["0", "1"])
+            original = input_path.read_text(encoding="utf-8")
+
+            for output_path in (input_path, Path(tmpdir) / "." / "data.jsonl"):
+                with self.assertRaisesRegex(ValueError, "must be distinct"):
+                    self._run_regeneration(input_path, output_path)
+            self.assertEqual(input_path.read_text(encoding="utf-8"), original)
+
 
 class TestQwenRegenerationRecipe(TestCase):
     def _make_fake_python(self, directory: Path) -> Path:

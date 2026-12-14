@@ -36,7 +36,7 @@ import os
 import random
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from tqdm import tqdm
 
@@ -71,6 +71,27 @@ def set_skipped(data: Any, error: str) -> Dict[str, Any]:
     data["status"] = "skipped"
     data["error"] = error
     return data
+
+
+def sidecar_paths(output_file_path: str) -> Tuple[str, str]:
+    """Return the error and skipped log paths written next to the output.
+
+    Only the output file's own extension is replaced, so a path without a
+    ``.jsonl`` suffix or with ``.jsonl`` in a directory name still gets logs of
+    its own: ``out.json`` -> ``out_error.jsonl`` and ``out_skipped.jsonl``.
+    """
+    root, _ = os.path.splitext(output_file_path)
+    return f"{root}_error.jsonl", f"{root}_skipped.jsonl"
+
+
+def check_distinct_paths(input_file_path: str, *output_paths: str) -> None:
+    """Refuse a run whose outputs would truncate the input or each other."""
+    paths = [os.path.realpath(path) for path in (input_file_path, *output_paths)]
+    if len(set(paths)) != len(paths):
+        raise ValueError(
+            "input, output, error, and skipped file paths must be distinct, got "
+            f"input={input_file_path!r}, output/error/skipped={list(output_paths)!r}"
+        )
 
 
 def count_lines(path: str) -> int:
@@ -378,8 +399,13 @@ def main():
     total_lines = count_lines(args.input_file_path)
 
     skip_lines = 0
-    error_file_path = args.output_file_path.replace(".jsonl", "_error.jsonl")
-    skipped_file_path = args.output_file_path.replace(".jsonl", "_skipped.jsonl")
+    error_file_path, skipped_file_path = sidecar_paths(args.output_file_path)
+    check_distinct_paths(
+        args.input_file_path,
+        args.output_file_path,
+        error_file_path,
+        skipped_file_path,
+    )
 
     if args.resume and os.path.exists(args.output_file_path):
         existing_success = count_lines(args.output_file_path)
