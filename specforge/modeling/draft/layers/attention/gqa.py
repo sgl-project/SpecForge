@@ -143,8 +143,9 @@ class GQAAttention(nn.Module):
             and isinstance(self.k_norm, RMSNorm)
             and self.q_norm.weight is not None
             and self.k_norm.weight is not None
-            and not self.rope.interleaved
+            # Width first: NoRoPE declares no interleaved pairing.
             and self.rotary_dim == node.head_dim
+            and not self.rope.interleaved
         )
 
     def _can_fuse_qknorm_rope(

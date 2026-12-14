@@ -86,16 +86,6 @@ def fused_qknorm_rope_enabled(model) -> bool:
     )
 
 
-def adopt_recorded_qknorm_rope(model, enabled: bool) -> bool:
-    """A supported automatic choice may need to keep the checkpoint's eager path."""
-    if not enabled:
-        for module in model.modules():
-            if isinstance(module, GQAAttention):
-                module.use_fused_qknorm_rope = False
-        logging.getLogger(__name__).info("Resuming with eager QK-Norm+RoPE")
-    return fused_qknorm_rope_enabled(model)
-
-
 def configure_kernels(
     model,
     *,
@@ -116,9 +106,9 @@ def configure_kernels(
             where it cannot run; None uses it when the draft has grouped
             convolutions that all support it; False keeps the eager one.
         use_fused_qknorm_rope: True requires the Triton fused QK-Norm+RoPE
-            kernel and fails where it cannot run; None enables it automatically
-            on CUDA/ROCm FP16/BF16 head-scoped pre-RoPE RMSNorm attentions;
-            False keeps the eager path.
+            kernel and fails where it cannot run; None uses it on every
+            CUDA/ROCm FP16/BF16 head-scoped pre-RoPE RMSNorm attention when all
+            of them support it; False keeps the eager path.
         use_fused_rmsnorm: Use Triton for weighted RMSNorm and the fused
             residual add, independently of Liger's SwiGLU.
 
@@ -158,38 +148,29 @@ def configure_kernels(
                 "intermediate_size must be multiples of 8 (bf16/fp16) or 4 (fp32)"
             ) from error
 
-    attentions = [
-        m
-        for m in model.modules()
-        if isinstance(m, GQAAttention) and m.supports_fused_qknorm_rope_config()
-    ]
-    if use_fused_qknorm_rope is True and not attentions:
-        raise ValueError(
-            "use_fused_qknorm_rope requires head-scoped pre-RoPE RMSNorm attention"
-        )
-    qk_reason = (
-        fused_qknorm_rope_unsupported(attentions)
-        if attentions and use_fused_qknorm_rope is not False
-        else None
-    )
-    if use_fused_qknorm_rope is True and qk_reason:
-        raise ValueError(f"use_fused_qknorm_rope {qk_reason}")
-    fused_qk = (
-        bool(attentions) and use_fused_qknorm_rope is not False and qk_reason is None
-    )
+    fused_attentions = []
+    if use_fused_qknorm_rope is not False:
+        attentions = [
+            m
+            for m in model.modules()
+            if isinstance(m, GQAAttention) and m.supports_fused_qknorm_rope_config()
+        ]
+        if use_fused_qknorm_rope and not attentions:
+            raise ValueError(
+                "use_fused_qknorm_rope requires head-scoped pre-RoPE RMSNorm attention"
+            )
+        reason = fused_qknorm_rope_unsupported(attentions) if attentions else None
+        if use_fused_qknorm_rope and reason:
+            raise ValueError(f"use_fused_qknorm_rope {reason}")
+        if attentions:
+            logging.getLogger(__name__).info(
+                "QK-Norm+RoPE uses %s",
+                f"eager (auto: {reason})" if reason else "Triton",
+            )
+        fused_attentions = [] if reason else attentions
     for module in model.modules():
         if isinstance(module, GQAAttention):
-            module.use_fused_qknorm_rope = fused_qk and (module in attentions)
-    if attentions:
-        logging.getLogger(__name__).info(
-            "QK-Norm+RoPE uses %s%s",
-            "Triton" if fused_qk else "eager",
-            (
-                f" (auto: {qk_reason})"
-                if qk_reason and use_fused_qknorm_rope is None
-                else ""
-            ),
-        )
+            module.use_fused_qknorm_rope = module in fused_attentions
 
     if use_fused_rmsnorm:
         from .kernels_triton import _MAX_NORM_HIDDEN, triton

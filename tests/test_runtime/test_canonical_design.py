@@ -16,8 +16,11 @@ from specforge.algorithms.objectives import (
 from specforge.algorithms.objectives.protocols.dflash import DFlashObjective
 from specforge.application.composition import resolve_run
 from specforge.checkpoint.resolve import read_target_config
+from specforge.config.schema import Config
 from specforge.distributed import Topology
 from specforge.loading import initialize_draft
+from specforge.modeling.draft.layers.attention.backends import resolve_attention_backend
+from specforge.modeling.draft.layers.attention.gqa import GQAAttention
 from specforge.training.assembly import build_model_bundle
 from specforge.training.capture_contract import resolve_server_capture_contract
 from specforge.training.model_loading import training_target_config
@@ -202,3 +205,105 @@ class CanonicalDesignTest(unittest.TestCase):
                 build_model_bundle(
                     run.config, algorithm=run.algorithm, topology=Topology()
                 )
+
+
+class KernelChoiceTest(unittest.TestCase):
+    """Unset kernel choices resolve once in build_bundle, following a resume."""
+
+    @staticmethod
+    def _bundle(target, *, resume=None, training=None, **model):
+        raw = run_config(
+            target,
+            draft_config(),
+            training={"attention_backend": "flex_attention", **(training or {})},
+        ).model_dump()
+        raw["model"].update(model)
+        if resume is not None:
+            raw.update(draft=None, initialization=None, resume=str(resume))
+        run = resolve_run(Config.model_validate(raw))
+        return build_model_bundle(
+            run.config, algorithm=run.algorithm, topology=Topology()
+        )
+
+    @staticmethod
+    def _choices(bundle):
+        contract = bundle.strategy_kwargs.resume_contract
+        backends = {
+            module.backend
+            for module in bundle.draft_model.modules()
+            if isinstance(module, GQAAttention)
+        }
+        (backend,) = backends
+        return (
+            contract["canonical_use_fused_qknorm_rope"],
+            contract["canonical_use_split_context_attention"],
+            backend.split_context_blocks,
+        )
+
+    def test_split_context_attention_requires_a_flex_backend(self):
+        with TemporaryDirectory() as temp:
+            target = target_directory(Path(temp))
+            with self.assertRaisesRegex(ValueError, "use_split_context_attention"):
+                self._bundle(
+                    target,
+                    training={"attention_backend": "eager"},
+                    use_split_context_attention=True,
+                )
+
+    def test_split_context_attention_selects_a_split_flex_backend(self):
+        with TemporaryDirectory() as temp:
+            target = target_directory(Path(temp))
+            bundle = self._bundle(target, use_split_context_attention=True)
+            _, recorded, split = self._choices(bundle)
+            self.assertTrue(recorded)
+            self.assertTrue(split)
+            # The shared named backend keeps main's joint mask.
+            self.assertFalse(
+                resolve_attention_backend("flex_attention").split_context_blocks
+            )
+            # Auto turns it on only on a CUDA/ROCm trainer.
+            self.assertEqual(self._choices(self._bundle(target))[1:], (False, False))
+
+    def test_unset_kernel_choices_follow_the_resumed_checkpoint(self):
+        with (
+            TemporaryDirectory() as temp,
+            patch(
+                "specforge.modeling.draft.layers.kernels.fused_qknorm_rope_unsupported",
+                return_value=None,
+            ),
+        ):
+            target = target_directory(Path(temp))
+            checkpoint = Path(temp) / "checkpoint"
+            initialize_draft(draft_config(), target=target).save_pretrained(checkpoint)
+            state = checkpoint / "training_state.pt"
+            # Auto enables the supported fused QK-Norm+RoPE on a fresh run.
+            self.assertEqual(self._choices(self._bundle(target))[0], True)
+            # A checkpoint that predates the kernels ran without them.
+            torch.save({}, state)
+            self.assertEqual(
+                self._choices(self._bundle(target, resume=checkpoint)),
+                (False, False, False),
+            )
+            torch.save(
+                {
+                    "canonical_use_fused_qknorm_rope": True,
+                    "canonical_use_split_context_attention": True,
+                },
+                state,
+            )
+            self.assertEqual(
+                self._choices(self._bundle(target, resume=checkpoint)),
+                (True, True, True),
+            )
+            # An explicit choice is kept; the trainer compares it strictly.
+            self.assertEqual(
+                self._choices(
+                    self._bundle(
+                        target,
+                        resume=checkpoint,
+                        use_fused_qknorm_rope=False,
+                        use_split_context_attention=False,
+                    )
+                ),
+                (False, False, False),
+            )

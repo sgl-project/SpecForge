@@ -56,13 +56,13 @@ class FlexAttentionBackend(AttentionBackend):
         return True
 
     def __init__(
-        self, *, kernel_backend: str = "TRITON", split_context_blocks: bool = True
+        self, *, kernel_backend: str = "TRITON", split_context_blocks: bool = False
     ):
         if kernel_backend not in {"TRITON", "FLASH"}:
             raise ValueError("Flex kernel_backend must be TRITON or FLASH")
         # AUTO can select flex-decoding, which rejects sparse short-query batches.
         self.kernel_backend = kernel_backend
-        self.split_context_blocks = bool(split_context_blocks)
+        self.split_context_blocks = split_context_blocks
 
     def validate(self, *, head_dim, value_head_dim, dropout_p):
         if dropout_p:

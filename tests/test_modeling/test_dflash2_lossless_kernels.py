@@ -15,7 +15,7 @@ from specforge.config.draft.attention import GQASpec
 from specforge.config.draft.mlp import DenseFFNSpec
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.config.draft.residual import StandardResidualSpec
-from specforge.config.draft.rope import RotarySpec
+from specforge.config.draft.rope import NoRoPESpec, RotarySpec
 from specforge.modeling.draft.heads.candidate_selector import CandidateSelector
 from specforge.modeling.draft.layers.attention.backends import (
     AttentionPreparationScope,
@@ -36,7 +36,6 @@ from specforge.modeling.draft.layers.attention.masks import (
 from specforge.modeling.draft.layers.decoder import DecoderLayer
 from specforge.modeling.draft.layers.inputs import LayerInputs
 from specforge.modeling.draft.layers.kernels import (
-    adopt_recorded_qknorm_rope,
     configure_kernels,
     fused_qknorm_rope_enabled,
 )
@@ -229,6 +228,10 @@ class FlexFlashBackendContractTest(unittest.TestCase):
                     if start + row // stride < group
                 ]
                 self.assertEqual(heads, list(range(group)), (size, group))
+
+    def test_named_flex_backends_keep_the_joint_mask(self):
+        for name in ("flex_attention", "flex_flash"):
+            self.assertFalse(resolve_attention_backend(name).split_context_blocks)
 
     def test_flex_flash_is_registered_and_fails_loudly_without_cute(self):
         backend = resolve_attention_backend("flex_flash")
@@ -743,7 +746,7 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
 
 
 class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
-    def test_auto_can_restore_eager_qknorm_on_a_supported_model(self):
+    def test_auto_enables_and_false_disables_on_a_supported_model(self):
         _, runtime = build_runtime("DFlash2DraftModel")
         model = runtime.draft_model
         with patch(
@@ -751,9 +754,37 @@ class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
             return_value=None,
         ):
             configure_kernels(model)
-        self.assertTrue(adopt_recorded_qknorm_rope(model, True))
-        self.assertFalse(adopt_recorded_qknorm_rope(model, False))
-        self.assertFalse(fused_qknorm_rope_enabled(model))
+            self.assertTrue(fused_qknorm_rope_enabled(model))
+            configure_kernels(model, use_fused_qknorm_rope=False)
+            self.assertFalse(fused_qknorm_rope_enabled(model))
+
+    def test_norope_qk_norm_attention_is_not_a_fused_candidate(self):
+        attention = GQAAttention(
+            GQASpec(
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                head_dim=16,
+                rope_parameters=None,
+                attention_bias=False,
+                output_gate=False,
+                sliding_window=None,
+                attention_dropout=0.0,
+                qk_norm=True,
+                qk_norm_config=None,
+                qk_norm_scope="head",
+                qk_norm_position="before_rope",
+                is_causal=True,
+            ),
+            input_size=32,
+            hidden_size=32,
+            norm=RMSNormSpec(eps=1e-6, weight_offset=0, has_weight=True),
+            rope=NoRoPESpec(),
+            backend="eager",
+        )
+        configure_kernels(attention)
+        self.assertFalse(attention.use_fused_qknorm_rope)
+        with self.assertRaisesRegex(ValueError, "pre-RoPE RMSNorm attention"):
+            configure_kernels(attention, use_fused_qknorm_rope=True)
 
     def test_cpu_auto_and_explicit_errors(self):
         _, runtime = build_runtime("DFlash2DraftModel")
