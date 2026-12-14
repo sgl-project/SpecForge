@@ -492,12 +492,14 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 features = _write_feature_files(os.path.join(work, "features"), n=4)
                 out = os.path.join(work, "out")
                 writer = model_with(LossExecution(fused=recorded))
+                legacy = contract(writer)
+                del legacy["canonical_loss_execution"]["frozen_head_precision"]
                 trainer, _, _ = self._make_trainer(
                     out,
                     feat_dir=features,
                     max_steps=1,
                     model=writer,
-                    checkpoint_extra=contract(writer),
+                    checkpoint_extra=legacy,
                 )
                 if recorded:
                     writer.loss_implementations.names["0:0"] = "token_ce"
@@ -522,6 +524,22 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 )
                 self.assertEqual(state["global_step"], 2)
                 self.assertIs(state["canonical_loss_execution"]["fused"], recorded)
+                self.assertEqual(
+                    state["canonical_loss_execution"]["frozen_head_precision"], "none"
+                )
+                if recorded:
+                    quantized = model_with(
+                        LossExecution(fused=True, frozen_head_precision="fp8")
+                    )
+                    with self.assertRaisesRegex(ValueError, "canonical_loss_execution"):
+                        self._make_trainer(
+                            out,
+                            feat_dir=features,
+                            max_steps=3,
+                            model=quantized,
+                            checkpoint_extra=contract(quantized),
+                            resume_from=checkpoint,
+                        )
 
                 # An explicit setting is this run's own request and must match.
                 explicit = model_with(LossExecution(fused=not recorded))

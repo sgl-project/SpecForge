@@ -227,9 +227,14 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hard-label CE"):
             rt_kl(b_kl, step=0, total_steps=10)
 
-        # NVFP4 with hidden_size=32 (not divisible by 64) must fail loudly.
+        # Capability is validated before the 64-wide NVFP4 alignment requirement.
         _, _, rt_nv4, b_nv4 = _build_cuda_dflash2(precision="nvfp4")
-        with self.assertRaisesRegex(ValueError, "divisible by 64"):
+        error = (
+            "divisible by 64"
+            if torch.cuda.get_device_capability() >= (10, 0)
+            else "requires Blackwell"
+        )
+        with self.assertRaisesRegex(ValueError, error):
             rt_nv4(b_nv4, step=0, total_steps=10)
 
         # NVFP4 with valid alignment but missing flashinfer must fail loudly.

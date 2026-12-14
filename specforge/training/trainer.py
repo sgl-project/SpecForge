@@ -382,6 +382,17 @@ class Trainer:
             ):
                 if legacy_key not in state:
                     state = {**state, legacy_key: legacy_default}
+            # Before quantized frozen heads, a recorded loss policy always
+            # used the original head precision. Keep explicit changes strict.
+            execution = state.get("canonical_loss_execution")
+            if isinstance(execution, dict) and "frozen_head_precision" not in execution:
+                state = {
+                    **state,
+                    "canonical_loss_execution": {
+                        **execution,
+                        "frozen_head_precision": "none",
+                    },
+                }
             # Every checkpoint written before named loss terms stores a flat
             # canonical_loss, whatever else its record holds.
             saved_loss = state.get("canonical_loss")
