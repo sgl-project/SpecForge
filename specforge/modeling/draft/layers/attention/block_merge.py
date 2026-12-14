@@ -70,9 +70,11 @@ def _merge_tile_config(
     bs_stride = _next_power_of_2(block_size)
     k_tile = max(16, bs_stride)
     max_heads = max(1, min(4, 32 // bs_stride))
-    heads_per_step = min(max_heads, _next_power_of_2(gqa_group_size))
-    m_tile = max(16, heads_per_step * bs_stride)
-    return bs_stride, k_tile, heads_per_step, m_tile
+    target_heads = min(max_heads, _next_power_of_2(gqa_group_size))
+    m_tile = max(16, target_heads * bs_stride)
+    # The minimum dot tile can span extra heads for blocks of size 1 or 2.
+    # Advance past every head it covers so dK and dV accumulate each one once.
+    return bs_stride, k_tile, m_tile // bs_stride, m_tile
 
 
 def merge_context_and_block_attention(

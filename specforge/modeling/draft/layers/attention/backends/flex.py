@@ -3,14 +3,13 @@
 from dataclasses import dataclass
 
 import torch
-from torch import Tensor
 from torch.nn.attention.flex_attention import (
     AuxRequest,
     create_block_mask,
     flex_attention,
 )
 
-from ..block_merge import merge_context_and_block_attention, supports_block_merge
+from .. import block_merge
 from ..masks import AttentionLayout, ContextBlocks
 from .base import AttentionBackend
 
@@ -24,19 +23,16 @@ def _compiled_attention(*args, **kwargs):
     return _COMPILED_ATTENTION_IMPL(*args, **kwargs)
 
 
-@dataclass(frozen=True, eq=False)
-class _SplitContextBlockMask:
-    """Prepared context-only BlockMask paired with draft-block merge metadata."""
+@dataclass(eq=False)
+class _ContextBlockMasks:
+    """One forward can share a layout across layers with different head widths."""
 
-    context_mask: object
-    num_context_rows: int
-    block_size: int
-    active_blocks: Tensor
-    full_layout: AttentionLayout
+    layout: AttentionLayout
     batch_size: int
     num_heads: int
-    is_causal: bool
     sliding_window: int | None
+    context_mask: object | None = None
+    joint_mask: object | None = None
 
 
 def _require_flash_cute() -> None:
@@ -75,7 +71,7 @@ class FlexAttentionBackend(AttentionBackend):
         is_causal: bool,
         sliding_window: int | None,
     ) -> bool:
-        if not self.split_context_blocks or is_causal:
+        if not self.split_context_blocks or is_causal or block_merge.triton is None:
             return False
         blocks = layout.context_blocks
         if not isinstance(blocks, ContextBlocks) or blocks.num_context_rows <= 0:
@@ -91,18 +87,37 @@ class FlexAttentionBackend(AttentionBackend):
             return False
         return True
 
-    def _prepare_joint_mask(
-        self, layout, *, batch_size, num_heads, is_causal, sliding_window
+    def _prepare_mask(
+        self,
+        layout,
+        *,
+        batch_size,
+        num_heads,
+        is_causal,
+        sliding_window,
+        context_only=False,
     ):
-        qlen, klen = layout.query_positions.shape[1], layout.key_positions.shape[1]
+        if context_only:
+            blocks = layout.context_blocks
+            mask_mod = blocks.context_only_mask_mod(
+                query_positions=layout.query_positions,
+                key_positions=layout.key_positions,
+                sliding_window=layout._resolve_window(sliding_window),
+            )
+            heads, klen = None, blocks.num_context_rows
+        else:
+            mask_mod = layout.mask_mod(
+                is_causal=is_causal, sliding_window=sliding_window
+            )
+            heads, klen = layout.mask_heads(num_heads), layout.key_positions.shape[1]
         prepare = (
             create_block_mask if torch.compiler.is_compiling() else _compiled_block_mask
         )
         return prepare(
-            layout.mask_mod(is_causal=is_causal, sliding_window=sliding_window),
+            mask_mod,
             batch_size,
-            layout.mask_heads(num_heads),
-            qlen,
+            heads,
+            layout.query_positions.shape[1],
             klen,
             device=layout.query_positions.device,
             BLOCK_SIZE=(256, 128) if self.kernel_backend == "FLASH" else 128,
@@ -118,41 +133,12 @@ class FlexAttentionBackend(AttentionBackend):
         if self._can_split_context_blocks(
             layout, is_causal=is_causal, sliding_window=sliding_window
         ):
-            blocks = layout.context_blocks
-            resolved_window = layout._resolve_window(sliding_window)
-            prepare = (
-                create_block_mask
-                if torch.compiler.is_compiling()
-                else _compiled_block_mask
-            )
-            context_mask = prepare(
-                blocks.context_only_mask_mod(
-                    query_positions=layout.query_positions,
-                    key_positions=layout.key_positions,
-                    sliding_window=resolved_window,
-                ),
-                batch_size,
-                None,
-                qlen,
-                blocks.num_context_rows,
-                device=layout.query_positions.device,
-                BLOCK_SIZE=(256, 128) if self.kernel_backend == "FLASH" else 128,
-            )
+            # The head widths and dtype are only known at attend time.
             return (
-                _SplitContextBlockMask(
-                    context_mask=context_mask,
-                    num_context_rows=blocks.num_context_rows,
-                    block_size=blocks.block_size,
-                    active_blocks=blocks.active_blocks,
-                    full_layout=layout,
-                    batch_size=batch_size,
-                    num_heads=num_heads,
-                    is_causal=is_causal,
-                    sliding_window=sliding_window,
-                ),
+                _ContextBlockMasks(layout, batch_size, num_heads, sliding_window),
                 active,
             )
-        mask = self._prepare_joint_mask(
+        mask = self._prepare_mask(
             layout,
             batch_size=batch_size,
             num_heads=num_heads,
@@ -175,15 +161,25 @@ class FlexAttentionBackend(AttentionBackend):
             compute = flex_attention
         else:
             compute = _compiled_attention
-        if isinstance(mask, _SplitContextBlockMask):
-            if supports_block_merge(
-                block_size=mask.block_size,
+        if isinstance(mask, _ContextBlockMasks):
+            blocks = mask.layout.context_blocks
+            if block_merge.supports_block_merge(
+                block_size=blocks.block_size,
                 head_dim=query.shape[-1],
                 value_head_dim=value.shape[-1],
                 device=query.device,
                 dtype=query.dtype,
             ):
-                num_ctx = mask.num_context_rows
+                if mask.context_mask is None:
+                    mask.context_mask = self._prepare_mask(
+                        mask.layout,
+                        batch_size=mask.batch_size,
+                        num_heads=mask.num_heads,
+                        is_causal=False,
+                        sliding_window=mask.sliding_window,
+                        context_only=True,
+                    )
+                num_ctx = blocks.num_context_rows
                 ctx_out, ctx_aux = compute(
                     query,
                     key[:, :, :num_ctx],
@@ -194,23 +190,25 @@ class FlexAttentionBackend(AttentionBackend):
                     return_aux=AuxRequest(lse=True),
                     kernel_options={"BACKEND": self.kernel_backend},
                 )
-                return merge_context_and_block_attention(
+                return block_merge.merge_context_and_block_attention(
                     query,
                     key[:, :, num_ctx:],
                     value[:, :, num_ctx:],
                     ctx_out,
                     ctx_aux.lse,
                     scale=scale,
-                    block_size=mask.block_size,
-                    active_blocks=mask.active_blocks,
+                    block_size=blocks.block_size,
+                    active_blocks=blocks.active_blocks,
                 )
-            mask = self._prepare_joint_mask(
-                mask.full_layout,
-                batch_size=mask.batch_size,
-                num_heads=mask.num_heads,
-                is_causal=mask.is_causal,
-                sliding_window=mask.sliding_window,
-            )
+            if mask.joint_mask is None:
+                mask.joint_mask = self._prepare_mask(
+                    mask.layout,
+                    batch_size=mask.batch_size,
+                    num_heads=mask.num_heads,
+                    is_causal=False,
+                    sliding_window=mask.sliding_window,
+                )
+            mask = mask.joint_mask
         output, aux = compute(
             query,
             key,

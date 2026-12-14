@@ -30,7 +30,9 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
         supports_sequence_parallel=True,
-        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
+        attention_backends=frozenset(
+            {"eager", "sdpa", "flex_attention", "flex_flash", "usp"}
+        ),
         capture_method="dflash",
         dataloader_workers=8,
         liger_by_default=True,

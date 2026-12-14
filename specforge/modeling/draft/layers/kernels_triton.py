@@ -368,12 +368,10 @@ if triton is not None:
             tl.float32
         )
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32) + weight_offset
-        h = x + r
-        tl.store(
-            sum_ptr + row * hidden_size + cols,
-            h.to(sum_ptr.dtype.element_ty),
-            mask=mask,
-        )
+        # Normalize the same rounded residual the backward pass will reload.
+        residual = (x + r).to(sum_ptr.dtype.element_ty)
+        tl.store(sum_ptr + row * hidden_size + cols, residual, mask=mask)
+        h = residual.to(tl.float32)
         rstd = tl.rsqrt(tl.sum(h * h, axis=0) / hidden_size + eps)
         tl.store(rstd_ptr + row, rstd)
         tl.store(

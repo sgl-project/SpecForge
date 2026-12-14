@@ -295,7 +295,8 @@ def resolve_run(cfg, *, target_config=None):
             ),
             require_right_padding=(
                 family == "eagle3"
-                and cfg.training.attention_backend in ("fa", "flex_attention")
+                and cfg.training.attention_backend
+                in ("fa", "flex_attention", "flex_flash")
             ),
         ),
         build_collator=partial(canonical_data.build_collator, keys=keys),
@@ -511,6 +512,7 @@ def build_bundle(cfg, algorithm, topology):
     from specforge.loading import initialize_draft, load_draft
     from specforge.modeling.draft.bindings import BoundLMHead
     from specforge.modeling.draft.layers.kernels import (
+        adopt_recorded_qknorm_rope,
         configure_kernels,
         fused_qknorm_rope_enabled,
         liger_hidden_act,
@@ -655,6 +657,7 @@ def build_bundle(cfg, algorithm, topology):
         use_liger=use_liger,
         use_fused_conv=cfg.model.use_fused_conv,
         use_fused_qknorm_rope=cfg.model.use_fused_qknorm_rope,
+        use_fused_rmsnorm=cfg.model.use_fused_rmsnorm,
     )
     use_fused_qknorm_rope = fused_qknorm_rope_enabled(model)
     if use_flex_recompile_limit:
@@ -695,6 +698,7 @@ def build_bundle(cfg, algorithm, topology):
         "canonical_use_liger_kernel": use_liger,
         "canonical_use_fused_conv": use_fused_conv,
         "canonical_use_fused_qknorm_rope": use_fused_qknorm_rope,
+        "canonical_use_fused_rmsnorm": cfg.model.use_fused_rmsnorm,
         # A resume keeps drawing anchors as the run did: the host draw keys on
         # the seed, so it is part of the record.
         "canonical_anchor_sampling": (
@@ -735,6 +739,15 @@ def build_bundle(cfg, algorithm, topology):
                 "required_features": tuple(runtime.registration.inputs),
             },
             resume_contract=contract,
+            adopt_on_resume=(
+                {
+                    "canonical_use_fused_qknorm_rope": partial(
+                        adopt_recorded_qknorm_rope, model
+                    )
+                }
+                if cfg.model.use_fused_qknorm_rope is None and use_fused_qknorm_rope
+                else {}
+            ),
             allowed_missing_checkpoint_keys=frozenset(),
         ),
     )

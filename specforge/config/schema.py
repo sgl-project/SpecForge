@@ -304,6 +304,8 @@ class ModelConfig(StrictConfigModel):
     #: CUDA/ROCm FP16/BF16 when supported; ``true`` fails when unsupported;
     #: ``false`` keeps the eager path.
     use_fused_qknorm_rope: Optional[bool] = None
+    #: Enable Triton RMSNorm and residual Add+RMSNorm independently of Liger.
+    use_fused_rmsnorm: bool = False
     embedding_key: str = "model.embed_tokens.weight"
     lm_head_key: str = "lm_head.weight"
     #: t2d/d2t vocab-mapping tensor file for the draft ("" = model has none).
