@@ -1,0 +1,225 @@
+"""Tests for bounded-I/O data file fingerprinting and dataset cache keys."""
+
+import builtins
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from specforge.data.cache import (
+    data_file_fingerprint,
+    load_cached_conversations_dataset,
+    tokenized_dataset_cache_key,
+    tokenizer_chat_template_hash,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class DataFileFingerprintTest(unittest.TestCase):
+    def test_import_stays_stdlib_only(self):
+        code = (
+            "import sys, specforge.data.cache; "
+            "loaded = {m for m in ('torch', 'transformers', 'datasets') if m in sys.modules}; "
+            "assert not loaded, loaded"
+        )
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        subprocess.run(
+            [sys.executable, "-c", code], cwd=str(REPO_ROOT), env=env, check=True
+        )
+
+    def test_small_file_detects_same_size_same_mtime_rewrite(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            path.write_text(json.dumps({"a": "Paris"}) + "\n", encoding="utf-8")
+            fixed_ns = 1_700_000_000_123_456_789
+            os.utime(path, ns=(fixed_ns, fixed_ns))
+            first = data_file_fingerprint(path)
+
+            # Identical byte length and pinned mtime_ns: content bytes still distinguish.
+            path.write_text(json.dumps({"a": "Tokyo"}) + "\n", encoding="utf-8")
+            os.utime(path, ns=(fixed_ns, fixed_ns))
+            second = data_file_fingerprint(path)
+
+            self.assertNotEqual(first, second)
+            self.assertEqual(second, data_file_fingerprint(path))
+
+    def test_large_file_uses_bounded_window_reads_and_tracks_changes(self):
+        window = 64
+        payload = bytearray(b"A" * 1024)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "large.jsonl"
+            path.write_bytes(payload)
+
+            real_open = builtins.open
+            bytes_read = 0
+
+            def counting_open(file, mode="r", *args, **kwargs):
+                handle = real_open(file, mode, *args, **kwargs)
+                if "b" not in mode or Path(file) != path:
+                    return handle
+
+                class CountingReader:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def read(self, size=-1):
+                        nonlocal bytes_read
+                        chunk = self._inner.read(size)
+                        bytes_read += len(chunk)
+                        return chunk
+
+                    def seek(self, offset, whence=os.SEEK_SET):
+                        return self._inner.seek(offset, whence)
+
+                    def __enter__(self):
+                        self._inner.__enter__()
+                        return self
+
+                    def __exit__(self, *exc):
+                        return self._inner.__exit__(*exc)
+
+                return CountingReader(handle)
+
+            with mock.patch("builtins.open", side_effect=counting_open):
+                baseline = data_file_fingerprint(path, window_bytes=window)
+
+            self.assertEqual(bytes_read, 3 * window)
+
+            # Head, middle, tail mutations (even with pinned mtime) and unsampled
+            # interior mutations (updating mtime) must all change the digest.
+            fixed_ns = os.stat(path).st_mtime_ns
+            for offset in (0, (len(payload) - window) // 2 + 5, len(payload) - 1):
+                mutated = bytearray(payload)
+                mutated[offset] = ord("Z")
+                path.write_bytes(mutated)
+                os.utime(path, ns=(fixed_ns, fixed_ns))
+                self.assertNotEqual(
+                    baseline, data_file_fingerprint(path, window_bytes=window)
+                )
+
+            unsampled = bytearray(payload)
+            unsampled[200] = ord("Q")
+            path.write_bytes(unsampled)
+            os.utime(path, ns=(fixed_ns + 1_000, fixed_ns + 1_000))
+            self.assertNotEqual(
+                baseline, data_file_fingerprint(path, window_bytes=window)
+            )
+
+    def test_follows_symlinks_and_rejects_invalid_inputs(self):
+        with tempfile.TemporaryDirectory() as root:
+            v1 = Path(root) / "v1.jsonl"
+            v2 = Path(root) / "v2.jsonl"
+            link = Path(root) / "current.jsonl"
+            v1.write_text(json.dumps({"v": 1}) + "\n", encoding="utf-8")
+            v2.write_text(json.dumps({"v": 22}) + "\n", encoding="utf-8")
+            link.symlink_to(v1)
+            first = data_file_fingerprint(link)
+            link.unlink()
+            link.symlink_to(v2)
+            second = data_file_fingerprint(link)
+            self.assertNotEqual(first, second)
+
+            with self.assertRaises(FileNotFoundError):
+                data_file_fingerprint(Path(root) / "missing.jsonl")
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                data_file_fingerprint(root)
+            for bad_window in (0, -4, True):
+                with self.assertRaisesRegex(ValueError, "window_bytes"):
+                    data_file_fingerprint(v1, window_bytes=bad_window)
+
+
+class TokenizedCacheKeyAndGeneratorTest(unittest.TestCase):
+    def test_cache_key_tracks_all_tokenization_inputs(self):
+        tok_a = SimpleNamespace(
+            chat_template="{% for m in messages %}{{ m }}{% endfor %}"
+        )
+        tok_b = SimpleNamespace(chat_template="different")
+        base_kwargs = dict(
+            data_path="train.jsonl",
+            file_fingerprint="fp-1",
+            target_model_path="org/model",
+            chat_template="qwen",
+            tokenizer=tok_a,
+            max_length=2048,
+            is_preformatted=False,
+            train_only_last_turn=False,
+            preselected_samples=None,
+            shuffle_seed=42,
+        )
+        baseline = tokenized_dataset_cache_key(**base_kwargs)
+        self.assertEqual(baseline, tokenized_dataset_cache_key(**base_kwargs))
+
+        mutations = [
+            {"file_fingerprint": "fp-2"},
+            {"tokenizer": tok_b},
+            {"tokenizer": None},
+            {"chat_template": "llama3"},
+            {"max_length": 4096},
+            {"is_preformatted": True},
+            {"train_only_last_turn": True},
+            {"preselected_samples": 100},
+            {"shuffle_seed": 7},
+            {"extra": {"strategy": "dflash"}},
+        ]
+        for update in mutations:
+            with self.subTest(update=update):
+                self.assertNotEqual(
+                    baseline,
+                    tokenized_dataset_cache_key(**{**base_kwargs, **update}),
+                )
+
+        # Mapping chat_templates hash canonically regardless of insertion order.
+        map_tok_1 = SimpleNamespace(chat_template={"a": "1", "b": "2"})
+        map_tok_2 = SimpleNamespace(chat_template={"b": "2", "a": "1"})
+        self.assertEqual(
+            tokenizer_chat_template_hash(map_tok_1),
+            tokenizer_chat_template_hash(map_tok_2),
+        )
+
+    def test_load_cached_conversations_dataset_reloads_when_fingerprint_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            data_path = Path(root) / "conversations.jsonl"
+            cache_dir = Path(root) / "hf_cache"
+
+            def write_city(city: str):
+                row = {
+                    "id": "0",
+                    "conversations": [
+                        {"role": "user", "content": "Capital?"},
+                        {"role": "assistant", "content": city},
+                    ],
+                }
+                data_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+            write_city("Paris")
+            ds_first = load_cached_conversations_dataset(
+                data_path,
+                cache_dir=cache_dir,
+                file_fingerprint=data_file_fingerprint(data_path),
+                num_proc=1,
+            )
+            self.assertEqual(ds_first[0]["conversations"][1]["content"], "Paris")
+
+            write_city("Berlin")
+            ds_second = load_cached_conversations_dataset(
+                data_path,
+                cache_dir=cache_dir,
+                file_fingerprint=data_file_fingerprint(data_path),
+                num_proc=1,
+            )
+            self.assertEqual(ds_second[0]["conversations"][1]["content"], "Berlin")
+
+            with self.assertRaisesRegex(ValueError, "file_fingerprint"):
+                load_cached_conversations_dataset(
+                    data_path, cache_dir=cache_dir, file_fingerprint=""
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

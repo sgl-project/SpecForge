@@ -36,6 +36,11 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 from specforge.algorithms.contracts import FeatureMode
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.config import Config
+from specforge.data.cache import (
+    data_file_fingerprint,
+    tokenized_dataset_cache_key,
+    tokenizer_chat_template_hash,
+)
 
 if TYPE_CHECKING:
     from specforge.distributed import Topology
@@ -290,41 +295,34 @@ def _close_configured_logger(logger) -> None:
 
 
 def _tokenizer_chat_template_hash(tokenizer) -> Optional[str]:
-    """Hash the tokenizer's effective chat template so cached tokenizations
-    are invalidated when the model repository updates its template."""
-    template = getattr(tokenizer, "chat_template", None)
-    if not template:
-        return None
-    return hashlib.sha256(str(template).encode("utf-8")).hexdigest()[:12]
+    return tokenizer_chat_template_hash(tokenizer)
 
 
 def _prompt_cache_key(
     cfg: Config, *, tokenizer=None, path: Optional[str] = None
 ) -> str:
     source_path = path or cfg.data.prompts_path or cfg.data.train_data_path
-    content_hash = None
-    if source_path and os.path.isfile(source_path):
-        source_hasher = hashlib.sha256()
-        with open(source_path, "rb") as source_file:
-            for chunk in iter(lambda: source_file.read(8 * 1024 * 1024), b""):
-                source_hasher.update(chunk)
-        content_hash = source_hasher.hexdigest()
-
-    identity = {
-        "path": source_path,
-        "content_hash": content_hash,
-        "max_length": cfg.data.max_length,
-        "chat_template": cfg.data.chat_template,
-        "tokenizer_chat_template_hash": _tokenizer_chat_template_hash(tokenizer),
-        "is_preformatted": cfg.data.is_preformatted,
-        "train_only_last_turn": cfg.data.train_only_last_turn,
-        "max_prompts": cfg.data.max_prompts,
-        "target_model": cfg.model.target_model_path,
-        "draft_config": cfg.draft,
-        "strategy": cfg.training.objective,
-        "input_modality": cfg.model.input_modality,
-    }
-    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    fingerprint = (
+        data_file_fingerprint(source_path)
+        if source_path and os.path.isfile(source_path)
+        else None
+    )
+    return tokenized_dataset_cache_key(
+        data_path=source_path,
+        file_fingerprint=fingerprint,
+        target_model_path=cfg.model.target_model_path,
+        chat_template=cfg.data.chat_template,
+        tokenizer=tokenizer,
+        max_length=cfg.data.max_length,
+        is_preformatted=cfg.data.is_preformatted,
+        train_only_last_turn=cfg.data.train_only_last_turn,
+        preselected_samples=cfg.data.max_prompts,
+        extra={
+            "draft_config": cfg.draft,
+            "strategy": cfg.training.objective,
+            "input_modality": cfg.model.input_modality,
+        },
+    )
 
 
 def _prepare_prompts(
