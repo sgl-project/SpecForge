@@ -371,6 +371,8 @@ class Trainer:
             # on the device; pre-registry checkpoints used AdamW, the default
             # param-group policy, min_lr_ratio=0.0, and no extra options.
             for legacy_key, legacy_default in (
+                ("canonical_use_fused_qknorm_rope", False),
+                ("canonical_use_fused_rmsnorm", False),
                 ("canonical_anchor_sampling", "device"),
                 ("canonical_optimizer", "adamw"),
                 ("canonical_param_group_policy", "default"),
@@ -399,6 +401,12 @@ class Trainer:
                 upgraded_draft = fill_absent_mtp(saved_draft)
                 if upgraded_draft != saved_draft:
                     state = {**state, "canonical_draft_config": upgraded_draft}
+            if isinstance(strategy_kwargs, StepRuntimeConfig):
+                for key, adopt in strategy_kwargs.adopt_on_resume.items():
+                    if key in state:
+                        resume_contract[key] = persisted_contract[key] = adopt(
+                            state[key]
+                        )
             for key, current in resume_contract.items():
                 if key == "canonical_loss_implementations":
                     saved = state.get(key)

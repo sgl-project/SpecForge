@@ -68,7 +68,9 @@ def forward_loss(config, runtime):
 class EagleBackendTest(unittest.TestCase):
     def test_dense_backends_agree_through_the_objective(self):
         declared = protocol_registrations()["eagle3"].training.attention_backends
-        self.assertEqual(declared, {"eager", "sdpa", "flex_attention", "fa", "usp"})
+        self.assertEqual(
+            declared, {"eager", "sdpa", "flex_attention", "flex_flash", "fa", "usp"}
+        )
         # Compiled FlexAttention only runs on CUDA.
         backends = ["eager", "sdpa"] + ["flex_attention"] * torch.cuda.is_available()
         losses = {

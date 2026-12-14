@@ -14,7 +14,7 @@ backend, start a server, or construct a transport.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import (
     Any,
@@ -159,6 +159,8 @@ class StepRuntimeConfig(Mapping[str, Any]):
     options: Mapping[str, Any]
     resume_contract: Mapping[str, Any]
     allowed_missing_checkpoint_keys: FrozenSet[str]
+    # Resolve automatic choices against the saved settings before strict comparison.
+    adopt_on_resume: Mapping[str, Callable[[Any], Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         options = dict(self.options)
@@ -213,6 +215,11 @@ class StepRuntimeConfig(Mapping[str, Any]):
                 "allowed missing checkpoint keys require the runtime-owned "
                 f"{OMITTED_STATE_FINGERPRINT_CONTRACT_KEY!r} resume contract"
             )
+        if not self.adopt_on_resume.keys() <= resume_contract.keys():
+            raise ValueError("automatic choices must belong to the resume contract")
+        object.__setattr__(
+            self, "adopt_on_resume", MappingProxyType(dict(self.adopt_on_resume))
+        )
         object.__setattr__(self, "options", MappingProxyType(options))
         object.__setattr__(
             self,
