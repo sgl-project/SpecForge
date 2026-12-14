@@ -19,6 +19,42 @@ from tests.test_algorithms.fixtures import builtin_algorithm_registry
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _shared_sha256_worker(rank, directory, data_path, expected):
+    import torch.distributed as dist
+
+    import scripts.prepare_hidden_states as script
+
+    dist.init_process_group(
+        "gloo",
+        init_method="file://" + directory + "/rendezvous",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        reads = []
+        file_sha256 = script._file_sha256
+
+        def counting_sha256(path):
+            reads.append(path)
+            return file_sha256(path)
+
+        with mock.patch.object(script, "_file_sha256", counting_sha256):
+            digest = script._shared_file_sha256(data_path)
+        assert digest == expected, (rank, digest, expected)
+        assert reads == ([data_path] if rank == 0 else []), (rank, reads)
+
+        # A failed hash on rank 0 must fail every rank instead of hanging.
+        missing = str(Path(directory) / "missing.jsonl")
+        try:
+            script._shared_file_sha256(missing)
+        except RuntimeError as exc:
+            assert "failed to hash data file" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"rank {rank} did not raise")
+    finally:
+        dist.destroy_process_group()
+
+
 class PrepareHiddenStatesCaptureLayersTest(unittest.TestCase):
     def test_cli_requires_explicit_draft(self):
         argv = [
@@ -502,6 +538,64 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
         self.assertTrue(contains(first, "Paris"))
         self.assertTrue(contains(second, "Berlin"))
         self.assertFalse(contains(second, "Paris"))
+
+
+class SharedFileSha256Test(unittest.TestCase):
+    def _write(self, directory):
+        import hashlib
+
+        data_path = str(Path(directory) / "train.jsonl")
+        Path(data_path).write_bytes(b'{"id": "0"}\n')
+        return data_path, hashlib.sha256(b'{"id": "0"}\n').hexdigest()
+
+    def test_hashes_locally_without_process_group(self):
+        import torch.distributed as dist
+
+        from scripts.prepare_hidden_states import _shared_file_sha256
+
+        self.assertFalse(dist.is_initialized())
+        with tempfile.TemporaryDirectory() as directory:
+            data_path, expected = self._write(directory)
+            self.assertEqual(_shared_file_sha256(data_path), expected)
+
+    def test_rank_zero_hashes_once_and_broadcasts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data_path, expected = self._write(directory)
+            torch.multiprocessing.spawn(
+                _shared_sha256_worker,
+                args=(directory, data_path, expected),
+                nprocs=2,
+                join=True,
+            )
+
+
+class ProcessedDatasetCacheKeyTest(unittest.TestCase):
+    @staticmethod
+    def _key(content_sha256="a" * 64, template="{{ messages }}"):
+        from scripts.prepare_hidden_states import processed_dataset_cache_key
+
+        args = SimpleNamespace(
+            data_path="train.jsonl",
+            max_length=512,
+            chat_template="qwen",
+            target_model_path="target",
+            num_samples=None,
+            is_preformatted=False,
+        )
+        tokenizer = SimpleNamespace(chat_template=template)
+        return processed_dataset_cache_key(
+            args, tokenizer=tokenizer, content_sha256=content_sha256
+        )
+
+    def test_key_is_stable_for_identical_inputs(self):
+        self.assertEqual(self._key(), self._key())
+
+    def test_key_changes_with_data_content(self):
+        self.assertNotEqual(self._key(), self._key(content_sha256="b" * 64))
+
+    def test_key_changes_with_tokenizer_chat_template(self):
+        self.assertNotEqual(self._key(), self._key(template="{{ other }}"))
+        self.assertNotEqual(self._key(), self._key(template=None))
 
 
 if __name__ == "__main__":

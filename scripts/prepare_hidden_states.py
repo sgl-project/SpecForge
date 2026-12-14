@@ -208,6 +208,32 @@ def _file_sha256(path: str) -> str:
     return hasher.hexdigest()
 
 
+def _shared_file_sha256(path: str) -> str:
+    """Hash the data file once on rank 0 and share the digest with every rank.
+
+    Each rank needs the same digest for the cache keys, but reading a large
+    JSONL once per rank is wasted I/O. Without an initialized process group
+    the file is hashed locally.
+    """
+
+    if not dist.is_initialized():
+        return _file_sha256(path)
+    result = [None]
+    if _rank() == 0:
+        try:
+            result[0] = {"sha256": _file_sha256(path)}
+        except BaseException as exc:
+            # Publish the failure so the other ranks do not wait forever.
+            result[0] = {"error": f"{type(exc).__name__}: {exc}"}
+    dist.broadcast_object_list(result, src=0)
+    if result[0] is None or "error" in result[0]:
+        reason = "rank 0 did not publish a result"
+        if result[0] is not None:
+            reason = result[0]["error"]
+        raise RuntimeError(f"failed to hash data file {path}: {reason}")
+    return result[0]["sha256"]
+
+
 def _conversations_generator(file_path: str, content_sha256: str):
     """``safe_conversations_generator`` keyed by the file content.
 
@@ -703,7 +729,7 @@ def main():
         assert os.path.exists(
             args.data_path
         ), f"Dataset path {args.data_path} does not exist"
-        data_sha256 = _file_sha256(args.data_path)
+        data_sha256 = _shared_file_sha256(args.data_path)
 
         with rank_0_priority():
             print_with_rank("Loading/building dataset cache...")
