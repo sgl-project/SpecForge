@@ -70,6 +70,25 @@ class PlotRow:
     qualifier: Optional[str] = None
     source_name: str = ""
     model: Optional[str] = None
+    measured_samples: Optional[int] = None
+    # The task_path display label omits parent directories.
+    input_path: Optional[str] = None
+    task_options: str = "{}"
+
+    @property
+    def baseline_key(self) -> Tuple[Any, ...]:
+        """Match the workload, not the draft method or the plot label."""
+        return (
+            self.model,
+            self.concurrency_unit,
+            self.concurrency,
+            self.sampling,
+            self.num_samples,
+            self.measured_samples,
+            self.subset,
+            self.input_path or self.task_path,
+            self.task_options,
+        )
 
 
 @dataclass(frozen=True)
@@ -278,6 +297,9 @@ def extract_rows(
                     num_samples=task.get("num_samples"),
                     subset=subset,
                     task_path=task_path,
+                    input_path=task.get("path"),
+                    task_options=json.dumps(task.get("options") or {}, sort_keys=True),
+                    measured_samples=metrics_dict.get("num_samples"),
                     qualifier=qualifier,
                     source_name=source_name,
                     model=model_name,
@@ -460,12 +482,15 @@ def plan_layout(
     identities = _resolve_identities(entries, multi_file=multi_file)
     indexed_entries = list(zip(entries, identities))
 
-    # Baselines only match rows with identical concurrency AND identical sampling
-    baselines: Dict[Tuple[int, Optional[str]], float] = {}
-    for key, group in _group_by_conc_and_sampling(entries).items():
-        base_vals = [r.value for r in group if r.is_baseline]
-        if len(base_vals) == 1 and base_vals[0] > 0:
-            baselines[key] = base_vals[0]
+    baseline_values: Dict[Tuple[Any, ...], List[float]] = {}
+    for row in entries:
+        if row.is_baseline:
+            baseline_values.setdefault(row.baseline_key, []).append(row.value)
+    baselines = {
+        key: values[0]
+        for key, values in baseline_values.items()
+        if len(values) == 1 and values[0] > 0
+    }
 
     grouped_by_conc: "OrderedDict[int, List[Tuple[PlotRow, str]]]" = OrderedDict(
         (conc, [pair for pair in indexed_entries if pair[0].concurrency == conc])
@@ -510,7 +535,7 @@ def plan_layout(
             y_ticks.append(cursor)
             y_labels.append(display_label)
 
-            base_key = (row.concurrency, row.sampling)
+            base_key = row.baseline_key
             if row.secondary_value is not None:
                 p_text = f"{_format_value(metric, row.value)}  ({row.primary_tag})"
                 bars.append(

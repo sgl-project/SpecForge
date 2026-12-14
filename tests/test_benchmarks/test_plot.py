@@ -214,6 +214,56 @@ class BenchmarkPlotTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no benchmark named"):
             metric_rows(data, "other", "accuracy")
 
+    def test_speedup_requires_the_same_target_and_task(self):
+        def row(model="target", count=100, label="spec", **task):
+            report = BenchmarkReport(
+                model=model,
+                draft_model=None,
+                sampling={"temperature": 0.0},
+                concurrency=4,
+                runs=[
+                    RunRecord(
+                        {"label": label},
+                        {"name": "jsonl", "path": "/a/test.jsonl", **task},
+                        TaskMetrics(count, count, count * 10, count / 10, 100.0),
+                    )
+                ],
+            )
+            return extract_rows(report.to_dict(), "jsonl", "latency")[0]
+
+        rows = [
+            row(label="baseline"),
+            row(count=10),
+            row(model="other"),
+            row(path="/b/test.jsonl"),
+            row(options={"history_mode": "live"}),
+            row(num_samples=100),
+            row(),
+        ]
+        layout = plan_layout(rows, dataset="jsonl", metric="latency", multi_file=True)
+        for bar in layout.bars[1:-1]:
+            self.assertNotIn("\u00d7", bar.annotation)
+        self.assertIn("1.00\u00d7", layout.bars[-1].annotation)
+
+    def test_speedup_uses_the_unique_baseline_for_each_subset(self):
+        base, spec = self.legacy_result["gsm8k"][:2]
+        report = {
+            "mtbench": [
+                dict(base, subset=["math"]),
+                dict(base, subset=["coding"], metrics=[{"output_throughput": 5}]),
+                dict(spec, subset=["coding"]),
+                dict(spec, subset=["math"]),
+                dict(spec, subset=["writing"]),
+            ]
+        }
+        rows = extract_rows(report, "mtbench", "output_throughput")
+        layout = plan_layout(
+            rows, dataset="mtbench", metric="output_throughput", multi_file=False
+        )
+        self.assertIn("2.00\u00d7", layout.bars[2].annotation)
+        self.assertIn("1.00\u00d7", layout.bars[3].annotation)
+        self.assertNotIn("\u00d7", layout.bars[4].annotation)
+
     def test_all_methods_custom_baseline_cross_concurrency_colors_and_sampling(self):
         """Pure-Python layout verification across all methods, custom baselines, and temperatures."""
         entries = [
