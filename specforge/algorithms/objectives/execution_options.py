@@ -15,8 +15,8 @@ class LossExecution:
             zero disables chunking.
         checkpoint: Recompute eligible chunk projections/losses during backward.
         fused: None selects a default-enabled optimization wherever one applies
-            and the reference formula elsewhere, including off CUDA/ROCm and
-            without the optional kernel packages. True requires optimized
+            and the reference formula elsewhere, including on unsupported devices
+            or without the optional kernel packages. True requires optimized
             execution: every registered implementation is considered and a
             categorical loss that cannot be optimized raises. False always
             evaluates the reference.
