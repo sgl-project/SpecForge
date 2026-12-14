@@ -429,7 +429,9 @@ separate `loss_execution`, old top-level loss flags, and loss coefficients in
   55-97% of them and changed the hidden-state gradient by 2-17%. NVFP4 scales
   blocks of 16 columns but still rounds entries below about 1/24 of their
   block's largest to zero. The quantized modes are a biased approximation;
-  `none` is exact. Unmet preconditions raise instead of falling back.
+  `none` is exact. Unmet preconditions raise instead of falling back. The
+  quantized modes save the `[rows, vocab]` logits for the backward; pair them
+  with `chunk_size` at large vocabularies to bound peak activation memory.
 
 `loss.fused` has three settings. Unset (auto) uses an optimized implementation
 wherever one applies and the reference formula elsewhere: off CUDA/ROCm, outside

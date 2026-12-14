@@ -32,7 +32,10 @@ class LossExecution:
             forward & backward). The backward quantizes the logit gradient
             too (FP8: one scale per tensor), so at large vocabularies most
             small entries flush to zero; the quantized modes are a biased
-            approximation. Fails loudly if preconditions are unmet.
+            approximation. Fails loudly if preconditions are unmet. The
+            quantized modes save the ``[rows, vocab]`` logits for the
+            backward; pair them with chunk_size at large vocabularies to
+            bound peak activation memory.
     """
     chunk_size: int | None = None
     checkpoint: bool = True
