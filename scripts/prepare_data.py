@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -538,24 +539,35 @@ def process_and_save_dataset(
 ) -> Path:
     output_directory.mkdir(parents=True, exist_ok=True)
     train_output_path = output_directory / f"{dataset_name}_train.jsonl"
-    if train_output_path.exists():
+    splits = [(dataset, train_output_path)]
+    if eval_dataset is not None:
+        splits.append((eval_dataset, output_directory / f"{dataset_name}_test.jsonl"))
+    # Reuse earlier output only when it covers every requested split; a train
+    # file written without --split-eval still holds the rows that belong to the
+    # eval split.
+    if all(path.exists() for _, path in splits):
         print(f"Dataset already exists at {train_output_path}; skipping conversion.")
         return train_output_path
 
-    skipped_messages = _write_split(
-        dataset,
-        train_output_path,
-        processor,
-        dataset_name,
-    )
-    if eval_dataset is not None:
-        eval_output_path = output_directory / f"{dataset_name}_test.jsonl"
-        skipped_messages += _write_split(
-            eval_dataset,
-            eval_output_path,
-            processor,
-            dataset_name,
-        )
+    # Write each split next to its final path and move the files into place only
+    # after every split converted, so a failed or interrupted run never leaves a
+    # truncated file that the next run would reuse as finished.
+    partial_paths = [path.with_name(f"{path.name}.partial") for _, path in splits]
+    skipped_messages = 0
+    try:
+        for (split, _), partial_path in zip(splits, partial_paths):
+            skipped_messages += _write_split(
+                split,
+                partial_path,
+                processor,
+                dataset_name,
+            )
+    except BaseException:
+        for partial_path in partial_paths:
+            partial_path.unlink(missing_ok=True)
+        raise
+    for (_, path), partial_path in zip(splits, partial_paths):
+        os.replace(partial_path, path)
 
     if skipped_messages:
         print(
