@@ -580,6 +580,9 @@ class CanonicalOrthogonalMTPTest(unittest.TestCase):
                     )
 
                     def _perturb_leading(_module, _args, output, s=slots, st=start):
+                        # DFlash2 projects its loss without the leading slots.
+                        if output.shape[-2] == s - st:
+                            return output
                         perturbed = output.clone()
                         view = perturbed.reshape(-1, s, output.shape[-1])
                         view[:, :st, :] = view[:, :st, :] + 100.0

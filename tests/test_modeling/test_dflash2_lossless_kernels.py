@@ -769,6 +769,23 @@ class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
 
 
 class SlotZeroTrimmingAndIdentityProjectionTest(unittest.TestCase):
+    def test_trimmed_hidden_and_teacher_are_contiguous(self):
+        from specforge.algorithms.objectives.predictions import Predictions, Teacher
+        from specforge.algorithms.objectives.projection import Projection
+
+        units, slots = 3, 8
+        predictions = Predictions(
+            hidden=torch.randn(units, slots, 4),
+            projection=Projection(lambda hidden: {"logits": hidden}),
+            mask=torch.ones(units, slots),
+            positions=torch.arange(slots).expand(units, -1),
+            teacher=Teacher(torch.randn(units, slots, 5)),
+        )
+        trimmed = predictions.select_positions(slice(1, None))
+        self.assertEqual(trimmed.hidden.shape, (units, slots - 1, 4))
+        self.assertTrue(trimmed.hidden.is_contiguous())
+        self.assertTrue(trimmed.teacher.values.is_contiguous())
+
     def test_trim_leading_unsupervised_slots_preserves_loss_grads_and_metrics(self):
         torch.manual_seed(43)
         for arch in ("DFlash2DraftModel", "DFlashDraftModel"):
