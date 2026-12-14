@@ -26,10 +26,13 @@ class LossExecution:
         teacher_chunk_size: Optional positive vocabulary tile size for compact
             offline teacher projection; None uses ordinary teacher projection.
         frozen_head_precision: Opt-in low-precision execution for a frozen
-            bias-free ``lm_head`` CE projection: ``"none"`` (default full
-            precision), ``"fp8"`` (FP8 forward & backward), ``"nvfp4_fwd"``
-            (Blackwell NVFP4 forward + FP8 backward), or ``"nvfp4"`` (Blackwell
-            NVFP4 forward & backward). Fails loudly if preconditions are unmet.
+            bias-free ``lm_head`` CE projection: ``"none"`` (default, exact),
+            ``"fp8"`` (FP8 forward & backward), ``"nvfp4_fwd"`` (Blackwell
+            NVFP4 forward + FP8 backward), or ``"nvfp4"`` (Blackwell NVFP4
+            forward & backward). The backward quantizes the logit gradient
+            too (FP8: one scale per tensor), so at large vocabularies most
+            small entries flush to zero; the quantized modes are a biased
+            approximation. Fails loudly if preconditions are unmet.
     """
     chunk_size: int | None = None
     checkpoint: bool = True

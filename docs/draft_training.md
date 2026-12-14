@@ -374,7 +374,8 @@ implementation, including joint optimizations. Unsupported groups split into
 individual terms; unsupported terms use reference formulas. Selection and fallback
 reasons are logged. Missing dependencies and execution failures propagate.
 
-Execution accepts chunk_size, checkpoint, trim and teacher_chunk_size.
+Execution accepts chunk_size, checkpoint, trim, teacher_chunk_size and
+frozen_head_precision.
 Chunking and checkpointing are independent of fusion; checkpointing applies
 only when the prediction set spans multiple chunks. Losses needing whole-set statistics stay unsplit with a warning
 when a requested split cannot be honored. Unsafe replay disables checkpointing
@@ -418,6 +419,17 @@ separate `loss_execution`, old top-level loss flags, and loss coefficients in
   vocabulary-aware protocols with a reduced vocabulary and a frozen linear
   teacher. It preserves full-vocabulary argmax and retained probability mass
   while projecting vocabulary tiles; no full-vocabulary logits are retained.
+- `frozen_head_precision` (`none` by default) projects a frozen, bias-free
+  `lm_head` in low precision for a `token` term of plain `kind: ce`: `fp8`
+  (FP8 forward and backward, CUDA sm>=8.9), `nvfp4_fwd` (NVFP4 forward, FP8
+  backward) or `nvfp4` (NVFP4 both ways); the NVFP4 modes need Blackwell and
+  FlashInfer. The backward quantizes the logit gradient too. FP8 uses one
+  scale per tensor (its largest entry / 448), so on real vocabularies most
+  small entries flush to zero: an emulation at a 152k vocabulary flushed
+  55-97% of them and changed the hidden-state gradient by 2-17%. NVFP4 scales
+  blocks of 16 columns but still rounds entries below about 1/24 of their
+  block's largest to zero. The quantized modes are a biased approximation;
+  `none` is exact. Unmet preconditions raise instead of falling back.
 
 `loss.fused` has three settings. Unset (auto) uses an optimized implementation
 wherever one applies and the reference formula elsewhere: off CUDA/ROCm, outside
