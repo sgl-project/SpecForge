@@ -11,9 +11,12 @@ import torch
 
 from .attention.gqa import GQAAttention
 from .conv.grouped_causal import GroupedCausalConv
+from .decoder import DecoderLayer
+from .kernel_limits import MAX_NORM_HIDDEN, supports_fused_qknorm_rope_dim
 from .mlp.dense import DenseFFN
 from .mlp.moe import MoEFFN, SharedExpert
 from .norm.rms import RMSNorm
+from .residual import StandardResidualConnection
 
 
 def _uses_swiglu(module) -> bool:
@@ -58,24 +61,29 @@ def fused_conv_unsupported(convolutions):
     return None
 
 
+def _triton_unavailable():
+    """Why the Triton kernels cannot be imported, or None."""
+    try:
+        from .kernels_triton import fused_rmsnorm  # noqa: F401
+    except ModuleNotFoundError as error:
+        if (error.name or "").split(".")[0] != "triton":
+            raise
+        return "requires Triton"
+    return None
+
+
 def fused_qknorm_rope_unsupported(attentions):
     """Why Triton fused QK-Norm+RoPE cannot run on these attention modules, or None."""
     for module in attentions:
         for norm in (module.q_norm, module.k_norm):
-            weight = norm.weight
-            if (
-                weight is None
-                or not weight.is_cuda
-                or weight.dtype not in (torch.float16, torch.bfloat16)
+            if not norm.weight.is_cuda or norm.weight.dtype not in (
+                torch.float16,
+                torch.bfloat16,
             ):
                 return "requires CUDA/ROCm FP16/BF16 weights"
-    from .kernels_triton import supports_fused_qknorm_rope_dim, triton
-
-    if triton is None:
-        return "requires Triton"
     if not all(supports_fused_qknorm_rope_dim(m.config.head_dim) for m in attentions):
         return "requires a power-of-two head_dim in [16, 256]"
-    return None
+    return _triton_unavailable()
 
 
 def fused_qknorm_rope_enabled(model) -> bool:
@@ -173,8 +181,6 @@ def configure_kernels(
             module.use_fused_qknorm_rope = module in fused_attentions
 
     if use_fused_rmsnorm:
-        from .kernels_triton import _MAX_NORM_HIDDEN, triton
-
         weights = [
             m.weight
             for m in model.modules()
@@ -183,15 +189,16 @@ def configure_kernels(
         if not weights or any(
             not w.is_cuda
             or w.dtype not in (torch.float16, torch.bfloat16)
-            or w.numel() > _MAX_NORM_HIDDEN
+            or w.numel() > MAX_NORM_HIDDEN
             for w in weights
         ):
             raise ValueError(
                 "use_fused_rmsnorm requires weighted CUDA/ROCm FP16/BF16 RMSNorm "
-                f"with width <= {_MAX_NORM_HIDDEN}"
+                f"with width <= {MAX_NORM_HIDDEN}"
             )
-        if triton is None:
-            raise ValueError("use_fused_rmsnorm requires Triton")
+        reason = _triton_unavailable()
+        if reason:
+            raise ValueError(f"use_fused_rmsnorm {reason}")
     rms_norm = swiglu = None
     if use_liger:
         if any(p.device.type != "cuda" for p in model.parameters()):
@@ -206,6 +213,17 @@ def configure_kernels(
         if isinstance(module, RMSNorm):
             module.liger_norm = rms_norm if module.weight is not None else None
             module.use_fused_triton = use_fused_rmsnorm and module.weight is not None
+        elif isinstance(module, DecoderLayer):
+            # The fused add replaces the standard residual sum feeding a
+            # weighted post-attention RMSNorm.
+            norm = module.post_attention_layernorm
+            module.use_fused_add_rmsnorm = (
+                use_fused_rmsnorm
+                and isinstance(module.attention_connection, StandardResidualConnection)
+                and isinstance(module.mlp_connection, StandardResidualConnection)
+                and isinstance(norm, RMSNorm)
+                and norm.weight is not None
+            )
         elif _uses_swiglu(module) and module.config.hidden_act in {"silu", "swish"}:
             module.liger_swiglu = swiglu
     return fused_conv

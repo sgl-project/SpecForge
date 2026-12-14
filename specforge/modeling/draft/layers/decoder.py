@@ -9,9 +9,8 @@ from specforge.config.draft.norm import NormSpec
 from .attention.backends import PreparedAttention
 from .inputs import ExpertRouting, LayerInputs, MoELayerOutput
 from .mlp import MoEFFN
-from .norm.rms import RMSNorm
 from .registry import build_component
-from .residual import ResidualConnection, StandardResidualConnection
+from .residual import ResidualConnection
 
 
 class DecoderLayer(nn.Module):
@@ -88,6 +87,9 @@ class DecoderLayer(nn.Module):
                 "norm", norm, hidden_size=hidden_size, device=device, dtype=dtype
             )
         )
+        # Set by configure_kernels: fuse the attention residual add into the
+        # post-attention RMSNorm.
+        self.use_fused_add_rmsnorm = False
 
     def forward(
         self, hidden: Tensor, inputs: LayerInputs, *, return_routing: bool = False
@@ -96,7 +98,9 @@ class DecoderLayer(nn.Module):
             raise TypeError("DecoderLayer requires LayerInputs")
         if not isinstance(inputs.attention, PreparedAttention):
             raise ValueError("DecoderLayer requires prepared attention")
-        if self._can_fuse_post_attention_norm(hidden):
+        if self.use_fused_add_rmsnorm:
+            if torch.compiler.is_compiling():
+                raise ValueError("use_fused_rmsnorm does not support torch.compile")
             from .kernels_triton import fused_add_rmsnorm
 
             attn_update = self._attention_update(hidden, inputs)
@@ -128,22 +132,6 @@ class DecoderLayer(nn.Module):
         if not routing_out:
             return hidden
         return MoELayerOutput(hidden=hidden, routing=routing_out[0])
-
-    def _can_fuse_post_attention_norm(self, hidden: Tensor) -> bool:
-        norm = self.post_attention_layernorm
-        return (
-            isinstance(self.attention_connection, StandardResidualConnection)
-            and isinstance(self.mlp_connection, StandardResidualConnection)
-            and isinstance(norm, RMSNorm)
-            and norm.use_fused_triton
-            and norm.weight is not None
-            and not hasattr(norm.weight, "_local_tensor")
-            and hidden.is_cuda
-            and hidden.dtype in (torch.float16, torch.bfloat16)
-            and hidden.ndim == 3
-            and hidden.shape[-1] == self.hidden_size
-            and not torch.compiler.is_compiling()
-        )
 
     def _check_stream(self, hidden: Tensor) -> None:
         if hidden.ndim != 3 or hidden.shape[-1] != self.hidden_size:
