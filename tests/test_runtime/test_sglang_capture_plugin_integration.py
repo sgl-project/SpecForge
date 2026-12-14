@@ -173,19 +173,9 @@ class TestCapturePluginOnSGLang(unittest.TestCase):
         streamer.spec_capture_results = runtime.results
         return scheduler
 
-    def test_capture_is_published_then_returned_in_meta_info(self):
-        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-        from sglang.srt.managers.io_struct import GenerateReqInput, unwrap_from_pickle
-        from sglang.srt.managers.scheduler_components.batch_result_processor import (
-            SchedulerBatchResultProcessor,
-        )
-        from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
-        from sglang.srt.managers.utils import GenerationBatchResult
-        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+    def _setup_capture(self):
         from specforge_sglang_capture.capture import CaptureRuntime
         from specforge_sglang_capture.sink import SpecCaptureSink
-
-        from specforge.inference.adapters.server_capture import _capture_result_for_task
 
         store = FakeMooncakeStore()
         sink = SpecCaptureSink(aux_layer_ids=[1, 3])
@@ -199,47 +189,85 @@ class TestCapturePluginOnSGLang(unittest.TestCase):
         )
         self.addCleanup(sink._executor.shutdown)
         outputs = []
-        scheduler = self._scheduler(outputs, runtime)
+        return store, runtime, outputs, self._scheduler(outputs, runtime)
 
-        reqs = [_req("plain", 2), _req("cap", 3, _spec("cap"))]
+    def _run_prefill_step(
+        self, runtime, reqs, extend_lens, prefix_lens, aux, last_hidden
+    ):
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.managers.scheduler_components.batch_result_processor import (
+            SchedulerBatchResultProcessor,
+        )
+        from sglang.srt.managers.utils import GenerationBatchResult
+
         batch = SimpleNamespace(reqs=reqs)
         forward_batch = SimpleNamespace(
             forward_mode=SimpleNamespace(is_extend=lambda: True),
-            extend_seq_lens_cpu=[2, 3],
-            extend_prefix_lens_cpu=[0, 0],
+            extend_seq_lens_cpu=extend_lens,
+            extend_prefix_lens_cpu=prefix_lens,
         )
-        aux = torch.randn(5, 6, dtype=torch.bfloat16)
-        last_hidden = torch.randn(5, 2, dtype=torch.bfloat16)
         logits_output = LogitsProcessorOutput(
             next_token_logits=None, hidden_states=aux, last_hidden_states=last_hidden
         )
         result = GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=torch.tensor([0, 0]),
+            next_token_ids=torch.zeros(len(reqs), dtype=torch.int64),
             copy_done=_CopyDone(),
             forward_auxiliary_output=runtime.observer.after_forward(
                 batch, forward_batch, logits_output, can_run_graph=False
             ),
         )
-
         result.copy_to_cpu(return_logprob=False)
         SchedulerBatchResultProcessor.consume_auxiliary_output(
-            batch, result.auxiliary_host_output, [0, 0]
+            batch, result.auxiliary_host_output, [0] * len(reqs)
         )
+        return batch
+
+    def _release_deferred(self, scheduler, outputs, *, expected_count):
+        deadline = time.monotonic() + 30
+        while len(outputs) < expected_count and time.monotonic() < deadline:
+            scheduler.deferred_responses.stream_released()
+            time.sleep(0.01)
+
+    def _parse_capture_meta(self, output, *, input_ids, sample_id):
+        from sglang.srt.managers.io_struct import GenerateReqInput, unwrap_from_pickle
+        from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+
+        from specforge.inference.adapters.server_capture import _capture_result_for_task
+
+        meta_info = {}
+        manager = object.__new__(TokenizerManager)
+        state = ReqState(
+            out_list=[],
+            finished=False,
+            event=asyncio.Event(),
+            obj=GenerateReqInput(input_ids=input_ids),
+            time_stats=APIServerReqTimeStats(),
+        )
+        manager.update_request_meta_info(
+            meta_info, state, unwrap_from_pickle(output.customized_info), 0, None
+        )
+        return _capture_result_for_task(
+            meta_info["spec_capture"], task_id=sample_id, expected_sample_id=sample_id
+        )
+
+    def test_capture_is_published_then_returned_in_meta_info(self):
+        store, runtime, outputs, scheduler = self._setup_capture()
+
+        reqs = [_req("plain", 2), _req("cap", 3, _spec("cap"))]
+        aux = torch.randn(5, 6, dtype=torch.bfloat16)
+        last_hidden = torch.randn(5, 2, dtype=torch.bfloat16)
+        batch = self._run_prefill_step(runtime, reqs, [2, 3], [0, 0], aux, last_hidden)
         scheduler.output_streamer.stream_output(batch.reqs, False)
 
         # Only the plain request streams while the capture is being written.
         self.assertEqual([o.rids for o in outputs], [["plain"]])
         self.assertTrue(scheduler.deferred_responses.has_pending())
-
-        deadline = time.monotonic() + 30
-        while not outputs[1:] and time.monotonic() < deadline:
-            scheduler.deferred_responses.stream_released()
-            time.sleep(0.01)
+        self._release_deferred(scheduler, outputs, expected_count=2)
         self.assertEqual(outputs[1].rids, ["cap"])
         self.assertFalse(scheduler.deferred_responses.has_pending())
 
-        # The objects hold the capture request's rows, byte for byte.
         def stored(name, like):
             raw = store.objects[f"store/cap/g1/{name}"]
             return torch.frombuffer(bytearray(raw), dtype=like.dtype).view(
@@ -258,25 +286,8 @@ class TestCapturePluginOnSGLang(unittest.TestCase):
         )
         self.assertEqual(store.registered, set())
 
-        # The response metadata the producer parses.
-        meta_info = {}
-        manager = object.__new__(TokenizerManager)
-        state = ReqState(
-            out_list=[],
-            finished=False,
-            event=asyncio.Event(),
-            obj=GenerateReqInput(input_ids=[7, 8, 9]),
-            time_stats=APIServerReqTimeStats(),
-        )
-        manager.update_request_meta_info(
-            meta_info,
-            state,
-            unwrap_from_pickle(outputs[1].customized_info),
-            0,
-            None,
-        )
-        capture_result = _capture_result_for_task(
-            meta_info["spec_capture"], task_id="cap", expected_sample_id="cap"
+        capture_result = self._parse_capture_meta(
+            outputs[1], input_ids=[7, 8, 9], sample_id="cap"
         )
         self.assertEqual(capture_result["store_id"], "store")
         self.assertEqual(capture_result["aux_layer_ids"], [1, 3])
@@ -286,6 +297,66 @@ class TestCapturePluginOnSGLang(unittest.TestCase):
                 "hidden_states": {"shape": [1, 3, 6], "dtype": "bfloat16"},
                 "target": {"shape": [1, 3, 2], "dtype": "bfloat16"},
                 "input_ids": {"shape": [1, 3], "dtype": "int64"},
+            },
+        )
+
+    def test_chunked_prefill_capture_assembles_and_publishes_meta_info(self):
+        from sglang.srt.managers.schedule_batch import FINISH_LENGTH
+
+        store, runtime, outputs, scheduler = self._setup_capture()
+        spec = _spec("cap_chunked")
+        spec["passthrough"] = [
+            {
+                "name": "input_ids",
+                "data": [10, 11, 12, 13, 14],
+                "shape": [1, 5],
+                "dtype": "int64",
+            }
+        ]
+        cap_req = _req("cap_chunked", 5, spec)
+        cap_req.finished_reason = None
+        full_aux = torch.randn(5, 6, dtype=torch.bfloat16)
+        full_last = torch.randn(5, 2, dtype=torch.bfloat16)
+
+        for start, length, is_last in ((0, 2, False), (2, 2, False), (4, 1, True)):
+            if is_last:
+                cap_req.finished_reason = FINISH_LENGTH(0)
+            batch = self._run_prefill_step(
+                runtime,
+                [cap_req],
+                [length],
+                [start],
+                full_aux[start : start + length].clone(),
+                full_last[start : start + length].clone(),
+            )
+            if not is_last:
+                self.assertFalse(scheduler.deferred_responses.has_pending())
+                self.assertEqual(store.objects, {})
+            else:
+                scheduler.output_streamer.stream_output(batch.reqs, False)
+
+        self.assertEqual(outputs, [])
+        self.assertTrue(scheduler.deferred_responses.has_pending())
+        self._release_deferred(scheduler, outputs, expected_count=1)
+        self.assertEqual(outputs[0].rids, ["cap_chunked"])
+        self.assertFalse(scheduler.deferred_responses.has_pending())
+
+        for name, full in (("hidden_states", full_aux), ("target", full_last)):
+            raw = store.objects[f"store/cap_chunked/g1/{name}"]
+            actual = torch.frombuffer(bytearray(raw), dtype=full.dtype).view(
+                1, *full.shape
+            )
+            torch.testing.assert_close(actual, full[None])
+
+        capture_result = self._parse_capture_meta(
+            outputs[0], input_ids=[10, 11, 12, 13, 14], sample_id="cap_chunked"
+        )
+        self.assertEqual(
+            capture_result["features"],
+            {
+                "hidden_states": {"shape": [1, 5, 6], "dtype": "bfloat16"},
+                "target": {"shape": [1, 5, 2], "dtype": "bfloat16"},
+                "input_ids": {"shape": [1, 5], "dtype": "int64"},
             },
         )
 

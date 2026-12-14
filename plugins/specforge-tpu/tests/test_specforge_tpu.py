@@ -90,16 +90,28 @@ class ShapesTest(unittest.TestCase):
             self.assertEqual(tuple(batch["input_ids"].shape), (1, expected_length))
             self.assertEqual(batch["attention_mask"].sum().item(), 5)
             self.assertIs(batch["lengths"], feature["lengths"])
+
+            def draft(min_anchor, anchor_span):
+                protocol = SimpleNamespace(
+                    min_anchor=min_anchor, anchor_span=anchor_span
+                )
+                return SimpleNamespace(spec_config=SimpleNamespace(protocol=protocol))
+
             for valid_count in (4, 0):
                 if not valid_count:
                     batch["loss_mask"].zero_()
-                capacity = prepare_anchor_capacity(batch, None)[
+                capacity = prepare_anchor_capacity(batch, draft(0, 2))[
                     "anchor_capacity"
                 ].numel()
                 valid = batch["loss_mask"].bool()
                 _, keep = sample_anchors(valid[:, :-1] & valid[:, 1:], 8, capacity)
                 self.assertEqual(keep.numel(), expected_length - 1)
                 self.assertEqual(keep.sum().item(), valid_count)
+            # MTP-conditioned protocols: anchors start at 1 and span [A, T1, T2].
+            self.assertEqual(
+                prepare_anchor_capacity(batch, draft(1, 3))["anchor_capacity"].numel(),
+                expected_length - 3,
+            )
 
     def test_length_past_the_largest_bucket_raises(self):
         with self.assertRaises(ValueError):

@@ -40,6 +40,7 @@ def dflash2_config(*, bound=False):
             selector_top_k=3,
             output_multiplier=1.7,
             final_logit_softcapping=2.5,
+            mtp=None,
         ),
     )
 

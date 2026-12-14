@@ -736,7 +736,17 @@ class LossRoutingTest(unittest.TestCase):
     def test_auto_fused_checks_triton_for_all_kernels_and_allows_npu(self):
         from specforge.losses import fused as fused_loss
 
-        npu_kinds = ("soft_ce", "kl", "reverse_kl", "js", "tv", "nla", "lk")
+        npu_kinds = (
+            "soft_ce",
+            "kl",
+            "reverse_kl",
+            "js",
+            "tv",
+            "nla",
+            "renyi_half",
+            "neg_log_overlap",
+            "lk",
+        )
         cuda_only_kinds = ("ce", "ce_l1", "lk_alpha", "lk_tv", "lk_lambda")
         all_token_kinds = npu_kinds + cuda_only_kinds
 

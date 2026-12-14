@@ -37,7 +37,7 @@ def decode_dflash(payload, *, target_config):
     if method.get("projector_type") is not None:
         raise ValueError("DFlash/DFlash2 does not support a projector_type")
     fields, features, block_size = read_context(payload, method, target_config)
-    block = AnchoredBlockSpec(block_size=block_size)
+    block = AnchoredBlockSpec(block_size=block_size, shift_label=False)
     convs = {}
     if is_dflash2:
         convs["default"] = GroupedCausalConvSpec(
@@ -47,13 +47,14 @@ def decode_dflash(payload, *, target_config):
         spec = DFlash2Spec(
             block=block,
             target_features=features,
+            mtp=None,
             selector_rank=method.get("selector_rank"),
             selector_top_k=method.get("selector_top_k"),
             output_multiplier=method.get("output_multiplier", 1.0),
             final_logit_softcapping=method.get("final_logit_softcapping"),
         )
     else:
-        spec = DFlashSpec(block=block, target_features=features)
+        spec = DFlashSpec(block=block, target_features=features, mtp=None)
     fields["conv_configs"] = convs
     if convs:
         fields["layer_configs"] = {

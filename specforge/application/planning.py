@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from specforge.algorithms.contracts import FeatureMode
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.config import Config
@@ -135,6 +137,14 @@ def _validate_training_topology(
         raise ValueError("USP attention currently requires offline features")
 
 
+def _uses_full_vocabulary(cfg: Config) -> bool:
+    return (
+        isinstance(cfg.draft, Mapping)
+        and cfg.draft.get("vocab_size") is not None
+        and cfg.draft.get("draft_vocab_size") == cfg.draft.get("vocab_size")
+    )
+
+
 def _validate_vocab_mapping(
     cfg: Config,
     algorithm: AlgorithmRegistration,
@@ -144,6 +154,7 @@ def _validate_vocab_mapping(
         cfg.deployment.mode == "disaggregated"
         and mode in algorithm.providers.vocab_mapping_modes
         and not cfg.model.vocab_mapping_path
+        and not _uses_full_vocabulary(cfg)
     ):
         raise ValueError(
             f"algorithm {algorithm.name!r} disaggregated runs require "

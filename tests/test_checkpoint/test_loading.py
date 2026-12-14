@@ -199,3 +199,20 @@ class LoadingTest(unittest.TestCase):
             (path / "config.json").write_text(json.dumps(payload))
             with self.assertRaisesRegex(ValueError, "serving-only"):
                 read_draft(path)
+
+    def test_pre_mtp_canonical_checkpoint_loads_and_warm_starts(self):
+        with TemporaryDirectory() as tmp:
+            path, target = Path(tmp) / "draft", Path(tmp) / "target"
+            save_draft(build_draft_model(draft_config()), path)
+            write_target(target)
+            payload = json.loads((path / "config.json").read_text())
+            payload["spec_config"].pop("mtp")
+            (path / "config.json").write_text(json.dumps(payload))
+
+            self.assertEqual(read_draft(path).config, draft_config())
+            loaded = load_draft(path, target=target, draft=draft_config())
+            self.assertEqual(loaded.config.draft, draft_config())
+            initialized = initialize_draft(
+                draft_config(), target=target, weights_from=path
+            )
+            self.assertEqual(initialized.config.draft, draft_config())

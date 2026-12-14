@@ -98,7 +98,7 @@ loading rejects a serving artifact.
 | DSpark | `DSparkDraftModel`; Markov head required; confidence head optional in static mode |
 | EAGLE3 | `LlamaForCausalLMEagle3`; embedding bound, draft head owned |
 | MTP | No standalone SGLang converter; use explicit native export for dense Qwen3.5 merge-back |
-| DSpine, DMTP, P-EAGLE | Rejected: this pinned SGLang has no matching serving implementation |
+| DSpine, P-EAGLE, any draft with `spec_config.mtp` (DMTP) | Rejected: this pinned SGLang has no matching serving implementation |
 
 Supported DFlash-family layers use uniform dense SiLU MLPs, standard residuals,
 GQA/MHA or MLA, and explicit supported RoPE settings. Layer-specific values are

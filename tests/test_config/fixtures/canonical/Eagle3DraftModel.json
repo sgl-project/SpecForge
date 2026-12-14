@@ -41,7 +41,8 @@
     "full_dense": {
       "attention": "full",
       "mlp": "dense",
-      "sublayer_conv": null
+      "sublayer_conv": null,
+      "mlp_output_clip": null
     }
   },
   "layer_types": [
@@ -73,7 +74,10 @@
       "hidden_size": 32
     },
     "normalize_features": false,
-    "norm_output": false
+    "norm_output": false,
+    "attention_fusion": false,
+    "post_mlp_norm": false,
+    "retrieval_head": null
   },
   "target_bindings": [
     "embed_tokens"

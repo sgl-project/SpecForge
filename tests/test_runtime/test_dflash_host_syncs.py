@@ -123,9 +123,10 @@ class _RecordingModel(ObjectiveModel):
 
         from specforge.algorithms.objectives.inputs import prepare_anchor_capacity
         from specforge.algorithms.objectives.registry import TrainingRequirements
+        from tests.test_config.draft_fixtures import draft_config
 
         draft = nn.Linear(4, 4)
-        draft.config = SimpleNamespace(draft=None)
+        draft.config = SimpleNamespace(draft=draft_config())
         draft._no_split_modules = []
         super().__init__(
             draft,

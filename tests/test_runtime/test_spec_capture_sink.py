@@ -82,8 +82,8 @@ class SpecCaptureSinkTest(unittest.TestCase):
         store = self.sink._store = _BufferStore()
         self.sink.submit_samples(
             [
-                (self._request("a").spec_capture, backing[:2], None),
-                (self._request("b").spec_capture, backing[2:], None),
+                (self._request("a").spec_capture, backing[:2], None, None),
+                (self._request("b").spec_capture, backing[2:], None, None),
             ]
         ).result(timeout=5)
         self.assertEqual(
@@ -187,7 +187,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
         ):
             control = self.sink.control_endpoint()
             listener = self.sink._control_listener
-            (result,) = self.sink.put_samples([(spec, aux, last)])
+            (result,) = self.sink.put_samples([(spec, aux, last, None)])
         self.assertEqual(result["arena"]["control"], control)
         self.assertIs(self.sink._nvlink._listener, listener)
         self.assertEqual(result["arena"]["session"], "127.0.0.1:15459")
@@ -224,6 +224,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
                         (
                             self._request("gpu").spec_capture,
                             torch.ones(2, 4, device="cuda"),
+                            None,
                             None,
                         )
                     ]

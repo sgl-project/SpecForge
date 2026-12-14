@@ -1,7 +1,10 @@
+import importlib
 import json
 import re
+import sys
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -18,8 +21,68 @@ __all__ = [
     "GLMParser",
     "HarmonyParser",
     "MuseParser",
+    "Qwen4Parser",
     "ThinkingParser",
+    "require_right_truncation",
 ]
+
+
+def require_right_truncation(tokenizer: PreTrainedTokenizer) -> None:
+    side = getattr(tokenizer, "truncation_side", None)
+    if side is None:
+        side = "right"
+    if side != "right":
+        raise ValueError(
+            f"Training preprocessing requires tokenizer.truncation_side='right', got {side!r}."
+        )
+
+
+def _tokenize_and_mask_text(
+    tokenizer: PreTrainedTokenizer,
+    conversation: str,
+    assistant_pattern: str,
+    *,
+    max_length: int,
+    train_only_last_turn: bool = False,
+    ignore_tokens: Optional[Sequence[str]] = None,
+    select_matches=None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Tokenize a rendered conversation string and mask regex-matched assistant spans."""
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.unk_token_id
+
+    encode_kwargs = dict(
+        max_length=max_length, truncation=True, add_special_tokens=False
+    )
+    input_ids = tokenizer(conversation, return_tensors="pt", **encode_kwargs).input_ids[
+        0
+    ]
+    loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
+
+    def set_loss_span(start_char: int, end_char: int, value: int) -> None:
+        start = len(tokenizer.encode(conversation[:start_char], **encode_kwargs))
+        if start < len(input_ids):
+            end = len(tokenizer.encode(conversation[:end_char], **encode_kwargs))
+            loss_mask[start:end] = value
+
+    matches = list(re.finditer(assistant_pattern, conversation, re.DOTALL))
+    if select_matches is not None:
+        matches = select_matches(matches, conversation, train_only_last_turn)
+    elif train_only_last_turn and matches:
+        matches = [matches[-1]]
+    for match in matches:
+        set_loss_span(match.start(1), match.end(1), 1)
+
+    for token in ignore_tokens or ():
+        start = 0
+        while True:
+            idx = conversation.find(token, start)
+            if idx == -1:
+                break
+            start = idx + len(token)
+            set_loss_span(idx, start, 0)
+
+    return input_ids, loss_mask
 
 
 class Parser(ABC):
@@ -31,6 +94,7 @@ class Parser(ABC):
         tokenizer: PreTrainedTokenizer,
         chat_template: ChatTemplate,
     ):
+        require_right_truncation(tokenizer)
         self.tokenizer = tokenizer
         self.chat_template = chat_template
         self.standard_keys = {"role", "content", "tool_calls"}
@@ -129,9 +193,6 @@ class Parser(ABC):
         return normalized
 
 
-_harmony_encoding = None
-
-
 class GeneralParser(Parser):
 
     allow_chat_template_fallback = True
@@ -146,7 +207,6 @@ class GeneralParser(Parser):
     ):
         super().__init__(tokenizer, chat_template)
         self.system_prompt = chat_template.system_prompt
-        self.user_message_separator = f"{chat_template.end_of_turn_token}"
         self.assistant_message_separator = f"{chat_template.assistant_header}"
         self.set_assistant_pattern(chat_template)
 
@@ -322,13 +382,7 @@ class GeneralParser(Parser):
 
             for j, sentence in enumerate(conversation):
                 role = sentence["role"]
-                if j == 0:
-                    if role != "user":
-                        warnings.warn(
-                            f"Conversation must start with a 'user' role, but found '{role}'. Conversation truncated."
-                        )
-                        break
-                else:
+                if j > 0:
                     prev_role = conversation[j - 1]["role"]
                     if role == "tool" and prev_role not in ["assistant", "tool"]:
                         warnings.warn(
@@ -357,93 +411,20 @@ class GeneralParser(Parser):
             else:
                 conversation = self.apply_chat_template(messages, tool=tool, **kwargs)
 
-        if self.tokenizer.pad_token_id is None:
-            self.tokenizer.pad_token_id = self.tokenizer.unk_token_id
-
-        # get input_ids
-        encoding = self.tokenizer(
+        return _tokenize_and_mask_text(
+            self.tokenizer,
             conversation,
+            self.assistant_pattern,
             max_length=max_length,
-            truncation=True,
-            return_tensors="pt",
-            add_special_tokens=False,
+            train_only_last_turn=train_only_last_turn,
+            ignore_tokens=self.chat_template.ignore_token,
+            select_matches=self._select_matches,
         )
-        input_ids = encoding.input_ids[0]
-        loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
-
-        matches = list(re.finditer(self.assistant_pattern, conversation, re.DOTALL))
-        matches = self._select_matches(matches, conversation, train_only_last_turn)
-
-        for match in matches:
-            content_start_char = match.start(1)
-            content_end_char = match.end(1)
-
-            # --- Core Alternative Operation: Calculate Token Index Based on Prefix String Length ---
-            # Encode the text "assistant start", the length of which is the position of the starting token.
-            prefix_ids = self.tokenizer.encode(
-                conversation[:content_start_char],
-                add_special_tokens=False,
-                truncation=True,
-                max_length=max_length,
-            )
-            # Encodes the text "assistant end", the length of which is the position of the end token.
-            full_ids = self.tokenizer.encode(
-                conversation[:content_end_char],
-                add_special_tokens=False,
-                truncation=True,
-                max_length=max_length,
-            )
-
-            start_token_idx = len(prefix_ids)
-            end_token_idx = len(full_ids)
-
-            # Handling out-of-bounds errors caused by truncation
-            actual_start = min(start_token_idx, len(input_ids))
-            actual_end = min(end_token_idx, len(input_ids))
-
-            if actual_start < actual_end:
-                loss_mask[actual_start:actual_end] = 1
-
-        # Zero out loss_mask for ignore_tokens
-        ignore_tokens = self.chat_template.ignore_token
-        if ignore_tokens:
-            for token_str in ignore_tokens:
-                start = 0
-                while True:
-                    idx = conversation.find(token_str, start)
-                    if idx == -1:
-                        break
-                    ignore_start_char = idx
-                    ignore_end_char = idx + len(token_str)
-
-                    prefix_ids = self.tokenizer.encode(
-                        conversation[:ignore_start_char],
-                        add_special_tokens=False,
-                        truncation=True,
-                        max_length=max_length,
-                    )
-                    full_ids = self.tokenizer.encode(
-                        conversation[:ignore_end_char],
-                        add_special_tokens=False,
-                        truncation=True,
-                        max_length=max_length,
-                    )
-
-                    start_token_idx = min(len(prefix_ids), len(input_ids))
-                    end_token_idx = min(len(full_ids), len(input_ids))
-
-                    if start_token_idx < end_token_idx:
-                        loss_mask[start_token_idx:end_token_idx] = 0
-
-                    start = ignore_end_char
-
-        return input_ids, loss_mask
 
 
 class HarmonyParser(Parser):
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
         super().__init__(tokenizer, chat_template)
-        self.reasoning_levels = ["low", "medium", "high"]
         self.default_reasoning_level = "low"
 
     def build_single_turn_prompt(
@@ -705,7 +686,9 @@ class MuseParser(ThinkingParser):
     - ``to=<tool name>`` tool-call arguments, closed by ``<|eom|>`` or ``<|eot|>``
     - ``to=user`` final answer, closed by ``<|eot|>``
 
-    Each of those interiors is supervised, and so is its closing token. The
+    Each of those interiors is supervised, and so is its closing token. A
+    final span cut off by the generation length cap has no closing token; it
+    is supervised up to the end of the text, and no closer is added. The
     ``<|start|>assistant to=…<|message|>`` prefix is not. System, user, and
     tool-result turns stay unsupervised.
 
@@ -725,9 +708,7 @@ class MuseParser(ThinkingParser):
         chat_template: ChatTemplate,
     ):
         super().__init__(tokenizer, chat_template)
-        self.standard_keys.update(
-            {"reasoning_content", "name", "tool_call_id", "recipient", "end_turn"}
-        )
+        self.standard_keys.update({"recipient", "end_turn"})
 
     def _sanitize_message(self, message: dict) -> dict:
         # Keep arguments as objects. The Muse Jinja rejects argument strings.
@@ -735,9 +716,7 @@ class MuseParser(ThinkingParser):
 
     def set_assistant_pattern(self, chat_template: ChatTemplate):
         del chat_template
-        self.assistant_pattern = (
-            r"<\|start\|>assistant to=.*?<\|message\|>([\s\S]*?(?:<\|eom\|>|<\|eot\|>))"
-        )
+        self.assistant_pattern = r"<\|start\|>assistant to=.*?<\|message\|>([\s\S]*?(?:<\|eom\|>|<\|eot\|>|$))"
 
     def _select_matches(self, matches, conversation, train_only_last_turn):
         if not train_only_last_turn or not matches:
@@ -761,3 +740,250 @@ class GLMParser(ThinkingParser):
     def apply_chat_template(self, messages, tool, **kwargs) -> str:
         kwargs.setdefault("enable_thinking", False)
         return super().apply_chat_template(messages, tool, **kwargs)
+
+
+class Qwen4Parser(Parser):
+    """Parser for Qwen4's segment-based ``Qwen4ChatEncoder`` protocol.
+
+    Encodes each ``EncodeSegment`` directly via ``tokenizer.tokenize_segment``
+    with its exact ``allow_special`` and ``trainable`` flags so data segments
+    preserve anti-injection boundaries and loss masks match Qwen4's supervision
+    contract without flattening to a string.
+    """
+
+    accepted_dataset_columns: frozenset[str] = frozenset(
+        {"enable_thinking", "reasoning_effort", "preserve_thinking"}
+    )
+    _OFF_HEADER = "<|im_start|>system\nReasoning effort is set to off."
+
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizer,
+        chat_template: ChatTemplate,
+    ):
+        super().__init__(tokenizer, chat_template)
+        self.standard_keys = {
+            "role",
+            "content",
+            "tool_calls",
+            "reasoning_content",
+            "name",
+            "tool_call_id",
+            "id",
+        }
+        self._encoder = None
+
+    def _normalize_message(self, message: dict) -> dict:
+        normalized = super()._normalize_message(message)
+        if normalized["role"] == "developer":
+            normalized["role"] = "system"
+        if normalized.get("reasoning_content") is None and "reasoning" in normalized:
+            normalized["reasoning_content"] = normalized.pop("reasoning")
+        return normalized
+
+    def _sanitize_message(self, message: dict) -> dict:
+        cleaned = {k: v for k, v in message.items() if k in self.standard_keys}
+        tool_calls = cleaned.get("tool_calls")
+        if isinstance(tool_calls, str):
+            try:
+                parsed = json.loads(tool_calls)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"tool_calls is not valid JSON: {tool_calls!r}"
+                ) from exc
+            if not isinstance(parsed, list):
+                raise ValueError(
+                    f"tool_calls JSON must decode to a list, got {type(parsed).__name__}"
+                )
+            cleaned["tool_calls"] = parsed
+        return cleaned
+
+    def _prepare_messages(self, conversation: "Conversation") -> Optional[List[dict]]:
+        normalized = [self._normalize_message(message) for message in conversation]
+        messages: List[dict] = []
+
+        idx = 0
+        while idx < len(normalized) and normalized[idx]["role"] == "system":
+            if idx == 0 and self.chat_template.system_prompt:
+                warnings.warn(
+                    "The first message is from system, we will use the system "
+                    "prompt from the data and ignore the system prompt from "
+                    "the template"
+                )
+            messages.append(self._sanitize_message(normalized[idx]))
+            idx += 1
+
+        if idx == 0 and self.chat_template.system_prompt:
+            messages.append(
+                {"role": "system", "content": self.chat_template.system_prompt}
+            )
+
+        rest = normalized[idx:]
+        while rest and rest[0]["role"] != "user":
+            warnings.warn(
+                f"Dropping leading '{rest[0]['role']}' message before the first user turn."
+            )
+            rest = rest[1:]
+
+        if not rest:
+            warnings.warn(
+                "Skipping conversation with no 'user' turn: nothing to render."
+            )
+            return None
+
+        for j, sentence in enumerate(rest):
+            role = sentence["role"]
+            if j > 0:
+                prev_role = rest[j - 1]["role"]
+                if role == "tool" and prev_role not in ("assistant", "tool"):
+                    warnings.warn(
+                        f"A 'tool' message must follow an 'assistant' or 'tool' "
+                        f"message, but was preceded by '{prev_role}'. "
+                        "Conversation truncated."
+                    )
+                    break
+                if role == "assistant" and prev_role not in ("user", "tool"):
+                    warnings.warn(
+                        f"An 'assistant' message must follow a 'user' or 'tool' "
+                        f"message, but was preceded by '{prev_role}'. "
+                        "Conversation truncated."
+                    )
+                    break
+            messages.append(self._sanitize_message(sentence))
+
+        return messages
+
+    def _load_encoder_class(self):
+        seen_siblings = set()
+        for cls in type(self.tokenizer).__mro__:
+            module = sys.modules.get(cls.__module__)
+            encoder_cls = getattr(module, "Qwen4ChatEncoder", None)
+            if callable(encoder_cls):
+                return encoder_cls
+            if "." in cls.__module__:
+                sibling_name = f"{cls.__module__.rsplit('.', 1)[0]}.encoding_qwen4"
+                if sibling_name in seen_siblings:
+                    continue
+                seen_siblings.add(sibling_name)
+                sibling = sys.modules.get(sibling_name)
+                if sibling is None:
+                    try:
+                        sibling = importlib.import_module(sibling_name)
+                    except ImportError:
+                        continue
+                encoder_cls = getattr(sibling, "Qwen4ChatEncoder", None)
+                if callable(encoder_cls):
+                    return encoder_cls
+        return None
+
+    def _get_encoder(self):
+        if self._encoder is not None:
+            return self._encoder
+        if not callable(getattr(self.tokenizer, "tokenize_segment", None)):
+            raise ValueError(
+                "Qwen4Parser requires a Qwen4Tokenizer providing 'tokenize_segment'."
+            )
+        encoder_cls = self._load_encoder_class()
+        if encoder_cls is None:
+            raise ValueError(
+                "Qwen4Parser could not resolve Qwen4ChatEncoder from the tokenizer's "
+                "module or sibling 'encoding_qwen4' module."
+            )
+        self._encoder = encoder_cls(self.tokenizer)
+        return self._encoder
+
+    def _encode_segments(
+        self,
+        segments,
+        *,
+        max_length: int,
+        train_only_last_turn: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        min_trainable_idx = 0
+        if train_only_last_turn:
+            turn_starts = [
+                idx
+                for idx, seg in enumerate(segments)
+                if seg.allow_special
+                and seg.tag == "asst/role"
+                and seg.text == "<|im_start|>assistant\n"
+            ]
+            if turn_starts:
+                min_trainable_idx = turn_starts[-1]
+
+        ids: List[int] = []
+        mask: List[int] = []
+        for idx, segment in enumerate(segments):
+            if not segment.text:
+                continue
+            toks = self.tokenizer.tokenize_segment(
+                segment.text, allow_special=segment.allow_special
+            )
+            ids.extend(toks)
+            trainable = bool(segment.trainable) and idx >= min_trainable_idx
+            mask.extend([1 if trainable else 0] * len(toks))
+            if max_length is not None and len(ids) >= max_length:
+                break
+
+        if max_length is not None:
+            ids = ids[:max_length]
+            mask = mask[:max_length]
+
+        return (
+            torch.tensor(ids, dtype=torch.long),
+            torch.tensor(mask, dtype=torch.long),
+        )
+
+    def _preformatted_pattern(self, text: str) -> str:
+        header = re.escape(self.chat_template.assistant_header)
+        eot = re.escape(self.chat_template.end_of_turn_token)
+        if self.chat_template.enable_thinking is False or text.startswith(
+            self._OFF_HEADER
+        ):
+            return header + r"(?:</think>)?([\s\S]*?(?:" + eot + "|$))"
+        return header + r"([\s\S]*?(?:" + eot + "|$))"
+
+    def parse(
+        self,
+        conversation: "Conversation",
+        max_length: int,
+        preformatted: bool = False,
+        train_only_last_turn: bool = False,
+        tool: Optional[List[Dict]] = None,
+        **kwargs,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if preformatted:
+            return _tokenize_and_mask_text(
+                self.tokenizer,
+                conversation,
+                self._preformatted_pattern(conversation),
+                max_length=max_length,
+                train_only_last_turn=train_only_last_turn,
+                ignore_tokens=self.chat_template.ignore_token,
+            )
+
+        messages = self._prepare_messages(conversation)
+        if messages is None:
+            return None
+        if self.chat_template.enable_thinking is not None:
+            kwargs["enable_thinking"] = self.chat_template.enable_thinking
+        enable_thinking = kwargs.pop("enable_thinking", None)
+        reasoning_effort = kwargs.pop("reasoning_effort", None)
+        preserve_thinking = kwargs.pop("preserve_thinking", True)
+        if kwargs:
+            unknown = ", ".join(sorted(kwargs))
+            raise ValueError(f"Unsupported Qwen4 chat template arguments: {unknown}")
+
+        segments = self._get_encoder().encode(
+            messages,
+            tools=tool if tool else None,
+            add_generation_prompt=False,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=preserve_thinking,
+        )
+        return self._encode_segments(
+            segments,
+            max_length=max_length,
+            train_only_last_turn=train_only_last_turn,
+        )

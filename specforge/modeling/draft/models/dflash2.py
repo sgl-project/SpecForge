@@ -14,6 +14,7 @@ from ..pretrained import DraftPreTrainedModel
 from .assembly import build_target_context_modules
 from .context import prepare_context_inputs
 from .registry import register_draft_model
+from .token_feature_fusion import apply_mtp_conditioning, build_mtp_conditioner
 
 
 @dataclass
@@ -42,6 +43,9 @@ class DFlash2DraftModel(DraftPreTrainedModel):
             build_target_context_modules(
                 draft, spec.target_features, backend=backend, device=device, dtype=dtype
             )
+        )
+        self.mtp_fusion = build_mtp_conditioner(
+            draft, spec.mtp, device=device, dtype=dtype
         )
         self.candidate_selector = CandidateSelector(
             hidden_size=draft.hidden_size,
@@ -78,18 +82,27 @@ class DFlash2DraftModel(DraftPreTrainedModel):
         target_features: Tensor,
         layer_inputs: Sequence[LayerInputs],
         *,
+        mtp_features: Tensor | None = None,
         output_logits: bool = True,
     ) -> DFlash2Output:
         if input_ids.ndim != 2:
             raise ValueError("input_ids must be [batch, draft_sequence]")
         if type(output_logits) is not bool:
             raise TypeError("output_logits must be boolean")
+        protocol = self.config.draft.spec_config.protocol
+        embeddings = apply_mtp_conditioning(
+            self.embed_tokens(input_ids),
+            self.mtp_fusion,
+            mtp_features,
+            slots=protocol.num_model_slots,
+            t1_slot=protocol.t1_input_slot,
+        )
         prepared = prepare_context_inputs(
             self.fusion,
             target_features,
             layer_inputs,
             num_layers=self.backbone.num_layers,
         )
-        hidden = self.backbone(self.embed_tokens(input_ids), prepared)
+        hidden = self.backbone(embeddings, prepared)
         logits = self.compute_logits(hidden) if output_logits else None
         return DFlash2Output(hidden_states=hidden, logits=logits)

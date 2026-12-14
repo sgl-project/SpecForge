@@ -1,0 +1,37 @@
+# Sweep a target-only baseline and DFlash / DFlash2 block sizes on the same tasks.
+#
+#   specforge benchmark --config examples/benchmarks/dflash_matrix.yaml \
+#       draft_model=/path/to/exported-dflash-draft
+#
+# For DSpark, set `algorithm: DSPARK` (maps `block_size` to
+# `--speculative-dspark-block-size`) and pass any extra SGLang flags in `args`.
+model: Qwen/Qwen3-8B
+draft_model: /path/to/exported-dflash-draft
+
+tasks:
+  - name: mtbench
+  - name: gsm8k
+    num_samples: 200
+  - name: humaneval
+    num_samples: 100
+
+server:
+  launch: true
+  base_url: http://127.0.0.1:30000
+  launch_timeout_seconds: 600
+  args: [--tp-size, "1", --mem-fraction-static, "0.8", --dtype, bfloat16]
+
+matrix:
+  - label: baseline
+  - {algorithm: DFLASH}
+  - {algorithm: DFLASH, block_size: 8}
+  - {algorithm: DFLASH, block_size: 16}
+
+sampling:
+  temperature: 0.0
+  top_p: 1.0
+
+concurrency: 1
+output:
+  dir: ./benchmark_results
+  name: qwen3-8b-dflash

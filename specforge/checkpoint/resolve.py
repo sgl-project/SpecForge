@@ -15,7 +15,7 @@ from .draft_dir import read_artifact_metadata
 from .tensors import TensorStore
 
 _ADAPTERS = {}
-# The package reads the canonical format only; this script lives outside it.
+# The package reads the canonical format only; the converter lives outside it.
 _LEGACY_CONVERTER = "scripts/convert_legacy_checkpoint.py"
 
 

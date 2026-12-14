@@ -40,7 +40,9 @@ from .parse import (
     GLMParser,
     HarmonyParser,
     MuseParser,
+    Qwen4Parser,
     ThinkingParser,
+    require_right_truncation,
 )
 from .template import TEMPLATE_REGISTRY, ChatTemplate
 
@@ -54,6 +56,7 @@ _PARSER_CLASSES = {
     "glm": GLMParser,
     "openai-harmony": HarmonyParser,
     "muse": MuseParser,
+    "qwen4": Qwen4Parser,
 }
 
 
@@ -199,6 +202,8 @@ def build_eagle3_dataset(
     Returns:
         The processed HF dataset.
     """
+    # A cached map skips parser construction.
+    require_right_truncation(tokenizer)
     if minimum_valid_tokens is not None and minimum_valid_tokens < 0:
         raise ValueError("minimum_valid_tokens must be >= 0")
     if loss_mask_filter is not None and not callable(loss_mask_filter):

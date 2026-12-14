@@ -392,6 +392,13 @@ class Trainer:
                     "checkpoint uses an old canonical_loss record; convert it with "
                     "scripts/convert_canonical_checkpoint.py before resuming"
                 )
+            saved_draft = state.get("canonical_draft_config")
+            if isinstance(saved_draft, dict):
+                from specforge.config.draft.codec import fill_absent_mtp
+
+                upgraded_draft = fill_absent_mtp(saved_draft)
+                if upgraded_draft != saved_draft:
+                    state = {**state, "canonical_draft_config": upgraded_draft}
             for key, current in resume_contract.items():
                 if key == "canonical_loss_implementations":
                     saved = state.get(key)
@@ -564,12 +571,14 @@ class Trainer:
             sharding_strategy=fsdp_sharding,
             ddp_bucket_cap_mb=ddp_bucket_cap_mb,
         )
+        runtime_options: dict[str, object] = {}
         if runtime.name == "fsdp":
             backend_class = FSDPTrainingBackend
         elif runtime.name == "fsdp2":
             from specforge.training.backends.fsdp2 import FSDP2TrainingBackend
 
             backend_class = FSDP2TrainingBackend
+            runtime_options["replica_check_interval"] = runtime.replica_check_interval
         else:
             raise ValueError(f"unknown training runtime {runtime.name!r}")
         backend = backend_class(
@@ -579,6 +588,7 @@ class Trainer:
             optimizer_spec=optimizer_spec,
             scheduler_spec=scheduler_spec,
             max_grad_norm=max_grad_norm,
+            **runtime_options,
         )
         # FSDP-wrap the composite model and build the optimizer over the inner draft
         # AFTER wrapping; the runner MUST run forward through the wrapped module so

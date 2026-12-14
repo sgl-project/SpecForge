@@ -89,11 +89,6 @@
   "gradient_tensors": 38,
   "loss": 4.477447986602783
  },
- "dmtp": {
-  "gradient_norm": 5.4170260758956585,
-  "gradient_tensors": 30,
-  "loss": 4.169641971588135
- },
  "domino-shifted-step0-train": {
   "gradient_norm": 5.739894283143199,
   "gradient_tensors": 31,

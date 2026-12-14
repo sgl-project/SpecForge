@@ -78,14 +78,20 @@ class Blocks:
     keep: Tensor
     label_positions: Tensor
     layer_inputs: tuple[LayerInputs, ...]
+    kept_tokens: Tensor  # [batch, blocks * slots]: every model token of a kept block
+    mtp_features: Tensor | None = None
 
 
 def prepare_anchor_capacity(batch, config):
     """Encode the host-side valid-anchor count in a tensor shape before H2D."""
     if batch["loss_mask"].device.type != "cpu":
         return {}
-    valid = valid_tokens(batch)
-    count = batch_shapes.anchor_capacity(valid)
+    protocol = config.spec_config.protocol
+    count = batch_shapes.anchor_capacity(
+        valid_tokens(batch),
+        min_anchor=protocol.min_anchor,
+        anchor_span=protocol.anchor_span,
+    )
     return {"anchor_capacity": torch.empty(count, dtype=torch.bool)}
 
 
@@ -125,7 +131,15 @@ def sample_seed(seed, sample_id, epoch):
 
 
 def host_anchor_inputs(
-    batch, *, num_anchors, seed, sample_ids, epoch, draws_per_anchor=0
+    batch,
+    *,
+    num_anchors,
+    seed,
+    sample_ids,
+    epoch,
+    draws_per_anchor=0,
+    min_anchor=0,
+    anchor_span=2,
 ):
     """Anchors drawn on the host, with one generator per visit of a sample.
 
@@ -155,7 +169,9 @@ def host_anchor_inputs(
         if name in batch:
             batch[name] = batch[name].cpu()
     supervised = valid_tokens(batch)
-    valid = supervised[:, :-1] & supervised[:, 1:]
+    valid = batch_shapes.eligible_anchors(
+        supervised, min_anchor=min_anchor, anchor_span=anchor_span
+    )
     if len(sample_ids) != valid.shape[0]:
         raise ValueError(
             f"{len(sample_ids)} sample ids for a batch of {valid.shape[0]} rows"
@@ -186,45 +202,128 @@ def prepare_blocks(
     batch,
     *,
     num_anchors=512,
-    label_offset=0,
-    input_offset=0,
-    context_offset=0,
     prefix=False,
+    context_window=None,
+    sequence_parallel=None,
 ):
     """Sample adjacent supervised anchors and isolate each independent draft block.
 
-    All positions are in the original, unshifted sequence. Offsets are explicit
-    at algorithm call sites, including DMTP's external first candidate. Anchors
-    the host drew (``host_anchor_inputs``) are used as given; otherwise they are
-    sampled here, on the batch's device.
+    All positions are in the original, unshifted sequence. Offsets, anchor
+    eligibility and known prefix tokens come from ``config.spec_config.protocol``,
+    so an external first candidate (MTP conditioning) needs no caller changes.
+    Anchors the host drew (``host_anchor_inputs``) are used as given; otherwise
+    they are sampled here, on the batch's device. ``context_window`` limits
+    every block to its last that many context rows.
+
+    When ``sequence_parallel`` spans multiple ranks (``size > 1``), each rank
+    holds a contiguous ``chunk`` slice of the sequence. Tiny 1D metadata
+    (``input_ids``, ``loss_mask``, ``attention_mask``) is all-gathered to select
+    global anchors uniformly across the full sequence, then the anchor blocks
+    are partitioned evenly across SP ranks while preserving the full
+    :class:`ContextBlocks` layout and global-coordinate RoPE ``position_ids``.
     """
     if num_anchors < 1:
         raise ValueError("num_anchors must be positive")
-    ids = batch["input_ids"]
-    supervised = valid_tokens(batch)
-    if "lengths" in batch and batch["lengths"].numel() > ids.shape[0]:
+    spec = config.spec_config
+    protocol = spec.protocol
+    input_offset = protocol.input_offset
+    local_ids = batch["input_ids"]
+    local_supervised = valid_tokens(batch)
+    if "lengths" in batch and batch["lengths"].numel() > local_ids.shape[0]:
         raise ValueError("block objectives require unpacked sequences")
-    valid = supervised[:, :-1] & supervised[:, 1:]
+    local_padding = batch.get(
+        "attention_mask", torch.ones_like(local_ids, dtype=torch.bool)
+    ).bool()
+
+    sp_active = sequence_parallel is not None and sequence_parallel.size > 1
+    if sp_active:
+        sp_size = sequence_parallel.size
+        sp_rank = sequence_parallel.rank
+        local_chunk = local_ids.shape[1]
+        ids = sequence_parallel.all_gather_sequence(local_ids, dim=1)
+        packed = sequence_parallel.all_gather_sequence(
+            torch.stack((local_supervised, local_padding), dim=-1), dim=1
+        )
+        supervised, padding = packed[..., 0], packed[..., 1]
+    else:
+        ids = local_ids
+        supervised = local_supervised
+        padding = local_padding
+
+    valid = batch_shapes.eligible_anchors(
+        supervised, min_anchor=protocol.min_anchor, anchor_span=protocol.anchor_span
+    )
     if "anchors" in batch:
         anchors, keep = batch["anchors"], batch["anchor_keep"]
         if anchors.shape != keep.shape or anchors.shape[0] != ids.shape[0]:
             raise ValueError("host anchors must be [batch, count] with their keep mask")
     else:
-        capacity = batch.get("anchor_capacity")
+        capacity = None if sp_active else batch.get("anchor_capacity")
         anchors, keep = sample_anchors(
             valid, num_anchors, None if capacity is None else capacity.numel()
         )
-    spec, size = config.spec_config, config.spec_config.protocol.num_model_slots
+        if sp_active:
+            anchors, keep = sequence_parallel.broadcast_anchors(anchors, keep)
+
+    if sp_active:
+        pad_blocks = (-anchors.shape[1]) % sp_size
+        if pad_blocks:
+            pad_a = anchors.new_zeros((anchors.shape[0], pad_blocks))
+            pad_k = keep.new_zeros((keep.shape[0], pad_blocks))
+            anchors = torch.cat((anchors, pad_a), dim=1)
+            keep = torch.cat((keep, pad_k), dim=1)
+
+    size = protocol.num_model_slots
     slots = torch.arange(size, device=ids.device)
-    positions = anchors[..., None] + input_offset + slots
-    label_positions = anchors[..., None] + label_offset + slots
+    global_positions = anchors[..., None] + input_offset + slots
+    global_query = global_positions.flatten(1)
+    global_context = torch.arange(ids.shape[1], device=ids.device).expand(
+        ids.shape[0], -1
+    )
+    global_keys = torch.cat((global_context, global_query), dim=1)
+    layout = AttentionLayout(
+        query_positions=global_query,
+        key_positions=global_keys,
+        context_blocks=ContextBlocks(
+            block_size=size,
+            context_lengths=(
+                anchors + input_offset + protocol.context_end_offset
+            ).clamp(0, ids.shape[1]),
+            context_valid=padding,
+            active_blocks=keep,
+            context_window=context_window,
+        ),
+    )
+
+    if sp_active:
+        local_blocks = anchors.shape[1] // sp_size
+        block_start = sp_rank * local_blocks
+        block_end = block_start + local_blocks
+        local_anchors = anchors[:, block_start:block_end]
+        local_keep = keep[:, block_start:block_end]
+        local_positions = global_positions[:, block_start:block_end]
+        local_context_pos = torch.arange(
+            sp_rank * local_chunk,
+            (sp_rank + 1) * local_chunk,
+            device=ids.device,
+        ).expand(ids.shape[0], -1)
+        rope_positions = torch.cat(
+            (local_context_pos, local_positions.flatten(1)), dim=1
+        )
+    else:
+        local_anchors = anchors
+        local_keep = keep
+        local_positions = global_positions
+        rope_positions = global_keys
+
+    label_positions = local_anchors[..., None] + protocol.label_offset + slots
     labels = gather(ids, label_positions)
     predecessors = gather(ids, label_positions - 1)
     prediction = torch.zeros(size, dtype=torch.bool, device=ids.device)
-    for position in spec.protocol.prediction_positions:
+    for position in protocol.prediction_positions:
         prediction |= slots == position
     allowed = (
-        keep[..., None]
+        local_keep[..., None]
         & (label_positions < ids.shape[1])
         & gather(supervised, label_positions)
     )
@@ -233,36 +332,37 @@ def prepare_blocks(
         allowed = (allowed | ~prediction).long().cumprod(-1).bool() & allowed
     weights = (allowed & prediction).float()
     noisy = torch.full_like(labels, spec.target_features.mask_token_id)
-    noisy[..., 0] = gather(ids, anchors + input_offset).masked_fill(
-        ~keep, spec.target_features.mask_token_id
-    )
-    query = positions.flatten(1)
-    context = torch.arange(ids.shape[1], device=ids.device).expand(ids.shape[0], -1)
-    keys = torch.cat((context, query), dim=1)
-    padding = batch.get("attention_mask", torch.ones_like(ids, dtype=torch.bool))
-    layout = AttentionLayout(
-        query_positions=query,
-        key_positions=keys,
-        context_blocks=ContextBlocks(
-            block_size=size,
-            context_lengths=(anchors + input_offset + context_offset).clamp(
-                0, ids.shape[1]
-            ),
-            context_valid=padding.bool(),
-            active_blocks=keep,
-        ),
-    )
+    for slot in range(protocol.known_prefix_tokens):
+        noisy[..., slot] = gather(ids, local_anchors + input_offset + slot).masked_fill(
+            ~local_keep, spec.target_features.mask_token_id
+        )
+
     entries = tuple(
-        LayerInputs(position_ids=keys, attention_layout=layout)
+        LayerInputs(position_ids=rope_positions, attention_layout=layout)
         for _ in config.layer_types
     )
+    if protocol.t1_input_slot is not None:
+        if sp_active:
+            mtp_features = sequence_parallel.gather_sharded_rows(
+                batch["mtp_hidden_states"], local_anchors
+            ).masked_fill(~local_keep[..., None], 0)
+        else:
+            mtp_features = gather(
+                batch["mtp_hidden_states"], local_anchors
+            ).masked_fill(~local_keep[..., None], 0)
+    else:
+        mtp_features = None
+    # Every slot of a kept block; padded blocks are masked out.
+    kept_tokens = local_keep.repeat_interleave(size, dim=1)
     return Blocks(
         noisy.flatten(1),
         labels,
         predecessors,
         weights,
-        anchors,
-        keep,
+        local_anchors,
+        local_keep,
         label_positions,
         entries,
+        kept_tokens,
+        mtp_features,
     )

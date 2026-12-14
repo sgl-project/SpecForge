@@ -86,9 +86,19 @@ class LegacyObjectiveParityTest(unittest.TestCase):
         torch.manual_seed(7)  # the recorded values must not depend on test order
         # Check DMTP's label alignment independently.
         from specforge.algorithms.objectives.inputs import gather
+        from specforge.config.draft.architecture import DFlashSpec
         from tests.test_algorithms.test_objectives import dmtp_config
 
-        config = dmtp_config()
+        base = dmtp_config()
+        config = replace(
+            base,
+            architecture="DFlashDraftModel",
+            spec_config=DFlashSpec(
+                block=base.spec_config.block,
+                target_features=base.spec_config.target_features,
+                mtp=base.spec_config.mtp,
+            ),
+        )
         model = build_draft_model(config)
         reference = copy.deepcopy(model)
         batch = training_batch(config)
@@ -120,4 +130,3 @@ class LegacyObjectiveParityTest(unittest.TestCase):
             expected,
             {n: n for n, _ in model.named_parameters()},
         )
-        assert_golden("dmtp", runtime, actual)

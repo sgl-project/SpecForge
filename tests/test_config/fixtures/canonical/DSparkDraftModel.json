@@ -41,7 +41,8 @@
     "full_dense": {
       "attention": "full",
       "mlp": "dense",
-      "sublayer_conv": null
+      "sublayer_conv": null,
+      "mlp_output_clip": null
     }
   },
   "layer_types": [
@@ -68,20 +69,25 @@
     "block": {
       "block_size": 7
     },
+    "context_window": null,
     "target_features": {
       "hidden_size": 32,
       "mask_token_id": 63,
       "target_layer_ids": [
         1,
         3
-      ]
+      ],
+      "hidden_source": null
     },
+    "mtp": null,
     "markov": {
       "type": "vanilla",
       "rank": 8
     },
     "confidence": {
-      "with_markov": true
+      "with_markov": true,
+      "input": "post_norm",
+      "bias": true
     }
   },
   "target_bindings": [

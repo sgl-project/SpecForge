@@ -23,6 +23,6 @@ def bucket_for(length: int, buckets: tuple[int, ...]) -> int:
     return buckets[index]
 
 
-def anchor_capacity(valid) -> int:
-    """Reserve one slot per adjacent token pair; sampling masks invalid slots."""
-    return valid.shape[1] - 1
+def anchor_capacity(valid, *, min_anchor: int = 0, anchor_span: int = 2) -> int:
+    """Reserve one slot per eligible anchor position; sampling masks invalid slots."""
+    return max(0, valid.shape[1] - anchor_span + 1 - min_anchor)

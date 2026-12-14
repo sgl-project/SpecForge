@@ -16,7 +16,7 @@ Upstream kernel documentation (speculators losses/fused.py):
 
 One kernel pair serves every fused loss: forward streams the selected
 reduction from online-softmax statistics; backward recomputes probabilities
-from five saved scalars per row and applies the closed-form gradient. No
+from up to six saved scalars per row and applies the closed-form gradient. No
 ``[T, V]`` intermediate is ever materialized or saved -- the memory win over
 the eager losses. ``OP`` picks the reduction at Triton specialization time;
 ``nla`` and ``lk_hybrid`` are ``[1, T]`` torch compositions of the primitives
@@ -25,10 +25,14 @@ instead of kernel branches.
 Per-row gradients (dp = softmax(logits), draft; tp = softmax(targets),
 treated as constant), L the row loss:
 
-    kl_div  dp - tp
-    rkl     dp * (log dp - log tp - L)
-    jsd     0.5 * dp * (log(dp / mix) - KL(dp || mix)),  mix = (dp + tp) / 2
-    tv      -dp * (1[dp <= tp] - s_s),  s_s = sum of dp where dp <= tp
+    kl_div           dp - tp
+    rkl              dp * (log dp - log tp - L)
+    jsd              0.5 * dp * (log(dp / mix) - KL(dp || mix)),  mix = (dp + tp) / 2
+    tv               -dp * (1[dp <= tp] - s_s),  s_s = sum of dp where dp <= tp
+    renyi_half       dp - sqrt(dp * tp) / sum_j sqrt(dp_j * tp_j)
+    neg_log_overlap  dp * s_d - take_d * min(dp, tp) / sum_j min(dp_j, tp_j),
+                     take_d = 1[dp < tp] + 0.5 * 1[dp == tp],
+                     s_d = sum_j take_d_j * min(dp_j, tp_j) / sum_j min(dp_j, tp_j)
 """
 
 # Triton kernels idiomatically use uppercase constexpr/dim names (B, T, V,
@@ -51,6 +55,8 @@ __all__ = [
     "fused_js_div_loss",
     "fused_tv_loss",
     "fused_nla_loss",
+    "fused_renyi_half_loss",
+    "fused_neg_log_overlap_loss",
     "fused_lk_hybrid_loss",
     "fused_ce_l1_loss",
     "supports_fused_ce_l1_loss",
@@ -62,6 +68,8 @@ __all__ = [
     "js_div_loss",
     "tv_loss",
     "neg_log_acceptance_loss",
+    "renyi_half_loss",
+    "neg_log_overlap_loss",
     "lk_hybrid_loss",
     "ce_l1_loss",
 ]
@@ -86,11 +94,14 @@ _OP_RKL = 1
 _OP_JSD = 2
 _OP_TV = 3
 _OP_SOFT_CE = 4
+_OP_RENYI_HALF = 5
+_OP_NEG_LOG_OVERLAP = 6
 
 # stats [_N_STATS, n_rows]: [0]/[1] draft row max / sum-exp, [2]/[3] same for
 # targets, [4] per-OP -- kl_div/rkl/soft_ce: row loss L | jsd: KL(dp||mix) |
-# tv: s_s.
-_N_STATS = 5
+# tv: s_s | renyi_half: log sum sqrt(pq) | neg_log_overlap: log sum min(p,q),
+# [5] neg_log_overlap: draft-side share of overlap mass.
+_N_STATS = 6
 
 _NLA_EPS = 1e-5
 
@@ -123,7 +134,9 @@ def _calculate_settings(n, device):
     return BLOCK_SIZE, num_warps
 
 
-# The kernel bodies below are verbatim from speculators losses/fused.py. Their
+# The kernel bodies below derive from speculators losses/fused.py, extended
+# for SpecForge with renyi_half / neg_log_overlap ops and -inf-safe tile
+# shifting (plus tp > 0 guard in KL). Their
 # ``@triton.jit`` decorators are applied lazily by ``_require_triton()`` below
 # (which also publishes ``tl`` and the constexpr-wrapped globals the bodies
 # resolve at compile time), so importing this module never requires Triton.
@@ -139,7 +152,9 @@ def _online_stats(row_ptr, n_cols, BLOCK_SIZE: tl.constexpr):
         x = tl.load(row_ptr + offsets, mask=mask, other=float("-inf")).cast(tl.float32)
         block_max = tl.max(tl.where(mask, x, float("-inf")))
         m_new = tl.maximum(m, block_max)
-        d = d * tl.exp(m - m_new) + tl.sum(tl.where(mask, tl.exp(x - m_new), 0.0))
+        # An entirely masked (-inf) tile contributes zero softmax mass.
+        shift = tl.where(m_new == -float("inf"), 0.0, m_new)
+        d = d * tl.exp(m - shift) + tl.sum(tl.where(mask, tl.exp(x - shift), 0.0))
         m = m_new
     return m, d
 
@@ -179,8 +194,12 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
     tl.store(stats_ptr + 2 * stats_row + pid, m_t)
     tl.store(stats_ptr + 3 * stats_row + pid, z_t)
 
-    acc = 0.0
+    if OP == _OP_RENYI_HALF or OP == _OP_NEG_LOG_OVERLAP:  # noqa: PLR1714, SIM109
+        acc = float("-inf")
+    else:
+        acc = 0.0
     extra = 0.0
+    extra2 = 0.0
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
@@ -191,7 +210,7 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
         dp = tl.exp(ldp)
         tp = tl.exp(ltp)
         if OP == _OP_KL:
-            acc += tl.sum(tl.where(mask, tp * (ltp - ldp), 0.0))
+            acc += tl.sum(tl.where(mask & (tp > 0), tp * (ltp - ldp), 0.0))
         elif OP == _OP_SOFT_CE:
             acc += tl.sum(tl.where(mask, -tp * ldp, 0.0))
         elif OP == _OP_RKL:
@@ -203,6 +222,26 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
         elif OP == _OP_TV:
             acc += tl.sum(tl.where(mask, tl.minimum(dp, tp), 0.0))
             extra += tl.sum(tl.where(mask & (dp <= tp), dp, 0.0))
+        elif OP == _OP_RENYI_HALF:
+            a = 0.5 * (ldp + ltp)
+            tile_max = tl.max(tl.where(mask, a, float("-inf")))
+            m_new = tl.maximum(acc, tile_max)
+            shift = tl.where(m_new == -float("inf"), 0.0, m_new)
+            extra = extra * tl.exp(acc - shift) + tl.sum(
+                tl.where(mask, tl.exp(a - shift), 0.0)
+            )
+            acc = m_new
+        elif OP == _OP_NEG_LOG_OVERLAP:
+            b = tl.minimum(ldp, ltp)
+            tile_max = tl.max(tl.where(mask, b, float("-inf")))
+            m_new = tl.maximum(acc, tile_max)
+            shift = tl.where(m_new == -float("inf"), 0.0, m_new)
+            rescale = tl.exp(acc - shift)
+            w = tl.where(mask, tl.exp(b - shift), 0.0)
+            take_d = tl.where(ldp < ltp, 1.0, tl.where(ldp == ltp, 0.5, 0.0))
+            extra = extra * rescale + tl.sum(w)
+            extra2 = extra2 * rescale + tl.sum(w * take_d)
+            acc = m_new
 
     # Lint exemptions: `in`/merged compares aren't constexpr-foldable here.
     if OP == _OP_KL or OP == _OP_RKL or OP == _OP_SOFT_CE:  # noqa: PLR1714, SIM109
@@ -214,6 +253,15 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
     elif OP == _OP_TV:
         tl.store(loss_ptr + pid, 1.0 - acc)
         tl.store(stats_ptr + 4 * stats_row + pid, extra)
+    elif OP == _OP_RENYI_HALF:
+        log_bc = acc + tl.log(extra)
+        tl.store(loss_ptr + pid, -2.0 * log_bc)
+        tl.store(stats_ptr + 4 * stats_row + pid, log_bc)
+    elif OP == _OP_NEG_LOG_OVERLAP:
+        log_ov = acc + tl.log(extra)
+        tl.store(loss_ptr + pid, -log_ov)
+        tl.store(stats_ptr + 4 * stats_row + pid, log_ov)
+        tl.store(stats_ptr + 5 * stats_row + pid, extra2 / extra)
 
 
 def loss_backward_kernel(
@@ -244,6 +292,9 @@ def loss_backward_kernel(
     z_d = tl.load(stats_ptr + 1 * stats_row + pid)
     lse_d = m_d + tl.log(z_d)
     extra = tl.load(stats_ptr + 4 * stats_row + pid)
+    extra2 = 0.0
+    if OP == _OP_NEG_LOG_OVERLAP:
+        extra2 = tl.load(stats_ptr + 5 * stats_row + pid)
     targets_ptr += pid * n_cols
     m_t = tl.load(stats_ptr + 2 * stats_row + pid)
     z_t = tl.load(stats_ptr + 3 * stats_row + pid)
@@ -266,6 +317,12 @@ def loss_backward_kernel(
             grad = 0.5 * dp * (ldp - _log_mix(ldp, ltp) - extra)
         elif OP == _OP_TV:
             grad = -dp * ((dp <= tp).to(tl.float32) - extra)
+        elif OP == _OP_RENYI_HALF:
+            grad = dp - tl.exp(0.5 * (ldp + ltp) - extra)
+        elif OP == _OP_NEG_LOG_OVERLAP:
+            b = tl.minimum(ldp, ltp)
+            take_d = tl.where(ldp < ltp, 1.0, tl.where(ldp == ltp, 0.5, 0.0))
+            grad = dp * extra2 - take_d * tl.exp(b - extra)
         tl.store(grad_in_ptr + offsets, go * grad, mask=mask)
 
 
@@ -300,6 +357,8 @@ def _require_triton():
     module_globals["_OP_JSD"] = tl.constexpr(_OP_JSD)
     module_globals["_OP_TV"] = tl.constexpr(_OP_TV)
     module_globals["_OP_SOFT_CE"] = tl.constexpr(_OP_SOFT_CE)
+    module_globals["_OP_RENYI_HALF"] = tl.constexpr(_OP_RENYI_HALF)
+    module_globals["_OP_NEG_LOG_OVERLAP"] = tl.constexpr(_OP_NEG_LOG_OVERLAP)
     module_globals["_online_stats"] = triton.jit(_online_stats)
     module_globals["_log_mix"] = triton.jit(_log_mix)
     module_globals["loss_forward_kernel"] = triton.jit(loss_forward_kernel)
@@ -393,6 +452,18 @@ def fused_tv_loss(logits, targets):
 def fused_nla_loss(logits, targets):
     """Per-position negative-log-acceptance ``[1, T] = -log(alpha)``; composes on TV."""
     return -torch.log((1.0 - fused_tv_loss(logits, targets)).clamp_min(_NLA_EPS))
+
+
+def fused_renyi_half_loss(logits, targets):
+    """Per-position Rényi-1/2 divergence ``-2 log sum sqrt(pq)`` (fused Triton)."""
+    _require_triton()
+    return _FusedLoss.apply(logits, targets, _OP_RENYI_HALF.value)
+
+
+def fused_neg_log_overlap_loss(logits, targets):
+    """Per-position log-space ``-log sum min(p, q)`` without an epsilon clamp (fused Triton)."""
+    _require_triton()
+    return _FusedLoss.apply(logits, targets, _OP_NEG_LOG_OVERLAP.value)
 
 
 def fused_lk_hybrid_loss(logits, targets, eta: float = 3.0):
@@ -576,7 +647,8 @@ def fused_ce_l1_loss(
 
 
 # ---------------------------------------------------------------------------
-# Eager reference implementations (verbatim from speculators losses/eager.py).
+# Eager reference implementations (verbatim from speculators losses/eager.py,
+# except renyi_half_loss and neg_log_overlap_loss, which SpecForge adds).
 # They are the numerical-validation reference for the fused kernels and the
 # fallback for hosts without Triton; note they materialize full [B, T, V]
 # probabilities, so wide vocabularies can easily OOM with the eager path.
@@ -724,6 +796,26 @@ def neg_log_acceptance_loss(
     elementwise_loss = -torch.log(overlap.clamp_min(_NLA_EPS))
 
     return elementwise_loss  # noqa: RET504
+
+
+def renyi_half_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+):
+    """Per-position Rényi-1/2 divergence ``-2 log sum sqrt(pq)`` in log space."""
+    log_p = torch.nn.functional.log_softmax(targets, dim=-1, dtype=torch.float32)
+    log_q = torch.nn.functional.log_softmax(logits, dim=-1, dtype=torch.float32)
+    return -2 * torch.logsumexp((log_p + log_q) * 0.5, dim=-1)
+
+
+def neg_log_overlap_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+):
+    """Log-space ``-log sum min(p, q)``, unclamped counterpart to ``neg_log_acceptance_loss``."""
+    log_p = torch.nn.functional.log_softmax(targets, dim=-1, dtype=torch.float32)
+    log_q = torch.nn.functional.log_softmax(logits, dim=-1, dtype=torch.float32)
+    return -torch.logsumexp(torch.minimum(log_p, log_q), dim=-1)
 
 
 def lk_hybrid_loss(

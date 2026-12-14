@@ -27,7 +27,15 @@ class StandardResidualConnection(ResidualConnection):
 
 
 class StandardResidual(ResidualStreams):
-    def __init__(self, config: StandardResidualSpec):
+    def __init__(
+        self,
+        config: StandardResidualSpec,
+        *,
+        hidden_size: int | None = None,
+        device=None,
+        dtype=None,
+    ):
+        # Unused: one stream needs none of the shared residual builder arguments.
         super().__init__()
         if type(config) is not StandardResidualSpec:
             raise TypeError("StandardResidual requires StandardResidualSpec")

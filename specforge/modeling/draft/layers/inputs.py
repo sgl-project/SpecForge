@@ -41,3 +41,26 @@ class LayerOutput:
     """A layer's hidden result; specialized stages may add typed tensor fields."""
 
     hidden: Tensor
+
+
+@dataclass(frozen=True, eq=False)
+class ExpertRouting:
+    """Routing decisions of one MoE layer."""
+
+    expert_ids: Tensor  # [tokens, top_k]
+    scores: Tensor  # [tokens, num_experts] fp32 router scores
+
+
+@dataclass(frozen=True, eq=False)
+class MoEOutput:
+    """MoE FFN update paired with its routing decisions."""
+
+    update: Tensor
+    routing: ExpertRouting
+
+
+@dataclass(frozen=True, eq=False)
+class MoELayerOutput(LayerOutput):
+    """Decoder layer output paired with its MoE routing decisions."""
+
+    routing: ExpertRouting

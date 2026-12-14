@@ -186,7 +186,10 @@ class ContractsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be DFlashSpec"):
             draft_config(
                 spec_config=ExtendedSpec(
-                    block=spec.block, target_features=spec.target_features, extra_rank=1
+                    block=spec.block,
+                    target_features=spec.target_features,
+                    mtp=None,
+                    extra_rank=1,
                 )
             )
         with patch.dict(registry._SPECS):

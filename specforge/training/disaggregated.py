@@ -635,6 +635,8 @@ def _producer_capture_metadata(cfg: Config, algorithm: AlgorithmRegistration):
         contract.target_hidden_size,
         contract.target_vocab_size,
         contract.draft_vocab_size,
+        contract.mtp_hidden_size,
+        contract.target_hidden_source,
     )
 
 
@@ -728,15 +730,21 @@ def _build_online(
                     channel_path + _ONLINE_SCHEDULE_SUFFIX,
                     json.dumps(schedule, sort_keys=True),
                 )
-            layers, hidden_size, target_vocab, draft_vocab = _producer_capture_metadata(
-                cfg, algorithm
-            )
+            (
+                layers,
+                hidden_size,
+                target_vocab,
+                draft_vocab,
+                mtp_hidden_size,
+                target_hidden_source,
+            ) = _producer_capture_metadata(cfg, algorithm)
             layout = resolve_server_capture_layout(algorithm, cfg, modality=modality)
             capture_schema = ServerCaptureSchema(
                 aux_feature=layout.aux_feature,
                 last_hidden_feature=layout.last_hidden_feature,
                 passthrough=layout.passthrough,
                 attention_mask_feature=layout.attention_mask_feature,
+                mtp_hidden_feature=layout.mtp_hidden_feature,
             )
             adapters = [
                 SGLangServerCaptureAdapter(
@@ -748,6 +756,7 @@ def _build_online(
                     request_input_adapter=input_adapter,
                     target_model_version=cfg.model.target_model_path,
                     server_capture=_server_capture(cfg),
+                    target_hidden_source=target_hidden_source,
                 )
                 for url in _server_urls(cfg)
             ]
@@ -768,6 +777,8 @@ def _build_online(
                 draft_vocab_size=draft_vocab,
                 target_repr=target_repr,
                 aux_hidden_state_layer_ids=layers,
+                mtp_hidden_size=mtp_hidden_size,
+                target_hidden_source=target_hidden_source,
                 prompt_epochs=cfg.training.num_epochs,
                 prompt_seed=_online_prompt_seed(cfg),
                 lease=cfg.runtime.producer_lease,

@@ -60,9 +60,15 @@ STR_DTYPE = {v: k for k, v in DTYPE_STR.items()}
 
 ARTIFACT_AUX = "aux"
 ARTIFACT_LAST_HIDDEN = "last_hidden"
+ARTIFACT_MTP_HIDDEN = "mtp_hidden"
 
-# One captured sample: (request spec, aux rows or None, last-hidden rows or None).
-Sample = Tuple[Dict[str, Any], Optional[torch.Tensor], Optional[torch.Tensor]]
+# One captured sample: (request spec, aux rows or None, last-hidden rows or None, mtp-hidden rows or None).
+Sample = Tuple[
+    Dict[str, Any],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]
 
 NVLINK = "nvlink"
 #: HBM the writer GPU reserves for NVLink capture objects (required for nvlink).
@@ -300,8 +306,14 @@ class NvlinkArena:
 class SpecCaptureSink:
     """Writes captured per-request tensors into Mooncake in SpecForge layout."""
 
-    def __init__(self, aux_layer_ids: Optional[Sequence[int]] = None) -> None:
+    def __init__(
+        self,
+        aux_layer_ids: Optional[Sequence[int]] = None,
+        *,
+        aux_hidden_source: Optional[str] = None,
+    ) -> None:
         self.aux_layer_ids = list(aux_layer_ids) if aux_layer_ids else None
+        self.aux_hidden_source = aux_hidden_source
         self._store = None
         self._put_config = None
         self._nvlink: Optional[NvlinkArena] = None
@@ -532,7 +544,7 @@ class SpecCaptureSink:
             }
             feature_meta.append(result_feats[name])
 
-        for spec, aux, last_hidden in samples:
+        for spec, aux, last_hidden, mtp_hidden in samples:
             store_id = str(spec["store_id"])
             sample_id = str(spec["sample_id"])
             gen = int(spec.get("gen", 1))
@@ -544,6 +556,7 @@ class SpecCaptureSink:
             for artifact, tensor in (
                 (ARTIFACT_AUX, aux),
                 (ARTIFACT_LAST_HIDDEN, last_hidden),
+                (ARTIFACT_MTP_HIDDEN, mtp_hidden),
             ):
                 name = features.get(artifact)
                 if name is None:
@@ -578,15 +591,16 @@ class SpecCaptureSink:
                     tensor=tensor,
                     **common,
                 )
-            results.append(
-                {
-                    "sample_id": sample_id,
-                    "store_id": store_id,
-                    "gen": gen,
-                    "aux_layer_ids": self.aux_layer_ids,
-                    "features": result_feats,
-                }
-            )
+            entry = {
+                "sample_id": sample_id,
+                "store_id": store_id,
+                "gen": gen,
+                "aux_layer_ids": self.aux_layer_ids,
+                "features": result_feats,
+            }
+            if self.aux_hidden_source is not None:
+                entry["aux_hidden_source"] = self.aux_hidden_source
+            results.append(entry)
 
         for device in {t.device for t in tensors if t.is_cuda}:
             # Complete the contiguous copies this thread made.

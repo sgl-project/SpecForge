@@ -107,7 +107,7 @@ def resolve_run(cfg, *, target_config=None):
     )
     from specforge.algorithms.objectives import resolve_objective
     from specforge.algorithms.objectives.registry import (
-        refuse_dpace_over_sequence_shards,
+        refuse_chain_weighting_over_sequence_shards,
     )
     from specforge.config.draft.codec import encode_config
 
@@ -135,6 +135,13 @@ def resolve_run(cfg, *, target_config=None):
         resolved.registration.training,
         cfg.training.anchor_sampling,
         cfg.training.seed,
+    )
+    from specforge.algorithms.objectives.moe_balance import validate_balancing_draft
+
+    validate_balancing_draft(
+        draft,
+        resolved.statistics_settings,
+        balance_term="moe_balance" in resolved.losses.aux_coefficients,
     )
     from specforge.lr_scheduler import registered_lr_schedulers, validate_scheduler_spec
     from specforge.optimizer import (
@@ -210,9 +217,22 @@ def resolve_run(cfg, *, target_config=None):
         or cfg.training.attention_backend != "usp"
     ):
         raise ValueError("sequence parallelism requires an objective supporting USP")
-    refuse_dpace_over_sequence_shards(resolved.weighting, sp_size=sp_size)
+    if (
+        cfg.training.sp_ring_size > 1
+        and not requirements.supports_ring_sequence_parallel
+    ):
+        raise ValueError(
+            f"objective {objective!r} does not yet support ring sequence parallelism "
+            f"(training.sp_ring_size={cfg.training.sp_ring_size}); "
+            "set training.sp_ring_size=1 to use Ulysses SP"
+        )
+    refuse_chain_weighting_over_sequence_shards(resolved.weighting, sp_size=sp_size)
     # Retain the established strategy name for data/rendezvous identifiers.
     options = asdict(resolved.objective)
+    # Preserve balancing options when enabled or explicitly passed; leave dense defaults clean.
+    for name, value in resolved.statistics_settings.items():
+        if value or name in cfg.training.objective_options:
+            options[name] = value
     if cfg.training.weighting is not None:
         # An explicit weighting replaces these. build_bundle resolves this
         # config again and must not read the objective's defaults as user input.
@@ -223,7 +243,8 @@ def resolve_run(cfg, *, target_config=None):
         update={"objective": objective, "objective_options": options}
     )
     cfg = cfg.model_copy(update={"draft": encode_config(draft), "training": training})
-    keys = tuple(entry.inputs)
+    keys = resolved.required_inputs(draft)
+    min_loss_tokens, loss_mask_filter = resolved.sample_requirements(draft)
     normalizer = "canonical_unshifted_v1"
     storage = OfflineStorageContract(
         format="specforge_hidden_states_v1",
@@ -237,14 +258,17 @@ def resolve_run(cfg, *, target_config=None):
             mode=FeatureMode.OFFLINE,
             modality="text",
             required_tensors=frozenset(keys),
-            optional_tensors=frozenset({"attention_mask"}),
+            optional_tensors=frozenset(
+                {"attention_mask", "position_ids"}
+                if family == "eagle3"
+                else {"attention_mask"}
+            ),
             allowed_target_representations=representations,
             default_target_representation=target_repr,
             storage=storage,
         )
     ]
-    # Generic capture supplies aux/final target states. DMTP needs an external
-    # frozen-MTP feature producer, so only precomputed records are accepted.
+    mtp_hidden = "mtp_hidden_states" if "mtp_hidden_states" in keys else None
     layout = (
         None
         if requirements.capture_method is None
@@ -253,6 +277,7 @@ def resolve_run(cfg, *, target_config=None):
             aux_feature="hidden_states" if "hidden_states" in keys else None,
             last_hidden_feature="target_last_hidden_states" if target_repr else None,
             passthrough=(("input_ids", "input_ids"), ("loss_mask", "loss_mask")),
+            mtp_hidden_feature=mtp_hidden,
         )
     )
     offline = OfflineDataProvider(
@@ -262,8 +287,16 @@ def resolve_run(cfg, *, target_config=None):
         build_normalizer=partial(
             canonical_data.build_normalizer,
             keys=keys,
-            loss_mask_filter=requirements.loss_mask_filter,
-            overlap=getattr(resolved.objective, "ttt_length", 1),
+            loss_mask_filter=loss_mask_filter,
+            overlap=(
+                0
+                if requirements.samples_anchors
+                else getattr(resolved.objective, "ttt_length", 1)
+            ),
+            require_right_padding=(
+                family == "eagle3"
+                and cfg.training.attention_backend in ("fa", "flex_attention")
+            ),
         ),
         build_collator=partial(canonical_data.build_collator, keys=keys),
         capture_layout=layout,
@@ -277,6 +310,7 @@ def resolve_run(cfg, *, target_config=None):
                 ("input_ids", "input_ids", ()),
                 ("loss_mask", "loss_mask", ()),
             ),
+            mtp_hidden_feature=layout.mtp_hidden_feature,
         )
         streaming = (
             ServerStreamingProvider(
@@ -314,12 +348,10 @@ def resolve_run(cfg, *, target_config=None):
     provider = ModelProvider(
         build_bundle=build_bundle,
         default_dataloader_num_workers=requirements.dataloader_workers,
-        loss_mask_filter=requirements.loss_mask_filter,
+        loss_mask_filter=loss_mask_filter,
         draft_config=DraftConfigProvider(architecture=draft.architecture),
         resolve_capture_layers=capture_layers,
-        minimum_loss_tokens=partial(
-            minimum_loss_tokens, count=requirements.minimum_loss_tokens
-        ),
+        minimum_loss_tokens=partial(minimum_loss_tokens, count=min_loss_tokens),
     )
     providers = AlgorithmProviders(
         algorithm_name=family,
@@ -364,13 +396,16 @@ def liger_choice(requested, *, by_default, hidden_act, platform=None):
     """Resolve model.use_liger_kernel for a trainer platform (default: this one).
 
     An unset flag enables Liger only for objectives that declare it as their
-    default, on a CUDA/ROCm trainer with a silu/swish draft. ``true`` never
-    degrades silently: it raises where Liger cannot run.
+    default, on a CUDA/ROCm trainer with a silu/swish draft. ``hidden_act``
+    None means nothing in the draft uses SwiGLU (a MoE draft with only
+    routed experts): Liger then covers RMSNorm alone, which still counts.
+    ``true`` never degrades silently: it raises where Liger cannot run.
     """
     platform = platform or trainer_platform()
     if requested is False:
         return LigerChoice(False, "model.use_liger_kernel=false")
-    supported_activation = hidden_act in ("silu", "swish")
+    supported_activation = hidden_act is None or hidden_act in ("silu", "swish")
+    coverage = ", RMSNorm only" if hidden_act is None else ""
     if requested is None:
         if not by_default:
             return LigerChoice(False, "auto: not a default for this objective")
@@ -382,7 +417,7 @@ def liger_choice(requested, *, by_default, hidden_act, platform=None):
             return LigerChoice(
                 False, f"auto: draft hidden_act {hidden_act!r} is not silu/swish"
             )
-        return LigerChoice(True, f"auto: {platform} trainer")
+        return LigerChoice(True, f"auto: {platform} trainer{coverage}")
     if platform not in _LIGER_VALIDATED_PLATFORMS + _LIGER_UNVALIDATED_PLATFORMS:
         raise ValueError(
             "model.use_liger_kernel=true requires a Triton GPU backend: CUDA or "
@@ -397,8 +432,10 @@ def liger_choice(requested, *, by_default, hidden_act, platform=None):
             "key or set it to false to use the PyTorch MLP."
         )
     if platform in _LIGER_UNVALIDATED_PLATFORMS:
-        return LigerChoice(True, f"explicit, unvalidated in SpecForge on {platform}")
-    return LigerChoice(True, "explicit")
+        return LigerChoice(
+            True, f"explicit, unvalidated in SpecForge on {platform}{coverage}"
+        )
+    return LigerChoice(True, f"explicit{coverage}")
 
 
 def preflight_kernels(cfg):
@@ -413,20 +450,25 @@ def preflight_kernels(cfg):
     if requested is None:
         from specforge.algorithms.objectives import resolve_objective
         from specforge.config.draft.mlp.dense import DenseFFNSpec
+        from specforge.config.draft.mlp.moe import MoEFFNSpec
 
         if trainer_platform() not in _LIGER_VALIDATED_PLATFORMS:
             return  # auto never enables Liger here, so there is nothing to read
         draft = resolve_config(cfg)
-        acts = {
-            node.hidden_act
-            for node in draft.mlp_configs.values()
-            if isinstance(node, DenseFFNSpec)
-        }
+        acts = set()
+        for node in draft.mlp_configs.values():
+            if isinstance(node, DenseFFNSpec):
+                acts.add(node.hidden_act)
+            elif isinstance(node, MoEFFNSpec) and node.shared_expert is not None:
+                if node.shared_expert.gated:
+                    acts.add(node.shared_expert.hidden_act)
         resolved = resolve_objective(draft.architecture, **_objective_settings(cfg))
         choice = liger_choice(
             None,
             by_default=resolved.registration.training.liger_by_default,
-            hidden_act="silu" if acts <= {"silu", "swish"} and acts else "other",
+            hidden_act=(
+                None if not acts else "silu" if acts <= {"silu", "swish"} else "other"
+            ),
         )
         if not choice.enabled:
             return
@@ -506,16 +548,39 @@ def build_bundle(cfg, algorithm, topology):
             if getattr(cfg.model, field) != ModelConfig.model_fields[field].default
         },
     )
+    sequence_parallel = None
+    model_backend = cfg.training.attention_backend
+    use_flex_recompile_limit = cfg.training.attention_backend == "flex_attention"
+    if cfg.training.attention_backend == "usp":
+        from .sequence_parallel import sequence_parallel_groups
+
+        sequence_parallel = sequence_parallel_groups(topology)
+        if draft.architecture == "Eagle3DraftModel":
+            model_backend = "eager"
+        else:
+            from specforge.modeling.draft.layers.attention.backends import (
+                EagerAttentionBackend,
+                FlexAttentionBackend,
+                USPAttentionBackend,
+            )
+
+            local_backend = (
+                FlexAttentionBackend()
+                if device.type != "cpu"
+                else EagerAttentionBackend()
+            )
+            model_backend = USPAttentionBackend(
+                sequence_parallel=sequence_parallel,
+                local_backend=local_backend,
+            )
+            use_flex_recompile_limit = isinstance(local_backend, FlexAttentionBackend)
+
     common = dict(
         target=target_weights,
         draft=draft,
         device=device,
         dtype=dtype,
-        backend=(
-            "eager"
-            if cfg.training.attention_backend == "usp"
-            else cfg.training.attention_backend
-        ),
+        backend=model_backend,
         cache_dir=cfg.model.cache_dir,
     )
     if source:
@@ -584,7 +649,7 @@ def build_bundle(cfg, algorithm, topology):
     use_fused_conv = configure_kernels(
         model, use_liger=use_liger, use_fused_conv=cfg.model.use_fused_conv
     )
-    if cfg.training.attention_backend == "flex_attention":
+    if use_flex_recompile_limit:
         _raise_flex_recompile_limit()
     if hasattr(model, "vocabulary") and cfg.model.vocab_mapping_path:
         mapping = torch.load(
@@ -599,11 +664,6 @@ def build_bundle(cfg, algorithm, topology):
                 "vocab_mapping_path disagrees with the loaded draft vocabulary"
             )
         model.vocabulary.load_mapping(t2d=mapping["t2d"], d2t=mapping["d2t"])
-    sequence_parallel = None
-    if cfg.training.attention_backend == "usp":
-        from .sequence_parallel import sequence_parallel_groups
-
-        sequence_parallel = sequence_parallel_groups(topology)
     runtime = build_objective_model(
         model,
         **_objective_settings(cfg),
@@ -616,12 +676,14 @@ def build_bundle(cfg, algorithm, topology):
         anchor_sampling=cfg.training.anchor_sampling,
         anchor_seed=cfg.training.seed,
     )
+    options = objective_record(runtime.objective_name, asdict(runtime.objective))
+    if runtime.statistics is not None:
+        # Join the resume contract only while balancing is enabled.
+        options.update(runtime.statistics.settings)
     contract = {
         "canonical_draft_config": encode_config(draft),
         "canonical_objective": runtime.objective_name,
-        "canonical_objective_options": objective_record(
-            runtime.objective_name, asdict(runtime.objective)
-        ),
+        "canonical_objective_options": options,
         "canonical_use_liger_kernel": use_liger,
         "canonical_use_fused_conv": use_fused_conv,
         # A resume keeps drawing anchors as the run did: the host draw keys on

@@ -47,4 +47,26 @@ def has_consecutive_supervised_tokens(loss_mask: Any) -> bool:
     )
 
 
-__all__ = ["has_consecutive_supervised_tokens", "normalize_loss_mask_1d"]
+def has_valid_anchor(
+    loss_mask: Any, *, min_anchor: int = 0, anchor_span: int = 2
+) -> bool:
+    """Return whether one sample has an anchor a >= min_anchor with anchor_span
+    consecutive supervised tokens a .. a + anchor_span - 1."""
+
+    if min_anchor < 0:
+        raise ValueError(f"min_anchor must be non-negative, got {min_anchor!r}")
+    if anchor_span < 1:
+        raise ValueError(f"anchor_span must be positive, got {anchor_span!r}")
+    values = _unwrap_1d(loss_mask)
+    end = len(values) - anchor_span + 1
+    return any(
+        all(bool(values[i + k]) for k in range(anchor_span))
+        for i in range(min_anchor, end)
+    )
+
+
+__all__ = [
+    "has_consecutive_supervised_tokens",
+    "has_valid_anchor",
+    "normalize_loss_mask_1d",
+]

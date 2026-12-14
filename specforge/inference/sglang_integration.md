@@ -17,8 +17,12 @@ capture. The server needs `SPECFORGE_SPEC_CAPTURE=1` and:
 --speculative-algorithm <EAGLE3|DFLASH|DSPARK> \
 --enable-return-aux-hidden-states \
 --return-aux-hidden-state-layer-ids <layer ids> \
---return-hidden-states-mode full --chunked-prefill-size -1
+--return-hidden-states-mode full
 ```
+
+Both single-forward (`--chunked-prefill-size -1`) and chunked prefills are
+supported; when chunked prefill is enabled, the plugin assembles contiguous
+chunks per request before publishing to Mooncake.
 
 Requests carry a JSON spec in `sampling_params.custom_params["spec_capture"]`.
 The plugin publishes auxiliary and unscaled post-norm final hidden states to

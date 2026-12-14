@@ -33,6 +33,7 @@ def decode_domino(payload, *, target_config):
                 block_size=block_size, shift_label=method.get("shift_label", False)
             ),
             target_features=features,
+            mtp=None,
             gru=GRUHeadSpec(hidden_size=hidden_size, projection_size=projection_size),
             pure_draft_prefix_len=method.get("pure_draft_prefix_len", 0),
         ),

@@ -3,7 +3,17 @@
 import torch.nn.functional as F
 
 
-def measure(outputs, labels, mask, teacher, weights, *, base_weight):
+def measure(
+    outputs,
+    labels,
+    mask,
+    teacher,
+    weights,
+    *,
+    base_weight,
+    base_step: int = 1,
+    length_tag: str = "",
+):
     """Return additive accuracies/accepted lengths and tokens for anchor walks."""
     denominator = weights.sum()
     ratios = {"lambda_base": (base_weight * denominator, denominator)}
@@ -23,8 +33,13 @@ def measure(outputs, labels, mask, teacher, weights, *, base_weight):
             (correct & (mask > 0.5)).sum().float(),
             mask.sum(),
         )
-        ratios["accept_len" if name == "final" else "base_accept_len"] = (
-            ((prefix.sum(-1) + 1) * blocks).sum().float(),
+        acc_key = (
+            f"{length_tag}accept_len"
+            if name == "final"
+            else f"{length_tag}base_accept_len"
+        )
+        ratios[acc_key] = (
+            ((prefix.sum(-1) + base_step) * blocks).sum().float(),
             blocks.sum().float(),
         )
         tokens[f"domino/{name}"] = ids
