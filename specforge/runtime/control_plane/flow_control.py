@@ -106,7 +106,7 @@ class ProducerFlowControl:
             if not self._paused and over_high:
                 self._paused = True
                 self._stats["pause_transitions"] += 1
-            elif self._paused and under_low:
+            elif self._paused and under_low and not over_high:
                 self._paused = False
                 self._stats["resume_transitions"] += 1
             if self._paused:

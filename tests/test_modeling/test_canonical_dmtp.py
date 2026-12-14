@@ -48,8 +48,16 @@ def model_config(
         block_size=4,
         drop_anchor=drop_anchor,
         conditioning=conditioning,
-        residual_rank=8 if conditioning == "residual_lowrank" else None,
-        residual_eps=1e-6 if conditioning == "residual_lowrank" else None,
+        residual_rank=(
+            8
+            if conditioning in ("residual_lowrank", "residual_lowrank_linear")
+            else None
+        ),
+        residual_eps=(
+            1e-6
+            if conditioning in ("residual_lowrank", "residual_lowrank_linear")
+            else None
+        ),
     )
     return replace(
         base,
@@ -101,7 +109,12 @@ class CanonicalOrthogonalMTPTest(unittest.TestCase):
         ]
         for label, base_cfg, model_cls in cases:
             for drop_anchor in (True, False):
-                for conditioning in ("replace", "residual_lowrank", "residual_fusion"):
+                for conditioning in (
+                    "replace",
+                    "residual_lowrank",
+                    "residual_lowrank_linear",
+                    "residual_fusion",
+                ):
                     with self.subTest(
                         model=label,
                         drop_anchor=drop_anchor,
@@ -374,7 +387,11 @@ class CanonicalOrthogonalMTPTest(unittest.TestCase):
             base_ckpt = Path(root) / "non_mtp"
             non_mtp_model.save_pretrained(base_ckpt)
 
-            for conditioning in ("residual_lowrank", "residual_fusion"):
+            for conditioning in (
+                "residual_lowrank",
+                "residual_lowrank_linear",
+                "residual_fusion",
+            ):
                 with self.subTest(conditioning=conditioning):
                     mtp_cfg = _with_mtp(
                         base_cfg, drop_anchor=False, conditioning=conditioning
@@ -393,7 +410,8 @@ class CanonicalOrthogonalMTPTest(unittest.TestCase):
                         )
                     zero_mod = (
                         warm.mtp_fusion.up
-                        if conditioning == "residual_lowrank"
+                        if conditioning
+                        in ("residual_lowrank", "residual_lowrank_linear")
                         else warm.mtp_fusion.fc
                     )
                     self.assertEqual(torch.count_nonzero(zero_mod.weight).item(), 0)
@@ -423,7 +441,8 @@ class CanonicalOrthogonalMTPTest(unittest.TestCase):
                         reloaded.mtp_fusion.state_dict()[
                             (
                                 "up.weight"
-                                if conditioning == "residual_lowrank"
+                                if conditioning
+                                in ("residual_lowrank", "residual_lowrank_linear")
                                 else "fc.weight"
                             )
                         ],
