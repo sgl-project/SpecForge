@@ -104,8 +104,7 @@ class _AsyncAckRunner:
         self._thread.start()
 
     def _run(self) -> None:
-        if self._device is not None:
-            torch.cuda.set_device(self._device)
+        device = self._device
         while True:
             with self._cv:
                 while self._job is None and not self._closed:
@@ -116,6 +115,10 @@ class _AsyncAckRunner:
             started = time.perf_counter()
             error = None
             try:
+                # Bind once, inside the same failure path as the first ack.
+                if device is not None:
+                    torch.cuda.set_device(device)
+                    device = None
                 self._ack_fn(sample_ids, step)
             except BaseException as exc:
                 exc.add_note(
