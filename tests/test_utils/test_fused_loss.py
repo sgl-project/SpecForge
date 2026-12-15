@@ -93,6 +93,21 @@ def _assert_fused_matches_eager(
 
 class TestFusedLoss(unittest.TestCase):
     @requires_fused
+    def test_fused_loss_across_grid_boundary(self):
+        # Two rows past the Ascend grid limit exercise both a masked and
+        # an unmasked gradient in the second launch.
+        torch.manual_seed(42)
+        logits = torch.randn(1, 65537, 64, device=DEVICE)
+        _assert_fused_matches_eager(
+            fused_loss.kl_div_loss,
+            fused_loss.fused_kl_div_loss,
+            logits,
+            torch.randn_like(logits),
+            LOSS_TOL,
+            GRAD_TOL,
+        )
+
+    @requires_fused
     def test_fused_matches_eager(self):
         """Fused == eager (value + gradient) across the three failure-mode regimes."""
         for name, eager_name, fused_name in CASES:
