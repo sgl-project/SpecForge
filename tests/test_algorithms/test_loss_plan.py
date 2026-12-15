@@ -180,7 +180,9 @@ def distributed_reduction(rank, rendezvous):
         )
 
         runner = DataParallelRunner(
-            SimpleNamespace(), FSDPTrainingBackend(ParallelConfig()), fake_spec()
+            SimpleNamespace(delayed_scales=None),
+            FSDPTrainingBackend(ParallelConfig()),
+            fake_spec(),
         )
         request = SimpleNamespace(input_tensor=hidden)
         for mismatch in (False, True):

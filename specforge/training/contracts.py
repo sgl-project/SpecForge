@@ -322,6 +322,24 @@ class ProgramSpec:
             )
 
 
+class DelayedScales(Protocol):
+    """Local scaling history. The runner pools maxima and saturation after each update.
+
+    ``saturation`` is the largest local maximum over the range its active scale
+    covered on this rank: above 1, the step clamped values.
+    """
+
+    def maxima(self) -> torch.Tensor: ...
+
+    def saturation(self, maxima: torch.Tensor) -> torch.Tensor: ...
+
+    def update(self, maxima: torch.Tensor) -> None: ...
+
+    def state_dict(self) -> Dict[str, Any]: ...
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None: ...
+
+
 class TrainingProgram(Protocol):
     """A draft and the objective that drives it: what a runner executes.
 
@@ -335,6 +353,9 @@ class TrainingProgram(Protocol):
     #: Frozen modules a runner neither shards nor optimizes (target tables,
     #: the teacher head), as declared when the program was built.
     frozen_modules: Tuple[torch.nn.Module, ...]
+
+    #: Optional delayed scaling for low-precision kernels, outside the exported weights.
+    delayed_scales: Optional[DelayedScales]
 
     #: The module's mode; a runner sets it with ``train()`` and ``eval()``.
     training: bool

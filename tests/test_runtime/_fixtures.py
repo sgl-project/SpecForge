@@ -105,6 +105,7 @@ class FakeProgram(torch.nn.Module):
     """Base of test programs: a subclass's forward returns an ``ObjectiveResult``."""
 
     frozen_modules = ()
+    delayed_scales = None
 
     def host_inputs(self, tensors, *, sample_ids, epoch):
         return {}

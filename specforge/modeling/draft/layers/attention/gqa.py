@@ -54,6 +54,7 @@ class GQAAttention(nn.Module):
         self.rotary_dim = rotary_dim
         self.rope = rope
         self.use_fused_qknorm_rope = False
+        self._fp8_projections = None
         norm = config.qk_norm_config or norm
         self.q_norm = (
             build_component(
@@ -180,13 +181,39 @@ class GQAAttention(nn.Module):
         )
         keys = context_length + length
         node = self.config
+        if self._fp8_projections is not None:
+            from ..fp8_triton import delayed_fp8_multi_linear
+
+            hidden_projections, context_projections, _ = self._fp8_projections
+            q_lin, k_lin, v_lin = delayed_fp8_multi_linear(
+                hidden,
+                (self.q_proj, self.k_proj, self.v_proj),
+                hidden_projections,
+            )
+            if target_context is not None:
+                k_ctx, v_ctx = delayed_fp8_multi_linear(
+                    target_context,
+                    (self.k_proj, self.v_proj),
+                    context_projections,
+                )
+                k_lin = torch.cat((k_ctx, k_lin), dim=1)
+                v_lin = torch.cat((v_ctx, v_lin), dim=1)
+        else:
+            q_lin = self.q_proj(hidden)
+            k_lin, v_lin = self.k_proj(hidden), self.v_proj(hidden)
+            if target_context is not None:
+                # Keep separate projections to preserve the existing context path's
+                # GEMM shapes and accumulation order, including its input gradients.
+                k_lin = torch.cat((self.k_proj(target_context), k_lin), dim=1)
+                v_lin = torch.cat((self.v_proj(target_context), v_lin), dim=1)
+
         if self.use_fused_qknorm_rope:
             if torch.compiler.is_compiling():
                 raise ValueError("use_fused_qknorm_rope does not support torch.compile")
             from ..kernels_triton import fused_qknorm_rope
 
             cos, sin = position_embeddings
-            q_raw = self.q_proj(hidden).view(
+            q_raw = q_lin.view(
                 batch,
                 length,
                 node.num_attention_heads,
@@ -206,33 +233,23 @@ class GQAAttention(nn.Module):
                 self.q_norm.config.eps,
                 weight_offset=self.q_norm.config.weight_offset,
             )
-            k_raw, value = self.k_proj(hidden), self.v_proj(hidden)
-            if target_context is not None:
-                k_raw = torch.cat((self.k_proj(target_context), k_raw), dim=1)
-                value = torch.cat((self.v_proj(target_context), value), dim=1)
             key = fused_qknorm_rope(
-                k_raw.view(batch, keys, node.num_key_value_heads, node.head_dim),
+                k_lin.view(batch, keys, node.num_key_value_heads, node.head_dim),
                 self.k_norm.weight,
                 cos,
                 sin,
                 self.k_norm.config.eps,
                 weight_offset=self.k_norm.config.weight_offset,
             )
-            value = value.view(
+            value = v_lin.view(
                 batch, keys, node.num_key_value_heads, node.head_dim
             ).transpose(1, 2)
         else:
-            query, gate = self.project_query(hidden)
-            key, value = self.k_proj(hidden), self.v_proj(hidden)
-            if target_context is not None:
-                # Keep separate projections to preserve the existing context path's
-                # GEMM shapes and accumulation order, including its input gradients.
-                key = torch.cat((self.k_proj(target_context), key), dim=1)
-                value = torch.cat((self.v_proj(target_context), value), dim=1)
-            key = key.view(
+            query, gate = self._shape_query(q_lin, batch, length)
+            key = k_lin.view(
                 batch, keys, node.num_key_value_heads, node.head_dim
             ).transpose(1, 2)
-            value = value.view(
+            value = v_lin.view(
                 batch, keys, node.num_key_value_heads, node.head_dim
             ).transpose(1, 2)
             if node.qk_norm_position == "before_rope":
@@ -267,11 +284,10 @@ class GQAAttention(nn.Module):
         output = self.project_output(result.output, gate, result.active_queries)
         return (output, current_kv) if output_kv else output
 
-    def project_query(self, hidden: Tensor):
-        """Project and normalize queries; return the optional output gate."""
-        batch, length = hidden.shape[:2]
+    def _shape_query(self, projected: Tensor, batch: int, length: int):
+        """Reshape and normalize projected queries; return the optional output gate."""
         node = self.config
-        query = self.q_proj(hidden).view(
+        query = projected.view(
             batch,
             length,
             node.num_attention_heads,
@@ -286,6 +302,11 @@ class GQAAttention(nn.Module):
             query = self._normalize(query, self.q_norm)
         return query, gate
 
+    def project_query(self, hidden: Tensor):
+        """Project and normalize queries; return the optional output gate."""
+        batch, length = hidden.shape[:2]
+        return self._shape_query(self.q_proj(hidden), batch, length)
+
     def project_output(self, output, gate, active_queries):
         """Apply the shared output gate/projection and suppress inactive rows."""
         batch, _, length, _ = output.shape
@@ -295,7 +316,12 @@ class GQAAttention(nn.Module):
         )
         if gate is not None:
             output = output * gate.sigmoid()
-        output = self.o_proj(output)
+        if self._fp8_projections is not None:
+            from ..fp8_triton import delayed_fp8_linear
+
+            output = delayed_fp8_linear(output, self.o_proj, self._fp8_projections[2])
+        else:
+            output = self.o_proj(output)
         # Inactive queries must stay zero even when the output projection has bias.
         return output.masked_fill(~active_queries.unsqueeze(-1), 0)
 
