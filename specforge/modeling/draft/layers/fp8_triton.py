@@ -125,8 +125,10 @@ def _delayed_quant_t_fp8_kernel(
     ax = tl.abs(x)
     bmax = tl.max(tl.where(ax == ax, ax, float("inf")))
     slot = ((pid_m * 31 + pid_n) & 63).to(tl.int32)
-    if bmax > tl.load(next_amax_ptr + slot):
-        tl.atomic_max(next_amax_ptr + slot, bmax)
+    # Keep atomic_max uniform across warps: Triton lowers float atomic_max
+    # with CTA bar.sync barriers, so a racy per-warp load guard diverges
+    # across warps and desynchronizes the transpose-store barrier.
+    tl.atomic_max(next_amax_ptr + slot, bmax, sem="relaxed")
     q = tl.clamp(x * inv_s, -448.0, 448.0).to(tl.float8e4nv)
     # Use transposed strides for the second store in both quantizers.
     # Transposing the FP8 tile and predicate can drop lanes on Hopper.
@@ -171,8 +173,8 @@ def _swiglu_to_fp8_fwd_kernel(
     aval = tl.abs(val)
     bmax = tl.max(tl.where(aval == aval, aval, float("inf")))
     slot = ((pid_m * 31 + pid_n) & 63).to(tl.int32)
-    if bmax > tl.load(next_amax_ptr + slot):
-        tl.atomic_max(next_amax_ptr + slot, bmax)
+    # Uniform atomic_max across warps (see _delayed_quant_t_fp8_kernel).
+    tl.atomic_max(next_amax_ptr + slot, bmax, sem="relaxed")
     q = tl.clamp(val * inv_s, -448.0, 448.0).to(tl.float8e4nv)
     tl.store(y_ptr + rm[:, None] * inter_size + rn[None, :], q, mask=mask)
     if need_t:

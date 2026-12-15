@@ -103,6 +103,18 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
                 q, qt = _delayed_quant_fp8(x, scale.value, scale.amax)
                 torch.testing.assert_close(q.float(), qt.t().float(), atol=0, rtol=0)
                 self.assertEqual(q[rows:].float().count_nonzero().item(), 0)
+        # Multi-CTA contention on the 64 amax buckets must keep q and qt bit-equal.
+        x_big = torch.randn(4096, 2048, device="cuda", dtype=torch.bfloat16)
+        scale_big = DelayedScale(x_big.device)
+        for _ in range(16):
+            scale_big.amax.zero_()
+            q_big, qt_big = _delayed_quant_fp8(x_big, scale_big.value, scale_big.amax)
+            torch.testing.assert_close(
+                q_big.view(torch.uint8),
+                qt_big.t().view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
         # A NaN lane must surface in amax rather than dropping out of atomic_max.
         bad = torch.zeros(16, 16, device="cuda", dtype=torch.bfloat16)
         bad[3, 5] = float("nan")
