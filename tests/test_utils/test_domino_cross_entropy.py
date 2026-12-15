@@ -51,6 +51,7 @@ class DominoCrossEntropyTest(unittest.TestCase):
         targets = torch.randint(vocab_size, (rows,), device=device)
         weights = torch.rand(rows, device=device)
         weights[::5] = 0
+        weights.requires_grad_()
 
         actual_base = torch.randn(
             rows,
@@ -82,7 +83,7 @@ class DominoCrossEntropyTest(unittest.TestCase):
             expected_base,
             expected_correction,
             targets,
-            weights,
+            weights.detach(),
             block_size,
             suffix_start,
         )
@@ -93,6 +94,7 @@ class DominoCrossEntropyTest(unittest.TestCase):
         torch.testing.assert_close(actual[3], expected[3])
 
         (0.7 * actual[0] + 0.3 * actual[1]).backward()
+        self.assertIsNone(weights.grad)
         (0.7 * expected[0] + 0.3 * expected[1]).backward()
         torch.testing.assert_close(
             actual_base.grad, expected_base.grad, rtol=rtol, atol=atol
@@ -106,6 +108,25 @@ class DominoCrossEntropyTest(unittest.TestCase):
 
     def test_cpu_fallback_matches_pytorch(self):
         self._compare(torch.device("cpu"))
+
+    def test_empty_cpu_batch(self):
+        base = torch.empty(0, 8, requires_grad=True)
+        correction = torch.empty_like(base, requires_grad=True)
+        final, original, predicted, base_predicted = domino_weighted_cross_entropy(
+            base,
+            correction,
+            torch.empty(0, dtype=torch.long),
+            torch.empty(0),
+            block_size=4,
+            suffix_start=2,
+            use_fused=False,
+        )
+        self.assertEqual((final.item(), original.item()), (0.0, 0.0))
+        self.assertEqual(predicted.shape, (0,))
+        self.assertEqual(base_predicted.shape, (0,))
+        (final + original).backward()
+        self.assertEqual(base.grad.shape, base.shape)
+        self.assertEqual(correction.grad.shape, correction.shape)
 
     def test_cpu_fallback_does_not_import_triton(self):
         script = """

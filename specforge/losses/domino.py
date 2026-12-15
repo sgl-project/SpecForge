@@ -107,9 +107,12 @@ def _domino_weighted_cross_entropy_reference(
 ):
     """Reference implementation that materializes the corrected logits."""
     num_blocks = base_logits.shape[0] // block_size
+    vocab_size = base_logits.shape[-1]
     suffix_size = block_size - suffix_start
-    base_logits_3d = base_logits.reshape(num_blocks, block_size, -1)
-    correction_logits_3d = correction_logits.reshape(num_blocks, suffix_size, -1)
+    base_logits_3d = base_logits.reshape(num_blocks, block_size, vocab_size)
+    correction_logits_3d = correction_logits.reshape(
+        num_blocks, suffix_size, vocab_size
+    )
     final_logits = torch.cat(
         [
             base_logits_3d[:, :suffix_start],
@@ -129,6 +132,7 @@ def _domino_weighted_cross_entropy_reference(
     )
     final_losses = F.cross_entropy(loss_logits, targets, reduction="none")
     base_losses = F.cross_entropy(base_loss_logits, targets, reduction="none")
+    weights = weights.detach()
     final_loss_sum = (final_losses * weights).sum()
     base_loss_sum = (base_losses * weights).sum()
     return (
