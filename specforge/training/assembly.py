@@ -394,45 +394,31 @@ def _install_dataset_vocab_mapping(
     ):
         return
 
+    import torch
+
+    from specforge.data.preprocessing import get_or_build_vocab_mapping_from_counts
+
     key = hashlib.sha256(
         (
             f"{dataset_identity}:{bundle.target_vocab_size}:"
             f"{bundle.draft_vocab_size}"
         ).encode()
     ).hexdigest()
-    directory = os.path.join(cfg.data.cache_dir, "vocab_mapping")
-    os.makedirs(directory, exist_ok=True)
-    path = os.path.join(directory, f"{key}.pt")
-    if os.path.exists(path):
-        import torch
-
-        mapping = torch.load(path, map_location="cpu", weights_only=True)
-        bundle.draft_model.vocabulary.load_mapping(
-            t2d=mapping["t2d"], d2t=mapping["d2t"]
-        )
-        return
-
-    import torch
-
-    from specforge.data.preprocessing import process_token_dict_to_mappings
-
-    d2t, t2d = process_token_dict_to_mappings(
-        counts,
-        bundle.draft_vocab_size,
-        bundle.target_vocab_size,
-    )
-
     # Every rank derives the same mapping and installs it directly, so training
     # does not depend on a shared cache filesystem. Rank 0 alone persists the
     # reusable cache file, avoiding concurrent torch.save writes.
-    bundle.draft_model.vocabulary.load_mapping(t2d=t2d, d2t=d2t)
     distributed = (
         torch.distributed.is_available() and torch.distributed.is_initialized()
     )
-    if not distributed or torch.distributed.get_rank() == 0:
-        temporary = f"{path}.{os.getpid()}.tmp"
-        torch.save({"d2t": d2t, "t2d": t2d}, temporary)
-        os.replace(temporary, path)
+    d2t, t2d = get_or_build_vocab_mapping_from_counts(
+        counts,
+        target_vocab_size=bundle.target_vocab_size,
+        draft_vocab_size=bundle.draft_vocab_size,
+        cache_dir=os.path.join(cfg.data.cache_dir, "vocab_mapping"),
+        cache_key=key,
+        save=not distributed or torch.distributed.get_rank() == 0,
+    )
+    bundle.draft_model.vocabulary.load_mapping(t2d=t2d, d2t=d2t)
 
 
 def _ensure_offline_vocab_mapping(

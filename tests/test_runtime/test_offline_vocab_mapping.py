@@ -6,6 +6,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -175,6 +176,49 @@ class OfflineVocabMappingTest(unittest.TestCase):
         self.assertTrue(
             torch.equal(first_draft.vocabulary.d2t, second_draft.vocabulary.d2t)
         )
+
+    def test_install_dataset_vocab_mapping_cleans_temp_file_on_save_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Config.model_validate(
+                {
+                    "draft": "specforge/config/draft/presets/qwen3-8b-eagle3.yaml",
+                    "model": {"target_model_path": "target/model"},
+                    "data": {
+                        "hidden_states_path": directory,
+                        "cache_dir": directory,
+                    },
+                }
+            )
+            bundle = SimpleNamespace(
+                draft_model=_DraftWithMapping(target_vocab_size=8, draft_vocab_size=4),
+                target_vocab_size=8,
+                draft_vocab_size=4,
+            )
+            written_tmp = []
+
+            def partial_save(_obj, path):
+                tmp_file = Path(path)
+                tmp_file.write_bytes(b"partial")
+                written_tmp.append(tmp_file)
+                raise OSError("disk full")
+
+            with (
+                mock.patch(
+                    "specforge.data.preprocessing.torch.save",
+                    side_effect=partial_save,
+                ),
+                self.assertRaisesRegex(OSError, "disk full"),
+            ):
+                _install_dataset_vocab_mapping(
+                    cfg,
+                    bundle,
+                    counts=Counter({1: 5, 2: 4, 3: 3}),
+                    dataset_identity="save-failure-test",
+                )
+            self.assertEqual(len(written_tmp), 1)
+            self.assertFalse(written_tmp[0].exists())
+            mapping_dir = Path(directory) / "vocab_mapping"
+            self.assertEqual(list(mapping_dir.glob("*")), [])
 
 
 if __name__ == "__main__":
