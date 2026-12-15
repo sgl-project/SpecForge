@@ -553,31 +553,13 @@ class TestRegenerationGuards(TestCase):
     def _ids(path):
         return [json.loads(line)["id"] for line in path.read_text().splitlines()]
 
-    def test_output_without_jsonl_suffix_keeps_rows_in_separate_files(self):
+    def test_rejects_output_without_jsonl_suffix(self):
         with TemporaryDirectory() as tmpdir:
             input_path = Path(tmpdir) / "input.jsonl"
-            output_path = Path(tmpdir) / "regen.json"
-            self._write_rows(input_path, ["0", "skip", "error", "1"])
-
-            self._run_regeneration(input_path, output_path)
-
-            self.assertEqual(self._ids(output_path), ["0", "1"])
-            self.assertEqual(self._ids(Path(tmpdir) / "regen_error.jsonl"), ["error"])
-            self.assertEqual(self._ids(Path(tmpdir) / "regen_skipped.jsonl"), ["skip"])
-
-            # Resume must skip the four finished rows, not count one file three times.
-            with open(input_path, "a", encoding="utf-8") as handle:
-                handle.write(
-                    json.dumps(
-                        {
-                            "id": "2",
-                            "conversations": [{"role": "user", "content": "q"}],
-                        }
-                    )
-                    + "\n"
-                )
-            self._run_regeneration(input_path, output_path, ["--resume"])
-            self.assertEqual(self._ids(output_path), ["0", "1", "2"])
+            self._write_rows(input_path, ["0"])
+            for name in ("regen.json", "qwen3.6-27b-regen", ".jsonl"):
+                with self.assertRaisesRegex(ValueError, "must end with '.jsonl'"):
+                    self._run_regeneration(input_path, Path(tmpdir) / name)
 
     def test_jsonl_in_a_directory_name_keeps_logs_next_to_the_output(self):
         with TemporaryDirectory() as tmpdir:
@@ -595,12 +577,16 @@ class TestRegenerationGuards(TestCase):
 
     def test_refuses_to_write_over_the_input_file(self):
         with TemporaryDirectory() as tmpdir:
-            input_path = Path(tmpdir) / "data.jsonl"
+            input_path = Path(tmpdir) / "data_error.jsonl"
             self._write_rows(input_path, ["0", "1"])
             original = input_path.read_text(encoding="utf-8")
 
-            for output_path in (input_path, Path(tmpdir) / "." / "data.jsonl"):
-                with self.assertRaisesRegex(ValueError, "must be distinct"):
+            for output_path in (
+                input_path,
+                Path(tmpdir) / "." / "data_error.jsonl",
+                Path(tmpdir) / "data.jsonl",
+            ):
+                with self.assertRaisesRegex(ValueError, "conflicts with output path"):
                     self._run_regeneration(input_path, output_path)
             self.assertEqual(input_path.read_text(encoding="utf-8"), original)
 

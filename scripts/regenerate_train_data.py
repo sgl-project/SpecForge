@@ -73,25 +73,24 @@ def set_skipped(data: Any, error: str) -> Dict[str, Any]:
     return data
 
 
-def sidecar_paths(output_file_path: str) -> Tuple[str, str]:
-    """Return the error and skipped log paths written next to the output.
-
-    Only the output file's own extension is replaced, so a path without a
-    ``.jsonl`` suffix or with ``.jsonl`` in a directory name still gets logs of
-    its own: ``out.json`` -> ``out_error.jsonl`` and ``out_skipped.jsonl``.
-    """
-    root, _ = os.path.splitext(output_file_path)
-    return f"{root}_error.jsonl", f"{root}_skipped.jsonl"
-
-
-def check_distinct_paths(input_file_path: str, *output_paths: str) -> None:
-    """Refuse a run whose outputs would truncate the input or each other."""
-    paths = [os.path.realpath(path) for path in (input_file_path, *output_paths)]
-    if len(set(paths)) != len(paths):
+def resolve_output_paths(
+    input_file_path: str, output_file_path: str
+) -> Tuple[str, str]:
+    """Validate the ``.jsonl`` output path and return distinct error/skipped paths."""
+    basename = os.path.basename(output_file_path)
+    if not basename.endswith(".jsonl") or basename == ".jsonl":
         raise ValueError(
-            "input, output, error, and skipped file paths must be distinct, got "
-            f"input={input_file_path!r}, output/error/skipped={list(output_paths)!r}"
+            f"--output-file-path must end with '.jsonl', got {output_file_path!r}"
         )
+    stem = output_file_path.removesuffix(".jsonl")
+    error_path, skipped_path = f"{stem}_error.jsonl", f"{stem}_skipped.jsonl"
+    input_real = os.path.realpath(input_file_path)
+    for path in (output_file_path, error_path, skipped_path):
+        if os.path.realpath(path) == input_real:
+            raise ValueError(
+                f"--input-file-path ({input_file_path!r}) conflicts with output path {path!r}"
+            )
+    return error_path, skipped_path
 
 
 def count_lines(path: str) -> int:
@@ -386,6 +385,10 @@ def main():
     if args.repetition_penalty is not None and args.repetition_penalty <= 0:
         raise ValueError("Repetition penalty must be greater than 0 (1.0 = none)")
 
+    error_file_path, skipped_file_path = resolve_output_paths(
+        args.input_file_path, args.output_file_path
+    )
+
     print(f"Configuration:")
     print(f"  Model path: {args.model}")
     print(f"  Max tokens: {args.max_tokens}")
@@ -399,13 +402,6 @@ def main():
     total_lines = count_lines(args.input_file_path)
 
     skip_lines = 0
-    error_file_path, skipped_file_path = sidecar_paths(args.output_file_path)
-    check_distinct_paths(
-        args.input_file_path,
-        args.output_file_path,
-        error_file_path,
-        skipped_file_path,
-    )
 
     if args.resume and os.path.exists(args.output_file_path):
         existing_success = count_lines(args.output_file_path)
