@@ -346,6 +346,41 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
         self.assertEqual(selection.names["0:0"], "quantized_frozen_head_ce")
         self.assertEqual(req.materialized, {})
 
+    def test_backward_handles_topv_only_and_disabled_topk_outputs(self):
+        torch.manual_seed(37)
+        hidden = (
+            torch.randn(16, 64, device="cuda", dtype=torch.bfloat16) * 0.5
+        ).requires_grad_()
+        weight = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16) * 0.1
+        targets = torch.randint(0, 128, (16,), device="cuda")
+
+        # top_k=0 marks the empty topv tensor non-differentiable.
+        ce0, topv0, _, _ = quantized_frozen_head_ce_loss(
+            hidden, weight, targets, precision="fp8", top_k=0
+        )
+        self.assertFalse(topv0.requires_grad)
+        (ce0.sum() + topv0.sum()).backward()
+        self.assertIsNotNone(hidden.grad)
+
+        # Differentiating only topk_values leaves grad_ce=None under
+        # set_materialize_grads(False) and must still match BF16 top-k gradients.
+        hidden_topk = hidden.detach().clone().requires_grad_()
+        _, topv, topi, _ = quantized_frozen_head_ce_loss(
+            hidden_topk, weight, targets, precision="fp8", top_k=4
+        )
+        grad_topv = torch.randn_like(topv) / topv.numel()
+        (topv * grad_topv).sum().backward()
+
+        hidden_ref = hidden.detach().clone().requires_grad_()
+        topv_ref = F.linear(hidden_ref, weight).float().gather(-1, topi)
+        (topv_ref * grad_topv).sum().backward()
+        cos_dx = F.cosine_similarity(
+            hidden_topk.grad.float().flatten(),
+            hidden_ref.grad.float().flatten(),
+            dim=0,
+        ).item()
+        self.assertGreater(cos_dx, 0.995)
+
 
 @unittest.skipUnless(
     torch.cuda.is_available()

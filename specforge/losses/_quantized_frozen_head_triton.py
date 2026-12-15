@@ -439,8 +439,10 @@ class _QuantizedFrozenHeadCEFunction(torch.autograd.Function):
         ctx.precision = precision
         ctx.bwd_payload = bwd_payload
         ctx.hidden_dtype = x_c.dtype
+        ctx.hidden_size = x_c.shape[1]
         ctx.set_materialize_grads(False)
-        ctx.mark_non_differentiable(topi, predicted_ids)
+        non_diff = (topi, predicted_ids) if top_k else (topv, topi, predicted_ids)
+        ctx.mark_non_differentiable(*non_diff)
         return lse - target_val, topv, topi, predicted_ids
 
     @staticmethod
@@ -448,10 +450,20 @@ class _QuantizedFrozenHeadCEFunction(torch.autograd.Function):
     def backward(ctx, grad_ce, grad_topv, _grad_topi, _grad_ids):
         logits, targets, lse, topi = ctx.saved_tensors
         rows, vocab_size = logits.shape
-        # CE always feeds the loss; top-k values are unused or detached unless
-        # the DFlash2 selector trains through them.
-        grad_ce_c = grad_ce.contiguous()
-        has_topk = grad_topv is not None
+        has_topk = grad_topv is not None and topi.shape[-1] > 0
+        if grad_ce is None and not has_topk:
+            return (
+                torch.zeros(
+                    (rows, ctx.hidden_size),
+                    device=logits.device,
+                    dtype=ctx.hidden_dtype,
+                ),
+                None,
+                None,
+                None,
+                None,
+            )
+        grad_ce_c = torch.zeros_like(lse) if grad_ce is None else grad_ce.contiguous()
         grad_topv_c = grad_topv.contiguous() if has_topk else None
 
         # Analytical tight upper bound: |g_ce| <= |grad_ce| (since p - 1_y in [-1, 1])
