@@ -4,7 +4,7 @@ import copy
 import math
 import unittest
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -15,7 +15,7 @@ from specforge.config.draft.attention import GQASpec
 from specforge.config.draft.mlp import DenseFFNSpec
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.config.draft.residual import StandardResidualSpec
-from specforge.config.draft.rope import RotarySpec
+from specforge.config.draft.rope import NoRoPESpec, RotarySpec
 from specforge.modeling.draft.heads.candidate_selector import CandidateSelector
 from specforge.modeling.draft.layers.attention.backends import (
     AttentionPreparationScope,
@@ -23,10 +23,6 @@ from specforge.modeling.draft.layers.attention.backends import (
     FlexAttentionBackend,
     flex,
     resolve_attention_backend,
-)
-from specforge.modeling.draft.layers.attention.block_merge import (
-    _merge_tile_config,
-    merge_context_and_block_attention,
 )
 from specforge.modeling.draft.layers.attention.gqa import GQAAttention
 from specforge.modeling.draft.layers.attention.masks import (
@@ -36,14 +32,8 @@ from specforge.modeling.draft.layers.attention.masks import (
 from specforge.modeling.draft.layers.decoder import DecoderLayer
 from specforge.modeling.draft.layers.inputs import LayerInputs
 from specforge.modeling.draft.layers.kernels import (
-    adopt_recorded_qknorm_rope,
     configure_kernels,
     fused_qknorm_rope_enabled,
-)
-from specforge.modeling.draft.layers.kernels_triton import (
-    fused_add_rmsnorm,
-    fused_qknorm_rope,
-    fused_rmsnorm,
 )
 from specforge.modeling.draft.layers.mlp.dense import DenseFFN
 from specforge.modeling.draft.layers.residual import StandardResidualConnection
@@ -173,8 +163,13 @@ class CandidateSelectorEmbeddingLookupTest(unittest.TestCase):
 
 class FlexFlashBackendContractTest(unittest.TestCase):
     def test_block_objectives_allow_flex_flash(self):
+        cute = {"flash_attn": ModuleType("flash_attn")}
+        cute["flash_attn.cute"] = ModuleType("flash_attn.cute")
         for architecture in ("DFlashDraftModel", "DFlash2DraftModel"):
-            with self.subTest(architecture=architecture):
+            with (
+                self.subTest(architecture=architecture),
+                patch.dict("sys.modules", cute),
+            ):
                 _, model = build_runtime(architecture, attention_backend="flex_flash")
                 self.assertEqual(model.attention_backend, "flex_flash")
 
@@ -218,7 +213,26 @@ class FlexFlashBackendContractTest(unittest.TestCase):
             build_mask.assert_called_once()
             self.assertEqual(build_mask.call_args.args[4], 11)
 
+    def test_flex_flash_is_registered_and_fails_loudly_without_cute(self):
+        backend = resolve_attention_backend("flex_flash")
+        self.assertIsInstance(backend, FlexAttentionBackend)
+        self.assertEqual(backend.kernel_backend, "FLASH")
+        with patch.dict("sys.modules", {"flash_attn": None, "flash_attn.cute": None}):
+            with self.assertRaisesRegex(ValueError, "flash_attn.cute"):
+                backend.validate(head_dim=16, value_head_dim=16, dropout_p=0.0)
+
+    def test_named_flex_backends_keep_the_joint_mask(self):
+        for name in ("flex_attention", "flex_flash"):
+            self.assertFalse(resolve_attention_backend(name).split_context_blocks)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class BlockMergeAndSplitFlexTest(unittest.TestCase):
     def test_each_query_head_is_in_exactly_one_merge_tile(self):
+        from specforge.modeling.draft.layers.attention.block_merge import (
+            _merge_tile_config,
+        )
+
         for size in (1, 2, 3, 4, 8, 16, 32):
             for group in (1, 3, 4, 5, 7, 8, 16, 24):
                 stride, _, step, rows = _merge_tile_config(size, group)
@@ -230,28 +244,11 @@ class FlexFlashBackendContractTest(unittest.TestCase):
                 ]
                 self.assertEqual(heads, list(range(group)), (size, group))
 
-    def test_flex_flash_is_registered_and_fails_loudly_without_cute(self):
-        backend = resolve_attention_backend("flex_flash")
-        self.assertIsInstance(backend, FlexAttentionBackend)
-        self.assertEqual(backend.kernel_backend, "FLASH")
-        q = torch.randn(1, 2, 4, 16)
-        with patch.dict("sys.modules", {"flash_attn": None, "flash_attn.cute": None}):
-            with self.assertRaisesRegex(ValueError, "flash_attn.cute"):
-                backend.attend(
-                    q,
-                    q,
-                    q,
-                    mask=object(),
-                    scale=0.25,
-                    dropout_p=0.0,
-                    training=False,
-                    return_lse=False,
-                )
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-class BlockMergeAndSplitFlexTest(unittest.TestCase):
     def test_block_merge_forward_and_all_gradients_match_reference(self):
+        from specforge.modeling.draft.layers.attention.block_merge import (
+            merge_context_and_block_attention,
+        )
+
         torch.manual_seed(17)
         cases = (
             (torch.bfloat16, 8, 1, 1, 64, True, False),
@@ -348,7 +345,7 @@ class BlockMergeAndSplitFlexTest(unittest.TestCase):
                         device="cuda",
                     )
                     if use_active
-                    else None
+                    else torch.ones((1, num_blocks), dtype=torch.bool, device="cuda")
                 )
 
                 out, total_lse = merge_context_and_block_attention(
@@ -423,9 +420,6 @@ class BlockMergeAndSplitFlexTest(unittest.TestCase):
         }
         blocks = prepare_blocks(config, batch_dict, num_anchors=num_blocks)
         layout = blocks.layer_inputs[0].attention_layout
-        self.assertTrue(layout.context_blocks.contiguous_block_positions)
-        self.assertTrue(layout.context_blocks.all_context_valid)
-        self.assertTrue(layout.context_blocks.unit_context_positions)
 
         split_backend = FlexAttentionBackend(split_context_blocks=True)
         eager_backend = EagerAttentionBackend()
@@ -516,6 +510,8 @@ class BlockMergeAndSplitFlexTest(unittest.TestCase):
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
     def test_fused_qknorm_rope_matches_eager(self):
+        from specforge.modeling.draft.layers.kernels_triton import fused_qknorm_rope
+
         torch.manual_seed(31)
         for dtype in (torch.bfloat16, torch.float16):
             for weight_offset in (0.0, 1.0):
@@ -575,6 +571,8 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
                         )
 
     def test_add_rmsnorm_uses_rounded_residual_in_both_directions(self):
+        from specforge.modeling.draft.layers.kernels_triton import fused_add_rmsnorm
+
         x = torch.ones(
             (1, 128), dtype=torch.bfloat16, device="cuda", requires_grad=True
         )
@@ -589,6 +587,11 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
         torch.testing.assert_close(dx, reference_dx, atol=1e-6, rtol=0)
 
     def test_fused_rmsnorm_and_add_rmsnorm_match_eager(self):
+        from specforge.modeling.draft.layers.kernels_triton import (
+            fused_add_rmsnorm,
+            fused_rmsnorm,
+        )
+
         torch.manual_seed(37)
         for dtype in (torch.bfloat16, torch.float16):
             for weight_offset in (0.0, 1.0):
@@ -699,6 +702,7 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
         )
         self.assertTrue(fused_qknorm_rope_enabled(fused_layer))
         self.assertTrue(fused_layer.post_attention_layernorm.use_fused_triton)
+        self.assertTrue(fused_layer.use_fused_add_rmsnorm)
 
         batch, seq_len = 2, 32
         x = torch.randn(
@@ -743,7 +747,7 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
 
 
 class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
-    def test_auto_can_restore_eager_qknorm_on_a_supported_model(self):
+    def test_auto_enables_and_false_disables_on_a_supported_model(self):
         _, runtime = build_runtime("DFlash2DraftModel")
         model = runtime.draft_model
         with patch(
@@ -751,9 +755,37 @@ class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
             return_value=None,
         ):
             configure_kernels(model)
-        self.assertTrue(adopt_recorded_qknorm_rope(model, True))
-        self.assertFalse(adopt_recorded_qknorm_rope(model, False))
-        self.assertFalse(fused_qknorm_rope_enabled(model))
+            self.assertTrue(fused_qknorm_rope_enabled(model))
+            configure_kernels(model, use_fused_qknorm_rope=False)
+            self.assertFalse(fused_qknorm_rope_enabled(model))
+
+    def test_norope_qk_norm_attention_is_not_a_fused_candidate(self):
+        attention = GQAAttention(
+            GQASpec(
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                head_dim=16,
+                rope_parameters=None,
+                attention_bias=False,
+                output_gate=False,
+                sliding_window=None,
+                attention_dropout=0.0,
+                qk_norm=True,
+                qk_norm_config=None,
+                qk_norm_scope="head",
+                qk_norm_position="before_rope",
+                is_causal=True,
+            ),
+            input_size=32,
+            hidden_size=32,
+            norm=RMSNormSpec(eps=1e-6, weight_offset=0, has_weight=True),
+            rope=NoRoPESpec(),
+            backend="eager",
+        )
+        configure_kernels(attention)
+        self.assertFalse(attention.use_fused_qknorm_rope)
+        with self.assertRaisesRegex(ValueError, "pre-RoPE RMSNorm attention"):
+            configure_kernels(attention, use_fused_qknorm_rope=True)
 
     def test_cpu_auto_and_explicit_errors(self):
         _, runtime = build_runtime("DFlash2DraftModel")
@@ -769,6 +801,23 @@ class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
 
 
 class SlotZeroTrimmingAndIdentityProjectionTest(unittest.TestCase):
+    def test_trimmed_hidden_and_teacher_are_contiguous(self):
+        from specforge.algorithms.objectives.predictions import Predictions, Teacher
+        from specforge.algorithms.objectives.projection import Projection
+
+        units, slots = 3, 8
+        predictions = Predictions(
+            hidden=torch.randn(units, slots, 4),
+            projection=Projection(lambda hidden: {"logits": hidden}),
+            mask=torch.ones(units, slots),
+            positions=torch.arange(slots).expand(units, -1),
+            teacher=Teacher(torch.randn(units, slots, 5)),
+        )
+        trimmed = predictions.select_positions(slice(1, None))
+        self.assertEqual(trimmed.hidden.shape, (units, slots - 1, 4))
+        self.assertTrue(trimmed.hidden.is_contiguous())
+        self.assertTrue(trimmed.teacher.values.is_contiguous())
+
     def test_trim_leading_unsupervised_slots_preserves_loss_grads_and_metrics(self):
         torch.manual_seed(43)
         for arch in ("DFlash2DraftModel", "DFlashDraftModel"):

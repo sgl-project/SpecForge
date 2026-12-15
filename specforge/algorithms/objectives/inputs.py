@@ -292,9 +292,6 @@ def prepare_blocks(
             context_valid=padding,
             active_blocks=keep,
             context_window=context_window,
-            contiguous_block_positions=True,
-            all_context_valid="attention_mask" not in batch,
-            unit_context_positions=True,
         ),
     )
 

@@ -143,25 +143,9 @@ class GQAAttention(nn.Module):
             and isinstance(self.k_norm, RMSNorm)
             and self.q_norm.weight is not None
             and self.k_norm.weight is not None
-            and not self.rope.interleaved
+            # Width first: NoRoPE declares no interleaved pairing.
             and self.rotary_dim == node.head_dim
-        )
-
-    def _can_fuse_qknorm_rope(
-        self,
-        hidden: Tensor,
-        position_embeddings: tuple[Tensor, Tensor] | None,
-    ) -> bool:
-        return (
-            self.use_fused_qknorm_rope
-            and position_embeddings is not None
-            and hidden.is_cuda
-            and hidden.dtype in (torch.float16, torch.bfloat16)
-            and not torch.compiler.is_compiling()
-            and self.supports_fused_qknorm_rope_config()
-            and not hasattr(self.q_norm.weight, "_local_tensor")
-            and not hasattr(self.k_norm.weight, "_local_tensor")
-            and position_embeddings[0].shape[-1] == self.config.head_dim
+            and not self.rope.interleaved
         )
 
     def forward(
@@ -196,7 +180,9 @@ class GQAAttention(nn.Module):
         )
         keys = context_length + length
         node = self.config
-        if self._can_fuse_qknorm_rope(hidden, position_embeddings):
+        if self.use_fused_qknorm_rope:
+            if torch.compiler.is_compiling():
+                raise ValueError("use_fused_qknorm_rope does not support torch.compile")
             from ..kernels_triton import fused_qknorm_rope
 
             cos, sin = position_embeddings

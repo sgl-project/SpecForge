@@ -45,7 +45,8 @@ class ContextBlocks:
     """Independent query blocks, each reading a prefix of the target context.
 
     Queries are ``context_lengths.shape[1]`` consecutive blocks of ``block_size``
-    slots; keys are the context rows followed by those queries. Block ``n`` of
+    slots, and each block's queries sit at consecutive positions; keys are the
+    context rows followed by those queries. Block ``n`` of
     row ``b`` sees the context rows before ``context_lengths[b, n]`` that are
     ``context_valid``, and every slot of its own block. Inactive blocks see
     nothing. Lengths lie in ``[0, context rows]``. ``context_window`` keeps only
@@ -57,19 +58,11 @@ class ContextBlocks:
     context_valid: Tensor
     active_blocks: Tensor
     context_window: int | None = None
-    #: Structural invariants set by producers (e.g. ``prepare_blocks``) so
-    #: ``context_only_mask_mod`` avoids unnecessary gathers without host syncs.
-    contiguous_block_positions: bool = False
-    all_context_valid: bool = False
-    unit_context_positions: bool = False
 
     def __post_init__(self):
         positive_int("block_size", self.block_size)
         if self.context_window is not None:
             positive_int("context_window", self.context_window)
-        boolean("contiguous_block_positions", self.contiguous_block_positions)
-        boolean("all_context_valid", self.all_context_valid)
-        boolean("unit_context_positions", self.unit_context_positions)
         lengths, valid, active = (
             self.context_lengths,
             self.context_valid,
@@ -166,8 +159,6 @@ class ContextBlocks:
         valid = self.context_valid
         active = self.active_blocks
         context_window = self._resolve_context_window()
-        all_valid = self.all_context_valid
-        unit_ctx = self.unit_context_positions
         qpos = query_positions
         kpos = key_positions
 
@@ -181,11 +172,10 @@ class ContextBlocks:
             allowed = (safe_k < block_len) & active[b_blocks, block_id]
             if context_window is not None:
                 allowed = allowed & (safe_k >= block_len - context_window)
-            if not all_valid:
-                allowed = allowed & valid[b % valid.shape[0], safe_k]
+            allowed = allowed & valid[b % valid.shape[0], safe_k]
             if sliding_window is not None:
                 qp = qpos[b % qpos.shape[0], safe_q]
-                kp = safe_k if unit_ctx else kpos[b % kpos.shape[0], safe_k]
+                kp = kpos[b % kpos.shape[0], safe_k]
                 distance = qp - kp
                 allowed = allowed & (
                     (distance < sliding_window) & (distance > -sliding_window)

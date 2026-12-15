@@ -201,24 +201,10 @@ class DFlash2Objective:
             context_inputs={"predecessors": blocks.predecessors},
             projection=projection,
         )
-        can_trim_leading = (
-            (
-                predictions.projection is projection
-                if projection is not None
-                else predictions.projection.project == model.project
-            )
-            and not model.lm_head._forward_hooks
-            and not model.lm_head._forward_pre_hooks
-        )
-        loss_predictions = (
-            trim_leading_unsupervised_slots(predictions, protocol)
-            if can_trim_leading
-            else predictions
-        )
         chunk_size = block_chunk_size(batch)
         coefficient = runtime.loss_configuration.terms["selector"].coefficient
         return PredictionBatch(
-            (loss_predictions,),
+            (trim_leading_unsupervised_slots(predictions, protocol),),
             diagnostics=block_diagnostics(
                 runtime,
                 predictions,

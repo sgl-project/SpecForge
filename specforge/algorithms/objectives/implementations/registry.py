@@ -79,6 +79,7 @@ class ExecutionRequest:
     unreduced: bool = False
     requested_outputs: dict = field(default_factory=dict)
     tensors: dict[int, torch.Tensor] = field(default_factory=dict)
+    frozen_head_precision: str = "none"
 
     def tensor(self, index):
         """Get a supplied tensor or lazily project the named model output."""
@@ -112,6 +113,10 @@ class Implementation:
         auto: Whether the default (fused=None) may select it. An implementation
             that is not yet validated as a default registers False and runs
             only when fused is True.
+        quantizes_frozen_head: Whether it projects the frozen head at
+            frozen_head_precision. Such implementations alone serve the
+            deferred logits term when that precision is set, and never
+            otherwise.
     """
 
     name: str
@@ -121,13 +126,21 @@ class Implementation:
     category: str = "generic"
     losses: tuple[str, ...] = ()
     auto: bool = True
+    quantizes_frozen_head: bool = False
 
 
 _IMPLEMENTATIONS = {}
 
 
 def register_implementation(
-    name, *, supports, priority=0, category="generic", losses=(), auto=True
+    name,
+    *,
+    supports,
+    priority=0,
+    category="generic",
+    losses=(),
+    auto=True,
+    quantizes_frozen_head=False,
 ):
     """Register an optimized implementation for one or more loss terms.
 
@@ -143,6 +156,8 @@ def register_implementation(
             implementation may accept all request forms.
         auto: False keeps the implementation out of default selection; it then
             runs only when fused is True.
+        quantizes_frozen_head: True registers a frozen-head quantization for
+            the declared losses; frozen_head_precision then accepts them.
 
     Returns:
         A decorator that registers and returns the compute callable unchanged.
@@ -159,7 +174,14 @@ def register_implementation(
         if name in _IMPLEMENTATIONS:
             raise ValueError(f"Execution implementation {name!r} is already registered")
         _IMPLEMENTATIONS[name] = Implementation(
-            name, priority, supports, compute, category, tuple(losses), auto
+            name,
+            priority,
+            supports,
+            compute,
+            category,
+            tuple(losses),
+            auto,
+            quantizes_frozen_head,
         )
         return compute
 
@@ -168,7 +190,13 @@ def register_implementation(
 
 def implementation_registrations():
     """Return registered contracts for inspection and generated documentation."""
-    from . import domino_ce, linear_ce, reference, token_kernels  # noqa: F401
+    from . import (  # noqa: F401
+        domino_ce,
+        linear_ce,
+        quantized_frozen_head,
+        reference,
+        token_kernels,
+    )
 
     return dict(_IMPLEMENTATIONS)
 
@@ -184,15 +212,30 @@ def select_implementation(request, group=(0,), *, rejections=None, fused=False):
             implementation, propagates their dependency errors, and raises
             when no optimized implementation supports a categorical loss.
 
+    Under frozen_head_precision, the deferred logits term considers only the
+    implementations that quantize the frozen head and propagates their errors;
+    it never falls back to full precision. Other terms select as usual.
+    fused=False ignores the setting: compute_loss evaluates that reference on
+    empty ranks.
+
     Support checks must not materialize predictions.
     """
+    quantized = (
+        fused is not False
+        and request.frozen_head_precision != "none"
+        and request.predictions is not None
+        and any(request.predictions.plan.terms[i].output == "logits" for i in group)
+    )
     candidates = sorted(
         (
             entry
             for entry in implementation_registrations().values()
-            if entry.category == "reference"
-            or fused is True
-            or (fused is None and entry.auto)
+            if entry.quantizes_frozen_head == quantized
+            and (
+                entry.category == "reference"
+                or fused is True
+                or (fused is None and entry.auto)
+            )
         ),
         key=lambda entry: (entry.category == "reference", -entry.priority, entry.name),
     )
@@ -219,7 +262,7 @@ def select_implementation(request, group=(0,), *, rejections=None, fused=False):
             try:
                 reason = entry.supports(request, group)
             except (ImportError, ValueError) as error:
-                if fused is not None:
+                if fused is not None or quantized:
                     raise
                 reason = str(error)
             if reason is not None:
@@ -251,6 +294,13 @@ def select_implementation(request, group=(0,), *, rejections=None, fused=False):
             return entry
         if rejections is not None:
             rejections.append(f"{entry.name}: {reason}")
+    if quantized and len(group) == 1:
+        kinds = ", ".join(request.terms[i].loss.kind for i in group)
+        details = "; ".join(relevant)
+        raise ValueError(
+            f"frozen_head_precision={request.frozen_head_precision!r} has no "
+            f"implementation for loss ({kinds})" + (f": {details}" if details else "")
+        )
     return None
 
 

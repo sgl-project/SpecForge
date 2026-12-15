@@ -37,14 +37,9 @@ class RMSNorm(nn.Module):
         self._reset()
 
     def forward(self, hidden: Tensor) -> Tensor:
-        if (
-            self.use_fused_triton
-            and self.weight is not None
-            and hidden.is_cuda
-            and hidden.dtype in (torch.float16, torch.bfloat16)
-            and not torch.compiler.is_compiling()
-            and not hasattr(self.weight, "_local_tensor")
-        ):
+        if self.use_fused_triton:
+            if torch.compiler.is_compiling():
+                raise ValueError("use_fused_rmsnorm does not support torch.compile")
             from ..kernels_triton import fused_rmsnorm
 
             return fused_rmsnorm(
