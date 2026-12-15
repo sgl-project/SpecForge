@@ -220,6 +220,70 @@ class TokenizedCacheKeyAndGeneratorTest(unittest.TestCase):
                     data_path, cache_dir=cache_dir, file_fingerprint=""
                 )
 
+    def test_build_eagle3_dataset_fingerprint_is_deterministic_across_hash_seeds(self):
+        import subprocess
+        import sys
+
+        repo_root = str(Path(__file__).resolve().parents[2])
+        script = r"""
+import json
+from datasets import Dataset
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
+from specforge.data.preprocessing import _accepted_dataset_columns, build_eagle3_dataset
+from specforge.data.template import TEMPLATE_REGISTRY
+
+vocab = {
+    "<unk>": 0, "<|im_start|>": 1, "<|im_end|>": 2,
+    "system": 3, "user": 4, "assistant": 5, "hello": 6, "world": 7, "\n": 8,
+}
+tokenizer = PreTrainedTokenizerFast(
+    tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>")),
+    unk_token="<unk>",
+    eos_token="<|im_end|>",
+    pad_token="<|im_end|>",
+)
+tokenizer.chat_template = (
+    "{% for m in messages %}<|im_start|>{{ m['role'] }}\n"
+    "{{ m['content'] }}<|im_end|>\n{% endfor %}"
+)
+raw = Dataset.from_list([
+    {
+        "conversations": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world"},
+        ]
+    }
+])
+processed = build_eagle3_dataset(
+    dataset=raw,
+    tokenizer=tokenizer,
+    chat_template="qwen",
+    max_length=64,
+    num_proc=1,
+    minimum_valid_tokens=1,
+)
+cols = {
+    name: _accepted_dataset_columns(TEMPLATE_REGISTRY.get(name))
+    for name in ("qwen", "deepseek-v4", "qwen4")
+}
+print(json.dumps({"fingerprint": processed._fingerprint, "cols": cols}, sort_keys=True))
+"""
+        outputs = []
+        for seed in ("1", "2", "999"):
+            env = {**os.environ, "PYTHONHASHSEED": seed, "PYTHONPATH": repo_root}
+            out = subprocess.check_output(
+                [sys.executable, "-c", script], env=env, text=True
+            ).strip()
+            outputs.append(json.loads(out.splitlines()[-1]))
+
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[0], outputs[2])
+        for cols in outputs[0]["cols"].values():
+            self.assertEqual(cols, sorted(cols))
+            self.assertGreater(len(cols), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
