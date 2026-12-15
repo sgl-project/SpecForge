@@ -128,6 +128,7 @@ class _RecordingModel(ObjectiveModel):
         draft = nn.Linear(4, 4)
         draft.config = SimpleNamespace(draft=draft_config())
         draft._no_split_modules = []
+        draft.delayed_scales = None
         super().__init__(
             draft,
             objective=None,

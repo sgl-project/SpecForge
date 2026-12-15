@@ -449,6 +449,10 @@ class ObjectiveModel(nn.Module):
             {} if prepare is None else prepare(tensors, self.draft_model.config.draft)
         )
 
+    @property
+    def delayed_scales(self):
+        return self.draft_model.delayed_scales
+
     def kernel_record(self):
         """The loss kernels resolved so far, by the group they compute."""
         return dict(self.loss_implementations.names)

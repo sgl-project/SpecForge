@@ -22,6 +22,10 @@ class DraftPreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = True
     _no_split_modules = []
     _tied_weights_keys = {"lm_head.weight": "embed_tokens.weight"}
+    #: DelayedFP8Scales once configure_fp8_backbone enables FP8 projections;
+    #: training state, never exported. Unannotated: PreTrainedModel resolves
+    #: class annotations when a subclass is defined.
+    delayed_scales = None
 
     def __init__(self, config: SpecForgeDraftConfig):
         if not isinstance(config, SpecForgeDraftConfig):

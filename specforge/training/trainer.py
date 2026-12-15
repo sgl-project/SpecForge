@@ -376,6 +376,7 @@ class Trainer:
                 ("canonical_use_fused_qknorm_rope", False),
                 ("canonical_use_fused_rmsnorm", False),
                 ("canonical_use_split_context_attention", False),
+                ("canonical_fp8_backbone", False),
                 ("canonical_anchor_sampling", "device"),
                 ("canonical_optimizer", "adamw"),
                 ("canonical_param_group_policy", "default"),
