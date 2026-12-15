@@ -502,7 +502,7 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
                 self.assertTrue(has_word(rows[0], answer))
                 self.assertFalse(has_word(rows[0], stale))
 
-            self.assertTrue((Path(root) / "cache" / "hf_dataset").is_dir())
+            self.assertFalse((Path(root) / "cache" / "hf_dataset").exists())
             self.assertTrue((Path(root) / "cache" / "processed_dataset").is_dir())
 
     def test_preselected_num_samples_cache_does_not_poison_filtered_capture(self):

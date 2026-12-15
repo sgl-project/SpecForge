@@ -39,7 +39,7 @@ def prepare_prompt_tasks(
     ``{"payload": {"input_ids": [...], "loss_mask": [...]}}`` and contains no
     tensors. Files whose first record contains ``input_ids`` and ``loss_mask``
     are treated as pre-tokenized. Other files are treated as raw conversation
-    data and processed through :func:`build_eagle3_dataset`, then exposed as a
+    data and processed through :func:`build_eagle3_dataset_from_jsonl`, then exposed as a
     lazy random-access sequence so large Arrow datasets are not expanded into
     Python token lists before rollout starts.
 
@@ -118,20 +118,16 @@ def _prepare_raw_prompts(
     loss_mask_filter: Callable[[Sequence[int]], bool] | None,
 ) -> Sequence[PromptTaskDict]:
     try:
-        from datasets import load_dataset
+        import datasets  # noqa: F401
     except ImportError as exc:  # pragma: no cover - package dependency in production
         raise ImportError(
             "preparing raw conversation prompts requires the 'datasets' package"
         ) from exc
 
-    from .preprocessing import build_eagle3_dataset
+    from .preprocessing import build_eagle3_dataset_from_jsonl
 
-    dataset = load_dataset("json", data_files=path, split="train")
-    if limit is not None and limit < len(dataset):
-        dataset = dataset.select(range(limit))
-
-    processed_dataset = build_eagle3_dataset(
-        dataset=dataset,
+    processed_dataset = build_eagle3_dataset_from_jsonl(
+        path,
         tokenizer=tokenizer,
         chat_template=chat_template,
         max_length=max_length,
@@ -142,6 +138,7 @@ def _prepare_raw_prompts(
         train_only_last_turn=train_only_last_turn,
         minimum_valid_tokens=min_loss_tokens,
         loss_mask_filter=loss_mask_filter,
+        max_records=limit,
     )
     return _ProcessedPromptSequence(
         processed_dataset,

@@ -25,9 +25,6 @@ class _FakeDataset:
         self.getitem_calls += 1
         return self.rows[index]
 
-    def select(self, indices):
-        return _FakeDataset(self.rows[index] for index in indices)
-
 
 def _write_jsonl(path, records):
     with open(path, "w", encoding="utf-8") as stream:
@@ -125,7 +122,6 @@ class TestPreparePromptTasks(unittest.TestCase):
             {"conversations": [{"role": "user", "content": "one"}]},
             {"conversations": [{"role": "user", "content": "two"}]},
         ]
-        loaded_dataset = _FakeDataset(raw_rows)
         processed_dataset = _FakeDataset(
             [
                 {
@@ -135,21 +131,17 @@ class TestPreparePromptTasks(unittest.TestCase):
                 }
             ]
         )
-        load_calls = []
         build_calls = []
 
-        def fake_load_dataset(*args, **kwargs):
-            load_calls.append((args, kwargs))
-            return loaded_dataset
-
-        def fake_build_eagle3_dataset(**kwargs):
-            build_calls.append(kwargs)
+        def fake_build_eagle3_dataset_from_jsonl(data_path, **kwargs):
+            build_calls.append((data_path, kwargs))
             return processed_dataset
 
         fake_datasets = types.ModuleType("datasets")
-        fake_datasets.load_dataset = fake_load_dataset
         fake_preprocessing = types.ModuleType("specforge.data.preprocessing")
-        fake_preprocessing.build_eagle3_dataset = fake_build_eagle3_dataset
+        fake_preprocessing.build_eagle3_dataset_from_jsonl = (
+            fake_build_eagle3_dataset_from_jsonl
+        )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = os.path.join(tmp_dir, "raw.jsonl")
@@ -189,23 +181,20 @@ class TestPreparePromptTasks(unittest.TestCase):
                 }
             ],
         )
-        self.assertEqual(
-            load_calls,
-            [(("json",), {"data_files": path, "split": "train"})],
-        )
         self.assertEqual(len(build_calls), 1)
-        self.assertEqual(len(build_calls[0]["dataset"]), 1)
-        self.assertEqual(build_calls[0]["tokenizer"], "tokenizer")
-        self.assertEqual(build_calls[0]["chat_template"], "text-template")
-        self.assertEqual(build_calls[0]["minimum_valid_tokens"], 2)
-        self.assertTrue(build_calls[0]["train_only_last_turn"])
+        called_path, called_kwargs = build_calls[0]
+        self.assertEqual(called_path, path)
+        self.assertEqual(called_kwargs["max_records"], 1)
+        self.assertEqual(called_kwargs["tokenizer"], "tokenizer")
+        self.assertEqual(called_kwargs["chat_template"], "text-template")
+        self.assertEqual(called_kwargs["minimum_valid_tokens"], 2)
+        self.assertTrue(called_kwargs["train_only_last_turn"])
 
     def test_raw_conversations_forward_loss_mask_filter(self):
         raw_rows = [
             {"conversations": [{"role": "user", "content": "one"}]},
             {"conversations": [{"role": "user", "content": "two"}]},
         ]
-        loaded_dataset = _FakeDataset(raw_rows)
         processed_dataset = _FakeDataset(
             [
                 {
@@ -217,17 +206,15 @@ class TestPreparePromptTasks(unittest.TestCase):
         )
         build_calls = []
 
-        def fake_load_dataset(*args, **kwargs):
-            return loaded_dataset
-
-        def fake_build_eagle3_dataset(**kwargs):
-            build_calls.append(kwargs)
+        def fake_build_eagle3_dataset_from_jsonl(data_path, **kwargs):
+            build_calls.append((data_path, kwargs))
             return processed_dataset
 
         fake_datasets = types.ModuleType("datasets")
-        fake_datasets.load_dataset = fake_load_dataset
         fake_preprocessing = types.ModuleType("specforge.data.preprocessing")
-        fake_preprocessing.build_eagle3_dataset = fake_build_eagle3_dataset
+        fake_preprocessing.build_eagle3_dataset_from_jsonl = (
+            fake_build_eagle3_dataset_from_jsonl
+        )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = os.path.join(tmp_dir, "raw.jsonl")
@@ -255,14 +242,11 @@ class TestPreparePromptTasks(unittest.TestCase):
                 )
 
         self.assertEqual(len(build_calls), 1)
+        _, called_kwargs = build_calls[0]
         self.assertIs(
-            build_calls[0]["loss_mask_filter"], has_consecutive_supervised_tokens
+            called_kwargs["loss_mask_filter"], has_consecutive_supervised_tokens
         )
-        # `max_prompts=1` caps the *input* records before preprocessing, so only the
-        # first of the two `raw_rows` above reaches the preprocessor. The length is 1
-        # for that reason, not because a row was filtered out; the assertion below
-        # covers the post-filter count.
-        self.assertEqual(len(build_calls[0]["dataset"]), 1)
+        self.assertEqual(called_kwargs["max_records"], 1)
         self.assertEqual(len(prompts), 1)
 
     def test_input_cap_is_consistent_across_formats_and_filters(self):
@@ -276,12 +260,15 @@ class TestPreparePromptTasks(unittest.TestCase):
             for index in range(len(token_rows))
         ]
         fake_datasets = types.ModuleType("datasets")
-        fake_datasets.load_dataset = lambda *args, **kwargs: _FakeDataset(raw_rows)
         fake_preprocessing = types.ModuleType("specforge.data.preprocessing")
 
-        def fake_build_eagle3_dataset(**kwargs):
+        def fake_build_eagle3_dataset_from_jsonl(data_path, **kwargs):
+            with open(data_path, encoding="utf-8") as stream:
+                rows = [json.loads(line) for line in stream if line.strip()]
+            if kwargs["max_records"] is not None:
+                rows = rows[: kwargs["max_records"]]
             accepted = []
-            for row in kwargs["dataset"]:
+            for row in rows:
                 index = int(row["conversations"][0]["content"])
                 tokens = token_rows[index]
                 mask = tokens["loss_mask"]
@@ -292,8 +279,9 @@ class TestPreparePromptTasks(unittest.TestCase):
                     accepted.append(tokens)
             return _FakeDataset(accepted)
 
-        fake_preprocessing.build_eagle3_dataset = fake_build_eagle3_dataset
-        # Expected row indices are explicit: invalid rows consume input quota.
+        fake_preprocessing.build_eagle3_dataset_from_jsonl = (
+            fake_build_eagle3_dataset_from_jsonl
+        )
         cases = [
             (None, None, [1, 2]),
             (None, 0, [1, 2]),
@@ -362,6 +350,67 @@ class TestPreparePromptTasks(unittest.TestCase):
                 max_prompts=1,
             )
         self.assertEqual(prompts, [])
+
+    def test_raw_cap_stops_before_reading_corrupt_tail_end_to_end(self):
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from transformers import PreTrainedTokenizerFast
+
+        vocab = {
+            "<unk>": 0,
+            "<|im_start|>": 1,
+            "<|im_end|>": 2,
+            "system": 3,
+            "user": 4,
+            "assistant": 5,
+            "hi": 6,
+            "hello": 7,
+            "world": 8,
+            "\n": 9,
+        }
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<unk>")),
+            unk_token="<unk>",
+            eos_token="<|im_end|>",
+            pad_token="<|im_end|>",
+        )
+        tokenizer.chat_template = (
+            "{% for m in messages %}<|im_start|>{{ m['role'] }}\n"
+            "{{ m['content'] }}<|im_end|>\n{% endfor %}"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = os.path.join(tmp_dir, "raw.jsonl")
+            _write_jsonl(
+                path,
+                [
+                    {
+                        "conversations": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": "hello world"},
+                        ]
+                    }
+                ],
+            )
+            with open(path, "a", encoding="utf-8") as stream:
+                stream.write("{broken JSON beyond max_prompts cap\n")
+
+            prompts = prepare_prompt_tasks(
+                path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=32,
+                is_preformatted=False,
+                train_only_last_turn=False,
+                cache_dir=None,
+                cache_key=None,
+                num_proc=2,
+                min_loss_tokens=1,
+                max_prompts=1,
+            )
+            items = list(prompts)
+            self.assertEqual(len(items), 1)
+            self.assertGreaterEqual(sum(items[0]["payload"]["loss_mask"]), 1)
 
     def test_rejects_incomplete_or_mismatched_token_records(self):
         cases = [

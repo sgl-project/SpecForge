@@ -13,7 +13,6 @@ from unittest import mock
 
 from specforge.data.cache import (
     data_file_fingerprint,
-    load_cached_conversations_dataset,
     tokenized_dataset_cache_key,
     tokenizer_chat_template_hash,
 )
@@ -182,12 +181,47 @@ class TokenizedCacheKeyAndGeneratorTest(unittest.TestCase):
             tokenizer_chat_template_hash(map_tok_2),
         )
 
-    def test_load_cached_conversations_dataset_reloads_when_fingerprint_changes(self):
+    def test_build_eagle3_dataset_from_jsonl_reloads_when_fingerprint_changes(self):
+        from tokenizers import AddedToken, Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import WhitespaceSplit
+        from transformers import PreTrainedTokenizerFast
+
+        from specforge.data.preprocessing import build_eagle3_dataset_from_jsonl
+
+        vocab = {
+            "<unk>": 0,
+            "<|im_start|>": 1,
+            "<|im_end|>": 2,
+            "system": 3,
+            "user": 4,
+            "assistant": 5,
+            "Capital?": 6,
+            "Paris": 7,
+            "Berlin": 8,
+            "\n": 9,
+        }
+        tok_obj = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+        tok_obj.pre_tokenizer = WhitespaceSplit()
+        tok_obj.add_special_tokens(
+            [AddedToken("<|im_start|>"), AddedToken("<|im_end|>")]
+        )
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=tok_obj,
+            unk_token="<unk>",
+            eos_token="<|im_end|>",
+            pad_token="<|im_end|>",
+        )
+        tokenizer.chat_template = (
+            "{% for m in messages %}<|im_start|>{{ m['role'] }}\n"
+            "{{ m['content'] }}<|im_end|>\n{% endfor %}"
+        )
+
         with tempfile.TemporaryDirectory() as root:
             data_path = Path(root) / "conversations.jsonl"
-            cache_dir = Path(root) / "hf_cache"
+            cache_dir = Path(root) / "processed_cache"
 
-            def write_city(city: str):
+            def write_city(city: str) -> str:
                 row = {
                     "id": "0",
                     "conversations": [
@@ -196,29 +230,45 @@ class TokenizedCacheKeyAndGeneratorTest(unittest.TestCase):
                     ],
                 }
                 data_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
-
-            write_city("Paris")
-            ds_first = load_cached_conversations_dataset(
-                data_path,
-                cache_dir=cache_dir,
-                file_fingerprint=data_file_fingerprint(data_path),
-                num_proc=1,
-            )
-            self.assertEqual(ds_first[0]["conversations"][1]["content"], "Paris")
-
-            write_city("Berlin")
-            ds_second = load_cached_conversations_dataset(
-                data_path,
-                cache_dir=cache_dir,
-                file_fingerprint=data_file_fingerprint(data_path),
-                num_proc=1,
-            )
-            self.assertEqual(ds_second[0]["conversations"][1]["content"], "Berlin")
-
-            with self.assertRaisesRegex(ValueError, "file_fingerprint"):
-                load_cached_conversations_dataset(
-                    data_path, cache_dir=cache_dir, file_fingerprint=""
+                return tokenized_dataset_cache_key(
+                    data_path=data_path,
+                    file_fingerprint=data_file_fingerprint(data_path),
+                    target_model_path="test/model",
+                    chat_template="qwen",
+                    tokenizer=tokenizer,
+                    max_length=64,
                 )
+
+            key_first = write_city("Paris")
+            ds_first = build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=64,
+                num_proc=1,
+                cache_dir=cache_dir,
+                cache_key=key_first,
+            )
+            self.assertIn(vocab["Paris"], ds_first[0]["input_ids"].flatten().tolist())
+            self.assertNotIn(
+                vocab["Berlin"], ds_first[0]["input_ids"].flatten().tolist()
+            )
+
+            key_second = write_city("Berlin")
+            self.assertNotEqual(key_first, key_second)
+            ds_second = build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=64,
+                num_proc=1,
+                cache_dir=cache_dir,
+                cache_key=key_second,
+            )
+            self.assertIn(vocab["Berlin"], ds_second[0]["input_ids"].flatten().tolist())
+            self.assertNotIn(
+                vocab["Paris"], ds_second[0]["input_ids"].flatten().tolist()
+            )
 
     def test_build_eagle3_dataset_fingerprint_is_deterministic_across_hash_seeds(self):
         import subprocess
