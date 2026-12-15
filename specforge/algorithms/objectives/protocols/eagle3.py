@@ -152,9 +152,12 @@ class Eagle3Objective:
             if cached is not None:
                 padding = batch.get("attention_mask", torch.ones_like(ids))
                 rope_positions = batch.get("position_ids", anchor[None])[..., :length]
-                hidden = cached.step(
-                    tokens, hidden, padding, rope_positions, documents=documents
-                )
+                if documents is None:
+                    hidden = cached.step(tokens, hidden, padding, rope_positions)
+                else:
+                    hidden = cached.step(
+                        tokens, hidden, padding, rope_positions, documents=documents
+                    )
             else:
                 all_anchor = anchor.repeat(depth + 1)
                 all_depth = torch.arange(
@@ -203,6 +206,7 @@ class Eagle3Objective:
                 draft_to_target=model.vocabulary.d2t,
                 requires=frozenset({"teacher_logits"}),
                 default_loss=self.default_loss,
+                prediction_index=depth,
                 # every depth also counts toward the pooled ``acc``
                 accuracy_name=f"acc_{depth}",
                 reduce_statistics=groups.reduce_statistics if groups else None,
@@ -289,7 +293,7 @@ def depth_acceptance(runtime, deferred, sets_per_depth=1):
         measured = measure_predictions(runtime, predictions, expected_acceptance)
         accepted_sum, count = measured["accepted"], measured["supervised"]
         if (
-            getattr(runtime, "attention_backend", None) == "usp"
+            runtime.attention_backend == "usp"
             and predictions.reduce_statistics is not None
         ):
             accepted_sum, count, _ = predictions.reduce_statistics(

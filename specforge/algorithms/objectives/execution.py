@@ -143,7 +143,7 @@ def evaluate_predictions(
     denominator=None,
     execution=LossExecution(),
     selection=None,
-    prediction_index=0,
+    prediction_index=None,
     context_counts=None,
 ):
     """Execute a prediction set and retain separate statistics per term.
@@ -227,7 +227,12 @@ def evaluate_predictions(
         frozen_head_precision=execution.frozen_head_precision,
     )
 
-    computation = LossComputation(request, selection, execution, prediction_index)
+    resolved_index = (
+        (0 if p.prediction_index is None else p.prediction_index)
+        if prediction_index is None
+        else prediction_index
+    )
+    computation = LossComputation(request, selection, execution, resolved_index)
     if p.compute is None:
         computation.run()
     else:
@@ -410,7 +415,7 @@ def evaluate_chunks(
     weights=None,
     denominator=None,
     selection=None,
-    prediction_index=0,
+    prediction_index=None,
 ):
     """Evaluate chunks and merge each term before denominator normalization.
 
@@ -702,7 +707,9 @@ def execute_batch(
                     projected=q,
                     execution=execution,
                     selection=selection,
-                    prediction_index=index,
+                    prediction_index=(
+                        index if p.prediction_index is None else p.prediction_index
+                    ),
                     weights=w.reshape_as(p.mask),
                     denominator=d.sum(),
                 )
@@ -745,7 +752,9 @@ def execute_batch(
                     chunk_size,
                     execution=execution,
                     selection=selection,
-                    prediction_index=index,
+                    prediction_index=(
+                        index if p.prediction_index is None else p.prediction_index
+                    ),
                     weights=w.reshape_as(p.mask),
                     denominator=d.reshape_as(p.mask),
                 )
@@ -760,7 +769,9 @@ def execute_batch(
                 chunk_size,
                 execution=execution,
                 selection=selection,
-                prediction_index=index,
+                prediction_index=(
+                    index if item.prediction_index is None else item.prediction_index
+                ),
             )
             for index, item in enumerate(batch.predictions)
         ]

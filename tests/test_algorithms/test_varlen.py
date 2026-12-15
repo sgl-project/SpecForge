@@ -61,7 +61,8 @@ def make_runtime(config, backend, *, model_backend=None, **selection):
     model = build_draft_model(
         config, backend=model_backend or backend, device=DEVICE
     ).to(dtype)
-    install_mapping(model)
+    if not model.vocabulary.ready:
+        install_mapping(model)
     torch.manual_seed(1)
     head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
     runtime = build_objective_model(
@@ -621,6 +622,22 @@ class VarlenConfigAndPlanningTest(unittest.TestCase):
             self.assertEqual(padded_out["input_ids"].shape[0], 2)
             self.assertNotIn("sample_lengths", padded_out)
 
+        # Built-in EAGLE3 supports varlen across eager, sdpa, flex_attention, flex_flash, and fa.
+        eagle_varlen = resolve_run(
+            make_run_config(
+                eagle_config(),
+                training_overrides={
+                    "batching": "varlen",
+                    "attention_backend": "flex_flash",
+                    "batch_size": 4,
+                },
+            )
+        )
+        self.assertEqual(
+            eagle_varlen.algorithm.spec.capabilities.varlen_attention_backends,
+            frozenset({"eager", "sdpa", "flex_attention", "flex_flash", "fa"}),
+        )
+
 
 class Eagle3VarlenTest(unittest.TestCase):
     """Packed EAGLE3 rows against unpadded micro-batches of one sample."""
@@ -630,16 +647,27 @@ class Eagle3VarlenTest(unittest.TestCase):
         cases = [("eager", "eager", None), ("sdpa", "sdpa", None)]
         # The cached rollout's document-aware mask on CPU: its dense backends
         # stand in for Flex, as test_eagle_backends does.
-        cases.append(("flex_attention", "sdpa", "sdpa"))
+        cases += [
+            ("flex_attention", "sdpa", "sdpa"),
+            ("flex_flash", "sdpa", "sdpa"),
+        ]
         if CUDA:
             cases += [
                 ("flex_attention", "flex_attention", None),
                 ("fa", "eager", None),
             ]
+            try:
+                import flash_attn.cute  # noqa: F401
+            except Exception:
+                pass
+            else:
+                cases.append(("flex_flash", "flex_flash", None))
         return cases
 
-    def assert_equivalent(self, backend, model_backend, rollout, samples, **selection):
-        config = flex_config(eagle_config())
+    def assert_equivalent(
+        self, backend, model_backend, rollout, samples, *, config=None, **selection
+    ):
+        config = flex_config(eagle_config() if config is None else config)
         runtime = make_runtime(
             config, backend, model_backend=model_backend, **selection
         )
@@ -682,9 +710,12 @@ class Eagle3VarlenTest(unittest.TestCase):
             "chunked": dict(
                 loss={"execution": {"chunk_size": 4, "checkpoint": True, "trim": True}}
             ),
+            "compact_teacher": dict(
+                loss={"execution": {"chunk_size": 4, "teacher_chunk_size": 8}}
+            ),
         }
         for name, selection in selections.items():
-            for backend, model_backend, rollout in self.backends()[:3]:
+            for backend, model_backend, rollout in self.backends():
                 with self.subTest(selection=name, backend=backend, rollout=rollout):
                     self.assert_equivalent(
                         backend, model_backend, rollout, samples, **selection
@@ -693,10 +724,59 @@ class Eagle3VarlenTest(unittest.TestCase):
     def test_unsupervised_batches_are_finite_and_have_no_gradient(self):
         config = flex_config(eagle_config())
         samples = make_samples(config, unsupervised=range(len(LENGTHS)))
-        for backend, model_backend, rollout in self.backends()[:3]:
-            with self.subTest(backend=backend):
+        for backend, model_backend, rollout in self.backends():
+            with self.subTest(backend=backend, rollout=rollout):
                 loss = self.assert_equivalent(backend, model_backend, rollout, samples)
                 self.assertEqual(loss.item(), 0)
+
+    def test_loss_implementation_keys_stay_invariant_across_batch_sizes_and_layouts(
+        self,
+    ):
+        config = flex_config(eagle_config())
+        samples = make_samples(config)
+        expected_keys = {f"{depth}:0" for depth in range(7)}
+        padded_batch = to_device(
+            canonical_data.collate(samples, keys=KEYS, varlen=False)
+        )
+
+        # Varlen B=2 -> resume with varlen B=4 (including trim=True on short/unsupervised samples).
+        small = make_runtime(
+            config,
+            "eager",
+            loss={"execution": {"trim": True}},
+        )
+        small(
+            packed(samples[:2]), step=0, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(set(small.loss_implementations.names), expected_keys)
+
+        resumed_wider = copy.deepcopy(small)
+        resumed_wider.loss_implementations.restore(small.loss_implementations.names)
+        resumed_wider(
+            packed(samples), step=1, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(
+            resumed_wider.loss_implementations.names, small.loss_implementations.names
+        )
+
+        # Padded B=4 <-> varlen B=4 resume parity.
+        padded_runtime = make_runtime(config, "eager")
+        padded_runtime(
+            padded_batch, step=0, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(set(padded_runtime.loss_implementations.names), expected_keys)
+
+        resumed_varlen = copy.deepcopy(padded_runtime)
+        resumed_varlen.loss_implementations.restore(
+            padded_runtime.loss_implementations.names
+        )
+        resumed_varlen(
+            packed(samples), step=1, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(
+            resumed_varlen.loss_implementations.names,
+            padded_runtime.loss_implementations.names,
+        )
 
     def test_samples_cannot_see_each_other(self):
         config = flex_config(eagle_config())
@@ -739,6 +819,26 @@ class Eagle3VarlenTest(unittest.TestCase):
                 self.assertEqual(grad[:, end:].count_nonzero().item(), 0)
                 outcomes.append((result.numerator.detach(), gradients(runtime)))
         assert_same_outcome(self, *outcomes, half=runtime.attention_backend == "fa")
+
+    def test_eagle4_stage1_decoupled_feedback_matches_single_samples(self):
+        from tests.test_modeling.test_canonical_eagle4 import eagle4_style_config
+
+        base_e4 = eagle4_style_config(
+            fusion=True, norm_output=True, post_mlp_norm=False
+        )
+        config = replace(
+            base_e4,
+            attention_configs={
+                k: replace(v, sliding_window=None)
+                for k, v in base_e4.attention_configs.items()
+            },
+        )
+        samples = make_samples(config)
+        for backend, model_backend, rollout in self.backends():
+            with self.subTest(backend=backend, rollout=rollout):
+                self.assert_equivalent(
+                    backend, model_backend, rollout, samples, config=config
+                )
 
     def test_rejects_multi_document_samples_and_usp(self):
         config = eagle_config()
@@ -831,6 +931,71 @@ class VocabularyTargetIdsTest(unittest.TestCase):
         # an equal vocabulary is the identity mapping
         identity = DraftVocabulary(vocab_size=4, draft_vocab_size=4)
         torch.testing.assert_close(identity.target_ids(), torch.arange(4))
+
+    def test_predictions_reject_invalid_prediction_index(self):
+        config = eagle_config()
+        runtime = make_runtime(config, "eager")
+        batch = single(make_sample(config, 4, seed=0))
+        hidden = torch.zeros(1, 4, config.hidden_size, device=DEVICE)
+        positions = torch.zeros(1, 4, dtype=torch.long, device=DEVICE)
+        mask = torch.ones(1, 4, dtype=torch.bool, device=DEVICE)
+        for bad in (-1, True, 1.5):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaisesRegex(ValueError, "prediction_index"),
+            ):
+                runtime.predictions(
+                    hidden, batch, positions, mask=mask, prediction_index=bad
+                )
+
+        from specforge.algorithms.objectives.predictions import PredictionBatch
+
+        for bad_samples in (0, -1, True, 1.5):
+            with (
+                self.subTest(bad_samples=bad_samples),
+                self.assertRaisesRegex(
+                    ValueError, "samples must be a positive integer"
+                ),
+            ):
+                PredictionBatch((), samples=bad_samples)
+
+        vocab = runtime.draft_model.vocabulary
+        with self.assertRaisesRegex(ValueError, "pass both"):
+            runtime.predictions(
+                hidden, batch, positions, mask=mask, vocab_columns=vocab.target_ids()
+            )
+        for bad_cols, pattern in (
+            (vocab.target_ids()[None], "1D integer index tensor"),
+            (vocab.target_ids().float(), "1D integer index tensor"),
+            (vocab.target_ids().bool(), "1D integer index tensor"),
+            (vocab.target_ids()[:-1], "align with draft_to_target"),
+        ):
+            with (
+                self.subTest(
+                    pattern=pattern, shape=tuple(bad_cols.shape), dtype=bad_cols.dtype
+                ),
+                self.assertRaisesRegex(ValueError, pattern),
+            ):
+                runtime.predictions(
+                    hidden,
+                    batch,
+                    positions,
+                    mask=mask,
+                    vocab_mask=vocab.t2d,
+                    draft_to_target=vocab.d2t,
+                    vocab_columns=bad_cols,
+                )
+        if CUDA:
+            with self.assertRaisesRegex(ValueError, "vocab_mask's device"):
+                runtime.predictions(
+                    hidden,
+                    batch,
+                    positions,
+                    mask=mask,
+                    vocab_mask=vocab.t2d,
+                    draft_to_target=vocab.d2t,
+                    vocab_columns=vocab.target_ids().cpu(),
+                )
 
 
 if __name__ == "__main__":
