@@ -1,3 +1,4 @@
+import bisect
 import importlib
 import json
 import re
@@ -37,6 +38,90 @@ def require_right_truncation(tokenizer: PreTrainedTokenizer) -> None:
         )
 
 
+class PrefixTokenCounter:
+    """Token count of ``conversation[:char]`` without re-tokenizing the whole prefix.
+
+    Loss-mask spans are placed with ``len(tokenizer.encode(conversation[:c]))``.
+    Doing that literally re-tokenizes the prefix for every span edge, so a
+    conversation with many turns (two edges per assistant turn, plus one span per
+    ignore token) costs O(turns x length).
+
+    Here the conversation is tokenized once. Added tokens (role headers, end of turn,
+    ``<think>``...) are split out before normalization and pre-tokenization, so the
+    text up to the end of an added token always encodes to exactly the tokens before
+    it, and the text after it is tokenized independently of what came earlier:
+
+    * a position right after an added token, or right before one, maps to the token
+      count read from the offsets;
+    * any other position re-encodes only from the last added token before it (the
+      added token is kept at the front, so the tail is tokenized in the same context
+      as in the full string) and adds the tokens before that added token.
+
+    A plain token edge is not enough: byte-level pre-tokenizers look ahead, so
+    ``"\\n\\n"`` before ``"def"`` is two tokens while a prefix ending in ``"\\n\\n"`` is
+    one. A tokenizer without offsets or added tokens, and a position before the first
+    added token, fall back to the full prefix encode, so the count is always the one
+    the prefix encode gives.
+    """
+
+    def __init__(self, tokenizer, conversation: str, encode_kwargs: dict):
+        self.tokenizer = tokenizer
+        self.conversation = conversation
+        self.encode_kwargs = encode_kwargs
+        self.max_length = encode_kwargs.get("max_length") or float("inf")
+        self.ids: Optional[List[int]] = None
+        added_ids = set()
+        if getattr(tokenizer, "is_fast", False):
+            try:
+                added_ids = set(tokenizer.get_added_vocab().values())
+            except (AttributeError, NotImplementedError):
+                pass
+        if not added_ids:
+            self.input_ids = tokenizer(
+                conversation, return_tensors="pt", **encode_kwargs
+            ).input_ids[0]
+            return
+        enc = tokenizer(conversation, return_offsets_mapping=True, **encode_kwargs)
+        self.ids = list(enc.input_ids)
+        self.input_ids = torch.tensor(self.ids, dtype=torch.long)
+        self.starts = [s for s, _ in enc.offset_mapping]
+        self.ends = [e for _, e in enc.offset_mapping]
+        # Token indices of added tokens, with their end offsets (increasing).
+        self.added = [k for k, i in enumerate(self.ids) if i in added_ids]
+        self.added_ends = [self.ends[k] for k in self.added]
+        self.added_set = set(self.added)
+        tail_kwargs = dict(encode_kwargs)
+        tail_kwargs.pop("max_length", None)
+        tail_kwargs["truncation"] = False
+        self.tail_kwargs = tail_kwargs
+
+    def _encode_len(self, char: int) -> int:
+        return len(
+            self.tokenizer.encode(self.conversation[:char], **self.encode_kwargs)
+        )
+
+    def __call__(self, char: int) -> int:
+        if char <= 0:
+            return 0
+        if self.ids is None:
+            return self._encode_len(char)
+        n = len(self.ids)
+        k = bisect.bisect_right(self.ends, char)
+        if k > 0 and self.ends[k - 1] == char and k - 1 in self.added_set:
+            return k
+        if k < n and self.starts[k] == char and k in self.added_set:
+            if k == 0 or self.ends[k - 1] <= char:
+                return k
+        a = bisect.bisect_right(self.added_ends, char)
+        if a == 0:
+            return self._encode_len(char)
+        j = self.added[a - 1]
+        tail = self.tokenizer.encode(
+            self.conversation[self.starts[j] : char], **self.tail_kwargs
+        )
+        return min(j + len(tail), self.max_length)
+
+
 def _tokenize_and_mask_text(
     tokenizer: PreTrainedTokenizer,
     conversation: str,
@@ -54,15 +139,14 @@ def _tokenize_and_mask_text(
     encode_kwargs = dict(
         max_length=max_length, truncation=True, add_special_tokens=False
     )
-    input_ids = tokenizer(conversation, return_tensors="pt", **encode_kwargs).input_ids[
-        0
-    ]
+    prefix_len = PrefixTokenCounter(tokenizer, conversation, encode_kwargs)
+    input_ids = prefix_len.input_ids
     loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
 
     def set_loss_span(start_char: int, end_char: int, value: int) -> None:
-        start = len(tokenizer.encode(conversation[:start_char], **encode_kwargs))
+        start = prefix_len(start_char)
         if start < len(input_ids):
-            end = len(tokenizer.encode(conversation[:end_char], **encode_kwargs))
+            end = prefix_len(end_char)
             loss_mask[start:end] = value
 
     matches = list(re.finditer(assistant_pattern, conversation, re.DOTALL))
