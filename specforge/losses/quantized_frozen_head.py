@@ -7,6 +7,7 @@ needs CUDA sm>=8.9; ``nvfp4_fwd`` and ``nvfp4`` need sm>=10.0 and FlashInfer.
 
 from __future__ import annotations
 
+import torch
 from torch import Tensor
 
 __all__ = ["quantized_frozen_head_ce_loss"]
@@ -53,6 +54,15 @@ def quantized_frozen_head_ce_loss(
         raise ValueError(
             f"precision must be one of {tuple(_ALIGNMENT)}, got {precision!r}"
         )
+    if weight.ndim != 2:
+        raise ValueError(
+            f"weight must be a 2D [vocab_size, hidden_size] matrix, got {weight.ndim}D"
+        )
+    if weight.requires_grad:
+        raise ValueError(
+            "quantized_frozen_head_ce_loss requires a frozen weight "
+            "(weight.requires_grad=False)"
+        )
     vocab_size, hidden_size = weight.shape
     if hidden.shape[:-1] != targets.shape:
         raise ValueError(
@@ -70,6 +80,20 @@ def quantized_frozen_head_ce_loss(
         raise ValueError(
             f"precision={precision!r} requires vocab_size ({vocab_size}) and "
             f"hidden_size ({hidden_size}) divisible by {alignment}"
+        )
+    if type(top_k) is not int or not 0 <= top_k <= vocab_size:
+        raise ValueError(
+            f"top_k must be an integer between 0 and vocab_size ({vocab_size}), "
+            f"got {top_k!r}"
+        )
+    if not hidden.is_cuda or hidden.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError(
+            "quantized_frozen_head_ce_loss requires CUDA FP16/BF16 hidden states"
+        )
+    if weight.device != hidden.device or weight.dtype != hidden.dtype:
+        raise ValueError(
+            "quantized_frozen_head_ce_loss requires weight on the same device "
+            "and dtype as hidden"
         )
 
     from ._quantized_frozen_head_triton import _QuantizedFrozenHeadCEFunction

@@ -290,6 +290,62 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
             with self.assertRaisesRegex(ModuleNotFoundError, "flashinfer"):
                 quantized_frozen_head_ce_loss(h64, w64, t64, precision="nvfp4")
 
+    def test_joint_group_splits_and_runs_quantized_logits_with_auxiliary_term(self):
+        from torch import nn
+
+        from specforge.algorithms.objectives.implementations.registry import (
+            ExecutionSelection,
+        )
+        from specforge.algorithms.objectives.predictions import Predictions
+        from specforge.algorithms.objectives.projection import LinearProjection
+
+        hidden = torch.randn(
+            2, 4, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        labels = torch.randint(0, 64, (2, 4), device="cuda")
+        mask = torch.ones(2, 4, device="cuda", dtype=torch.bool)
+        positions = torch.arange(4, device="cuda").unsqueeze(0).expand(2, 4)
+        head = nn.Linear(
+            32, 64, bias=False, device="cuda", dtype=torch.bfloat16
+        ).requires_grad_(False)
+        aux_logits = torch.randn(2, 4, 64, device="cuda", dtype=torch.bfloat16)
+        predictions = Predictions(
+            hidden=hidden,
+            labels=labels,
+            mask=mask,
+            positions=positions,
+            plan=LossPlan(
+                terms=(
+                    LossTerm("logits", 0.5, name="token"),
+                    LossTerm("aux_logits", 0.5, name="aux"),
+                ),
+                joint_groups=((0, 1),),
+            ),
+            projection=LinearProjection(
+                project=lambda h, **kw: {"logits": head(h)}, head=head
+            ),
+        )
+        weights = mask.float()
+        ti = TermInputs(
+            TokenLoss("ce"), mask, weights, weights.sum(), LossContext(mask)
+        )
+        selection = ExecutionSelection()
+        req = ExecutionRequest(
+            predictions=predictions,
+            terms=(ti, ti),
+            labels=labels,
+            teacher=None,
+            outputs=lambda: predictions.projection.project(predictions.hidden),
+            materialized={},
+            tensors={1: aux_logits},
+            frozen_head_precision="fp8",
+        )
+        result = compute_loss(req, (0, 1), fused=None, selection=selection)
+        self.assertEqual(set(result.numerators), {0, 1})
+        self.assertEqual(selection.names["0:0,1"], "split")
+        self.assertEqual(selection.names["0:0"], "quantized_frozen_head_ce")
+        self.assertEqual(req.materialized, {})
+
 
 @unittest.skipUnless(
     torch.cuda.is_available()
@@ -471,6 +527,14 @@ class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
                 },
                 "divisible by 64",
             ),
+            ({"weight": torch.zeros(128)}, "2D"),
+            (
+                {"weight": torch.zeros(128, 64, requires_grad=True)},
+                "frozen weight",
+            ),
+            ({"top_k": -1}, "top_k must be an integer between 0 and vocab_size"),
+            ({"top_k": 129}, "top_k must be an integer between 0 and vocab_size"),
+            ({}, "CUDA FP16/BF16"),
         ):
             with (
                 self.subTest(error=error),
@@ -560,6 +624,50 @@ class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
                 ValueError, r"frozen_head_precision='fp8' has no implementation.*\(kl\)"
             ):
                 select_implementation(kl, (0,), fused=None)
+
+            # A non-quantized joint implementation cannot claim a group containing
+            # logits (regardless of term order); singleton quantized implementations
+            # split the group so every term still executes.
+            register_implementation(
+                "test_unquantized_joint",
+                supports=lambda request, group: (
+                    None if len(group) == 2 else "joint only"
+                ),
+                priority=200,
+                losses=("ce",),
+                quantizes_frozen_head=False,
+            )(lambda request, group: None)
+            register_implementation(
+                "test_quantized_singleton",
+                supports=lambda request, group: (
+                    None
+                    if len(group) == 1
+                    and request.predictions.plan.terms[group[0]].output == "logits"
+                    else "requires one logits term"
+                ),
+                priority=150,
+                losses=("ce",),
+                quantizes_frozen_head=True,
+            )(
+                lambda request, group: compute_loss(
+                    replace(request, frozen_head_precision="none"), group, fused=False
+                )
+            )
+            del _IMPLEMENTATIONS["test_quantized"]
+            for plan_terms in (
+                (LossTerm("logits"), LossTerm("selector")),
+                (LossTerm("selector"), LossTerm("logits")),
+            ):
+                joint_req = replace(
+                    request,
+                    predictions=SimpleNamespace(
+                        plan=LossPlan(plan_terms, joint_groups=((0, 1),)),
+                        projection=None,
+                    ),
+                )
+                self.assertIsNone(select_implementation(joint_req, (0, 1), fused=None))
+                split_res = compute_loss(joint_req, (0, 1), fused=None)
+                self.assertEqual(set(split_res.numerators), {0, 1})
 
     def test_cpu_request_fails_loudly(self):
         cfg = _identity_dflash2_config()

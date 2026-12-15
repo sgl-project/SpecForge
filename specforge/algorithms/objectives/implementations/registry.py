@@ -223,7 +223,8 @@ def select_implementation(request, group=(0,), *, rejections=None, fused=False):
     quantized = (
         fused is not False
         and request.frozen_head_precision != "none"
-        and request.predictions.plan.terms[group[0]].output == "logits"
+        and request.predictions is not None
+        and any(request.predictions.plan.terms[i].output == "logits" for i in group)
     )
     candidates = sorted(
         (
@@ -293,7 +294,7 @@ def select_implementation(request, group=(0,), *, rejections=None, fused=False):
             return entry
         if rejections is not None:
             rejections.append(f"{entry.name}: {reason}")
-    if quantized:
+    if quantized and len(group) == 1:
         kinds = ", ".join(request.terms[i].loss.kind for i in group)
         details = "; ".join(relevant)
         raise ValueError(

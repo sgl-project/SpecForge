@@ -25,6 +25,8 @@ def _quantized_frozen_head_support(request, group):
     """
     precision = request.frozen_head_precision
     p = request.predictions
+    if len(group) != 1 or p.plan.terms[group[0]].output != "logits":
+        return "requires a single logits term"
     if request.materialized:
         raise ValueError(
             "frozen_head_precision cannot run after logits are already "
@@ -99,7 +101,7 @@ def _quantized_frozen_head_support(request, group):
 )
 def quantized_frozen_head_ce(request, group):
     """Project a frozen linear head in FP8/NVFP4 and compute CE (+ optional top-k)."""
-    index = group[0]
+    (index,) = group
     p = request.predictions
     weight, _ = p.projection.weight_and_bias()
     top_k = ce_output_options(request.requested_outputs)["top_k"]

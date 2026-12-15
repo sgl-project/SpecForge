@@ -211,7 +211,8 @@ class KernelChoiceTest(unittest.TestCase):
     """Unset kernel choices resolve once in build_bundle, following a resume."""
 
     @staticmethod
-    def _bundle(target, *, resume=None, training=None, **model):
+    def _bundle(target, *, device_type="cpu", resume=None, training=None, **model):
+        model.setdefault("use_liger_kernel", False)
         raw = run_config(
             target,
             draft_config(),
@@ -221,9 +222,15 @@ class KernelChoiceTest(unittest.TestCase):
         if resume is not None:
             raw.update(draft=None, initialization=None, resume=str(resume))
         run = resolve_run(Config.model_validate(raw))
-        return build_model_bundle(
-            run.config, algorithm=run.algorithm, topology=Topology()
-        )
+        with patch(
+            "specforge.training.assembly._device",
+            return_value=torch.device(device_type),
+        ):
+            return build_model_bundle(
+                run.config,
+                algorithm=run.algorithm,
+                topology=Topology(device_type=device_type),
+            )
 
     @staticmethod
     def _choices(bundle):
@@ -308,4 +315,31 @@ class KernelChoiceTest(unittest.TestCase):
                     )
                 ),
                 (False, False, False),
+            )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_split_context_attention_auto_enables_and_resumes_on_cuda(self):
+        with (
+            TemporaryDirectory() as temp,
+            patch(
+                "specforge.modeling.draft.layers.kernels.fused_qknorm_rope_unsupported",
+                return_value=None,
+            ),
+        ):
+            target = target_directory(Path(temp))
+            self.assertEqual(
+                self._choices(self._bundle(target, device_type="cuda")),
+                (True, True, True),
+            )
+            checkpoint = Path(temp) / "checkpoint"
+            initialize_draft(draft_config(), target=target).save_pretrained(checkpoint)
+            torch.save(
+                {"canonical_use_split_context_attention": True},
+                checkpoint / "training_state.pt",
+            )
+            self.assertEqual(
+                self._choices(
+                    self._bundle(target, device_type="cuda", resume=checkpoint)
+                ),
+                (False, True, True),
             )
