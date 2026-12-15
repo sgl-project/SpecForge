@@ -417,6 +417,273 @@ class OneStageShardedTokenizationTest(unittest.TestCase):
             self.assertIn("Current date: 2020-01-01.", last_decoded)
             self.assertIn("Knowledge cutoff: 2019-12-31.", last_decoded)
 
+    def test_spawn_multiprocessing_tokenizes_and_reuses_cache_across_num_proc(self):
+        script = """
+import json
+import tempfile
+from pathlib import Path
+from unittest import mock
+import multiprocess
+
+multiprocess.set_start_method("spawn", force=True)
+
+from specforge.data.cache import data_file_fingerprint, tokenized_dataset_cache_key
+from specforge.data.preprocessing import (
+    _uses_fork_multiprocessing,
+    build_eagle3_dataset_from_jsonl,
+)
+from tests.test_data.test_jsonl_sharding import _make_word_tokenizer
+
+assert not _uses_fork_multiprocessing()
+tokenizer = _make_word_tokenizer()
+rows = [
+    {
+        "conversations": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world ok"},
+        ]
+    },
+    {
+        "conversations": [
+            {"role": "user", "content": "run"},
+            {"role": "assistant", "content": "done"},
+        ]
+    },
+] * 40
+
+with tempfile.TemporaryDirectory() as root:
+    data_path = Path(root) / "spawn_sample.jsonl"
+    cache_dir = Path(root) / "spawn_cache"
+    with open(data_path, "w", encoding="utf-8") as stream:
+        for idx, row in enumerate(rows):
+            stream.write(json.dumps({**row, "pad": f"{idx}-" + ("x" * 1800)}) + "\\n")
+
+    cache_key = tokenized_dataset_cache_key(
+        data_path=data_path,
+        file_fingerprint=data_file_fingerprint(data_path),
+        target_model_path="test/model",
+        chat_template="qwen",
+        tokenizer=tokenizer,
+        max_length=32,
+        shuffle_seed=0,
+    )
+    cold = build_eagle3_dataset_from_jsonl(
+        data_path,
+        tokenizer=tokenizer,
+        chat_template="qwen",
+        max_length=32,
+        shuffle_seed=None,
+        num_proc=2,
+        cache_dir=cache_dir,
+        cache_key=cache_key,
+    )
+    assert len(cold) == len(rows)
+
+    with mock.patch(
+        "specforge.data.preprocessing.iter_json_shard_records",
+        side_effect=AssertionError("expected warm cache hit under spawn"),
+    ):
+        warm = build_eagle3_dataset_from_jsonl(
+            data_path,
+            tokenizer=tokenizer,
+            chat_template="qwen",
+            max_length=32,
+            shuffle_seed=None,
+            num_proc=1,
+            cache_dir=cache_dir,
+            cache_key=cache_key,
+        )
+    assert len(warm) == len(cold)
+    for i in range(len(cold)):
+        assert warm[i]["input_ids"].tolist() == cold[i]["input_ids"].tolist()
+        assert warm[i]["loss_mask"].tolist() == cold[i]["loss_mask"].tolist()
+"""
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        subprocess.run(
+            [sys.executable, "-c", script], cwd=str(REPO_ROOT), env=env, check=True
+        )
+
+    def test_preformatted_jsonl_matches_in_memory_and_validates_text_column(self):
+        tokenizer = _make_word_tokenizer()
+        valid_texts = [
+            "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\nworld ok<|im_end|>\n",
+            "<|im_start|>user\nrun<|im_end|>\n<|im_start|>assistant\nbash done<|im_end|>\n",
+        ] * 35
+
+        with tempfile.TemporaryDirectory() as root:
+            data_path = Path(root) / "preformatted.jsonl"
+            with open(data_path, "w", encoding="utf-8") as stream:
+                # Include an empty text record to verify empty-source skipping parity.
+                stream.write(json.dumps({"text": "", "pad": "x" * 2000}) + "\n")
+                for idx, text in enumerate(valid_texts):
+                    stream.write(
+                        json.dumps({"text": text, "pad": f"{idx}-" + ("x" * 2000)})
+                        + "\n"
+                    )
+
+            in_mem = datasets.Dataset.from_list(
+                [{"text": ""}] + [{"text": t} for t in valid_texts]
+            )
+            ref = build_eagle3_dataset(
+                in_mem,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=64,
+                is_preformatted=True,
+                shuffle_seed=None,
+                num_proc=1,
+            )
+            built = build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=64,
+                is_preformatted=True,
+                shuffle_seed=None,
+                num_proc=2,
+            )
+            self.assertEqual(len(built), len(valid_texts))
+            self.assertEqual(len(built), len(ref))
+            for i in range(len(ref)):
+                self.assertEqual(
+                    built[i]["input_ids"].tolist(), ref[i]["input_ids"].tolist()
+                )
+                self.assertEqual(
+                    built[i]["loss_mask"].tolist(), ref[i]["loss_mask"].tolist()
+                )
+
+            missing_text_path = Path(root) / "missing_text.jsonl"
+            missing_text_path.write_text(
+                json.dumps({"conversations": []}) + "\n", encoding="utf-8"
+            )
+            with self.assertRaises(datasets.exceptions.DatasetGenerationError) as ctx:
+                build_eagle3_dataset_from_jsonl(
+                    missing_text_path,
+                    tokenizer=tokenizer,
+                    chat_template="qwen",
+                    max_length=64,
+                    is_preformatted=True,
+                    num_proc=1,
+                )
+            self.assertIsInstance(ctx.exception.__cause__, ValueError)
+            self.assertIn("Expected 'text' column", str(ctx.exception.__cause__))
+
+    def test_multiprocess_fused_filters_and_fail_fast_malformed_tools(self):
+        from specforge.data.loss_mask import has_consecutive_supervised_tokens
+
+        tokenizer = _make_word_tokenizer()
+        short_row = {
+            "conversations": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "ok"},
+            ]
+        }
+        long_row = {
+            "conversations": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "world run bash edit done"},
+            ]
+        }
+        mixed_rows = [short_row, long_row] * 40
+
+        with tempfile.TemporaryDirectory() as root:
+            data_path = Path(root) / "filtered.jsonl"
+            cache_dir = Path(root) / "filtered_cache"
+            with open(data_path, "w", encoding="utf-8") as stream:
+                for idx, row in enumerate(mixed_rows):
+                    stream.write(
+                        json.dumps({**row, "pad": f"{idx}-" + ("x" * 1800)}) + "\n"
+                    )
+
+            in_mem = datasets.Dataset.from_list(mixed_rows)
+            ref = build_eagle3_dataset(
+                in_mem,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=64,
+                shuffle_seed=None,
+                num_proc=1,
+                minimum_valid_tokens=5,
+                loss_mask_filter=has_consecutive_supervised_tokens,
+            )
+            cache_key = tokenized_dataset_cache_key(
+                data_path=data_path,
+                file_fingerprint=data_file_fingerprint(data_path),
+                target_model_path="test/model",
+                chat_template="qwen",
+                tokenizer=tokenizer,
+                max_length=64,
+                shuffle_seed=0,
+            )
+            built = build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=64,
+                shuffle_seed=None,
+                num_proc=3,
+                cache_dir=cache_dir,
+                cache_key=cache_key,
+                minimum_valid_tokens=5,
+                loss_mask_filter=has_consecutive_supervised_tokens,
+            )
+            self.assertEqual(len(built), 40)
+            self.assertEqual(len(built), len(ref))
+            for i in range(len(ref)):
+                self.assertEqual(
+                    built[i]["input_ids"].tolist(), ref[i]["input_ids"].tolist()
+                )
+                self.assertEqual(
+                    built[i]["loss_mask"].tolist(), ref[i]["loss_mask"].tolist()
+                )
+
+            with mock.patch(
+                "specforge.data.preprocessing.iter_json_shard_records",
+                side_effect=AssertionError(
+                    "expected warm cache hit for filtered dataset"
+                ),
+            ):
+                warm = build_eagle3_dataset_from_jsonl(
+                    data_path,
+                    tokenizer=tokenizer,
+                    chat_template="qwen",
+                    max_length=64,
+                    shuffle_seed=None,
+                    num_proc=2,
+                    cache_dir=cache_dir,
+                    cache_key=cache_key,
+                    minimum_valid_tokens=5,
+                    loss_mask_filter=has_consecutive_supervised_tokens,
+                )
+            self.assertEqual(len(warm), 40)
+
+            # Malformed tools fields must fail fast with ValueError instead of
+            # silently degrading to tools=[].
+            bad_tools_cases = [
+                {"type": "function", "function": {"name": "bash"}},
+                "{invalid json",
+                json.dumps({"not": "a list"}),
+                123,
+            ]
+            for idx, bad_tools in enumerate(bad_tools_cases):
+                with self.subTest(bad_tools=bad_tools):
+                    bad_path = Path(root) / f"bad_tools_{idx}.jsonl"
+                    bad_path.write_text(
+                        json.dumps({**long_row, "tools": bad_tools}) + "\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(
+                        datasets.exceptions.DatasetGenerationError
+                    ) as ctx:
+                        build_eagle3_dataset_from_jsonl(
+                            bad_path,
+                            tokenizer=tokenizer,
+                            chat_template="qwen",
+                            max_length=64,
+                            num_proc=1,
+                        )
+                    self.assertIsInstance(ctx.exception.__cause__, ValueError)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -117,15 +117,18 @@ def _parse_tools_field(tool_item) -> List[Dict]:
     if isinstance(tool_item, str):
         try:
             parsed = json.loads(tool_item)
-        except json.JSONDecodeError:
-            warnings.warn(f"Failed to parse tools JSON string: {tool_item[:100]}...")
-            return []
-        if isinstance(parsed, list):
-            return parsed
-        warnings.warn(f"Unexpected parsed tools type: {type(parsed)}, using empty list")
-        return []
-    warnings.warn(f"Unexpected tools type: {type(tool_item)}, using empty list")
-    return []
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid JSON in 'tools' field: {tool_item[:100]!r}"
+            ) from exc
+        if not isinstance(parsed, list):
+            raise ValueError(
+                f"'tools' JSON must decode to a list, got {type(parsed).__name__}"
+            )
+        return parsed
+    raise ValueError(
+        f"'tools' must be a list or JSON-encoded list, got {type(tool_item).__name__}"
+    )
 
 
 def _resolve_cache_config(
@@ -283,13 +286,13 @@ def _tokenize_record(
 
 
 _FORK_TOKENIZER_STORE: Dict[str, Any] = {}
+_SPAWN_TOKENIZER_ENV_PREFIX = "SPECFORGE_WORKER_TOKENIZER_"
 
 
 def _uses_fork_multiprocessing() -> bool:
     import multiprocess
 
-    method = multiprocess.get_start_method(allow_none=True)
-    return method == "fork" or (method is None and sys.platform.startswith("linux"))
+    return multiprocess.get_context().get_start_method() == "fork"
 
 
 def _tokenizer_slot_digest(
@@ -318,35 +321,53 @@ def _bind_worker_tokenizer(
     cache_key: Optional[str],
     use_disk_cache: bool,
 ):
-    """Share ``tokenizer`` with forked workers via COW memory instead of N x dill.dumps.
+    """Share ``tokenizer`` with workers without embedding multi-MiB blobs in ``gen_kwargs``.
 
-    Large fast tokenizers serialize to ~10+ MiB under ``dill``, costing ~1.5-2s
-    per worker job in ``multiprocess.Pool`` and another ~1.5s inside
-    ``datasets.fingerprint.Hasher``. Storing the live instance in a module dict
-    resolved dynamically via ``sys.modules`` avoids hashing or pickling the
-    tokenizer on ``fork`` while falling back to a single ``dill.dumps`` blob on
-    ``spawn`` platforms.
+    On ``fork`` (or single-process execution), workers read the live instance directly
+    from ``_FORK_TOKENIZER_STORE`` via copy-on-write memory. On ``spawn`` / ``forkserver``
+    with ``effective_num_proc > 1``, the tokenizer is serialized once to a temporary file
+    referenced via environment variable so ``gen_kwargs`` always carries only the
+    deterministic ``slot_key`` string—preserving identical cache fingerprints across
+    ``num_proc`` values and start methods.
     """
     slot_key = _tokenizer_slot_digest(
         tokenizer, cache_key=cache_key, deterministic=use_disk_cache
     )
-    can_share_in_memory = effective_num_proc is None or _uses_fork_multiprocessing()
-    payload = None
-    if not can_share_in_memory:
+    needs_spawn_file = (
+        effective_num_proc is not None
+        and effective_num_proc > 1
+        and not _uses_fork_multiprocessing()
+    )
+    env_key = f"{_SPAWN_TOKENIZER_ENV_PREFIX}{slot_key}"
+    payload_path: Optional[str] = None
+    if needs_spawn_file:
+        import tempfile
+
         import dill
 
-        payload = dill.dumps(tokenizer)
+        fd, payload_path = tempfile.mkstemp(prefix="specforge_tok_", suffix=".dill")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                dill.dump(tokenizer, handle)
+        except BaseException:
+            if os.path.exists(payload_path):
+                os.unlink(payload_path)
+            raise
+        os.environ[env_key] = payload_path
 
     _FORK_TOKENIZER_STORE[slot_key] = tokenizer
     try:
-        yield (slot_key, payload)
+        yield slot_key
     finally:
         _FORK_TOKENIZER_STORE.pop(slot_key, None)
+        os.environ.pop(env_key, None)
+        if payload_path is not None and os.path.exists(payload_path):
+            os.unlink(payload_path)
 
 
 def _tokenize_json_shards_generator(
     shards: List[JsonShard],
-    tokenizer_ref: Tuple[str, Optional[bytes]],
+    tokenizer_slot: str,
     chat_template_name: str,
     max_length: int,
     is_preformatted: bool,
@@ -356,13 +377,15 @@ def _tokenize_json_shards_generator(
     cache_key: Optional[str],
 ):
     del cache_key
-    slot_key, serialized_tokenizer = tokenizer_ref
     store = sys.modules[__name__].__dict__["_FORK_TOKENIZER_STORE"]
-    tokenizer = store.get(slot_key)
+    tokenizer = store.get(tokenizer_slot)
     if tokenizer is None:
         import dill
 
-        tokenizer = dill.loads(serialized_tokenizer)
+        payload_path = os.environ[f"{_SPAWN_TOKENIZER_ENV_PREFIX}{tokenizer_slot}"]
+        with open(payload_path, "rb") as handle:
+            tokenizer = dill.load(handle)
+        store[tokenizer_slot] = tokenizer
 
     template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template_name)
     accepted_columns = _accepted_dataset_columns(template)
@@ -450,12 +473,12 @@ def build_eagle3_dataset_from_jsonl(
         effective_num_proc=effective_num_proc,
         cache_key=cache_key if use_disk_cache else None,
         use_disk_cache=use_disk_cache,
-    ) as tokenizer_ref:
+    ) as tokenizer_slot:
         dataset = HFDataset.from_generator(
             generator=_tokenize_json_shards_generator,
             gen_kwargs={
                 "shards": shards,
-                "tokenizer_ref": tokenizer_ref,
+                "tokenizer_slot": tokenizer_slot,
                 "chat_template_name": chat_template,
                 "max_length": max_length,
                 "is_preformatted": bool(is_preformatted),
