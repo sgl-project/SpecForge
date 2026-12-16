@@ -35,10 +35,10 @@ flowchart LR
     TW["TargetWeights<br/>(embed_tokens & lm_head)"]
   end
 
-  subgraph INGEST["Modality Boundary (NEW thin layer)"]
-    MR["ModalityRegistry<br/>(text | audio | omni | custom)"]
-    MA["ModalityInputAdapter<br/>(JSON-safe PromptTask + Server Request)"]
-    MR --> MA
+  subgraph INGEST["Modality Boundary (NEW thin composable layer)"]
+    MR["ModalityRegistry<br/>(text | composable MultimodalInputAdapter)"]
+    MH["MediaHandlers<br/>(image | audio | video)"]
+    MR --> MH
   end
 
   subgraph CTRL["Control Plane (UNCHANGED, no tensors)"]
@@ -62,7 +62,7 @@ flowchart LR
     TR["Trainer -> DataParallelRunner -> ObjectiveModel -> DraftModel"]
   end
 
-  MA --> PT --> SRV
+  MH --> PT --> SRV
   EXP -->|hidden_states + expanded input_ids + loss_mask| FS
   EXP -->|metadata only| SR --> FDL
   TL --> TR
@@ -95,22 +95,39 @@ Inspection of the current codebase reveals that most of the scaffolding (`model.
 
 To keep the codebase small, testable, and easy to extend, we introduce **four thin abstractions** and explicitly forbid abstractions everywhere else.
 
-### Abstraction 1: Orthogonal `ModalityRegistry` (Decouple $M \times N \to M + N$)
+### Abstraction 1: Orthogonal `ModalityRegistry` + Composable `MediaHandler`s (Decouple $M \times N \to M + N$)
 
-**Location**: `specforge/data/modalities/` (new lightweight package: `protocol.py`, `registry.py`, `text.py`, `audio.py`, `omni.py`).
+**Location**: `specforge/data/modalities/` (new lightweight package: `protocol.py`, `registry.py`, `text.py`, `multimodal.py`, plus composable `media/{image,audio,video}.py`).
 
-**Problem solved**: Algorithms (`dflash`, `dflash2`, `eagle3`, `dspark`, `mtp`, ...) only care about **what token-aligned tensors exist** (`input_ids`, `aux_hidden_states`, `last_hidden_states`, `loss_mask`, optional `position_ids`). They do not care whether the prompt came from text, audio, or video.
+**Problem solved**:
+1. Algorithms (`dflash`, `dflash2`, `eagle3`, `dspark`, `mtp`, ...) only care about **what token-aligned tensors exist** (`input_ids`, `aux_hidden_states`, `last_hidden_states`, `loss_mask`, optional `position_ids`). They do not care whether the prompt came from text, image, audio, or video.
+2. Mutually exclusive modality adapters (`text | image | audio | video`) cannot represent Omni samples that mix `video + audio + text` in one turn, while a monolithic `omni.py` mixes unrelated media validation rules.
 
-**Design**:
-- Promote `ServerInputAdapter` (currently in `specforge/algorithms/common/providers.py`) into a shared **`ModalityInputAdapter`** protocol registered by modality name (`"text"`, `"audio"`, `"omni"`, or plugin-registered custom names) in a global `MODALITY_REGISTRY`.
-- `AlgorithmSpec` declares the **tensor contract** it requires (`required_tensors`, `optional_tensors`, `allowed_target_representations`) rather than duplicating modality-specific `FeatureContract` entries per algorithm.
-- `ModalityInputAdapter` owns exactly four concerns:
-  1. `load_input_tools(cfg)` — loads tokenizer / lightweight chat template or processor metadata (no model weights).
-  2. `prepare_prompts(cfg, input_tools, *, draft_config) -> list[dict]` — validates dataset rows and emits JSON-safe `PromptTask.payload` dicts (passing `assert_no_tensors`).
-  3. `build_request_inputs(tasks, *, backend) -> Mapping[str, Any]` — formats model-input fields for the target capture backend (`sglang` `/generate` or `vllm` `/v1/completions` / `/v1/chat/completions`), never touching runtime-owned keys (`sampling_params`, `spec_capture`, `extra_key`).
-  4. `build_loss_mask(expanded_input_ids, task, input_tools) -> list[int]` — constructs/verifies the aligned `loss_mask` after placeholder expansion (all audio/media placeholder tokens and user prompt tokens masked to `0`; assistant transcription/response spans set to `1`).
+**Design (Two Skeleton Paths + Composable Media Handlers)**:
+- Promote `ServerInputAdapter` (currently in `specforge/algorithms/common/providers.py`) into a shared **`ModalityInputAdapter`** protocol registered in `MODALITY_REGISTRY`, orthogonal to `AlgorithmRegistry`.
+- Keep exactly **two skeleton implementations**:
+  1. **`TextInputAdapter`** (`expansion_authority="client"`): zero-overhead fast path for pure text.
+  2. **`MultimodalInputAdapter`** (`expansion_authority="server"`): single shared engine for server-authoritative expansion, request assembly, and `loss_mask` alignment across both Online Producer and Offline `scripts/prepare_hidden_states.py`.
+- Split media-specific concerns into small, independent **`MediaHandler`** components composed by `MultimodalInputAdapter`:
+  - `media/image.py` (`ImageMediaHandler`): image URI/path validation & `image_data` field mapping.
+  - `media/audio.py` (`AudioMediaHandler`): audio URI/path validation, flat ASR dataset normalization (`{"audio", "transcript"}`), & `audio_data` field mapping.
+  - `media/video.py` (`VideoMediaHandler`): video URI/frame-list validation & `video_data` field mapping.
+- Config presets map cleanly to handler sets (backward-compatible with `model.input_modality` and extensible to explicit lists):
+  - `text` → `TextInputAdapter`
+  - `audio` (`[text, audio]`) → `MultimodalInputAdapter(handlers=[audio])` (ASR: Fun-ASR-Nano, Qwen3-ASR)
+  - `vision` (`[text, image]`) → `MultimodalInputAdapter(handlers=[image])` (VLM: Qwen3-VL)
+  - `omni` (`[text, image, audio, video]`) → `MultimodalInputAdapter(handlers=[image, audio, video])` (Omni: Qwen3-Omni)
 
 ```python
+class MediaHandler(Protocol):
+    media_type: Literal["image", "audio", "video"]
+
+    def validate_and_normalize(self, item: Mapping[str, Any], cfg: Config) -> dict[str, Any]: ...
+    def attach_request_fields(
+        self, payload: dict[str, Any], media_items: Sequence[dict[str, Any]], *, backend: Literal["sglang", "vllm"]
+    ) -> None: ...
+
+
 class ModalityInputAdapter(Protocol):
     name: str
     # "client": client supplies final input_ids & loss_mask up front (text default)
@@ -133,9 +150,10 @@ class ModalityInputAdapter(Protocol):
 ```
 
 **Why this is maintainable**:
-- Adding a new draft algorithm automatically works for `text`, `audio`, and `omni`.
-- Adding a new modality (e.g., `audio` or a custom enterprise speech format) automatically works for DFlash, DFlash2, EAGLE-3, DSpark, Domino, and MTP, in both online and offline modes.
-- External plugins (`specforge/plugins.py`) can register a custom modality adapter via entry points without touching SpecForge core.
+- Adding a new draft algorithm automatically works for `text`, `audio`, `vision`, and `omni`.
+- `image`, `audio`, and `video` logic stay isolated in small, independently unit-tested handlers without duplicating server-expansion or `loss_mask` alignment code.
+- Any multimodal combination (`audio + image`, `video + audio`, full `omni`) is pure composition with zero new adapter classes.
+- External plugins (`specforge/plugins.py`) can register a custom `MediaHandler` or `ModalityInputAdapter` via entry points without touching SpecForge core.
 
 ---
 
@@ -232,9 +250,9 @@ Use this 5-step checklist to add any new ASR or Omni target model:
      - Otherwise, set `model.target_text_config_path` in the run YAML.
      - If `embed_tokens` / `lm_head` keys are non-standard, set `model.embedding_key` and `model.lm_head_key` in the run YAML (or add common prefixes to `_TARGET_KEYS` in `specforge/checkpoint/target.py`).
 
-3. **Select or Register a `ModalityInputAdapter`**
-   - **Standard OpenAI-style audio/omni chat format**: Reuse built-in `model.input_modality: audio` or `model.input_modality: omni` (zero Python code).
-   - **Custom dataset schema or non-standard server request format**: Implement a small `ModalityInputAdapter` (~50–100 lines) and register it in `MODALITY_REGISTRY` (or via a SpecForge plugin entry point).
+3. **Select Composable Media Handlers or Register a Custom One**
+   - **Standard OpenAI-style audio/vision/omni chat format**: Reuse built-in `model.input_modality: audio` (`[text, audio]`), `vision` (`[text, image]`), or `omni` (`[text, image, audio, video]`) — all powered by the single `MultimodalInputAdapter` (zero Python code).
+   - **Custom dataset schema or media field**: Implement a small `MediaHandler` (~30–60 lines) and register it without duplicating expansion or `loss_mask` logic.
 
 4. **Author a Draft Preset YAML**
    - Add a canonical draft preset under `specforge/config/draft/presets/<model>-<algo>.yaml` (matching target `hidden_size`, `vocab_size`, `target_layer_ids`, and `block_size`).
@@ -339,8 +357,8 @@ Keeping implementation incremental ensures every PR is small, reviewable, and in
 
 | Phase | Scope | Key Files |
 |---|---|---|
-| **PR 0 (This Draft PR)** | Architecture & extensibility design doc | `docs/asr_omni_design.md` |
+| **PR 0 (This Draft PR)** | Architecture & extensibility design doc + interactive HTML diagram | `docs/asr_omni_design.md`, `docs/asr_omni_design.html` |
 | **PR 1: Target Layout Resolver** | Unify `resolve_target_text_config`, add `model.target_text_config_path`, extend `_TARGET_KEYS` for `thinker.*` / `llm.*` | `specforge/checkpoint/resolve.py`, `specforge/checkpoint/target.py`, `specforge/config/schema.py` |
-| **PR 2: Orthogonal `ModalityRegistry`** | Extract `ModalityInputAdapter` out of per-algorithm registration; unify online producer & `scripts/prepare_hidden_states.py` | `specforge/data/modalities/`, `specforge/application/`, `specforge/training/assembly.py`, `scripts/prepare_hidden_states.py` |
+| **PR 2: Orthogonal `ModalityRegistry` + `MultimodalInputAdapter`** | Extract `ModalityInputAdapter` out of per-algorithm registration; unify online producer & `scripts/prepare_hidden_states.py` | `specforge/data/modalities/`, `specforge/application/`, `specforge/training/assembly.py`, `scripts/prepare_hidden_states.py` |
 | **PR 3: Server-Authoritative Expansion** | Support `expansion_authority="server"` in `SGLangServerCaptureAdapter`, `OfflineCaptureClient`, and `VllmOfflineCaptureClient`, plus aligned `loss_mask` & optional `position_ids` | `specforge/inference/adapters/server_capture.py`, `specforge/offline_capture/`, `specforge/inference/capture.py` |
-| **PR 4: Built-in `audio`/`omni` Adapters & Presets** | Ship `audio` and `omni` adapters, presets & recipes for `Qwen3-Omni-30B-A3B-Instruct` and `Fun-ASR-Nano` | `specforge/data/modalities/audio.py`, `specforge/data/modalities/omni.py`, `specforge/config/draft/presets/`, `docs/recipes/` |
+| **PR 4: Composable `MediaHandler`s (`image`/`audio`/`video`) & Presets** | Ship `media/{image,audio,video}.py`, presets & recipes for `Qwen3-Omni-30B-A3B-Instruct` and `Fun-ASR-Nano` | `specforge/data/modalities/media/`, `specforge/config/draft/presets/`, `docs/recipes/` |

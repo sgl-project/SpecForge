@@ -359,18 +359,18 @@
           <g class="svg-node selected" data-id="modality-registry" data-kind="new" data-path="all,online,offline">
             <rect class="box" x="28" y="176" width="212" height="170" rx="12" fill="#231438" stroke="#a855f7" stroke-width="2"/>
             <text x="42" y="199" fill="#d8b4fe" font-size="10.5" font-weight="700">NEW ② · data/modalities/</text>
-            <text x="42" y="224" fill="#ffffff" font-size="15" font-weight="700">ModalityRegistry</text>
-            <text x="42" y="244" fill="#cbd5e1" font-size="11.5">正交于 AlgorithmRegistry</text>
-            <!-- inner pills -->
-            <rect x="42" y="258" width="52" height="22" rx="6" fill="#3b1d61" stroke="#a855f7"/>
-            <text x="68" y="273" text-anchor="middle" fill="#f3e8ff" font-size="11">text</text>
-            <rect x="100" y="258" width="58" height="22" rx="6" fill="#3b1d61" stroke="#a855f7"/>
-            <text x="129" y="273" text-anchor="middle" fill="#f3e8ff" font-size="11">audio</text>
-            <rect x="164" y="258" width="60" height="22" rx="6" fill="#3b1d61" stroke="#a855f7"/>
-            <text x="194" y="273" text-anchor="middle" fill="#f3e8ff" font-size="11">omni</text>
-            <text x="42" y="305" fill="#d8b4fe" font-size="11">• prepare_prompts()</text>
-            <text x="42" y="322" fill="#d8b4fe" font-size="11">• build_request_inputs()</text>
-            <text x="42" y="338" fill="#d8b4fe" font-size="11">• align_loss_mask()</text>
+            <text x="42" y="222" fill="#ffffff" font-size="14.5" font-weight="700">MultimodalInputAdapter</text>
+            <text x="42" y="241" fill="#cbd5e1" font-size="11">2 骨架 (text / mm) + 组合 Handler</text>
+            <!-- inner media handler pills -->
+            <rect x="42" y="254" width="56" height="22" rx="6" fill="#3b1d61" stroke="#a855f7"/>
+            <text x="70" y="269" text-anchor="middle" fill="#f3e8ff" font-size="11">image</text>
+            <rect x="104" y="254" width="56" height="22" rx="6" fill="#3b1d61" stroke="#a855f7"/>
+            <text x="132" y="269" text-anchor="middle" fill="#f3e8ff" font-size="11">audio</text>
+            <rect x="166" y="254" width="58" height="22" rx="6" fill="#3b1d61" stroke="#a855f7"/>
+            <text x="195" y="269" text-anchor="middle" fill="#f3e8ff" font-size="11">video</text>
+            <text x="42" y="298" fill="#cbd5e1" font-size="10.5">audio=[audio] · omni=[i,a,v]</text>
+            <text x="42" y="317" fill="#d8b4fe" font-size="11">• prepare_prompts()</text>
+            <text x="42" y="334" fill="#d8b4fe" font-size="11">• build_request_inputs()</text>
           </g>
 
           <!-- Offline Entry unifying box -->
@@ -503,8 +503,8 @@
       <div class="detail-bar" id="detailBar">
         <div class="detail-left">
           <span class="pill pill-new" id="dPill">NEW ②</span>
-          <span class="detail-title" id="dTitle">ModalityRegistry（正交模态注册表）</span>
-          <span class="detail-desc" id="dDesc">将 ServerInputAdapter 从算法注册中剥离，实现 Modality(M) × Algorithm(N) 自动正交组合。</span>
+          <span class="detail-title" id="dTitle">MultimodalInputAdapter + 可组合 MediaHandlers</span>
+          <span class="detail-desc" id="dDesc">2 套骨架 (text / multimodal) + 独立 image/audio/video Handler，自由组合 ASR/VLM/Omni 且与算法正交。</span>
         </div>
         <div class="detail-files" id="dFiles">
           <span class="chip">specforge/data/modalities/</span>
@@ -570,27 +570,31 @@
           <span class="pill pill-same">O(M + N) 扩展</span>
         </div>
         <svg viewBox="0 0 560 220" width="100%" height="auto">
-          <!-- Modalities -->
-          <rect x="16" y="24" width="90" height="36" rx="8" fill="#231438" stroke="#a855f7"/>
-          <text x="61" y="47" text-anchor="middle" fill="#f3e8ff" font-size="12">text</text>
-          <rect x="16" y="92" width="90" height="36" rx="8" fill="#231438" stroke="#a855f7"/>
-          <text x="61" y="115" text-anchor="middle" fill="#f3e8ff" font-size="12">audio</text>
-          <rect x="16" y="160" width="90" height="36" rx="8" fill="#231438" stroke="#a855f7"/>
-          <text x="61" y="183" text-anchor="middle" fill="#f3e8ff" font-size="12">omni</text>
+          <!-- Composable Media Handlers -->
+          <rect x="16" y="18" width="90" height="34" rx="8" fill="#231438" stroke="#a855f7"/>
+          <text x="61" y="39" text-anchor="middle" fill="#f3e8ff" font-size="12">text (fast)</text>
+          <rect x="16" y="68" width="90" height="34" rx="8" fill="#231438" stroke="#a855f7"/>
+          <text x="61" y="89" text-anchor="middle" fill="#f3e8ff" font-size="12">image</text>
+          <rect x="16" y="118" width="90" height="34" rx="8" fill="#231438" stroke="#a855f7"/>
+          <text x="61" y="139" text-anchor="middle" fill="#f3e8ff" font-size="12">audio</text>
+          <rect x="16" y="168" width="90" height="34" rx="8" fill="#231438" stroke="#a855f7"/>
+          <text x="61" y="189" text-anchor="middle" fill="#f3e8ff" font-size="12">video</text>
 
           <!-- Clean Bus -->
           <rect x="152" y="24" width="96" height="172" rx="10" fill="#0f253d" stroke="#38bdf8" stroke-width="2"/>
-          <text x="200" y="88" text-anchor="middle" fill="#7dd3fc" font-size="12" font-weight="700">统一张量契约</text>
-          <text x="200" y="108" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">input_ids</text>
-          <text x="200" y="124" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">hidden_states</text>
-          <text x="200" y="140" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">loss_mask</text>
-          <text x="200" y="156" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="monospace">(position_ids)</text>
+          <text x="200" y="76" text-anchor="middle" fill="#7dd3fc" font-size="11.5" font-weight="700">Multimodal</text>
+          <text x="200" y="92" text-anchor="middle" fill="#7dd3fc" font-size="11.5" font-weight="700">统一契约总线</text>
+          <text x="200" y="114" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">input_ids</text>
+          <text x="200" y="130" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">hidden_states</text>
+          <text x="200" y="146" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">loss_mask</text>
+          <text x="200" y="162" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="monospace">(position_ids)</text>
 
           <!-- Clean lines in -->
           <g stroke="#c084fc" stroke-width="2">
-            <line x1="106" y1="42" x2="152" y2="42"/>
-            <line x1="106" y1="110" x2="152" y2="110"/>
-            <line x1="106" y1="178" x2="152" y2="178"/>
+            <line x1="106" y1="35" x2="152" y2="35"/>
+            <line x1="106" y1="85" x2="152" y2="85"/>
+            <line x1="106" y1="135" x2="152" y2="135"/>
+            <line x1="106" y1="185" x2="152" y2="185"/>
           </g>
 
           <!-- Clean lines out -->
@@ -631,10 +635,10 @@
     <div class="diff-grid">
       <div class="diff-col">
         <h3><span>新增模块</span><span class="pill pill-new">NEW · PR 2 &amp; 4</span></h3>
-        <div class="file-row"><code>data/modalities/protocol.py</code><span>ModalityInputAdapter 协议</span></div>
+        <div class="file-row"><code>data/modalities/protocol.py</code><span>Adapter &amp; MediaHandler 协议</span></div>
         <div class="file-row"><code>data/modalities/registry.py</code><span>正交 MODALITY_REGISTRY</span></div>
-        <div class="file-row"><code>data/modalities/audio.py</code><span>ASR 音频输入与 Mask 对齐</span></div>
-        <div class="file-row"><code>data/modalities/omni.py</code><span>Qwen3-Omni 多模态输入</span></div>
+        <div class="file-row"><code>data/modalities/multimodal.py</code><span>统一多模态骨架（展开+对齐）</span></div>
+        <div class="file-row"><code>data/modalities/media/{image,audio,video}.py</code><span>3 个独立可组合 Handler</span></div>
         <div class="file-row"><code>config/draft/presets/*.yaml</code><span>Qwen3-Omni / Fun-ASR 预设</span></div>
       </div>
 
@@ -667,10 +671,10 @@
         files: ["specforge/checkpoint/resolve.py", "specforge/checkpoint/target.py", "specforge/config/schema.py"]
       },
       "modality-registry": {
-        pill: "NEW ② · PR 2", cls: "pill-new",
-        title: "ModalityRegistry（正交模态注册表）",
-        desc: "将 ServerInputAdapter 从算法注册中剥离，实现 Modality(M) × Algorithm(N) 自动正交组合，避免 M×N 样板代码爆炸。",
-        files: ["specforge/data/modalities/", "specforge/application/planning.py", "specforge/training/assembly.py"]
+        pill: "NEW ② · PR 2 & 4", cls: "pill-new",
+        title: "MultimodalInputAdapter + 可组合 MediaHandlers",
+        desc: "骨架仅 2 条（text 快速路径 + 统一 MultimodalInputAdapter），底层拆出 image / audio / video 3 个独立小 Handler 自由组合 ASR/VLM/Omni，并与算法正交。",
+        files: ["specforge/data/modalities/multimodal.py", "specforge/data/modalities/media/{image,audio,video}.py", "specforge/application/planning.py"]
       },
       "offline-unify": {
         pill: "MODIFIED ③ · PR 2", cls: "pill-mod",
