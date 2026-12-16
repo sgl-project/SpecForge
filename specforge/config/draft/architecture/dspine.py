@@ -18,8 +18,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, kw_only=True)
 class AdjacentInjectionSpec:
-    transfer_rank: int
-    message_size: int
+    transfer_rank: int  # Low-rank transfer bottleneck width passed between adjacent positions across depth.
+    message_size: int  # Intermediate projected message width of the adjacent causal injection module.
 
     def __post_init__(self):
         positive_int("injection.transfer_rank", self.transfer_rank)
@@ -28,9 +28,9 @@ class AdjacentInjectionSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class DSpineSpec(ArchitectureSpec):
-    block: AnchoredBlockSpec
-    target_features: TargetFeatureSpec
-    injection: AdjacentInjectionSpec
+    block: AnchoredBlockSpec  # Anchored block size and label-shift protocol.
+    target_features: TargetFeatureSpec  # Captured target layer taps and mask token ID.
+    injection: AdjacentInjectionSpec  # Adjacent causal inter-layer injection widths.
 
     def __post_init__(self):
         validate_anchored_inputs(self.block, self.target_features)

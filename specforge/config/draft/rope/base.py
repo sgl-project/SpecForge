@@ -22,9 +22,9 @@ class RopeSpec(ABC):
 
 @dataclass(frozen=True, kw_only=True)
 class RotarySpec(RopeSpec):
-    rope_theta: float
-    partial_rotary_factor: float
-    interleaved: bool
+    rope_theta: float  # Base period theta used to compute inverse rotary frequencies.
+    partial_rotary_factor: float  # Fraction of each head's rotary input width that receives RoPE in (0, 1].
+    interleaved: bool  # Pair adjacent even/odd dimensions (true) instead of split-half dimensions (false).
 
     def __post_init__(self):
         boolean("interleaved", self.interleaved)

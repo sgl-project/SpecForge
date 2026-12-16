@@ -18,18 +18,18 @@ class GQASpec(AttentionSpec):
             flags.add("causal")
         return frozenset(flags)
 
-    num_attention_heads: int
-    num_key_value_heads: int
-    head_dim: int
-    qk_norm: bool
-    attention_bias: bool
-    output_gate: bool
-    is_causal: bool
-    sliding_window: int | None
-    attention_dropout: float
-    qk_norm_position: str
-    qk_norm_scope: str
-    qk_norm_config: NormSpec | None
+    num_attention_heads: int  # Total number of query attention heads (must be divisible by num_key_value_heads).
+    num_key_value_heads: int  # Number of KV heads (equals num_attention_heads in MHA).
+    head_dim: int  # Per-head projection width.
+    qk_norm: bool  # Apply normalization to query and key projections.
+    attention_bias: bool  # Include learnable biases on Q, K, V, and O projections.
+    output_gate: bool  # Multiply attention output by a learned sigmoid gate before the output projection.
+    is_causal: bool  # Apply a causal mask so tokens only attend to current and earlier positions.
+    sliding_window: int | None  # Optional per-token sliding-window attention width.
+    attention_dropout: float  # Attention dropout probability in [0, 1) for training.
+    qk_norm_position: str  # Apply Q/K normalization before_rope or after_rope (requires qk_norm=true).
+    qk_norm_scope: str  # Normalize each head independently (head) or across the full projection (projection).
+    qk_norm_config: NormSpec | None  # Optional custom norm for Q/K normalization.
 
     def __post_init__(self):
         super().__post_init__()

@@ -16,8 +16,8 @@ from .eagle_fusion import (
 class RetrievalHeadSpec:
     """Low-rank candidate retrieval head for full-vocabulary serving export."""
 
-    rank: int
-    num_candidates: int
+    rank: int  # Truncated SVD rank of the low-rank candidate retrieval projection.
+    num_candidates: int  # Number of top candidate token IDs retrieved and rescored by the dense lm_head.
 
     def __post_init__(self):
         positive_int("rank", self.rank)
@@ -26,12 +26,12 @@ class RetrievalHeadSpec:
 
 @dataclass(frozen=True, kw_only=True)
 class Eagle3Spec(ArchitectureSpec):
-    target_features: AuxiliaryFeatureSpec
-    normalize_features: bool
-    norm_output: bool
-    attention_fusion: bool
-    post_mlp_norm: bool
-    retrieval_head: RetrievalHeadSpec | None
+    target_features: AuxiliaryFeatureSpec  # Target auxiliary hidden layers concatenated and fused at the draft input.
+    normalize_features: bool  # Apply RMSNorm to fused target features before entering the decoder layer.
+    norm_output: bool  # Apply final_norm to the recurrent output fed both to lm_head and the next rollout step.
+    attention_fusion: bool  # Project concatenated [Norm(embed), Norm(hidden)] from 2H to H via eh_proj (EAGLE4).
+    post_mlp_norm: bool  # Normalize the recurrent state with a separate post_mlp_layernorm (requires norm_output=false).
+    retrieval_head: RetrievalHeadSpec | None  # Optional SVD low-rank retrieval head.
 
     def __post_init__(self):
         if type(self.target_features) is not AuxiliaryFeatureSpec:

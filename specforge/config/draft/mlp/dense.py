@@ -17,8 +17,8 @@ SUPPORTED_ACTIVATIONS = frozenset(
 class DenseFFNSpec(FFNSpec):
     type: ClassVar[str] = "dense"
 
-    intermediate_size: int
-    hidden_act: str
+    intermediate_size: int  # Hidden width of the feed-forward intermediate projection.
+    hidden_act: str  # Elementwise activation function (silu, swish, gelu, gelu_pytorch_tanh, or relu).
 
     def __post_init__(self):
         positive_int("intermediate_size", self.intermediate_size)

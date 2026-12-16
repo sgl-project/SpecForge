@@ -19,17 +19,17 @@ class DeepseekV4AttentionSpec(AttentionSpec):
             flags.add("causal")
         return frozenset(flags)
 
-    num_attention_heads: int
-    head_dim: int
-    qk_rope_head_dim: int
-    q_lora_rank: int
-    o_groups: int
-    o_lora_rank: int
+    num_attention_heads: int  # Total number of query heads sharing the single KV head (divisible by o_groups).
+    head_dim: int  # Per-head width shared by queries and the single key/value head.
+    qk_rope_head_dim: int  # Even width of the trailing rotary slice on each head.
+    q_lora_rank: int  # Low-rank query bottleneck width between q_a_proj and q_b_proj.
+    o_groups: int  # Number of block-diagonal head groups in the grouped output projection o_a_proj.
+    o_lora_rank: int  # Per-group low-rank width produced by o_a_proj before o_b_proj.
     # DeepSeek-V4 normalizes each query head without a weight; V4.1 does not.
     q_head_norm: bool
-    is_causal: bool
-    sliding_window: int | None
-    attention_dropout: float
+    is_causal: bool  # Apply a causal mask across positions.
+    sliding_window: int | None  # Optional per-token sliding-window attention width.
+    attention_dropout: float  # Attention dropout probability in [0, 1) for training.
 
     def __post_init__(self):
         super().__post_init__()

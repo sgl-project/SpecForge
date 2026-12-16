@@ -16,13 +16,13 @@ from .mtp_conditioning import (
 
 @dataclass(frozen=True, kw_only=True)
 class DFlash2Spec(ArchitectureSpec):
-    block: AnchoredBlockSpec
-    target_features: TargetFeatureSpec
-    mtp: MTPConditioningSpec | None
-    selector_rank: int
-    selector_top_k: int
-    output_multiplier: float
-    final_logit_softcapping: float | None
+    block: AnchoredBlockSpec  # Anchored block size and label-shift protocol.
+    target_features: TargetFeatureSpec  # Captured target layer taps and mask token ID.
+    mtp: MTPConditioningSpec | None  # Optional target native MTP head conditioning.
+    selector_rank: int  # Bottleneck rank of DFlash2's top-k candidate selector head.
+    selector_top_k: int  # Number of top draft vocabulary candidates scored per slot by the selector head.
+    output_multiplier: float  # Positive scalar multiplier on draft output logits.
+    final_logit_softcapping: float | None  # Optional tanh softcap on final logits.
 
     def __post_init__(self):
         validate_anchored_inputs(self.block, self.target_features)

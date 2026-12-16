@@ -10,8 +10,8 @@ from .base import RotarySpec
 @dataclass(frozen=True, kw_only=True)
 class DynamicNTKRoPESpec(RotarySpec):
     rope_type: ClassVar[str] = "dynamic"
-    factor: float
-    original_max_position_embeddings: int
+    factor: float  # NTK frequency scaling factor (> 0).
+    original_max_position_embeddings: int  # Base context length before NTK extension.
 
     def __post_init__(self):
         super().__post_init__()

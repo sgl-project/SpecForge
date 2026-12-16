@@ -11,13 +11,13 @@ from .base import RotarySpec
 @dataclass(frozen=True, kw_only=True)
 class YaRNSpec(RotarySpec):
     rope_type: ClassVar[str] = "yarn"
-    factor: float
-    original_max_position_embeddings: int
-    attention_factor: float
-    beta_fast: float
-    beta_slow: float
-    truncate: bool
-    mscale_all_dim: float
+    factor: float  # Context extension scaling factor.
+    original_max_position_embeddings: int  # Base context length before YaRN extension.
+    attention_factor: float  # Amplitude multiplier on rotary cosine and sine tables.
+    beta_fast: float  # Fast-rotation ramp boundary for high-frequency extrapolation.
+    beta_slow: float  # Slow-rotation ramp boundary for low-frequency interpolation.
+    truncate: bool  # Truncate YaRN ramp boundary indices to integers.
+    mscale_all_dim: float  # Non-negative MLA full-score attention scaling coefficient.
 
     def __post_init__(self):
         super().__post_init__()

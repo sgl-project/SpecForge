@@ -8,10 +8,10 @@ from ._validation import nonempty_string, positive_number
 
 @dataclass(frozen=True, kw_only=True)
 class LayerSpec:
-    attention: str
-    mlp: str
-    sublayer_conv: str | None = None
-    mlp_output_clip: float | None = None
+    attention: str  # Attention entry name in attention_configs used by this layer.
+    mlp: str  # Name of the FFN or MoE entry in mlp_configs used by this layer.
+    sublayer_conv: str | None = None  # Optional conv_configs entry name (DFlash2).
+    mlp_output_clip: float | None = None  # Optional symmetric magnitude cap on MLP.
 
     def __post_init__(self):
         nonempty_string("attention", self.attention)

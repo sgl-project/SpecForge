@@ -16,7 +16,7 @@ class MTPSpec(ArchitectureSpec):
     are declared independently; native origin does not select an implementation.
     """
 
-    target_features: FinalHiddenFeatureSpec
+    target_features: FinalHiddenFeatureSpec  # Target final hidden state specification consumed by the native MTP draft layer.
 
     def __post_init__(self):
         if type(self.target_features) is not FinalHiddenFeatureSpec:

@@ -15,7 +15,7 @@ LAYER_INPUT_TARGETS = frozenset({"deepseek_v4", "deepseek_v41", "deepseek_v41_te
 class FinalHiddenFeatureSpec:
     """Target final hidden states after its final normalization."""
 
-    hidden_size: int
+    hidden_size: int  # Target model final hidden state width fed into the MTP module.
 
     def __post_init__(self):
         positive_int("target_features.hidden_size", self.hidden_size)
@@ -46,10 +46,10 @@ class TargetFeatureSpec:
     Both HC sources capture after layer ``k`` and therefore allow ``L - 1``.
     """
 
-    hidden_size: int
-    mask_token_id: int
-    target_layer_ids: tuple[int, ...]
-    hidden_source: str | None
+    hidden_size: int  # Target model hidden dimension (must match the target config).
+    mask_token_id: int  # Token ID placed in unconditioned draft mask slots.
+    target_layer_ids: tuple[int, ...]  # Target layer indices tapped for conditioning.
+    hidden_source: str | None  # Optional named tap location for target hidden states.
 
     def __post_init__(self):
         positive_int("target_features.hidden_size", self.hidden_size)

@@ -44,11 +44,11 @@ class MTPConditioningSpec:
 
     REQUIRED_INPUTS: ClassVar[tuple[str, ...]] = ("mtp_hidden_states",)
 
-    hidden_size: int
-    conditioning: str
-    residual_rank: int | None
-    residual_eps: float | None
-    drop_anchor: bool
+    hidden_size: int  # Hidden width of the target model's native MTP representation.
+    conditioning: str  # How native MTP hidden states fuse with T1's token embedding (replace or residual modes).
+    residual_rank: int | None  # Low-rank width for residual_lowrank* conditioning.
+    residual_eps: float | None  # RMSNorm epsilon for residual_lowrank* conditioning.
+    drop_anchor: bool  # Start each block directly at T1+h_MTP (true) or keep the verified anchor at slot 0 (false).
 
     def __post_init__(self):
         positive_int("mtp.hidden_size", self.hidden_size)

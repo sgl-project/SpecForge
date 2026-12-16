@@ -19,24 +19,24 @@ from .validate import validate
 
 @dataclass(frozen=True, kw_only=True)
 class DraftConfig:
-    architecture: str
-    hidden_size: int
-    vocab_size: int
-    draft_vocab_size: int
-    max_position_embeddings: int
-    initializer_range: float
-    tie_word_embeddings: bool
-    attention_configs: FrozenMap[AttentionSpec]
-    mlp_configs: FrozenMap[FFNSpec]
-    conv_configs: FrozenMap[ConvSpec]
-    layer_configs: FrozenMap[LayerSpec]
-    layer_types: tuple[str, ...]
-    norm_config: NormSpec
-    residual_config: ResidualSpec
-    rope_parameters: RopeSpec
-    spec_config: ArchitectureSpec
-    target_bindings: tuple[str, ...]
-    target_logit_transform: TargetLogitSpec | None
+    architecture: str  # Registered draft architecture name selecting spec_config.
+    hidden_size: int  # Draft decoder hidden width.
+    vocab_size: int  # Full target model vocabulary size.
+    draft_vocab_size: int  # Output head vocabulary size (equals vocab_size for full-vocab drafts, smaller for pruned EAGLE3).
+    max_position_embeddings: int  # Maximum sequence position in draft rotary tables.
+    initializer_range: float  # Standard deviation for initializing new draft weights.
+    tie_word_embeddings: bool  # Share weights between input token embeddings and the output language-model head.
+    attention_configs: FrozenMap[AttentionSpec]  # Named attention component specs.
+    mlp_configs: FrozenMap[FFNSpec]  # Named dense FFN or MoE component definitions.
+    conv_configs: FrozenMap[ConvSpec]  # Named sublayer convolution component specs.
+    layer_configs: FrozenMap[LayerSpec]  # Named decoder layer blueprint definitions.
+    layer_types: tuple[str, ...]  # Per-layer blueprint names referencing layer_configs.
+    norm_config: NormSpec  # Model-wide normalization component used for layer norms and final norm.
+    residual_config: ResidualSpec  # Residual stream layout across decoder sublayers (standard, mhc, or gated_hc).
+    rope_parameters: RopeSpec  # Default rotary position embedding configuration for attention layers.
+    spec_config: ArchitectureSpec  # Architecture-specific protocol, target feature taps, and prediction head settings.
+    target_bindings: tuple[str, ...]  # Target weight names bound into the draft model.
+    target_logit_transform: TargetLogitSpec | None  # Target logit scaling transform.
 
     def __post_init__(self):
         for name in (

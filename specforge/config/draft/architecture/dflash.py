@@ -15,9 +15,9 @@ from .mtp_conditioning import (
 
 @dataclass(frozen=True, kw_only=True)
 class DFlashSpec(ArchitectureSpec):
-    block: AnchoredBlockSpec
-    target_features: TargetFeatureSpec
-    mtp: MTPConditioningSpec | None
+    block: AnchoredBlockSpec  # Anchored block size and label-shift protocol.
+    target_features: TargetFeatureSpec  # Captured target layer taps and mask token ID.
+    mtp: MTPConditioningSpec | None  # Optional target native MTP head conditioning.
 
     def __post_init__(self):
         validate_anchored_inputs(self.block, self.target_features)

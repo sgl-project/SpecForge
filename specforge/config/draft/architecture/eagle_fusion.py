@@ -8,8 +8,8 @@ from .._validation import positive_int
 
 @dataclass(frozen=True, kw_only=True)
 class AuxiliaryFeatureSpec:
-    target_layer_ids: tuple[int, ...]
-    hidden_size: int
+    target_layer_ids: tuple[int, ...]  # Target layer indices fused at draft input.
+    hidden_size: int  # Target model hidden width per captured auxiliary layer.
 
     def __post_init__(self):
         if type(self.target_layer_ids) is not tuple or not self.target_layer_ids:

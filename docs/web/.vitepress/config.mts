@@ -58,7 +58,7 @@ export default defineConfig({
   //   docs/web/index.md                     -> /index.html
   rewrites: {
     'sections/:path(.*)': ':path',
-    'web/:page(index|specbundle).md': ':page.md',
+    'web/:page(index|specbundle|config-explorer).md': ':page.md',
   },
 
   head: [
@@ -107,6 +107,7 @@ export default defineConfig({
       { text: 'Docs', link: '/get_started/about', activeMatch: '^/(get_started|concepts|basic_usage|advanced_features|benchmarks|examples)/' },
       { text: 'Recipes', link: '/recipes/', activeMatch: '^/recipes/' },
       { text: 'SpecBundle', link: '/specbundle', activeMatch: '^/specbundle' },
+      { text: 'Config Explorer', link: '/config-explorer', activeMatch: '^/config-explorer' },
       {
         text: `v${version}`,
         items: [

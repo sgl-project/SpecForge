@@ -10,10 +10,10 @@ from .base import RotarySpec
 @dataclass(frozen=True, kw_only=True)
 class Llama3RoPESpec(RotarySpec):
     rope_type: ClassVar[str] = "llama3"
-    factor: float
-    low_freq_factor: float
-    high_freq_factor: float
-    original_max_position_embeddings: int
+    factor: float  # Long-wavelength scaling factor past the low-frequency boundary.
+    low_freq_factor: float  # Lower wavelength bound where smooth interpolation starts.
+    high_freq_factor: float  # Upper wavelength bound keeping frequencies unscaled.
+    original_max_position_embeddings: int  # Base context length for wavelength scaling.
 
     def __post_init__(self):
         super().__post_init__()
