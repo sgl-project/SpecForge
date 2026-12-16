@@ -25,6 +25,7 @@ from specforge.algorithms.objectives import (
     registry,
 )
 from specforge.algorithms.objectives.protocols.dflash import DFlashObjective
+from specforge.algorithms.objectives.registry import protocol_registrations
 from specforge.algorithms.objectives.varlen import packed_row
 from specforge.application.composition import resolve_run
 from specforge.config.draft.codec import encode_config
@@ -35,6 +36,7 @@ from specforge.training import canonical_data
 from tests.test_config.draft_fixtures import draft_config
 from tests.test_modeling.test_canonical_eagle3 import install_mapping
 from tests.test_modeling.test_canonical_eagle3 import model_config as eagle_config
+from tests.test_modeling.test_canonical_peagle import model_config as peagle_config
 
 CUDA = torch.cuda.is_available()
 DEVICE = "cuda" if CUDA else "cpu"
@@ -638,6 +640,126 @@ class VarlenConfigAndPlanningTest(unittest.TestCase):
             frozenset({"eager", "sdpa", "flex_attention", "flex_flash", "fa"}),
         )
 
+    def test_builtin_varlen_support_and_rejections(self):
+        registrations = protocol_registrations()
+        self.assertEqual(
+            registrations["eagle3"].training.varlen_attention_backends,
+            frozenset({"eager", "sdpa", "flex_attention", "flex_flash", "fa"}),
+        )
+        self.assertEqual(
+            registrations["peagle"].training.varlen_attention_backends,
+            frozenset({"eager", "sdpa", "flex_attention", "flex_flash"}),
+        )
+        supported = {
+            name
+            for name, registration in registrations.items()
+            if registration.training.varlen_attention_backends
+        }
+        self.assertEqual(supported, {"eagle3", "peagle"})
+
+        for name, draft, backend, batch_size in (
+            ("eagle3", eagle_config(), "fa", 8),
+            ("eagle3", eagle_config(), "flex_attention", 4),
+            ("eagle3", eagle_config(), "flex_flash", 4),
+            ("peagle", peagle_config(), "flex_attention", 4),
+            ("peagle", peagle_config(), "flex_flash", 4),
+        ):
+            with self.subTest(name=name, backend=backend):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    resolved = resolve_run(
+                        make_run_config(
+                            draft,
+                            training_overrides={
+                                "batching": "varlen",
+                                "attention_backend": backend,
+                                "batch_size": batch_size,
+                            },
+                        )
+                    )
+                self.assertFalse(any("dense mask" in str(w.message) for w in caught))
+                samples = make_samples(draft, lengths=(5, 3))
+                packed_out = resolved.algorithm.providers.offline_for(
+                    "text"
+                ).build_collator()(samples)
+                self.assertEqual(packed_out["input_ids"].shape, (1, 8))
+                torch.testing.assert_close(
+                    packed_out["sample_lengths"], torch.tensor([5, 3])
+                )
+
+        # Dense reference backends are allowed under varlen with a quadratic-mask warning.
+        for name, draft, backend in (
+            ("eagle3", eagle_config(), "sdpa"),
+            ("peagle", peagle_config(), "eager"),
+        ):
+            with self.subTest(name=name, backend=backend):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    resolve_run(
+                        make_run_config(
+                            draft,
+                            data_overrides={"max_length": 2048},
+                            training_overrides={
+                                "batching": "varlen",
+                                "attention_backend": backend,
+                                "batch_size": 4,
+                            },
+                        )
+                    )
+                messages = [
+                    str(w.message)
+                    for w in caught
+                    if issubclass(w.category, RuntimeWarning)
+                ]
+                self.assertTrue(
+                    any("up to 8192 tokens" in m for m in messages), messages
+                )
+
+        for label, draft, online, training, message in (
+            (
+                "peagle_padded_bs4",
+                peagle_config(),
+                False,
+                {"batching": "padded", "batch_size": 4},
+                "requires training.batch_size=1",
+            ),
+            (
+                "peagle_varlen_fa",
+                peagle_config(),
+                False,
+                {"batching": "varlen", "attention_backend": "fa"},
+                "attention_backend='fa'",
+            ),
+            (
+                "eagle3_online_varlen",
+                eagle_config(),
+                True,
+                {"batching": "varlen"},
+                "requires offline features",
+            ),
+            (
+                "peagle_online_varlen",
+                peagle_config(),
+                True,
+                {"batching": "varlen"},
+                "requires offline features",
+            ),
+            (
+                "dflash_varlen",
+                draft_config(),
+                False,
+                {"batching": "varlen"},
+                "does not support training.batching=varlen",
+            ),
+        ):
+            with (
+                self.subTest(case=label),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                resolve_run(
+                    make_run_config(draft, online=online, training_overrides=training)
+                )
+
 
 class Eagle3VarlenTest(unittest.TestCase):
     """Packed EAGLE3 rows against unpadded micro-batches of one sample."""
@@ -851,6 +973,182 @@ class Eagle3VarlenTest(unittest.TestCase):
             runtime(packed(make_samples(config)), step=0, total_steps=1)
 
 
+class PEagleVarlenTest(unittest.TestCase):
+    """Packed P-EAGLE rows against unpadded micro-batches of one sample.
+
+    COD sampling draws each sample's positions in sample order, so a shared
+    seed gives the packed row and the sequential micro-batches the same draws.
+    """
+
+    def backends(self):
+        # The flex paths build a callable mask; the dense model backend
+        # evaluates it without requiring Flex/CuTe kernels.
+        cases = [
+            ("eager", "eager"),
+            ("sdpa", "sdpa"),
+            ("flex_attention", "sdpa"),
+            ("flex_flash", "sdpa"),
+        ]
+        if CUDA:
+            cases.append(("flex_attention", "flex_attention"))
+            try:
+                import flash_attn.cute  # noqa: F401
+            except Exception:
+                pass
+            else:
+                cases.append(("flex_flash", "flex_flash"))
+        return cases
+
+    def assert_equivalent(self, backend, model_backend, samples, **selection):
+        config = flex_config(peagle_config())
+        options = selection.pop("options", {})
+        runtime = make_runtime(
+            config, backend, model_backend=model_backend, options=options, **selection
+        )
+        reference = copy.deepcopy(runtime)
+        expected = run_reference(reference, samples)
+        actual = run_packed(runtime, samples)
+        assert_matches(self, actual, expected)
+        return actual[0]
+
+    def samples(self, config, **kwargs):
+        samples = make_samples(config, **kwargs)
+        # a pre-packed record keeps its own documents inside the varlen row
+        samples.append(make_sample(config, 8, seed=50, documents=[5, 3]))
+        return samples
+
+    def test_matches_single_sample_microbatches(self):
+        config = peagle_config()
+        for selection_name, selection in (
+            ("default", {}),
+            ("dpace", dict(weighting={"kind": "dpace"})),
+            (
+                "lk_lambda",
+                dict(loss={"terms": {"token": {"kind": "lk_lambda", "options": {}}}}),
+            ),
+            ("full_sampling", dict(options={"down_sample_ratio_min": 0.8})),
+            (
+                "chunked",
+                dict(
+                    loss={
+                        "execution": {
+                            "chunk_size": 4,
+                            "checkpoint": True,
+                            "trim": True,
+                        }
+                    }
+                ),
+            ),
+            (
+                "compact_teacher",
+                dict(
+                    loss={
+                        "execution": {
+                            "chunk_size": 4,
+                            "teacher_chunk_size": 8,
+                        }
+                    }
+                ),
+            ),
+        ):
+            for backend, model_backend in self.backends():
+                with self.subTest(selection=selection_name, backend=backend):
+                    self.assert_equivalent(
+                        backend,
+                        model_backend,
+                        self.samples(config),
+                        **copy.deepcopy(selection),
+                    )
+
+    def test_unsupervised_batch(self):
+        config = peagle_config()
+        samples = make_samples(config, unsupervised=range(len(LENGTHS)))
+        for backend, model_backend in self.backends():
+            with self.subTest(backend=backend):
+                loss = self.assert_equivalent(backend, model_backend, samples)
+                self.assertEqual(loss.item(), 0)
+
+    def test_loss_implementation_keys_stay_invariant_across_batch_sizes_and_layouts(
+        self,
+    ):
+        config = flex_config(peagle_config())
+        samples = self.samples(config)
+        expected_keys = {"0:0"}
+
+        # Varlen B=2 -> resume with varlen B=5 (including trim=True and unsupervised sample).
+        small = make_runtime(
+            config,
+            "eager",
+            loss={"execution": {"trim": True}},
+        )
+        small(
+            packed(samples[:2]), step=0, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(set(small.loss_implementations.names), expected_keys)
+
+        resumed_wider = copy.deepcopy(small)
+        resumed_wider.loss_implementations.restore(small.loss_implementations.names)
+        resumed_wider(
+            packed(samples), step=1, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(
+            resumed_wider.loss_implementations.names, small.loss_implementations.names
+        )
+
+        # Padded B=1 <-> varlen B=5 resume parity.
+        padded_runtime = make_runtime(config, "eager")
+        padded_runtime(
+            single(samples[0]), step=0, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(set(padded_runtime.loss_implementations.names), expected_keys)
+
+        resumed_varlen = copy.deepcopy(padded_runtime)
+        resumed_varlen.loss_implementations.restore(
+            padded_runtime.loss_implementations.names
+        )
+        resumed_varlen(
+            packed(samples), step=1, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(
+            resumed_varlen.loss_implementations.names,
+            padded_runtime.loss_implementations.names,
+        )
+
+    def test_samples_cannot_see_each_other(self):
+        config = flex_config(peagle_config())
+        start, end = LENGTHS[0], LENGTHS[0] + LENGTHS[1]
+        for backend, model_backend in self.backends():
+            with self.subTest(backend=backend):
+                runtime = make_runtime(config, backend, model_backend=model_backend)
+                captured = []
+
+                def differentiable_features(module, args):
+                    # COD features in unit order, with each unit's row position
+                    features = args[1].detach().requires_grad_()
+                    positions = args[2][0].attention_layout.query_positions
+                    captured.append((features, positions))
+                    return (args[0], features, *args[2:])
+
+                hook = runtime.draft_model.register_forward_pre_hook(
+                    differentiable_features
+                )
+                self.addCleanup(hook.remove)
+                outcomes = []
+                for variant in isolation_variants(config):
+                    captured.clear()
+                    runtime.zero_grad(set_to_none=True)
+                    torch.manual_seed(3)
+                    result = runtime(packed(variant), step=0, total_steps=1)
+                    result.numerator.backward()
+                    features, positions = captured[0]
+                    inside = (positions >= start) & (positions < end)
+                    grad = features.grad.abs().sum(-1)
+                    self.assertGreater(grad[inside].sum().item(), 0)
+                    self.assertEqual(grad[~inside].count_nonzero().item(), 0)
+                    outcomes.append((result.numerator.detach(), gradients(runtime)))
+                assert_same_outcome(self, *outcomes)
+
+
 def isolation_variants(config):
     """The same supervised second sample between two different neighbourhoods."""
     samples = make_samples(config, unsupervised=(0, 2, 3))
@@ -901,6 +1199,49 @@ class VarlenAccumulationTest(unittest.TestCase):
             single_runner,
             [
                 TrainBatch([str(index)], "eagle3", single(sample))
+                for index, sample in enumerate(samples)
+            ],
+        )
+        self.assertEqual(len(packed_optimizer.gradients), 1)
+        self.assertEqual(len(single_optimizer.gradients), 1)
+        self.assertAlmostEqual(packed_result.loss, single_result.loss, places=5)
+        for got, want in zip(
+            packed_optimizer.gradients[-1], single_optimizer.gradients[-1]
+        ):
+            torch.testing.assert_close(got, want, rtol=2e-4, atol=2e-5)
+
+    def test_peagle_packed_windows_match_single_sample_accumulation(self):
+        from tests.test_modeling.test_dspine_accumulation import training_runner
+        from tests.test_runtime._fixtures import train_window
+
+        config = flex_config(peagle_config())
+        samples = make_samples(config, lengths=(9, 3, 12, 6, 5), unsupervised=(3,))
+        samples.append(make_sample(config, 8, seed=50, documents=[5, 3]))
+        packed_model = make_runtime(config, "eager")
+        single_model = copy.deepcopy(packed_model)
+        packed_runner, packed_optimizer = training_runner(packed_model)
+        single_runner, single_optimizer = training_runner(single_model)
+
+        torch.manual_seed(7)
+        packed_result = train_window(
+            packed_runner,
+            [
+                TrainBatch(
+                    [str(start)],
+                    "peagle",
+                    canonical_data.collate(
+                        samples[start : start + 3], keys=KEYS, varlen=True
+                    ),
+                )
+                for start in (0, 3)
+            ],
+        )
+
+        torch.manual_seed(7)
+        single_result = train_window(
+            single_runner,
+            [
+                TrainBatch([str(index)], "peagle", single(sample))
                 for index, sample in enumerate(samples)
             ],
         )

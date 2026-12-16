@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import partial
+from itertools import accumulate
 
 import torch
 
@@ -17,12 +18,19 @@ from ..inputs import gather, sequence_inputs, valid_tokens
 from ..losses import TokenLoss
 from ..predictions import PredictionBatch
 from ..registry import TrainingRequirements, register_protocol
+from ..varlen import packed_row
 
 
 @register_protocol(
     "peagle",
     training=TrainingRequirements(
-        capture_method="eagle3", supports_vocab_mapping=True, required_batch_size=1
+        capture_method="eagle3",
+        supports_vocab_mapping=True,
+        required_batch_size=1,
+        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "flex_flash"}),
+        varlen_attention_backends=frozenset(
+            {"eager", "sdpa", "flex_attention", "flex_flash"}
+        ),
     ),
     requires=("teacher_logits",),
     architectures=("PEagleDraftModel",),
@@ -60,6 +68,7 @@ class PEagleObjective:
         model, ids = runtime.draft_model, batch["input_ids"]
         if ids.shape[0] != 1:
             raise ValueError("P-EAGLE COD sampling requires batch size one")
+        packed = packed_row(batch)
         valid = valid_tokens(batch)
         # The capture contract is unshifted; align once before COD expansion.
         shifted = torch.cat((ids[:, 1:], torch.zeros_like(ids[:, :1])), 1)
@@ -70,24 +79,58 @@ class PEagleObjective:
         supervised &= ~torch.isin(
             torch.arange(1, ids.shape[1] + 1, device=ids.device), ends
         )[None]
-        anchors, depths = generate_cod_sample_indices(
-            ids.shape[1],
-            supervised,
-            self.num_depths,
-            self.down_sample_ratio,
-            self.down_sample_ratio_min,
-            lengths=lengths,
-        )
+        sampling = (self.num_depths, self.down_sample_ratio, self.down_sample_ratio_min)
+        if packed is None:
+            anchors, depths = generate_cod_sample_indices(
+                ids.shape[1], supervised, *sampling, lengths=lengths
+            )
+            units = None
+        else:
+            # Sample each packed sample as a micro-batch of its own, in order,
+            # then lay the samples' COD sequences end to end.
+            pieces = []
+            for (start, end), documents in zip(
+                packed.sample_bounds, packed.sample_documents
+            ):
+                # a sample's last input token would otherwise be the next one's
+                shifted[:, end - 1] = 0
+                sample_anchors, sample_depths = generate_cod_sample_indices(
+                    end - start,
+                    supervised[:, start:end],
+                    *sampling,
+                    lengths=documents,
+                )
+                pieces.append((sample_anchors + start, sample_depths))
+            anchors = torch.cat([piece[0] for piece in pieces])
+            depths = torch.cat([piece[1] for piece in pieces])
+            units = [piece[0].numel() for piece in pieces]
         original = (anchors + depths)[None]
         feature_mask = (depths > 0)[None]
         sampled = shifted[:, anchors + depths]
-        index = torch.arange(anchors.numel(), device=ids.device)
         mask_mod = create_peagle_mask_mod(anchors, depths, lengths, ids.shape[1])
-        visible = mask_mod(0, 0, index[:, None], index[None])[None]
+        rotary = None if packed is None else gather(batch["position_ids"], original)
+        if runtime.attention_backend in ("flex_attention", "flex_flash"):
+            # Flex derives the block-sparse mask from mask_mod; materializing
+            # it would cost the squared COD length, and a packed row's is long.
+            # The COD mask reads neither batch nor head: one mask for all heads.
+            covered = torch.arange(ids.shape[1], device=ids.device) < ends[-1]
+            layer_inputs = sequence_inputs(
+                model.config.draft,
+                original,
+                mask_mod,
+                rotary_positions=rotary,
+                active_queries=covered[anchors][None],
+            )
+        else:
+            index = torch.arange(anchors.numel(), device=ids.device)
+            visible = mask_mod(0, 0, index[:, None], index[None])[None]
+            layer_inputs = sequence_inputs(
+                model.config.draft, original, visible, rotary_positions=rotary
+            )
         output = model(
             sampled,
             gather(batch["hidden_states"], original),
-            sequence_inputs(model.config.draft, original, visible),
+            layer_inputs,
             feature_mask=feature_mask,
             output_logits=False,
         )
@@ -120,22 +163,32 @@ class PEagleObjective:
             chain_ids=anchors.reshape(-1, 1),
             sequence_ids=torch.searchsorted(ends, anchors, right=True)[None],
             vocab_mask=model.vocabulary.t2d,
+            vocab_columns=model.vocabulary.target_ids(),
             draft_to_target=model.vocabulary.d2t,
             compute=compute,
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,
+            prediction_index=0,
         )
         collect = context.get("collect_detailed_metrics", True)
+        sets = (predictions,)
+        if units is not None:
+            bounds = [0, *accumulate(units)]
+            sets = tuple(
+                predictions.select(slice(start, end))
+                for start, end in zip(bounds[:-1], bounds[1:])
+            )
         return PredictionBatch(
-            (predictions,),
+            sets,
             reduction="sum_means",
+            samples=len(sets),
             set_metrics=(
                 partial(depth_counts_from_results, depths=self.num_depths)
                 if collect and not runtime.weighting.is_chain
                 else None
             ),
             diagnostics=(
-                partial(depth_counts, runtime, predictions, self.num_depths)
+                partial(depth_counts, runtime, predictions, self.num_depths, len(sets))
                 if collect and runtime.weighting.is_chain
                 else None
             ),
@@ -145,20 +198,21 @@ class PEagleObjective:
 def depth_counts_from_results(results, depths):
     """Reuse computed accuracy counts without another teacher/draft projection.
 
-    Keep both count series as ratio-over-one values so micro-batches and ranks
-    average the counts exactly as the deferred diagnostics did.
+    Keep both count series as ratio-over-one values (or over ``samples`` for a
+    packed row) so micro-batches and ranks average the per-sample counts
+    identically to the deferred diagnostics.
     """
-    [result] = results
+    denom = results[0].ratios["acc_0"][1].new_full((), float(len(results)))
     ratios = {}
     for depth in range(depths):
-        correct, supervised = result.ratios[f"acc_{depth}"]
-        one = supervised.new_ones(())
-        ratios[f"position_{depth}_acc_sum"] = (correct, one)
-        ratios[f"position_{depth}_acc_total"] = (supervised, one)
+        correct = sum(result.ratios[f"acc_{depth}"][0] for result in results)
+        supervised = sum(result.ratios[f"acc_{depth}"][1] for result in results)
+        ratios[f"position_{depth}_acc_sum"] = (correct, denom)
+        ratios[f"position_{depth}_acc_total"] = (supervised, denom)
     return ratios
 
 
-def depth_counts(runtime, predictions, depths):
+def depth_counts(runtime, predictions, depths, samples=1):
     """Count correct and supervised positions per depth under the wrapper's names.
 
     The wrapper logged each count as a scalar, which accumulation and ranks
@@ -168,7 +222,7 @@ def depth_counts(runtime, predictions, depths):
     measured = measure_predictions(
         runtime, predictions, partial(depth_accuracy, depths=depths)
     )
-    one = measured["supervised"].new_ones(())
+    one = measured["supervised"].new_full((), float(samples))
     ratios = {}
     for depth in range(depths):
         ratios[f"position_{depth}_acc_sum"] = (measured["correct"][depth], one)
