@@ -234,180 +234,141 @@ Extend `ServerCaptureSchema` and capture clients with an explicit `expansion_aut
 
 ---
 
-## 5. Key Class & Function Pseudocode
+## 5. Key Classes & Function Interfaces
 
-### 5.1 End-to-End Flow (Online & Offline Converge on the Same Abstractions)
+This section specifies only the **public classes, attributes, function signatures, and responsibilities** to be introduced or extended (implementation details are intentionally omitted).
 
-```python
-# --- Startup: resolve target metadata & modality (shared by Online & Offline) ---
-target_cfg = resolve_target_text_config(raw_config, cfg.model.target_text_config_path)
-adapter    = MODALITY_REGISTRY.resolve(cfg.model.input_modality)   # Text | Multimodal(handlers)
-tools      = adapter.load_input_tools(cfg)                         # tokenizer / template only (no weights)
-
-# --- Stage 1: Prepare JSON-safe PromptTasks (passes assert_no_tensors) ---
-prompts = adapter.prepare_prompts(cfg, tools, draft_config=draft_cfg)
-tasks   = [PromptTask(payload=p, ...) for p in prompts]
-
-# --- Stage 2: External Server Capture (SGLang or vLLM) ---
-req_body = adapter.build_request_inputs(tasks, backend=cfg.model.target_backend)
-resp     = capture_server.post(req_body + capture_metadata)        # Audio Tower + Target Prefill run HERE
-
-# --- Stage 3: Align loss_mask on Server-Expanded Token IDs ---
-for task, item in zip(tasks, resp.items):
-    expanded_ids  = item.expanded_input_ids                        # length = L_exp (audio expanded)
-    loss_mask     = adapter.align_loss_mask(expanded_ids, task, tools)
-    assert len(expanded_ids) == item.aux_hidden_states.shape[1] == len(loss_mask)
-    feature_store.commit(item, expanded_ids, loss_mask)            # Mooncake (online) or .ckpt (offline)
-
-# --- Stage 4: Training Plane (UNCHANGED — zero modality awareness) ---
-for batch in FeatureDataLoader(feature_store):                     # TrainBatch: input_ids, aux_hidden, loss_mask
-    loss = draft_objective(batch, frozen_embed, frozen_lm_head)    # DFlash / DFlash2 / EAGLE-3 / DSpark
-    runner.step(loss)
-```
-
----
-
-### 5.2 Target Metadata & Frozen Tables (`specforge/checkpoint/`)
+### 5.1 Target Metadata & Frozen Tables (`specforge/checkpoint/`)
 
 ```python
 # specforge/checkpoint/resolve.py
-def resolve_target_text_config(raw_config, text_config_path=None) -> dict:
-    if text_config_path:
-        text = walk_dotted_path(raw_config, text_config_path)      # e.g. "thinker_config.text_config"
-    elif "thinker_config" in raw_config:
-        text = raw_config["thinker_config"]["text_config"]         # Qwen3-Omni
-    elif "text_config" in raw_config:
-        text = raw_config["text_config"]                           # Qwen-VL
-    else:
-        text = raw_config                                          # standard text LLM
-
-    return inherit_tie_word_embeddings(raw_config, text)
-
-# specforge/checkpoint/target.py
-_TARGET_KEYS = {
-    "embed_tokens": ("thinker.model.embed_tokens.weight", "llm.model.embed_tokens.weight", ...),
-    "lm_head":      ("thinker.lm_head.weight",            "llm.lm_head.weight",            ...),
-}
-# Explicit YAML model.embedding_key / model.lm_head_key always override _TARGET_KEYS.
+def resolve_target_text_config(
+    raw_config: Mapping[str, Any],
+    *,
+    text_config_path: str | None = None,
+) -> dict[str, Any]:
+    """Resolve the LLM text sub-config from flat or composite target checkpoints
+    (explicit dotted path > thinker_config.text_config > text_config > root)
+    and propagate parent tie_word_embeddings if needed."""
+    ...
 ```
+
+- **`specforge/checkpoint/target.py` (`_TARGET_KEYS`)**: Extend default lookup prefixes for `embed_tokens` and `lm_head` with `thinker.*` and `llm.*`, while keeping `model.embedding_key` / `model.lm_head_key` overrides.
 
 ---
 
-### 5.3 Composable `MediaHandler` & `ModalityRegistry` (`specforge/data/modalities/`)
+### 5.2 Composable Media Handlers & Modality Registry (`specforge/data/modalities/`)
 
 ```python
 # specforge/data/modalities/protocol.py
 class MediaHandler(Protocol):
-    media_type: Literal["image", "audio", "video"]
-    def normalize(self, item, cfg) -> dict: ...                    # return JSON-safe {type, uri, ...}
-    def attach_request(self, req_body, batch_media, backend): ...  # populate image_data / audio_data / video_data
+    """Per-media-type validation and request serialization plugin."""
 
-# specforge/data/modalities/media/audio.py
-class AudioMediaHandler:
-    media_type = "audio"
+    media_type: Literal["image", "audio", "video"]  # media kind handled by this component
 
-    def normalize(self, item, cfg) -> dict:
-        return {"type": "audio", "uri": item["audio"]}             # path/URL only, never load waveform
+    def normalize(self, item: Mapping[str, Any], cfg: Config) -> dict[str, Any]:
+        """Validate one media reference and return a JSON-safe descriptor (no tensors)."""
+        ...
 
-    def attach_request(self, req_body, batch_media, backend):
-        if backend == "sglang":
-            req_body["audio_data"] = [[m["uri"] for m in row] for row in batch_media]
-        # vLLM reads audio blocks inline from req_body["messages"]
+    def attach_request_fields(
+        self,
+        request_body: dict[str, Any],
+        batch_media: Sequence[list[dict[str, Any]]],
+        *,
+        backend: Literal["sglang", "vllm"],
+    ) -> None:
+        """Attach backend-specific media fields (e.g., image_data / audio_data / video_data)."""
+        ...
 
-# specforge/data/modalities/registry.py
-class ModalityRegistry:
-    PRESETS = {
-        "audio":  ("audio",),                                      # Fun-ASR-Nano, Qwen3-ASR
-        "vision": ("image",),                                      # Qwen3-VL
-        "omni":   ("image", "audio", "video"),                     # Qwen3-Omni
-    }
 
-    def resolve(self, input_modality) -> ModalityInputAdapter:
-        if input_modality == "text":
-            return TextInputAdapter()                              # expansion_authority = "client"
-        media_types = self.PRESETS.get(input_modality, input_modality)
-        handlers = {m: self._handlers[m] for m in media_types if m != "text"}
-        return MultimodalInputAdapter(handlers)                    # expansion_authority = "server"
+class ModalityInputAdapter(Protocol):
+    """Unified input boundary shared by Online Producer and Offline Preparation."""
+
+    name: str                                    # modality identifier (e.g., "text", "audio", "omni")
+    expansion_authority: Literal["client", "server"]  # who owns final expanded sequence length
+
+    def load_input_tools(self, cfg: Config) -> Any:
+        """Load lightweight tokenizer / chat-template tooling (never target weights)."""
+        ...
+
+    def prepare_prompts(
+        self, cfg: Config, input_tools: Any, *, draft_config: Any
+    ) -> list[dict[str, Any]]:
+        """Convert dataset rows into JSON-safe PromptTask payloads (assert_no_tensors)."""
+        ...
+
+    def build_request_inputs(
+        self, tasks: Sequence[PromptTask], *, backend: Literal["sglang", "vllm"]
+    ) -> Mapping[str, Any]:
+        """Build model-input fields for a capture request without touching runtime-owned keys."""
+        ...
+
+    def align_loss_mask(
+        self, expanded_input_ids: Sequence[int], task: PromptTask, input_tools: Any
+    ) -> list[int]:
+        """Build aligned loss_mask on server-expanded token IDs (media tokens forced to 0)."""
+        ...
 ```
 
----
-
-### 5.4 Unified `MultimodalInputAdapter` (`specforge/data/modalities/multimodal.py`)
+- **Concrete implementations**:
+  - `TextInputAdapter` (`text.py`): `expansion_authority = "client"`; preserves existing zero-overhead text path.
+  - `MultimodalInputAdapter` (`multimodal.py`): `expansion_authority = "server"`; attribute `handlers: dict[str, MediaHandler]` composing any subset of `ImageMediaHandler`, `AudioMediaHandler`, and `VideoMediaHandler`.
 
 ```python
-class MultimodalInputAdapter:
-    expansion_authority = "server"
+# specforge/data/modalities/registry.py
+class ModalityRegistry:
+    """Orthogonal registry decoupling modalities from draft algorithms."""
 
-    def __init__(self, handlers: dict[str, MediaHandler]):
-        self.handlers = handlers
+    presets: dict[str, tuple[str, ...]]  # e.g., {"audio": ("audio",), "vision": ("image",), "omni": ("image", "audio", "video")}
 
-    def prepare_prompts(self, cfg, tokenizer, *, draft_config) -> list[dict]:
-        prompts = []
-        for row in read_jsonl(cfg.data.train_data_path):
-            messages = to_conversations(row)                       # also maps flat ASR {"audio", "transcript"}
-            media    = extract_and_normalize_media(messages, self.handlers, cfg)
-            prompts.append({"messages": messages, "media": media}) # JSON-safe -> passes assert_no_tensors
-        return prompts
+    def register_media_handler(self, handler: MediaHandler) -> None:
+        """Register an atomic MediaHandler (image / audio / video / custom)."""
+        ...
 
-    def build_request_inputs(self, tasks, *, backend) -> dict:
-        if backend == "sglang":
-            req = {"text": [render_chat(t.payload["messages"]) for t in tasks]}
-            for mtype, handler in self.handlers.items():
-                batch_media = [t.payload["media"].get(mtype, []) for t in tasks]
-                if any(batch_media):
-                    handler.attach_request(req, batch_media, backend="sglang")
-            return req
-        return {"messages": [t.payload["messages"] for t in tasks]}  # vLLM
+    def register_preset(self, name: str, media_types: Sequence[str]) -> None:
+        """Register a named preset expanding to a tuple of media_types."""
+        ...
 
-    def align_loss_mask(self, expanded_ids, task, tokenizer) -> list[int]:
-        mask = [0] * len(expanded_ids)
-        for start, end in find_assistant_spans(expanded_ids, tokenizer, task):
-            mask[start:end] = [1] * (end - start)
-        for i, tok in enumerate(expanded_ids):
-            if tok in media_placeholder_ids(tokenizer):
-                mask[i] = 0                                        # hard guard: media tokens never supervised
-        return mask
+    def resolve(self, input_modality: str | Sequence[str]) -> ModalityInputAdapter:
+        """Return TextInputAdapter or a composed MultimodalInputAdapter for the requested modality."""
+        ...
 ```
 
 ---
 
-### 5.5 Capture Transport: Client vs. Server Expansion (`server_capture.py` & `offline_capture/client.py`)
+### 5.3 Capture Transport Extensions (`specforge/inference/` & `specforge/offline_capture/`)
 
 ```python
 # specforge/inference/adapters/server_capture.py
 @dataclass(frozen=True)
 class ServerCaptureSchema:
-    aux_feature: str | None
-    last_hidden_feature: str | None
-    passthrough: tuple[...]
-    expansion_authority: Literal["client", "server"] = "client"    # NEW
-    expanded_input_ids_feature: str | None = None                  # NEW: server writes expanded input_ids
-    position_ids_feature: str | None = None                        # NEW: opt-in multi-axis RoPE
-
-class SGLangServerCaptureAdapter:
-    def _spec_capture_payload(self, task) -> dict:
-        features = self._base_features()                           # aux / last_hidden / mtp_hidden
-        if self.schema.expansion_authority == "server":
-            features["input_ids"] = self.schema.expanded_input_ids_feature
-            if self.schema.position_ids_feature:
-                features["position_ids"] = self.schema.position_ids_feature
-            passthrough = []                                       # server owns expanded length L_exp
-        else:
-            passthrough = self._client_passthrough(task)           # existing text path (unchanged)
-        return {"sample_id": self._sample_id(task), "features": features, "passthrough": passthrough}
-
-# specforge/offline_capture/client.py (replaces text-only capture_rows for multimodal)
-class OfflineCaptureClient:
-    def capture_tasks(self, tasks, *, adapter: ModalityInputAdapter, tools):
-        req_inputs = adapter.build_request_inputs(tasks, backend="sglang")
-        refs       = self._send_capture_request(tasks, req_inputs)
-        for task, ref in zip(tasks, refs):
-            tensors   = self.store.get(ref)
-            input_ids = tensors["input_ids"]                       # authoritative L_exp
-            loss_mask = adapter.align_loss_mask(input_ids, task, tools)
-            assert len(input_ids) == tensors["aux_hidden_states"].shape[1] == len(loss_mask)
-            yield {**tensors, "loss_mask": loss_mask}              # written as standard .ckpt
+    aux_feature: str | None                               # target aux hidden state key
+    last_hidden_feature: str | None                       # target final hidden state key
+    passthrough: tuple[tuple[str, str, tuple[int, ...]], ...]  # client-supplied passthrough specs
+    attention_mask_feature: str | None = None
+    mtp_hidden_feature: str | None = None
+    expansion_authority: Literal["client", "server"] = "client"  # NEW: server-side expansion switch
+    expanded_input_ids_feature: str | None = None         # NEW: server-written expanded input_ids key
+    position_ids_feature: str | None = None               # NEW: optional multi-axis RoPE position_ids key
 ```
+
+- **`SGLangServerCaptureAdapter`** (`specforge/inference/adapters/server_capture.py`):
+  - `_spec_capture_payload(task) -> dict`: switches between client passthrough (`"client"`) and server-authored `input_ids` / optional `position_ids` capture (`"server"`).
+  - `_ref_from_result(task, result, capture) -> SampleRef`: reads authoritative `num_tokens` from server metadata and enforces shape parity across `input_ids`, `hidden_states`, and `loss_mask`.
+- **`OfflineCaptureClient` & `VllmOfflineCaptureClient`** (`specforge/offline_capture/`):
+  - `capture_tasks(tasks, *, adapter: ModalityInputAdapter, input_tools: Any)`: unified multimodal offline capture entry point (keeps `capture_rows(input_ids, ...)` as a text compatibility wrapper).
+
+---
+
+### 5.4 Component Call Chain (Summary)
+
+| Stage | Caller | Interface Called | Contract / Output |
+|---|---|---|---|
+| **Config & Weights** | `training/model_loading.py`, `checkpoint/target.py` | `resolve_target_text_config()` | Flat text config + frozen `embed_tokens` / `lm_head` |
+| **Prompt Prep** | `training/disaggregated.py`, `scripts/prepare_hidden_states.py` | `ModalityRegistry.resolve()` → `prepare_prompts()` | JSON-safe `PromptTask` (`assert_no_tensors`) |
+| **Server Capture** | `SGLangServerCaptureAdapter`, `OfflineCaptureClient` | `build_request_inputs()` → `MediaHandler.attach_request_fields()` | External server runs Audio Tower + Target Prefill |
+| **Mask Alignment** | Capture adapter / offline writer | `align_loss_mask(expanded_input_ids, task, tools)` | Aligned `input_ids`, `aux_hidden_states`, `loss_mask` (media=0) |
+| **Training** | `FeatureDataLoader` → `Trainer` | *(Unchanged)* | Standard `TrainBatch` consumed by all draft algorithms |
 
 ---
 
