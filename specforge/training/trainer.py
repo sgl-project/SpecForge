@@ -656,6 +656,7 @@ class Trainer:
             world_size=topology.world_size,
             accumulation_steps=accumulation_steps,
             data_parallel_size=topology.data_parallel_size,
+            sequence_parallel_size=topology.sp_size,
             run_id=run_id,
             output_dir=output_dir,
             num_epochs=num_epochs,
