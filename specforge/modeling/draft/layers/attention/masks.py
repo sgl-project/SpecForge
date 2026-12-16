@@ -205,8 +205,12 @@ class AttentionLayout:
     visibility: Tensor | MaskMod | None = None
     active_queries: Tensor | None = None
     context_blocks: ContextBlocks | None = None
+    #: Callable visibility that ignores its head argument: backends prepare one
+    #: mask shared by every head instead of one per head.
+    shared_heads: bool = False
 
     def __post_init__(self):
+        boolean("shared_heads", self.shared_heads)
         q, k = self.query_positions, self.key_positions
         if any(
             p.ndim != 2 or p.dtype not in (torch.int32, torch.int64) for p in (q, k)
@@ -242,6 +246,8 @@ class AttentionLayout:
             batches.add(allowed.shape[0])
         elif not callable(self.visibility) or self.active_queries is None:
             raise ValueError("callable visibility requires explicit active_queries")
+        if self.shared_heads and not callable(self.visibility):
+            raise ValueError("shared_heads only applies to callable visibility")
         if isinstance(self.visibility, PaddingMask):
             for valid, positions in (
                 (self.visibility.query_valid, q),
@@ -300,7 +306,9 @@ class AttentionLayout:
 
     def mask_heads(self, num_heads: int) -> int | None:
         """Share metadata across heads only when visibility guarantees it."""
-        if isinstance(self.visibility, (PaddingMask, ContextBlocks)):
+        if self.shared_heads or isinstance(
+            self.visibility, (PaddingMask, ContextBlocks)
+        ):
             return None
         if isinstance(self.visibility, Tensor):
             return None if self.visibility.shape[1] == 1 else num_heads
