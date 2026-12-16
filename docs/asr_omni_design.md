@@ -117,37 +117,7 @@ To keep the codebase small, testable, and easy to extend, we introduce **four th
   - `audio` (`[text, audio]`) → `MultimodalInputAdapter(handlers=[audio])` (ASR: Fun-ASR-Nano, Qwen3-ASR)
   - `vision` (`[text, image]`) → `MultimodalInputAdapter(handlers=[image])` (VLM: Qwen3-VL)
   - `omni` (`[text, image, audio, video]`) → `MultimodalInputAdapter(handlers=[image, audio, video])` (Omni: Qwen3-Omni)
-
-```python
-class MediaHandler(Protocol):
-    media_type: Literal["image", "audio", "video"]
-
-    def validate_and_normalize(self, item: Mapping[str, Any], cfg: Config) -> dict[str, Any]: ...
-    def attach_request_fields(
-        self, payload: dict[str, Any], media_items: Sequence[dict[str, Any]], *, backend: Literal["sglang", "vllm"]
-    ) -> None: ...
-
-
-class ModalityInputAdapter(Protocol):
-    name: str
-    # "client": client supplies final input_ids & loss_mask up front (text default)
-    # "server": capture server expands media placeholders and returns authoritative input_ids
-    expansion_authority: Literal["client", "server"]
-
-    def load_input_tools(self, cfg: Config) -> Any: ...
-    def prepare_prompts(
-        self, cfg: Config, input_tools: Any, *, draft_config: Any
-    ) -> list[dict[str, Any]]: ...
-    def build_request_inputs(
-        self, tasks: Sequence[PromptTask], *, backend: Literal["sglang", "vllm"]
-    ) -> Mapping[str, Any]: ...
-    def align_loss_mask(
-        self,
-        expanded_input_ids: Sequence[int],
-        task: PromptTask,
-        input_tools: Any,
-    ) -> list[int]: ...
-```
+- See [Section 5.2](#52-composable-media-handlers--modality-registry-specforgedatamodalities) for the canonical `MediaHandler`, `ModalityInputAdapter`, and `ModalityRegistry` interfaces.
 
 **Why this is maintainable**:
 - Adding a new draft algorithm automatically works for `text`, `audio`, `vision`, and `omni`.

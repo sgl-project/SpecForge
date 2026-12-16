@@ -292,7 +292,7 @@
           SpecForge ASR / Omni 系统层结构改动图
           <span class="pill pill-mod">PR #1379</span>
         </h1>
-        <p>一眼看清：改动全部锁死在左侧 <strong>3 个边界</strong>，右侧 <strong>Data Plane + Training Plane + Draft Models 零改动</strong></p>
+        <p>一眼看清：改动全部锁死在左侧 <strong>4 处改动点</strong>（1 NEW + 3 MODIFIED），右侧 <strong>Data Plane + Training Plane + Draft Models 零改动</strong></p>
       </div>
       <div class="controls">
         <button class="btn active" data-view="all">全景视图</button>
@@ -490,12 +490,12 @@
           <rect x="28" y="476" width="644" height="52" rx="10" fill="rgba(168,85,247,0.08)" stroke="rgba(168,85,247,0.35)"/>
           <text x="44" y="498" fill="#d8b4fe" font-size="12" font-weight="700">改动收口原则：</text>
           <text x="142" y="498" fill="#e2e8f0" font-size="12">① TargetTextLayout  ② 正交 ModalityRegistry  ③ Offline 统一入口  ④ Server 权威展开契约</text>
-          <text x="44" y="517" fill="#94a3b8" font-size="11">接入新模型（如 Qwen3-Omni / Fun-ASR-Nano）= 写 1 份 YAML（或至多 1 个薄 ModalityAdapter），永不改核心引擎</text>
+          <text x="44" y="517" fill="#94a3b8" font-size="11">接入新模型（如 Qwen3-Omni / Fun-ASR-Nano）= 写 1 份 YAML（或至多 1 个薄 MediaHandler），永不改核心引擎</text>
 
           <rect x="726" y="476" width="482" height="52" rx="10" fill="rgba(52,211,153,0.08)" stroke="rgba(52,211,153,0.35)"/>
           <text x="742" y="498" fill="#6ee7b7" font-size="12" font-weight="700">严格不变量：</text>
           <text x="822" y="498" fill="#e2e8f0" font-size="12">len(input_ids) == hidden_states.shape[1] == len(loss_mask)</text>
-          <text x="742" y="517" fill="#94a3b8" font-size="11">所有 audio placeholder 强制 loss_mask == 0；可选透传 multi-axis position_ids</text>
+          <text x="742" y="517" fill="#94a3b8" font-size="11">所有 media placeholder 强制 loss_mask == 0；可选透传 multi-axis position_ids</text>
         </svg>
       </div>
 
@@ -570,39 +570,47 @@
           <span class="pill pill-same">O(M + N) 扩展</span>
         </div>
         <svg viewBox="0 0 560 220" width="100%" height="auto">
-          <!-- Composable Media Handlers -->
-          <rect x="16" y="18" width="90" height="34" rx="8" fill="#231438" stroke="#a855f7"/>
-          <text x="61" y="39" text-anchor="middle" fill="#f3e8ff" font-size="12">text (fast)</text>
-          <rect x="16" y="68" width="90" height="34" rx="8" fill="#231438" stroke="#a855f7"/>
-          <text x="61" y="89" text-anchor="middle" fill="#f3e8ff" font-size="12">image</text>
-          <rect x="16" y="118" width="90" height="34" rx="8" fill="#231438" stroke="#a855f7"/>
-          <text x="61" y="139" text-anchor="middle" fill="#f3e8ff" font-size="12">audio</text>
-          <rect x="16" y="168" width="90" height="34" rx="8" fill="#231438" stroke="#a855f7"/>
-          <text x="61" y="189" text-anchor="middle" fill="#f3e8ff" font-size="12">video</text>
+          <!-- Skeleton 1: Text fast path -->
+          <rect x="12" y="18" width="128" height="36" rx="8" fill="#0d2621" stroke="#34d399"/>
+          <text x="76" y="40" text-anchor="middle" fill="#a7f3d0" font-size="11" font-weight="700">TextAdapter (client)</text>
+
+          <!-- Skeleton 2: Composable Media Handlers -> MultimodalAdapter -->
+          <rect x="12" y="70" width="54" height="34" rx="7" fill="#231438" stroke="#a855f7"/>
+          <text x="39" y="91" text-anchor="middle" fill="#f3e8ff" font-size="11">image</text>
+          <rect x="12" y="114" width="54" height="34" rx="7" fill="#231438" stroke="#a855f7"/>
+          <text x="39" y="135" text-anchor="middle" fill="#f3e8ff" font-size="11">audio</text>
+          <rect x="12" y="158" width="54" height="34" rx="7" fill="#231438" stroke="#a855f7"/>
+          <text x="39" y="179" text-anchor="middle" fill="#f3e8ff" font-size="11">video</text>
+
+          <g stroke="#c084fc" stroke-width="1.6">
+            <line x1="66" y1="87" x2="82" y2="112"/>
+            <line x1="66" y1="131" x2="82" y2="131"/>
+            <line x1="66" y1="175" x2="82" y2="150"/>
+          </g>
+
+          <rect x="82" y="76" width="58" height="110" rx="8" fill="#2e1748" stroke="#c084fc" stroke-width="1.6"/>
+          <text x="111" y="124" text-anchor="middle" fill="#f3e8ff" font-size="10.5" font-weight="700">MM</text>
+          <text x="111" y="140" text-anchor="middle" fill="#d8b4fe" font-size="10">Adapter</text>
+          <text x="111" y="156" text-anchor="middle" fill="#a855f7" font-size="9.5">(server)</text>
 
           <!-- Clean Bus -->
-          <rect x="152" y="24" width="96" height="172" rx="10" fill="#0f253d" stroke="#38bdf8" stroke-width="2"/>
-          <text x="200" y="76" text-anchor="middle" fill="#7dd3fc" font-size="11.5" font-weight="700">Multimodal</text>
-          <text x="200" y="92" text-anchor="middle" fill="#7dd3fc" font-size="11.5" font-weight="700">统一契约总线</text>
-          <text x="200" y="114" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">input_ids</text>
-          <text x="200" y="130" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">hidden_states</text>
-          <text x="200" y="146" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">loss_mask</text>
-          <text x="200" y="162" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="monospace">(position_ids)</text>
+          <rect x="162" y="20" width="94" height="176" rx="10" fill="#0f253d" stroke="#38bdf8" stroke-width="2"/>
+          <text x="209" y="80" text-anchor="middle" fill="#7dd3fc" font-size="11.5" font-weight="700">统一张量契约</text>
+          <text x="209" y="102" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">input_ids</text>
+          <text x="209" y="118" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">hidden_states</text>
+          <text x="209" y="134" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-family="monospace">loss_mask</text>
+          <text x="209" y="150" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="monospace">(position_ids)</text>
 
           <!-- Clean lines in -->
-          <g stroke="#c084fc" stroke-width="2">
-            <line x1="106" y1="35" x2="152" y2="35"/>
-            <line x1="106" y1="85" x2="152" y2="85"/>
-            <line x1="106" y1="135" x2="152" y2="135"/>
-            <line x1="106" y1="185" x2="152" y2="185"/>
-          </g>
+          <line x1="140" y1="36" x2="162" y2="36" stroke="#34d399" stroke-width="2"/>
+          <line x1="140" y1="131" x2="162" y2="131" stroke="#c084fc" stroke-width="2"/>
 
           <!-- Clean lines out -->
           <g stroke="#34d399" stroke-width="2">
-            <line x1="248" y1="35" x2="294" y2="35"/>
-            <line x1="248" y1="85" x2="294" y2="85"/>
-            <line x1="248" y1="135" x2="294" y2="135"/>
-            <line x1="248" y1="185" x2="294" y2="185"/>
+            <line x1="256" y1="35" x2="294" y2="35"/>
+            <line x1="256" y1="85" x2="294" y2="85"/>
+            <line x1="256" y1="135" x2="294" y2="135"/>
+            <line x1="256" y1="185" x2="294" y2="185"/>
           </g>
 
           <!-- Algorithms -->
@@ -637,7 +645,7 @@
         <h3><span>新增模块</span><span class="pill pill-new">NEW · PR 2 &amp; 4</span></h3>
         <div class="file-row"><code>data/modalities/protocol.py</code><span>Adapter &amp; MediaHandler 协议</span></div>
         <div class="file-row"><code>data/modalities/registry.py</code><span>正交 MODALITY_REGISTRY</span></div>
-        <div class="file-row"><code>data/modalities/multimodal.py</code><span>统一多模态骨架（展开+对齐）</span></div>
+        <div class="file-row"><code>data/modalities/{text,multimodal}.py</code><span>2 条骨架（text / 统一多模态）</span></div>
         <div class="file-row"><code>data/modalities/media/{image,audio,video}.py</code><span>3 个独立可组合 Handler</span></div>
         <div class="file-row"><code>config/draft/presets/*.yaml</code><span>Qwen3-Omni / Fun-ASR 预设</span></div>
       </div>
