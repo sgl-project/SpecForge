@@ -52,6 +52,9 @@ class TrainingRequirements:
     supports_sequence_parallel: bool = False
     supports_ring_sequence_parallel: bool = False
     attention_backends: frozenset[str] = frozenset({"eager", "sdpa", "flex_attention"})
+    #: Backends accepting ``training.batching=varlen``: one packed row whose
+    #: samples are isolated by sequence metadata. Empty means padded only.
+    varlen_attention_backends: frozenset[str] = frozenset()
     window_statistic: WindowStatistic | None = None
     #: Additive statistics returned in ``ObjectiveResult.statistics`` on every
     #: training forward, summed over the window and all data-parallel ranks and

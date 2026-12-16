@@ -139,6 +139,8 @@ export default defineConfig({
             { text: 'EAGLE3', link: '/concepts/EAGLE3' },
             { text: 'EAGLE4', link: '/concepts/EAGLE4' },
             { text: 'DFlash2', link: '/concepts/DFlash2' },
+            { text: 'DSpark', link: '/concepts/DSpark' },
+            { text: 'Domino', link: '/concepts/Domino' },
             { text: 'D-PAL', link: '/concepts/dpal' },
             { text: 'DMTP', link: '/concepts/DMTP' },
           ],

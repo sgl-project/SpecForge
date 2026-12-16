@@ -132,6 +132,11 @@ fields the server's parser produced, including a reply cut off by
 `max_new_tokens` before its reasoning ends, so thinking runs need a
 `max_new_tokens` that covers the reasoning.
 
+For a scored multi-turn plugin, the last reply is scored without being
+replayed. If the template opens a `<think>` block, the runner requests inline
+reasoning and retains special tokens on that turn. The scorer then uses the
+closing marker to distinguish an empty thought from unfinished reasoning.
+
 ### Benchmarking a local JSONL file
 
 Use `name: jsonl` with `path` to benchmark local single-turn prompts (`prompt`,
@@ -151,6 +156,8 @@ With `history_mode: auto` (default), rows containing recorded `assistant` or
 `tool` turns replay the recorded message prefix before each assistant turn
 (preserving multi-turn and tool-call context); rows with only `user` turns
 (or `history_mode: live`) feed the model's live replies into subsequent turns.
+The JSONL loader ignores a top-level `image` field. To send a local image,
+use a task like `mmstar` that pairs `Sample.image` with `request_messages`.
 
 ### Adding a task
 
@@ -208,6 +215,23 @@ tokenizer and chat template, tasks, sampling parameters, output cap, hardware,
 tensor parallelism, and concurrency. A matrix run guarantees this by
 construction; for separately started servers, keep the config identical apart
 from `server.base_url`.
+
+To plot saved reports across any speculative-decoding method (or target-only
+baselines), install Matplotlib and select a task and metric:
+
+```bash
+python -m specforge.benchmarks.plot baseline.json speculative.json \
+  --dataset gsm8k --metric output_throughput --output plots/gsm8k.svg
+```
+
+Use `output_throughput` for tokens per second, `latency` for total elapsed seconds,
+`accuracy` for the scored percentage, or `accept_length` to plot both step-level
+(`micro`) and request-level (`macro`) mean acceptance length together in one
+chart (`accept_length_micro` and `accept_length_macro` are also available
+individually). When a baseline row is present at the same concurrency,
+sampling settings (`temp`, non-default `top_p`/`top_k`, `max_tokens`) are shown on the chart, and throughput/latency bars automatically annotate relative speedup against a baseline with matching concurrency and sampling. Legacy
+`bench_eagle3.py` reports remain supported, with repeated runs averaged per
+configuration and missing measurements omitted.
 
 ## Safety
 

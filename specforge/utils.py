@@ -1,3 +1,5 @@
+import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -136,15 +138,33 @@ def padding(tensor, left=True):
     return tensor
 
 
+_ACCELERATOR_DEVICE_TYPES = frozenset({"cuda", "npu", "xpu", "musa"})
+_EXTERNAL_DEVICE_MODULES = {
+    "npu": "torch_npu",
+    "musa": "torch_musa",
+}
+
+
+def _maybe_import_external_device(device_type: str) -> None:
+    package = _EXTERNAL_DEVICE_MODULES.get(device_type)
+    if (
+        package is not None
+        and not hasattr(torch, device_type)
+        and importlib.util.find_spec(package) is not None
+    ):
+        importlib.import_module(package)
+
+
 def get_device_type() -> str:
     """Auto-detect the available accelerator type.
 
     Priority:
     1. SPECFORGE_DEVICE environment variable
-    2. NVIDIA CUDA (torch.cuda)
+    2. NVIDIA CUDA / AMD ROCm (torch.cuda)
     3. Ascend NPU (torch.npu)
     4. Intel GPU (torch.xpu)
-    5. CPU fallback
+    5. Moore Threads MUSA (torch.musa)
+    6. CPU fallback
     """
     dt = os.environ.get("SPECFORGE_DEVICE", None)
     if dt:
@@ -155,19 +175,19 @@ def get_device_type() -> str:
         return "npu"
     if hasattr(torch, "xpu") and torch.xpu.is_available():
         return "xpu"
+    _maybe_import_external_device("musa")
+    if hasattr(torch, "musa") and torch.musa.is_available():
+        return "musa"
     return "cpu"
 
 
 def get_local_device() -> torch.device:
     """Return the local torch.device for the current process rank."""
     device_type = get_device_type()
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    if device_type == "cuda":
-        return torch.device("cuda", local_rank)
-    if device_type == "npu":
-        return torch.device("npu", local_rank)
-    if device_type == "xpu":
-        return torch.device("xpu", local_rank)
+    if device_type in _ACCELERATOR_DEVICE_TYPES:
+        _maybe_import_external_device(device_type)
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        return torch.device(device_type, local_rank)
     return torch.device("cpu")
 
 
@@ -179,7 +199,7 @@ def print_with_rank(message):
 
 
 def print_args_with_dots(args):
-    if dist.get_rank() == 0:
+    if not dist.is_initialized() or dist.get_rank() == 0:
         args_dict = vars(args)
         max_key_length = max(len(key) for key in args_dict.keys())
         total_width = 50
@@ -194,7 +214,7 @@ def print_args_with_dots(args):
 
 
 def print_on_rank0(message):
-    if dist.get_rank() == 0:
+    if not dist.is_initialized() or dist.get_rank() == 0:
         logger.info(message)
 
 

@@ -245,6 +245,7 @@ def resolve_run(cfg, *, target_config=None):
     cfg = cfg.model_copy(update={"draft": encode_config(draft), "training": training})
     keys = resolved.required_inputs(draft)
     min_loss_tokens, loss_mask_filter = resolved.sample_requirements(draft)
+    varlen = cfg.training.batching == "varlen"
     normalizer = "canonical_unshifted_v1"
     storage = OfflineStorageContract(
         format="specforge_hidden_states_v1",
@@ -295,10 +296,11 @@ def resolve_run(cfg, *, target_config=None):
             ),
             require_right_padding=(
                 family == "eagle3"
-                and cfg.training.attention_backend in ("fa", "flex_attention")
+                and cfg.training.attention_backend
+                in ("fa", "flex_attention", "flex_flash")
             ),
         ),
-        build_collator=partial(canonical_data.build_collator, keys=keys),
+        build_collator=partial(canonical_data.build_collator, keys=keys, varlen=varlen),
         capture_layout=layout,
     )
     streaming = ()
@@ -331,6 +333,7 @@ def resolve_run(cfg, *, target_config=None):
     capabilities = AlgorithmCapabilities(
         attention_backends=requirements.attention_backends,
         required_batch_size=requirements.required_batch_size,
+        varlen_attention_backends=requirements.varlen_attention_backends,
         supports_vocab_mapping=vocab,
         supports_trim_loss_positions=True,
         supports_compact_teacher=vocab,
@@ -510,8 +513,10 @@ def build_bundle(cfg, algorithm, topology):
     from specforge.config.schema import ModelConfig
     from specforge.loading import initialize_draft, load_draft
     from specforge.modeling.draft.bindings import BoundLMHead
+    from specforge.modeling.draft.fp8_backbone import configure_fp8_backbone
     from specforge.modeling.draft.layers.kernels import (
         configure_kernels,
+        fused_qknorm_rope_enabled,
         liger_hidden_act,
     )
     from specforge.training.assembly import ModelBundle, _device
@@ -532,10 +537,23 @@ def build_bundle(cfg, algorithm, topology):
             "set initialization: {} to train from scratch, or use resume"
         )
     source = init.checkpoint if init else None
+    use_fused_qknorm_rope = cfg.model.use_fused_qknorm_rope
+    use_split_context_attention = cfg.model.use_split_context_attention
     if cfg.resume_path:
         from specforge.training.checkpoint import CheckpointManager
 
         source = CheckpointManager.resolve_resume_dir(cfg.resume_path)
+        # An unset kernel choice follows the checkpoint, so a resume keeps its
+        # numerics; checkpoints that predate a choice ran without the kernel.
+        recorded = CheckpointManager.recorded_state(source)
+        if use_fused_qknorm_rope is None:
+            use_fused_qknorm_rope = recorded.get(
+                "canonical_use_fused_qknorm_rope", False
+            )
+        if use_split_context_attention is None:
+            use_split_context_attention = recorded.get(
+                "canonical_use_split_context_attention", False
+            )
     target_weights = TargetWeights(
         cfg.model.target_model_path,
         cache_dir=cfg.model.cache_dir,
@@ -550,7 +568,38 @@ def build_bundle(cfg, algorithm, topology):
     )
     sequence_parallel = None
     model_backend = cfg.training.attention_backend
-    use_flex_recompile_limit = cfg.training.attention_backend == "flex_attention"
+    # USP runs Flex locally except for EAGLE3 and on a CPU trainer.
+    usp_flex = (
+        model_backend == "usp"
+        and draft.architecture != "Eagle3DraftModel"
+        and device.type != "cpu"
+    )
+    flex_kernel = {"flex_attention": "TRITON", "flex_flash": "FLASH"}.get(
+        model_backend, "TRITON" if usp_flex else None
+    )
+    if use_split_context_attention and flex_kernel is None:
+        raise ValueError(
+            "model.use_split_context_attention requires training.attention_backend "
+            "flex_attention, flex_flash, or usp with a Flex local backend"
+        )
+    if use_split_context_attention and device.type != "cuda":
+        raise ValueError(
+            "model.use_split_context_attention (set, or recorded by the resumed "
+            "checkpoint) requires a CUDA/ROCm trainer; set it to false for the "
+            "joint mask"
+        )
+    if use_split_context_attention is None:
+        use_split_context_attention = flex_kernel is not None and device.type == "cuda"
+    if flex_kernel is not None:
+        from specforge.modeling.draft.layers.attention.backends import (
+            FlexAttentionBackend,
+        )
+
+        # The shared named backends keep the joint mask; this run owns its own.
+        model_backend = FlexAttentionBackend(
+            kernel_backend=flex_kernel,
+            split_context_blocks=use_split_context_attention,
+        )
     if cfg.training.attention_backend == "usp":
         from .sequence_parallel import sequence_parallel_groups
 
@@ -560,20 +609,13 @@ def build_bundle(cfg, algorithm, topology):
         else:
             from specforge.modeling.draft.layers.attention.backends import (
                 EagerAttentionBackend,
-                FlexAttentionBackend,
                 USPAttentionBackend,
             )
 
-            local_backend = (
-                FlexAttentionBackend()
-                if device.type != "cpu"
-                else EagerAttentionBackend()
-            )
             model_backend = USPAttentionBackend(
                 sequence_parallel=sequence_parallel,
-                local_backend=local_backend,
+                local_backend=model_backend if usp_flex else EagerAttentionBackend(),
             )
-            use_flex_recompile_limit = isinstance(local_backend, FlexAttentionBackend)
 
     common = dict(
         target=target_weights,
@@ -647,9 +689,16 @@ def build_bundle(cfg, algorithm, topology):
     logger.info(liger.describe())
     use_liger = liger.enabled
     use_fused_conv = configure_kernels(
-        model, use_liger=use_liger, use_fused_conv=cfg.model.use_fused_conv
+        model,
+        use_liger=use_liger,
+        use_fused_conv=cfg.model.use_fused_conv,
+        use_fused_qknorm_rope=use_fused_qknorm_rope,
+        use_fused_rmsnorm=cfg.model.use_fused_rmsnorm,
     )
-    if use_flex_recompile_limit:
+    use_fused_qknorm_rope = fused_qknorm_rope_enabled(model)
+    if cfg.model.fp8_backbone:
+        configure_fp8_backbone(model)
+    if flex_kernel is not None:
         _raise_flex_recompile_limit()
     if hasattr(model, "vocabulary") and cfg.model.vocab_mapping_path:
         mapping = torch.load(
@@ -686,6 +735,10 @@ def build_bundle(cfg, algorithm, topology):
         "canonical_objective_options": options,
         "canonical_use_liger_kernel": use_liger,
         "canonical_use_fused_conv": use_fused_conv,
+        "canonical_use_fused_qknorm_rope": use_fused_qknorm_rope,
+        "canonical_use_fused_rmsnorm": cfg.model.use_fused_rmsnorm,
+        "canonical_use_split_context_attention": use_split_context_attention,
+        "canonical_fp8_backbone": cfg.model.fp8_backbone,
         # A resume keeps drawing anchors as the run did: the host draw keys on
         # the seed, so it is part of the record.
         "canonical_anchor_sampling": (

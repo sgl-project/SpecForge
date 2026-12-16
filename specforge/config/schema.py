@@ -152,6 +152,7 @@ _OWNED_SERVER_ENV = {
     "CUDA_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ASCEND_RT_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ASCEND_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
+    "MUSA_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "HIP_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ROCR_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "SGLANG_SPEC_CAPTURE_GPU_PUT": "capture_servers[].gpu_put",
@@ -299,6 +300,29 @@ class ModelConfig(StrictConfigModel):
     #: it (CUDA/ROCm, FP16/BF16/FP32, power-of-two group size up to 1024);
     #: ``true`` fails when it cannot be used; ``false`` keeps the eager one.
     use_fused_conv: Optional[bool] = None
+    #: Triton kernel fusing head-wise RMSNorm, full-head non-interleaved RoPE,
+    #: and layout transpose in GQA/MHA attention. On by default: ``None`` (auto)
+    #: uses it on CUDA/ROCm FP16/BF16 attentions that support it; ``true`` fails
+    #: when unsupported; ``false`` keeps the eager path. It differs from eager
+    #: at rounding level (about one bf16 ULP); set ``false`` for main's exact
+    #: numerics. On resume, unset follows the checkpoint.
+    use_fused_qknorm_rope: Optional[bool] = None
+    #: Enable Triton RMSNorm and residual Add+RMSNorm independently of Liger.
+    use_fused_rmsnorm: bool = False
+    #: Split block attention into a context-only FlexAttention pass and a
+    #: Triton intra-block merge. On by default: ``None`` (auto) uses it when
+    #: ``training.attention_backend`` is ``flex_attention``, ``flex_flash`` or
+    #: ``usp`` with a Flex local backend on CUDA/ROCm; ``true`` requires such a
+    #: backend; ``false`` keeps the joint mask. It differs from the joint mask
+    #: at rounding level (about one bf16 ULP); set ``false`` for main's exact
+    #: numerics. On resume, unset follows the checkpoint.
+    use_split_context_attention: Optional[bool] = None
+    #: Opt-in delayed-scale single-pass FP8 GEMMs for draft backbone attention,
+    #: dense FFN (including fused SwiGLU->FP8), and target-feature fusion
+    #: projections. Preserves exact ``nn.Linear`` parameter names and checkpoint
+    #: ``state_dict`` keys. Requires CUDA sm>=8.9, Triton, FP16/BF16, and
+    #: 16-aligned dimensions; fails loudly if unsupported.
+    fp8_backbone: bool = False
     embedding_key: str = "model.embed_tokens.weight"
     lm_head_key: str = "lm_head.weight"
     #: t2d/d2t vocab-mapping tensor file for the draft ("" = model has none).
@@ -1046,6 +1070,9 @@ class LossExecutionConfig(StrictConfigModel):
     checkpoint: bool = Field(default=True, strict=True)
     trim: bool = Field(default=False, strict=True)
     teacher_chunk_size: int | None = Field(default=None, strict=True, gt=0)
+    #: Opt-in quantized frozen LM-head CE projection ("none", "fp8",
+    #: "nvfp4_fwd", or "nvfp4"). Default "none" preserves BF16/FP16/FP32.
+    frozen_head_precision: Literal["none", "fp8", "nvfp4_fwd", "nvfp4"] = "none"
 
 
 class LossConfig(StrictConfigModel):
@@ -1073,6 +1100,7 @@ class TrainingConfig(StrictConfigModel):
     max_steps: Optional[int] = Field(default=None, gt=0)
     total_steps: Optional[int] = Field(default=None, gt=0)
     batch_size: int = Field(default=1, gt=0)
+    batching: Literal["padded", "varlen"] = "padded"
     accumulation_steps: int = Field(default=1, gt=0)
     fsdp_sharding: Literal["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"] = "SHARD_GRAD_OP"
     #: The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which
@@ -1110,9 +1138,9 @@ class TrainingConfig(StrictConfigModel):
     #: Keep FP32 Adam masters and moments on CPU while the trainable draft
     #: remains on the accelerator.
     optimizer_cpu_offload: bool = False
-    attention_backend: Literal["eager", "sdpa", "flex_attention", "fa", "usp"] = (
-        "flex_attention"
-    )
+    attention_backend: Literal[
+        "eager", "sdpa", "flex_attention", "flex_flash", "fa", "usp"
+    ] = "flex_attention"
     #: Trainer tensor parallelism. The unified runtime currently requires one;
     #: target-model TP belongs to external or managed capture servers.
     tp_size: int = Field(default=1, gt=0)
@@ -1162,6 +1190,11 @@ class TrainingConfig(StrictConfigModel):
     def _validate_training_shape(self):
         sp_size = self.sp_ulysses_size * self.sp_ring_size
         if self.attention_backend == "usp":
+            if self.batching == "varlen":
+                raise ValueError(
+                    "training.batching=varlen does not support attention_backend=usp; "
+                    "use fa or flex_attention"
+                )
             if self.batch_size != 1:
                 raise ValueError(
                     "USP attention currently requires training.batch_size=1"

@@ -577,22 +577,28 @@ def _mooncake_transport_env(protocol: str) -> dict[str, str]:
 def _device_visibility_env_var() -> str:
     """Visible-devices env var for the active accelerator.
 
-    Kept torch-free for supervisor processes: ``torch_npu`` is detected by
-    module availability, after explicit env markers.
+    Kept torch-free for supervisor processes: external accelerator packages are
+    detected by module availability, after explicit env markers.
     """
     forced = os.environ.get("SPECFORGE_DEVICE")
     if forced == "npu":
         return "ASCEND_RT_VISIBLE_DEVICES"
+    if forced == "musa":
+        return "MUSA_VISIBLE_DEVICES"
     if forced == "cuda":
         return "CUDA_VISIBLE_DEVICES"
     if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get(
         "ASCEND_VISIBLE_DEVICES"
     ):
         return "ASCEND_RT_VISIBLE_DEVICES"
+    if os.environ.get("MUSA_VISIBLE_DEVICES"):
+        return "MUSA_VISIBLE_DEVICES"
     if os.environ.get("CUDA_VISIBLE_DEVICES"):
         return "CUDA_VISIBLE_DEVICES"
     if importlib.util.find_spec("torch_npu") is not None:
         return "ASCEND_RT_VISIBLE_DEVICES"
+    if importlib.util.find_spec("torch_musa") is not None:
+        return "MUSA_VISIBLE_DEVICES"
     return "CUDA_VISIBLE_DEVICES"
 
 
@@ -602,7 +608,7 @@ def _hidden_devices_env_value(device_visibility_env: str) -> Optional[str]:
     The Ascend driver rejects an empty ``ASCEND_RT_VISIBLE_DEVICES``, so
     there the variable must be unset (``None``) instead of emptied.
     """
-    return "" if device_visibility_env == "CUDA_VISIBLE_DEVICES" else None
+    return None if device_visibility_env == "ASCEND_RT_VISIBLE_DEVICES" else ""
 
 
 def _sglang_argv(
@@ -1384,7 +1390,10 @@ def _missing_capture_modules(command: CommandSpec, modules: Sequence[str]) -> li
         if value is not None
     }
     env.update(
-        SPECFORGE_SPEC_CAPTURE="0", CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES=""
+        SPECFORGE_SPEC_CAPTURE="0",
+        CUDA_VISIBLE_DEVICES="",
+        HIP_VISIBLE_DEVICES="",
+        MUSA_VISIBLE_DEVICES="",
     )
     env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
     env.pop("ASCEND_VISIBLE_DEVICES", None)

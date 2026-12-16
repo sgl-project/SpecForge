@@ -1,3 +1,4 @@
+import importlib
 import os
 import threading
 import time
@@ -93,6 +94,7 @@ _DISTRIBUTED_BACKENDS = {
     "cuda": "nccl",
     "npu": "hccl",
     "xpu": "xccl",
+    "musa": "mccl",
 }
 
 
@@ -106,14 +108,22 @@ def _distributed_backend(device_type: str) -> str:
         ) from None
 
 
+_EXTERNAL_DEVICE_PACKAGES = {
+    "npu": ("torch_npu", "torch-npu"),
+    "musa": ("torch_musa", "torch_musa"),
+}
+
+
 def _device_module(device_type: str):
-    """Return the active accelerator module, importing torch-npu lazily."""
-    if device_type == "npu" and not hasattr(torch, "npu"):
+    """Return the active accelerator module, importing external backends lazily."""
+    external = _EXTERNAL_DEVICE_PACKAGES.get(device_type)
+    if external is not None and not hasattr(torch, device_type):
+        module_name, package_label = external
         try:
-            import torch_npu  # noqa: F401
+            importlib.import_module(module_name)
         except ImportError as exc:
             raise RuntimeError(
-                "SPECFORGE_DEVICE=npu requires a compatible torch-npu package"
+                f"SPECFORGE_DEVICE={device_type} requires a compatible {package_label} package"
             ) from exc
     module = getattr(torch, device_type, None)
     if module is None:
@@ -180,7 +190,7 @@ def init_distributed(
     # sizes exceed 1. For SP=1, the SP groups are the singleton DeviceMesh
     # group below; a None group would make torch.distributed operations
     # silently use the default WORLD group instead.
-    if sp_ulysses_size * sp_ring_size > 1 and device_type != "npu":
+    if sp_ulysses_size * sp_ring_size > 1 and device_type == "cuda":
         try:
             process_group, set_seq_parallel_pg = _load_yunchang_globals()
         except ImportError:

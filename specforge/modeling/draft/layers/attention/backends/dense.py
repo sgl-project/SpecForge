@@ -33,6 +33,10 @@ class DenseAttentionBackend(AttentionBackend):
 
 
 class EagerAttentionBackend(DenseAttentionBackend):
+    @property
+    def supports_lse_grad(self) -> bool:
+        return True
+
     def attend(
         self,
         query,

@@ -45,19 +45,24 @@ class ContextBlocks:
     """Independent query blocks, each reading a prefix of the target context.
 
     Queries are ``context_lengths.shape[1]`` consecutive blocks of ``block_size``
-    slots; keys are the context rows followed by those queries. Block ``n`` of
+    slots, and each block's queries sit at consecutive positions; keys are the
+    context rows followed by those queries. Block ``n`` of
     row ``b`` sees the context rows before ``context_lengths[b, n]`` that are
     ``context_valid``, and every slot of its own block. Inactive blocks see
-    nothing. Lengths lie in ``[0, context rows]``.
+    nothing. Lengths lie in ``[0, context rows]``. ``context_window`` keeps only
+    the last that many of those context rows, the same rows for every slot.
     """
 
     block_size: int
     context_lengths: Tensor
     context_valid: Tensor
     active_blocks: Tensor
+    context_window: int | None = None
 
     def __post_init__(self):
         positive_int("block_size", self.block_size)
+        if self.context_window is not None:
+            positive_int("context_window", self.context_window)
         lengths, valid, active = (
             self.context_lengths,
             self.context_valid,
@@ -85,6 +90,14 @@ class ContextBlocks:
     def compute_active_queries(self) -> Tensor:
         return self.active_blocks.repeat_interleave(self.block_size, dim=1)
 
+    def _resolve_context_window(self) -> int | None:
+        """Drop a window wider than `context_lengths.dtype` can subtract without wrapping."""
+        if self.context_window is None:
+            return None
+        if self.context_window >= torch.iinfo(self.context_lengths.dtype).max:
+            return None
+        return self.context_window
+
     def __call__(self, b, h, q, k):
         block_id = q // self.block_size
         b_blocks = b % self.context_lengths.shape[0]
@@ -95,9 +108,13 @@ class ContextBlocks:
             is_context = k < num_context
             # zero non-context indices before indexing context_valid
             context_k = torch.where(is_context, k, 0)
-            context_visible = (
-                k < self.context_lengths[b_blocks, block_id]
-            ) & self.context_valid[b % self.context_valid.shape[0], context_k]
+            lengths = self.context_lengths[b_blocks, block_id]
+            context_visible = (k < lengths) & self.context_valid[
+                b % self.context_valid.shape[0], context_k
+            ]
+            context_window = self._resolve_context_window()
+            if context_window is not None:
+                context_visible = context_visible & (k >= lengths - context_window)
             draft_visible = ((k - num_context) // self.block_size) == block_id
             visible = torch.where(is_context, context_visible, draft_visible)
         return visible & self.active_blocks[b_blocks, block_id]
@@ -107,9 +124,11 @@ class ContextBlocks:
         batch, count = self.context_lengths.shape
         device = self.context_lengths.device
         rows = torch.arange(self.num_context_rows, device=device)
-        context_visible = (rows < self.context_lengths[..., None]) & self.context_valid[
-            :, None, :
-        ]
+        lengths = self.context_lengths[..., None]
+        context_visible = (rows < lengths) & self.context_valid[:, None, :]
+        context_window = self._resolve_context_window()
+        if context_window is not None:
+            context_visible &= rows >= lengths - context_window
         context_visible = context_visible.repeat_interleave(self.block_size, dim=1)
         block_ids = torch.arange(count, device=device).repeat_interleave(
             self.block_size
@@ -118,6 +137,52 @@ class ContextBlocks:
         visible = torch.cat((context_visible, draft_visible), dim=-1)
         visible &= self.compute_active_queries()[..., None]
         return visible[:, None]
+
+    def context_only_mask_mod(
+        self,
+        *,
+        query_positions: Tensor,
+        key_positions: Tensor,
+        sliding_window: int | None,
+    ) -> MaskMod:
+        """Context-only ``MaskMod`` over ``[B, 1, num_queries, num_context_rows]``.
+
+        Separates the target-context prefix from intra-block draft keys so
+        FlexAttention skips the ``is_context`` branch and the sparse draft
+        quadrant; intra-block attention is merged afterwards by
+        :func:`merge_context_and_block_attention`.
+        """
+        num_queries = self.num_queries
+        num_context = self.num_context_rows
+        block_size = self.block_size
+        lengths = self.context_lengths
+        valid = self.context_valid
+        active = self.active_blocks
+        context_window = self._resolve_context_window()
+        qpos = query_positions
+        kpos = key_positions
+
+        def mask(b, h, q, k):
+            valid_q, valid_k = q < num_queries, k < num_context
+            safe_q = torch.where(valid_q, q, 0)
+            safe_k = torch.where(valid_k, k, 0)
+            block_id = safe_q // block_size
+            b_blocks = b % lengths.shape[0]
+            block_len = lengths[b_blocks, block_id]
+            allowed = (safe_k < block_len) & active[b_blocks, block_id]
+            if context_window is not None:
+                allowed = allowed & (safe_k >= block_len - context_window)
+            allowed = allowed & valid[b % valid.shape[0], safe_k]
+            if sliding_window is not None:
+                qp = qpos[b % qpos.shape[0], safe_q]
+                kp = kpos[b % kpos.shape[0], safe_k]
+                distance = qp - kp
+                allowed = allowed & (
+                    (distance < sliding_window) & (distance > -sliding_window)
+                )
+            return valid_q & valid_k & allowed
+
+        return mask
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -140,8 +205,12 @@ class AttentionLayout:
     visibility: Tensor | MaskMod | None = None
     active_queries: Tensor | None = None
     context_blocks: ContextBlocks | None = None
+    #: Callable visibility that ignores its head argument: backends prepare one
+    #: mask shared by every head instead of one per head.
+    shared_heads: bool = False
 
     def __post_init__(self):
+        boolean("shared_heads", self.shared_heads)
         q, k = self.query_positions, self.key_positions
         if any(
             p.ndim != 2 or p.dtype not in (torch.int32, torch.int64) for p in (q, k)
@@ -177,6 +246,8 @@ class AttentionLayout:
             batches.add(allowed.shape[0])
         elif not callable(self.visibility) or self.active_queries is None:
             raise ValueError("callable visibility requires explicit active_queries")
+        if self.shared_heads and not callable(self.visibility):
+            raise ValueError("shared_heads only applies to callable visibility")
         if isinstance(self.visibility, PaddingMask):
             for valid, positions in (
                 (self.visibility.query_valid, q),
@@ -235,7 +306,9 @@ class AttentionLayout:
 
     def mask_heads(self, num_heads: int) -> int | None:
         """Share metadata across heads only when visibility guarantees it."""
-        if isinstance(self.visibility, (PaddingMask, ContextBlocks)):
+        if self.shared_heads or isinstance(
+            self.visibility, (PaddingMask, ContextBlocks)
+        ):
             return None
         if isinstance(self.visibility, Tensor):
             return None if self.visibility.shape[1] == 1 else num_heads

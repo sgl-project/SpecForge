@@ -1,7 +1,7 @@
 """Backend parity and preparation lifetime, including checkpoint recomputation."""
 
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -180,10 +180,16 @@ class TestAttentionBackends(unittest.TestCase):
                 self.assertIsNone(prepare.call_args.args[2])
                 self.assertEqual(prepare.call_args.kwargs["BLOCK_SIZE"], block_size)
             q = torch.randn(1, 4, 3, 8)
-            with patch(
-                "specforge.modeling.draft.layers.attention.backends.flex._compiled_attention",
-                return_value=(q, SimpleNamespace(lse=None)),
-            ) as attend:
+            # FLASH requires flash_attn.cute, which this test does not run.
+            cute = {"flash_attn": ModuleType("flash_attn")}
+            cute["flash_attn.cute"] = ModuleType("flash_attn.cute")
+            with (
+                patch.dict("sys.modules", cute),
+                patch(
+                    "specforge.modeling.draft.layers.attention.backends.flex._compiled_attention",
+                    return_value=(q, SimpleNamespace(lse=None)),
+                ) as attend,
+            ):
                 backend.attend(
                     q,
                     q,

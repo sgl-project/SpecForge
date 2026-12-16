@@ -162,6 +162,49 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(metrics.num_scored, 2)
         self.assertEqual(metrics.accuracy, 0.5)
 
+    def test_scoring_ignores_reasoning_and_unfinished_thoughts(self):
+        samples = [
+            Sample(turns=["closed"], label="4"),
+            Sample(turns=["truncated"], label="4"),
+            Sample(turns=["wrong final"], label="4"),
+        ]
+        client = FakeClient(
+            responses=[
+                Generation(
+                    text="<think>\nmaybe 5\n</think>\n\nso 4", completion_tokens=6
+                ),
+                # max_new_tokens hit mid-thought: no final answer was given.
+                Generation(text="<think>\nthe answer is 4", completion_tokens=6),
+                Generation(text="<think>\nit is 4\n</think>\n\n5", completion_tokens=6),
+            ]
+        )
+        metrics = _runner(
+            NumberTask(samples), client, concurrency=1, warmup=False
+        ).run()
+        self.assertEqual(metrics.num_scored, 3)
+        self.assertAlmostEqual(metrics.accuracy, 1 / 3)
+
+    def test_scoring_treats_reasoning_opened_by_the_prompt_as_unfinished(self):
+        class OpenThinkRenderer(FakeRenderer):
+            # DeepSeek-R1 style templates end the prompt with an open <think>.
+            def render(self, messages):
+                return super().render(messages) + " | assistant:<think>\n"
+
+        for turns in (["a"], ["a", "b"]):
+            for output, expected in (
+                ("thinking 4\n</think>\n\n4", 1.0),
+                ("still thinking about 4", 0.0),
+                ("</think>4", 1.0),
+            ):
+                with self.subTest(turns=turns, output=output):
+                    sample = Sample(turns=turns, label="4")
+                    client = FakeClient(reply=output)
+                    runner = _runner(NumberTask([sample]), client, warmup=False)
+                    runner.renderer = OpenThinkRenderer()
+                    metrics = runner.run()
+                    self.assertEqual(metrics.num_scored, 1)
+                    self.assertEqual(metrics.accuracy, expected)
+
     def test_unscored_tasks_report_no_accuracy(self):
         metrics = _runner(ChatTask(), FakeClient(), warmup=False).run()
         self.assertIsNone(metrics.accuracy)
