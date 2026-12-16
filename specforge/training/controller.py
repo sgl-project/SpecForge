@@ -65,6 +65,67 @@ class _PerfWindow:
     stream_s: float = 0.0
     train_compute_s: float = 0.0
     durable_ack_s: float = 0.0
+    tokens: Any = 0
+    positions: int = 0
+    supervised: Any = 0
+
+
+def batch_token_counts(batch: TrainBatch) -> tuple[Any, Any, Any]:
+    """Real tokens, processed positions and supervised tokens in one batch.
+
+    Positions count every sequence slot the step computes over, padding
+    included; real tokens exclude padding. Host tensors give integers, and
+    device tensors stay lazy sums so a non-logging step does not synchronize.
+    """
+    tensors = batch.tensors
+    ids = tensors.get("input_ids")
+    if ids is None:
+        return 0, 0, 0
+    mask = tensors.get("attention_mask")
+    loss_mask = tensors.get("loss_mask")
+    positions = ids.numel()
+    real = None if mask is None else mask.bool()
+    tokens = positions if real is None else real.sum()
+    supervised = 0
+    if loss_mask is not None:
+        labelled = loss_mask > 0.5
+        if real is not None:
+            labelled &= real
+        supervised = labelled.sum()
+    return _host_int(tokens), positions, _host_int(supervised)
+
+
+def _host_int(count: Any) -> Any:
+    if isinstance(count, torch.Tensor) and count.device.type == "cpu":
+        return int(count)
+    return count
+
+
+_PEAK_MEMORY_REQUIRED_ATTRS = (
+    "is_initialized",
+    "max_memory_allocated",
+    "reset_peak_memory_stats",
+)
+
+
+def _peak_memory_metrics() -> Dict[str, float]:
+    """This rank's peak accelerator memory since the previous call, in GiB."""
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is None:
+        return {}
+    module = torch.get_device_module(accelerator.type)
+    if not all(hasattr(module, attr) for attr in _PEAK_MEMORY_REQUIRED_ATTRS):
+        return {}
+    if not module.is_initialized():
+        return {}
+    gib = float(1 << 30)
+    metrics = {
+        "perf/peak_memory_allocated_gib": module.max_memory_allocated() / gib,
+    }
+    if hasattr(module, "max_memory_reserved"):
+        metrics["perf/peak_memory_reserved_gib"] = module.max_memory_reserved() / gib
+    module.reset_peak_memory_stats()
+    return metrics
 
 
 def _take(items: List[TrainBatch]) -> Iterator[TrainBatch]:
@@ -199,6 +260,7 @@ class TrainerController:
         world_size: int,
         accumulation_steps: int = 1,
         data_parallel_size: int = 1,
+        sequence_parallel_size: int = 1,
         run_id: str,
         output_dir: str = "./output",
         save_interval: int = 0,
@@ -236,8 +298,10 @@ class TrainerController:
         self.world_size = world_size
         # Micro-batches per optimizer update.
         self.accumulation_steps = max(1, accumulation_steps)
-        # Ranks that receive different samples; scales the logged throughput.
+        # Ranks that receive different samples; scales sample throughput.
         self.data_parallel_size = data_parallel_size
+        # Ranks one sample's sequence is split over; scales shard-local token counts.
+        self.sequence_parallel_size = sequence_parallel_size
         self.run_id = run_id
         self.output_dir = output_dir
         self.save_interval = save_interval
@@ -397,6 +461,8 @@ class TrainerController:
         )
         self._pending_ack = []
         self._perf = perf = _PerfWindow()
+        if self.logger is not None:
+            _peak_memory_metrics()
         for window in self._windows(data):
             ctx = StepContext(
                 global_step=self.global_step,
@@ -448,6 +514,9 @@ class TrainerController:
                     log_metrics["perf/durable_ack_background_time_s"] = (
                         background_s / max(1, perf.steps)
                     )
+                token_parallel_size = (
+                    self.data_parallel_size * self.sequence_parallel_size
+                )
                 log_metrics.update(
                     {
                         "perf/optimizer_steps_per_hour": (
@@ -468,6 +537,26 @@ class TrainerController:
                         "perf/global_samples_per_second": (
                             perf.samples * self.data_parallel_size / perf_elapsed_s
                         ),
+                        # Useful tokens: padding excluded.
+                        # Rank-local shard count × (data_parallel × sequence_parallel) estimate.
+                        "perf/global_tokens_per_second": (
+                            float(perf.tokens) * token_parallel_size / perf_elapsed_s
+                        ),
+                        # Positions the step computed over, padding included.
+                        "perf/global_positions_per_second": (
+                            perf.positions * token_parallel_size / perf_elapsed_s
+                        ),
+                        "perf/global_supervised_tokens_per_second": (
+                            float(perf.supervised)
+                            * token_parallel_size
+                            / perf_elapsed_s
+                        ),
+                        "perf/padding_fraction": (
+                            1.0 - float(perf.tokens) / perf.positions
+                            if perf.positions
+                            else 0.0
+                        ),
+                        **_peak_memory_metrics(),
                     }
                 )
                 # Loader wait attribution: producer bucket = capture or
@@ -576,6 +665,11 @@ class TrainerController:
                     break
                 self._perf.data_wait_s += time.perf_counter() - data_wait_started
                 self._perf.samples += len(batch.sample_ids)
+                if self.logger is not None:
+                    tokens, positions, supervised = batch_token_counts(batch)
+                    self._perf.tokens = self._perf.tokens + tokens
+                    self._perf.positions += positions
+                    self._perf.supervised = self._perf.supervised + supervised
                 self._epoch_batch += 1
                 self._epoch_samples += len(batch.sample_ids)
                 self.micro_step += 1
