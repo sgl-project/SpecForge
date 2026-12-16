@@ -27,7 +27,10 @@ from ..varlen import packed_row
         capture_method="eagle3",
         supports_vocab_mapping=True,
         required_batch_size=1,
-        varlen_attention_backends=frozenset({"eager", "sdpa", "flex_attention"}),
+        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "flex_flash"}),
+        varlen_attention_backends=frozenset(
+            {"eager", "sdpa", "flex_attention", "flex_flash"}
+        ),
     ),
     requires=("teacher_logits",),
     architectures=("PEagleDraftModel",),
@@ -106,7 +109,7 @@ class PEagleObjective:
         sampled = shifted[:, anchors + depths]
         mask_mod = create_peagle_mask_mod(anchors, depths, lengths, ids.shape[1])
         rotary = None if packed is None else gather(batch["position_ids"], original)
-        if runtime.attention_backend == "flex_attention":
+        if runtime.attention_backend in ("flex_attention", "flex_flash"):
             # Flex derives the block-sparse mask from mask_mod; materializing
             # it would cost the squared COD length, and a packed row's is long.
             # The COD mask reads neither batch nor head: one mask for all heads.
@@ -165,6 +168,7 @@ class PEagleObjective:
             compute=compute,
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,
+            prediction_index=0,
         )
         collect = context.get("collect_detailed_metrics", True)
         sets = (predictions,)

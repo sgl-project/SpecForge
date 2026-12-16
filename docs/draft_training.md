@@ -729,8 +729,8 @@ accumulation and step counts are those of a padded run with the same
 
 | Objective | Varlen attention backends |
 | --- | --- |
-| EAGLE3 | `fa`, `flex_attention`; `eager` and `sdpa` as dense reference paths |
-| P-EAGLE | `flex_attention`; `eager` and `sdpa` as dense reference paths. `batch_size` may exceed 1 |
+| EAGLE3 | `fa`, `flex_attention`, `flex_flash`; `eager` and `sdpa` as dense reference paths |
+| P-EAGLE | `flex_attention`, `flex_flash`; `eager` and `sdpa` as dense reference paths. `batch_size` may exceed 1 |
 
 Other objectives, `attention_backend: usp` and online features are rejected at
 configuration time, and EAGLE3 requires each sample to be one document.
@@ -742,7 +742,7 @@ divides each depth by `batch_size * padded_length`, so at `batch_size > 1` its
 loss scale differs from varlen's, which matches a `batch_size: 1` run. To
 migrate, keep `batch_size` and `accumulation_steps` and add `batching: varlen`.
 
-On `fa` and `flex_attention` memory grows linearly with the packed row's
+On `fa`, `flex_attention` and `flex_flash` memory grows linearly with the packed row's
 tokens; `eager` and `sdpa` materialize a dense mask that grows with the square
 of `batch_size * max_length`, and configuration warns about them. To bound
 memory, lower `batch_size` and raise `accumulation_steps` by the same factor:

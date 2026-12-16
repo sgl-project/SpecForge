@@ -11,14 +11,13 @@ import warnings
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from pydantic import ValidationError
 from torch import nn
 
-from specforge.algorithms.contracts import AlgorithmCapabilities, FeatureMode
+from specforge.algorithms.contracts import AlgorithmCapabilities
 from specforge.algorithms.objectives import (
     TrainingRequirements,
     build_objective_model,
@@ -29,7 +28,6 @@ from specforge.algorithms.objectives.protocols.dflash import DFlashObjective
 from specforge.algorithms.objectives.registry import protocol_registrations
 from specforge.algorithms.objectives.varlen import packed_row
 from specforge.application.composition import resolve_run
-from specforge.application.planning import _validate_algorithm_capabilities
 from specforge.config.draft.codec import encode_config
 from specforge.config.schema import Config, TrainingConfig
 from specforge.modeling import build_draft_model
@@ -642,6 +640,126 @@ class VarlenConfigAndPlanningTest(unittest.TestCase):
             frozenset({"eager", "sdpa", "flex_attention", "flex_flash", "fa"}),
         )
 
+    def test_builtin_varlen_support_and_rejections(self):
+        registrations = protocol_registrations()
+        self.assertEqual(
+            registrations["eagle3"].training.varlen_attention_backends,
+            frozenset({"eager", "sdpa", "flex_attention", "flex_flash", "fa"}),
+        )
+        self.assertEqual(
+            registrations["peagle"].training.varlen_attention_backends,
+            frozenset({"eager", "sdpa", "flex_attention", "flex_flash"}),
+        )
+        supported = {
+            name
+            for name, registration in registrations.items()
+            if registration.training.varlen_attention_backends
+        }
+        self.assertEqual(supported, {"eagle3", "peagle"})
+
+        for name, draft, backend, batch_size in (
+            ("eagle3", eagle_config(), "fa", 8),
+            ("eagle3", eagle_config(), "flex_attention", 4),
+            ("eagle3", eagle_config(), "flex_flash", 4),
+            ("peagle", peagle_config(), "flex_attention", 4),
+            ("peagle", peagle_config(), "flex_flash", 4),
+        ):
+            with self.subTest(name=name, backend=backend):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    resolved = resolve_run(
+                        make_run_config(
+                            draft,
+                            training_overrides={
+                                "batching": "varlen",
+                                "attention_backend": backend,
+                                "batch_size": batch_size,
+                            },
+                        )
+                    )
+                self.assertFalse(any("dense mask" in str(w.message) for w in caught))
+                samples = make_samples(draft, lengths=(5, 3))
+                packed_out = resolved.algorithm.providers.offline_for(
+                    "text"
+                ).build_collator()(samples)
+                self.assertEqual(packed_out["input_ids"].shape, (1, 8))
+                torch.testing.assert_close(
+                    packed_out["sample_lengths"], torch.tensor([5, 3])
+                )
+
+        # Dense reference backends are allowed under varlen with a quadratic-mask warning.
+        for name, draft, backend in (
+            ("eagle3", eagle_config(), "sdpa"),
+            ("peagle", peagle_config(), "eager"),
+        ):
+            with self.subTest(name=name, backend=backend):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    resolve_run(
+                        make_run_config(
+                            draft,
+                            data_overrides={"max_length": 2048},
+                            training_overrides={
+                                "batching": "varlen",
+                                "attention_backend": backend,
+                                "batch_size": 4,
+                            },
+                        )
+                    )
+                messages = [
+                    str(w.message)
+                    for w in caught
+                    if issubclass(w.category, RuntimeWarning)
+                ]
+                self.assertTrue(
+                    any("up to 8192 tokens" in m for m in messages), messages
+                )
+
+        for label, draft, online, training, message in (
+            (
+                "peagle_padded_bs4",
+                peagle_config(),
+                False,
+                {"batching": "padded", "batch_size": 4},
+                "requires training.batch_size=1",
+            ),
+            (
+                "peagle_varlen_fa",
+                peagle_config(),
+                False,
+                {"batching": "varlen", "attention_backend": "fa"},
+                "attention_backend='fa'",
+            ),
+            (
+                "eagle3_online_varlen",
+                eagle_config(),
+                True,
+                {"batching": "varlen"},
+                "requires offline features",
+            ),
+            (
+                "peagle_online_varlen",
+                peagle_config(),
+                True,
+                {"batching": "varlen"},
+                "requires offline features",
+            ),
+            (
+                "dflash_varlen",
+                draft_config(),
+                False,
+                {"batching": "varlen"},
+                "does not support training.batching=varlen",
+            ),
+        ):
+            with (
+                self.subTest(case=label),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                resolve_run(
+                    make_run_config(draft, online=online, training_overrides=training)
+                )
+
 
 class Eagle3VarlenTest(unittest.TestCase):
     """Packed EAGLE3 rows against unpadded micro-batches of one sample."""
@@ -863,11 +981,22 @@ class PEagleVarlenTest(unittest.TestCase):
     """
 
     def backends(self):
-        # The flex path builds a callable mask; the dense model backend
-        # evaluates it on CPU.
-        cases = [("eager", "eager"), ("sdpa", "sdpa"), ("flex_attention", "sdpa")]
+        # The flex paths build a callable mask; the dense model backend
+        # evaluates it without requiring Flex/CuTe kernels.
+        cases = [
+            ("eager", "eager"),
+            ("sdpa", "sdpa"),
+            ("flex_attention", "sdpa"),
+            ("flex_flash", "sdpa"),
+        ]
         if CUDA:
             cases.append(("flex_attention", "flex_attention"))
+            try:
+                import flash_attn.cute  # noqa: F401
+            except Exception:
+                pass
+            else:
+                cases.append(("flex_flash", "flex_flash"))
         return cases
 
     def assert_equivalent(self, backend, model_backend, samples, **selection):
@@ -898,6 +1027,29 @@ class PEagleVarlenTest(unittest.TestCase):
                 dict(loss={"terms": {"token": {"kind": "lk_lambda", "options": {}}}}),
             ),
             ("full_sampling", dict(options={"down_sample_ratio_min": 0.8})),
+            (
+                "chunked",
+                dict(
+                    loss={
+                        "execution": {
+                            "chunk_size": 4,
+                            "checkpoint": True,
+                            "trim": True,
+                        }
+                    }
+                ),
+            ),
+            (
+                "compact_teacher",
+                dict(
+                    loss={
+                        "execution": {
+                            "chunk_size": 4,
+                            "teacher_chunk_size": 8,
+                        }
+                    }
+                ),
+            ),
         ):
             for backend, model_backend in self.backends():
                 with self.subTest(selection=selection_name, backend=backend):
@@ -915,6 +1067,52 @@ class PEagleVarlenTest(unittest.TestCase):
             with self.subTest(backend=backend):
                 loss = self.assert_equivalent(backend, model_backend, samples)
                 self.assertEqual(loss.item(), 0)
+
+    def test_loss_implementation_keys_stay_invariant_across_batch_sizes_and_layouts(
+        self,
+    ):
+        config = flex_config(peagle_config())
+        samples = self.samples(config)
+        expected_keys = {"0:0"}
+
+        # Varlen B=2 -> resume with varlen B=5 (including trim=True and unsupervised sample).
+        small = make_runtime(
+            config,
+            "eager",
+            loss={"execution": {"trim": True}},
+        )
+        small(
+            packed(samples[:2]), step=0, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(set(small.loss_implementations.names), expected_keys)
+
+        resumed_wider = copy.deepcopy(small)
+        resumed_wider.loss_implementations.restore(small.loss_implementations.names)
+        resumed_wider(
+            packed(samples), step=1, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(
+            resumed_wider.loss_implementations.names, small.loss_implementations.names
+        )
+
+        # Padded B=1 <-> varlen B=5 resume parity.
+        padded_runtime = make_runtime(config, "eager")
+        padded_runtime(
+            single(samples[0]), step=0, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(set(padded_runtime.loss_implementations.names), expected_keys)
+
+        resumed_varlen = copy.deepcopy(padded_runtime)
+        resumed_varlen.loss_implementations.restore(
+            padded_runtime.loss_implementations.names
+        )
+        resumed_varlen(
+            packed(samples), step=1, total_steps=2, collect_detailed_metrics=False
+        )
+        self.assertEqual(
+            resumed_varlen.loss_implementations.names,
+            padded_runtime.loss_implementations.names,
+        )
 
     def test_samples_cannot_see_each_other(self):
         config = flex_config(peagle_config())
@@ -1012,6 +1210,49 @@ class VarlenAccumulationTest(unittest.TestCase):
         ):
             torch.testing.assert_close(got, want, rtol=2e-4, atol=2e-5)
 
+    def test_peagle_packed_windows_match_single_sample_accumulation(self):
+        from tests.test_modeling.test_dspine_accumulation import training_runner
+        from tests.test_runtime._fixtures import train_window
+
+        config = flex_config(peagle_config())
+        samples = make_samples(config, lengths=(9, 3, 12, 6, 5), unsupervised=(3,))
+        samples.append(make_sample(config, 8, seed=50, documents=[5, 3]))
+        packed_model = make_runtime(config, "eager")
+        single_model = copy.deepcopy(packed_model)
+        packed_runner, packed_optimizer = training_runner(packed_model)
+        single_runner, single_optimizer = training_runner(single_model)
+
+        torch.manual_seed(7)
+        packed_result = train_window(
+            packed_runner,
+            [
+                TrainBatch(
+                    [str(start)],
+                    "peagle",
+                    canonical_data.collate(
+                        samples[start : start + 3], keys=KEYS, varlen=True
+                    ),
+                )
+                for start in (0, 3)
+            ],
+        )
+
+        torch.manual_seed(7)
+        single_result = train_window(
+            single_runner,
+            [
+                TrainBatch([str(index)], "peagle", single(sample))
+                for index, sample in enumerate(samples)
+            ],
+        )
+        self.assertEqual(len(packed_optimizer.gradients), 1)
+        self.assertEqual(len(single_optimizer.gradients), 1)
+        self.assertAlmostEqual(packed_result.loss, single_result.loss, places=5)
+        for got, want in zip(
+            packed_optimizer.gradients[-1], single_optimizer.gradients[-1]
+        ):
+            torch.testing.assert_close(got, want, rtol=2e-4, atol=2e-5)
+
 
 class VocabularyTargetIdsTest(unittest.TestCase):
     def test_target_ids_are_the_mask_columns_without_a_host_read(self):
@@ -1095,91 +1336,6 @@ class VocabularyTargetIdsTest(unittest.TestCase):
                     vocab_mask=vocab.t2d,
                     draft_to_target=vocab.d2t,
                     vocab_columns=vocab.target_ids().cpu(),
-                )
-
-
-class VarlenConfigurationTest(unittest.TestCase):
-    def cfg(self, **training):
-        return SimpleNamespace(
-            training=TrainingConfig(**training),
-            model=SimpleNamespace(use_liger_kernel=None, input_modality="text"),
-        )
-
-    def algorithm(self, name):
-        requirements = protocol_registrations()[name].training
-        return SimpleNamespace(
-            name=name,
-            spec=SimpleNamespace(
-                capabilities=AlgorithmCapabilities(
-                    attention_backends=requirements.attention_backends,
-                    required_batch_size=requirements.required_batch_size,
-                    varlen_attention_backends=requirements.varlen_attention_backends,
-                )
-            ),
-        )
-
-    def test_supported_combinations(self):
-        registrations = protocol_registrations()
-        self.assertEqual(
-            registrations["eagle3"].training.varlen_attention_backends,
-            {"eager", "sdpa", "flex_attention", "fa"},
-        )
-        self.assertEqual(
-            registrations["peagle"].training.varlen_attention_backends,
-            {"eager", "sdpa", "flex_attention"},
-        )
-        others = {
-            name
-            for name, registration in registrations.items()
-            if registration.training.varlen_attention_backends
-        }
-        self.assertEqual(others, {"eagle3", "peagle"})
-        offline = FeatureMode.OFFLINE
-        for name, backend, batch_size in (
-            ("eagle3", "fa", 8),
-            ("eagle3", "flex_attention", 4),
-            ("peagle", "flex_attention", 4),
-        ):
-            cfg = self.cfg(
-                batching="varlen", attention_backend=backend, batch_size=batch_size
-            )
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                _validate_algorithm_capabilities(cfg, self.algorithm(name), offline)
-            # sparse backends do not warn
-            self.assertFalse(any("dense mask" in str(w.message) for w in caught))
-        # dense masks are quadratic in the packed row: allowed, with a warning
-        for name, backend in (("eagle3", "sdpa"), ("peagle", "eager")):
-            cfg = self.cfg(batching="varlen", attention_backend=backend, batch_size=4)
-            cfg.data = SimpleNamespace(max_length=2048)
-            # assertWarns would import every lazy module while it scans them
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                _validate_algorithm_capabilities(cfg, self.algorithm(name), offline)
-            messages = [str(w.message) for w in caught if w.category is RuntimeWarning]
-            self.assertTrue(any("up to 8192 tokens" in m for m in messages), messages)
-
-    def test_rejections(self):
-        offline, streaming = FeatureMode.OFFLINE, FeatureMode.STREAMING
-        with self.assertRaisesRegex(ValueError, "usp"):
-            TrainingConfig(batching="varlen", attention_backend="usp")
-        for name, training, mode, message in (
-            ("peagle", dict(batch_size=4), offline, "batch_size=1"),
-            (
-                "peagle",
-                dict(batching="varlen", attention_backend="fa"),
-                offline,
-                "attention_backend='fa'",
-            ),
-            ("eagle3", dict(batching="varlen"), streaming, "offline"),
-            ("dflash", dict(batching="varlen"), offline, "does not support"),
-        ):
-            with (
-                self.subTest(name=name, training=training),
-                self.assertRaisesRegex(ValueError, message),
-            ):
-                _validate_algorithm_capabilities(
-                    self.cfg(**training), self.algorithm(name), mode
                 )
 
 
