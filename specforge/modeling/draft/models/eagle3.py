@@ -7,34 +7,67 @@ import torch
 from torch import Tensor, nn
 from transformers.utils import ModelOutput
 
+from specforge.utils import get_local_device
+
+from ..bindings import BoundLMHead
+from ..hf_config import SpecForgeDraftConfig
+
 RETRIEVAL_FACTOR_KEYS = frozenset(
     {"efficient_lm_head.weight", "efficient_lm_head_down_proj.weight"}
 )
+_SVD_CHUNK_ROWS = 16384
 
 
 @torch.no_grad()
 def compute_retrieval_svd(weight: Tensor, rank: int) -> tuple[Tensor, Tensor]:
-    """Compute FP32 truncated SVD factors (up = U_r S_r, down = Vh_r) for a dense head."""
+    """Compute FP32 truncated SVD factors (up = U_r S_r, down = Vh_r) for a dense head.
+
+    When vocabulary size exceeds hidden width, factorizes the [H, H] Gram matrix
+    accumulated in chunks so peak temporary memory scales with H^2 instead of
+    materializing a full [V, H] singular-vector matrix.
+    """
+    if weight.ndim != 2 or not 1 <= rank <= min(weight.shape):
+        raise ValueError(
+            "retrieval SVD rank must satisfy 1 <= rank <= min(weight.shape)"
+        )
     if not torch.isfinite(weight).all():
         raise ValueError("cannot SVD-factorize a non-finite head")
-    svd_device = (
-        weight.device
-        if weight.is_cuda
-        else ("cuda" if torch.cuda.is_available() else "cpu")
-    )
-    u, singular, vh = torch.linalg.svd(
-        weight.to(device=svd_device, dtype=torch.float32), full_matrices=False
-    )
-    up = (
-        (u[:, :rank] * singular[:rank])
-        .to(device=weight.device, dtype=weight.dtype)
-        .contiguous()
-    )
-    down = vh[:rank].to(device=weight.device, dtype=weight.dtype).contiguous()
+    svd_device = weight.device if weight.device.type != "cpu" else get_local_device()
+    vocab_size, hidden_size = weight.shape
+    if vocab_size <= hidden_size:
+        u, singular, vh = torch.linalg.svd(
+            weight.to(device=svd_device, dtype=torch.float32), full_matrices=False
+        )
+        up = (
+            (u[:, :rank] * singular[:rank])
+            .to(device=weight.device, dtype=weight.dtype)
+            .contiguous()
+        )
+        down = vh[:rank].to(device=weight.device, dtype=weight.dtype).contiguous()
+        return up, down
+
+    gram_dtype = torch.float64 if svd_device.type in ("cpu", "cuda") else torch.float32
+    gram = torch.zeros((hidden_size, hidden_size), device=svd_device, dtype=gram_dtype)
+    for start in range(0, vocab_size, _SVD_CHUNK_ROWS):
+        chunk = weight[start : start + _SVD_CHUNK_ROWS].to(
+            device=svd_device, dtype=torch.float32
+        )
+        gram.add_((chunk.T @ chunk).to(dtype=gram_dtype))
+        del chunk
+    _, eigenvectors = torch.linalg.eigh(gram)
+    vr = eigenvectors[:, -rank:].flip(-1).to(dtype=torch.float32)
+    del gram, eigenvectors
+
+    up = torch.empty((vocab_size, rank), device=weight.device, dtype=weight.dtype)
+    for start in range(0, vocab_size, _SVD_CHUNK_ROWS):
+        end = min(start + _SVD_CHUNK_ROWS, vocab_size)
+        chunk = weight[start:end].to(device=svd_device, dtype=torch.float32)
+        up[start:end] = (chunk @ vr).to(device=weight.device, dtype=weight.dtype)
+        del chunk
+    down = vr.T.to(device=weight.device, dtype=weight.dtype).contiguous()
     return up, down
 
 
-from ..hf_config import SpecForgeDraftConfig
 from ..layers.attention.kv import AttentionKV
 from ..layers.inputs import LayerInputs
 from ..pretrained import DraftPreTrainedModel
@@ -122,6 +155,11 @@ class Eagle3DraftModel(DraftPreTrainedModel):
             )
         }
 
+    def _dense_head_weight(self) -> Tensor:
+        if isinstance(self.lm_head, BoundLMHead):
+            return self.lm_head.bound_weight()
+        return self.lm_head.weight
+
     def compute_logits(self, hidden: Tensor) -> Tensor:
         self.vocabulary.require_ready()
         hidden = self.head_hidden(hidden)
@@ -132,7 +170,7 @@ class Eagle3DraftModel(DraftPreTrainedModel):
         flat_hidden = hidden.reshape(-1, hidden.shape[-1])
         flat_scores = scores.reshape(-1, scores.shape[-1])
         out = torch.full_like(flat_scores, torch.finfo(flat_scores.dtype).min)
-        weight = self.lm_head.weight
+        weight = self._dense_head_weight()
         for start in range(0, flat_hidden.shape[0], 128):
             end = start + 128
             chosen = flat_scores[start:end].topk(k, dim=-1).indices
@@ -157,7 +195,7 @@ class Eagle3DraftModel(DraftPreTrainedModel):
             raise ValueError("load both retrieval factors together")
         if present:
             return
-        up, down = compute_retrieval_svd(self.lm_head.weight, head.rank)
+        up, down = compute_retrieval_svd(self._dense_head_weight(), head.rank)
         self.efficient_lm_head.weight.copy_(up)
         self.efficient_lm_head_down_proj.weight.copy_(down)
 

@@ -104,19 +104,22 @@ drafter (backbone, auxiliary feature projection, token embeddings, and dense
 `lm_head`) frozen. Only `efficient_lm_head_down_proj.weight` and
 `efficient_lm_head.weight` are trainable.
 
-Stage 2 reuses the **same** draft preset and training config as stage 1:
-selecting `training.objective: eagle4_candidates` automatically enables
-`spec_config.retrieval_head.learned: true` (requiring `4 <= num_candidates <
-vocab_size`), so no duplicate stage-2 preset or recipe YAML is needed:
+Stage 2 uses a draft configuration with `spec_config.retrieval_head.learned:
+true` (requiring `4 <= num_candidates < vocab_size`) and `training.objective:
+eagle4_candidates`. Checked-in stage-2 presets
+(`qwen3-4b-eagle4-candidates.yaml` and `qwen3.8-27b-eagle4-candidates.yaml`)
+declare the learned retrieval structure explicitly without mutating stage-1
+presets behind the scenes:
 
 ```yaml
-draft: specforge/config/draft/presets/qwen3.8-27b-eagle4.yaml
+draft: specforge/config/draft/presets/qwen3.8-27b-eagle4-candidates.yaml
 initialization:
   weights_from:
     checkpoint: ./outputs/qwen3.8-27b-eagle4-offline
     allow_new: [efficient_lm_head, efficient_lm_head_down_proj]
 training:
   objective: eagle4_candidates
+  loss: {}
   objective_options:
     ttt_length: 7
 ```
@@ -201,8 +204,9 @@ Run stage-1 and stage-2 training with the shared entry point:
 specforge train --config examples/configs/offline/colocated/qwen3-4b-eagle4.yaml
 specforge train --config examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml
 
-# Stage 2 (optional candidate retrieval refinement, reusing the same config)
+# Stage 2 (optional candidate retrieval refinement, reusing the stage-1 recipe)
 specforge train --config examples/configs/offline/colocated/qwen3-4b-eagle4.yaml \
+  draft=specforge/config/draft/presets/qwen3-4b-eagle4-candidates.yaml \
   training.objective=eagle4_candidates \
   training.loss='{}' \
   initialization='{weights_from: {checkpoint: ./outputs/qwen3-4b-eagle4-offline, allow_new: [efficient_lm_head, efficient_lm_head_down_proj]}}' \

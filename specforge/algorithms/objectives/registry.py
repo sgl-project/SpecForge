@@ -45,8 +45,6 @@ class TrainingRequirements:
 
     capture_method: str | None = None
     explicit_initialization: bool = False
-    # The protocol supplies teacher logits from its own frozen model.
-    internal_teacher: bool = False
     supports_vocab_mapping: bool = False
     required_batch_size: int | None = None
     minimum_loss_tokens: int | None = None
@@ -127,6 +125,7 @@ class ProtocolRegistration:
     training: TrainingRequirements = TrainingRequirements()
     runtime_name: str | None = None  # Preserve existing data/rendezvous identifiers.
     resolve_requires: Callable | None = None
+    validate_draft: Callable | None = None
 
 
 _PROTOCOLS = {}
@@ -146,6 +145,7 @@ def register_protocol(
     training=TrainingRequirements(),
     runtime_name=None,
     resolve_requires=None,
+    validate_draft=None,
 ):
     """Register an algorithm objective and its training requirements.
 
@@ -186,6 +186,7 @@ def register_protocol(
             training,
             runtime_name,
             resolve_requires,
+            validate_draft,
         )
         if default:
             _DEFAULTS.update(dict.fromkeys(architectures, name))
@@ -205,7 +206,9 @@ class ResolvedObjective:
     statistics_settings: dict = field(default_factory=dict)
 
     def required_inputs(self, draft_config) -> tuple[str, ...]:
-        """Union protocol inputs with any active MTP conditioning inputs."""
+        """Validate protocol draft constraints and union active MTP inputs."""
+        if self.registration.validate_draft is not None:
+            self.registration.validate_draft(draft_config)
         mtp = draft_config.spec_config.mtp_conditioning
         if mtp is None:
             return self.registration.inputs
@@ -252,9 +255,7 @@ class ResolvedObjective:
 
     @property
     def requires_teacher(self):
-        return not self.registration.training.internal_teacher and (
-            "teacher_logits" in self.registration.requires | self.losses.requires
-        )
+        return "teacher_logits" in self.registration.requires | self.losses.requires
 
 
 def _training_options(factory, options, training):
@@ -345,20 +346,20 @@ def resolve_objective(
             f"protocol {name!r} lacks required capabilities: {sorted(missing)}"
         )
     position_weighting.validate_losses(loss_configuration)
-    inputs = tuple(
-        dict.fromkeys(
-            entry.inputs
-            + loss_configuration.inputs
-            + (
-                ("target_last_hidden_states",)
-                if "teacher_logits" in entry.requires
-                else ()
+    entry = replace(
+        entry,
+        inputs=tuple(
+            dict.fromkeys(
+                entry.inputs
+                + loss_configuration.inputs
+                + (
+                    ("target_last_hidden_states",)
+                    if "teacher_logits" in entry.requires
+                    else ()
+                )
             )
-        )
+        ),
     )
-    if entry.training.internal_teacher:
-        inputs = tuple(x for x in inputs if x != "target_last_hidden_states")
-    entry = replace(entry, inputs=inputs)
     return ResolvedObjective(
         name,
         entry,
@@ -446,9 +447,6 @@ def build_objective_model(
         weighting=weighting,
     )
     name, entry, objective = resolved.name, resolved.registration, resolved.objective
-    validate = getattr(objective, "validate_draft", None)
-    if validate is not None:
-        validate(draft_model.config.draft)
     entry = replace(entry, inputs=resolved.required_inputs(draft_model.config.draft))
     # Before anything below changes the supplied draft (freezing).
     validate_anchor_sampling(name, entry.training, anchor_sampling, anchor_seed)

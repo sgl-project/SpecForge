@@ -32,6 +32,10 @@ class RetrievalHeadSpec:
         positive_int("num_candidates", self.num_candidates)
         boolean("learned", self.learned)
 
+    @classmethod
+    def absent_field_defaults(cls) -> Mapping[str, object]:
+        return {"learned": False}
+
 
 @dataclass(frozen=True, kw_only=True)
 class Eagle3Spec(ArchitectureSpec):
@@ -64,14 +68,6 @@ class Eagle3Spec(ArchitectureSpec):
             "post_mlp_norm": False,
             "retrieval_head": None,
         }
-
-    @classmethod
-    def fill_absent_fields(cls, spec: Mapping) -> dict:
-        updated = super().fill_absent_fields(spec)
-        head = updated.get("retrieval_head")
-        if isinstance(head, Mapping) and "learned" not in head:
-            updated["retrieval_head"] = {**head, "learned": False}
-        return updated
 
     def validate_target(self, target: Mapping) -> None:
         self.target_features.validate_target(target)

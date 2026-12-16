@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from specforge.config.draft.architecture import Eagle3Spec, RetrievalHeadSpec
 from specforge.config.draft.architecture.eagle_fusion import AuxiliaryFeatureSpec
-from specforge.config.draft.codec import decode_config, encode_config, parse_draft
+from specforge.config.draft.codec import decode_config, encode_config
 from tests.test_config.draft_fixtures import draft_config
 
 
@@ -196,6 +196,11 @@ class Eagle3SpecTest(unittest.TestCase):
             decode_config(json.loads(json.dumps(encode_config(learned_node)))),
             learned_node,
         )
+        from specforge.config.draft.codec import parse_draft
+
+        legacy_payload = encode_config(node)
+        del legacy_payload["spec_config"]["retrieval_head"]["learned"]
+        self.assertEqual(parse_draft(legacy_payload, target_config=None), node)
         for bad_head in (
             RetrievalHeadSpec(rank=4, num_candidates=3, learned=True),
             RetrievalHeadSpec(rank=4, num_candidates=64, learned=True),
