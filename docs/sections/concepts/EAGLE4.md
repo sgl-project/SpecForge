@@ -106,13 +106,12 @@ drafter (backbone, auxiliary feature projection, token embeddings, and dense
 
 Stage 2 uses a draft configuration with `spec_config.retrieval_head.learned:
 true` (requiring `4 <= num_candidates < vocab_size`) and `training.objective:
-eagle4_candidates`. Checked-in stage-2 presets
-(`qwen3-4b-eagle4-candidates.yaml` and `qwen3.8-27b-eagle4-candidates.yaml`)
-declare the learned retrieval structure explicitly without mutating stage-1
-presets behind the scenes:
+eagle4_candidates`. Copy an EAGLE4 preset (such as `qwen3-4b-eagle4.yaml` or
+`qwen3.8-27b-eagle4.yaml`), set `retrieval_head.learned: true`, and pass the
+edited file as `draft`:
 
 ```yaml
-draft: specforge/config/draft/presets/qwen3.8-27b-eagle4-candidates.yaml
+draft: ./qwen3.8-27b-eagle4-stage2.yaml  # copy of qwen3.8-27b-eagle4.yaml with learned: true
 initialization:
   weights_from:
     checkpoint: ./outputs/qwen3.8-27b-eagle4-offline
@@ -205,8 +204,10 @@ specforge train --config examples/configs/offline/colocated/qwen3-4b-eagle4.yaml
 specforge train --config examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml
 
 # Stage 2 (optional candidate retrieval refinement, reusing the stage-1 recipe)
+sed 's/learned: false/learned: true/' \
+  specforge/config/draft/presets/qwen3-4b-eagle4.yaml > ./qwen3-4b-eagle4-stage2.yaml
 specforge train --config examples/configs/offline/colocated/qwen3-4b-eagle4.yaml \
-  draft=specforge/config/draft/presets/qwen3-4b-eagle4-candidates.yaml \
+  draft=./qwen3-4b-eagle4-stage2.yaml \
   training.objective=eagle4_candidates \
   training.loss='{}' \
   initialization='{weights_from: {checkpoint: ./outputs/qwen3-4b-eagle4-offline, allow_new: [efficient_lm_head, efficient_lm_head_down_proj]}}' \

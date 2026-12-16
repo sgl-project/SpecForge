@@ -1,10 +1,12 @@
 # Stage 1 (default): train the dense full-vocabulary draft model.
 #   specforge train --config examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml
 #
-# Stage 2 (optional): refine low-rank retrieval factors from a stage-1 checkpoint
-# reusing this config with the learned=true stage-2 preset:
+# Stage 2 (optional): copy the preset with retrieval_head.learned=true and refine
+# only the low-rank retrieval head from a stage-1 checkpoint:
+#   sed 's/learned: false/learned: true/' \
+#     specforge/config/draft/presets/qwen3.8-27b-eagle4.yaml > ./qwen3.8-27b-eagle4-stage2.yaml
 #   specforge train --config examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml \
-#     draft=specforge/config/draft/presets/qwen3.8-27b-eagle4-candidates.yaml \
+#     draft=./qwen3.8-27b-eagle4-stage2.yaml \
 #     training.objective=eagle4_candidates \
 #     training.loss='{}' \
 #     initialization='{weights_from: {checkpoint: ./outputs/qwen3.8-27b-eagle4-offline, allow_new: [efficient_lm_head, efficient_lm_head_down_proj]}}' \

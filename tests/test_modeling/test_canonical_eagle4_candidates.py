@@ -390,50 +390,73 @@ class CandidateTrainingTest(unittest.TestCase):
                     Path(f"examples/configs/offline/colocated/{stem}.yaml"),
                 )
 
-                cfg = load_config(str(recipe_path), overrides=extracted_overrides)
-                resolved = resolve_run(cfg, target_config=target_meta)
-                draft = decode_config(resolved.config.draft)
-                self.assertTrue(draft.spec_config.retrieval_head.learned)
-                self.assertEqual(
-                    resolved.config.training.objective, "eagle4_candidates"
-                )
-                self.assertEqual(
-                    resolved.algorithm.spec.feature_contracts[0].required_tensors,
-                    frozenset({"input_ids", "hidden_states", "loss_mask"}),
-                )
-
-                # Omitting training.loss={} rejects stage-1's 'kl' loss instead of silently training KL.
-                without_loss_clear = [
-                    item
-                    for item in extracted_overrides
-                    if not item.startswith("training.loss=")
-                ]
-                bad_loss_cfg = load_config(
-                    str(recipe_path), overrides=without_loss_clear
-                )
-                with self.assertRaisesRegex(ValueError, "lacks required capabilities"):
-                    resolve_run(bad_loss_cfg, target_config=target_meta)
-
-                # All EAGLE3 attention backends (including fa, flex_flash, usp, and varlen) resolve cleanly.
-                for extra in (
-                    ["training.attention_backend=fa"],
-                    ["training.attention_backend=flex_flash"],
-                    [
-                        "training.attention_backend=sdpa",
-                        "training.batching=varlen",
-                        "training.batch_size=4",
-                    ],
-                    [
-                        "training.attention_backend=fa",
-                        "training.batching=varlen",
-                        "training.batch_size=4",
-                    ],
-                    ["training.attention_backend=usp", "training.sp_ulysses_size=2"],
-                ):
-                    backend_cfg = load_config(
-                        str(recipe_path), overrides=extracted_overrides + extra
+                preset_text = (
+                    ROOT / f"specforge/config/draft/presets/{stem}.yaml"
+                ).read_text()
+                self.assertIn("learned: false", preset_text)
+                with TemporaryDirectory() as tmp:
+                    stage2_preset = Path(tmp) / f"{stem}-stage2.yaml"
+                    stage2_preset.write_text(
+                        preset_text.replace("learned: false", "learned: true", 1)
                     )
-                    resolve_run(backend_cfg, target_config=target_meta)
+                    self.assertIn(f"draft=./{stem}-stage2.yaml", extracted_overrides)
+                    extracted_overrides = [
+                        (
+                            f"draft={stage2_preset}"
+                            if item == f"draft=./{stem}-stage2.yaml"
+                            else item
+                        )
+                        for item in extracted_overrides
+                    ]
+                    cfg = load_config(str(recipe_path), overrides=extracted_overrides)
+                    resolved = resolve_run(cfg, target_config=target_meta)
+                    draft = decode_config(resolved.config.draft)
+                    self.assertTrue(draft.spec_config.retrieval_head.learned)
+                    self.assertEqual(
+                        resolved.config.training.objective, "eagle4_candidates"
+                    )
+                    self.assertEqual(
+                        resolved.algorithm.spec.feature_contracts[0].required_tensors,
+                        frozenset({"input_ids", "hidden_states", "loss_mask"}),
+                    )
+
+                    # Omitting training.loss={} rejects stage-1's 'kl' loss instead of silently training KL.
+                    without_loss_clear = [
+                        item
+                        for item in extracted_overrides
+                        if not item.startswith("training.loss=")
+                    ]
+                    bad_loss_cfg = load_config(
+                        str(recipe_path), overrides=without_loss_clear
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "lacks required capabilities"
+                    ):
+                        resolve_run(bad_loss_cfg, target_config=target_meta)
+
+                    # All EAGLE3 attention backends (including fa, flex_flash, usp, and varlen) resolve cleanly.
+                    for extra in (
+                        ["training.attention_backend=fa"],
+                        ["training.attention_backend=flex_flash"],
+                        [
+                            "training.attention_backend=sdpa",
+                            "training.batching=varlen",
+                            "training.batch_size=4",
+                        ],
+                        [
+                            "training.attention_backend=fa",
+                            "training.batching=varlen",
+                            "training.batch_size=4",
+                        ],
+                        [
+                            "training.attention_backend=usp",
+                            "training.sp_ulysses_size=2",
+                        ],
+                    ):
+                        backend_cfg = load_config(
+                            str(recipe_path), overrides=extracted_overrides + extra
+                        )
+                        resolve_run(backend_cfg, target_config=target_meta)
 
     def test_chunk_integrated_retrieval_metrics_match_exact_formulas(self):
         from specforge.algorithms.objectives.execution import evaluate_chunks

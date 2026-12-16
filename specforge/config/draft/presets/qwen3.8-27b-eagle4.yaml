@@ -65,6 +65,7 @@ spec_config:
   retrieval_head:
     rank: 128
     num_candidates: 128
+    # Set learned: true with training.objective: eagle4_candidates for stage-2 retrieval head training.
     learned: false
 target_bindings:
 - embed_tokens
