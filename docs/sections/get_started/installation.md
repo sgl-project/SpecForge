@@ -63,6 +63,33 @@ the same `specforge train` entry. On Linux it also installs `liger-kernel`,
 whose RMSNorm/SwiGLU kernels DFlash drafts use by default on CUDA and ROCm
 (`model.use_liger_kernel`).
 
+[`docker/Dockerfile`](https://github.com/sgl-project/SpecForge/blob/main/docker/Dockerfile)
+packages the source installation above as a CUDA 13 image. It starts from the
+SGLang release image with the same Torch and Transformers pins, moves that
+image's SGLang to the pinned revision, then clones SpecForge from GitHub (no
+local build context is sent) and installs both SpecForge and the capture plugin
+in editable mode together with Mooncake into `/opt/sglang`:
+
+```bash
+docker build -t specforge:sgl1.0.0-cu130 - < docker/Dockerfile
+docker run --rm -it --gpus all --ipc=host \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  specforge:sgl1.0.0-cu130
+```
+
+The tag follows the base image, `lmsysorg/sglang:v1.0.0-cu130`. By default the
+build clones `main` from GitHub rather than copying your local directory; pass
+`--build-arg SPECFORGE_REF=<branch, tag, commit or refs/pull/ID/head>` (and
+`SPECFORGE_REPO` for a fork) to build another revision. Because Docker caches
+the clone layer, pass a specific commit SHA or
+`--build-arg SPECFORGE_CACHE_BUST=$(date +%s)` (rather than `--no-cache`) to
+pull new commits on a branch without rebuilding the SGLang layer.
+
+The clone lives in `/sgl-workspace/SpecForge`, and both `specforge` and
+`specforge-sglang-capture` are installed in editable mode, so `git pull` inside
+the container, or mounting a local checkout with `-v "$PWD":/sgl-workspace/SpecForge`,
+updates both immediately without rebuilding the image.
+
 ### AMD ROCm
 
 On ROCm, install SpecForge into an environment that already provides a ROCm
