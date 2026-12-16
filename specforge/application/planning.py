@@ -74,13 +74,12 @@ def _validate_algorithm_capabilities(
                 "(data.hidden_states_path)"
             )
         if training.attention_backend in ("eager", "sdpa"):
-            data = getattr(cfg, "data", None)
-            tokens = training.batch_size * getattr(data, "max_length", 0)
+            tokens = training.batch_size * cfg.data.max_length
             warnings.warn(
                 f"varlen with attention_backend={training.attention_backend!r} "
                 f"builds a dense mask over up to {tokens} tokens (quadratic "
-                "memory); use flex_attention or lower batch_size and raise "
-                "accumulation_steps",
+                "memory); use fa or flex_attention, or lower batch_size and "
+                "raise accumulation_steps",
                 RuntimeWarning,
                 stacklevel=2,
             )

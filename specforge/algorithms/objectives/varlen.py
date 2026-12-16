@@ -41,6 +41,14 @@ class PackedRow:
         return len(self.sample_bounds)
 
 
+def _validate_partition(name: str, lengths: list[int], total: int) -> None:
+    if not lengths or min(lengths) < 1 or sum(lengths) != total:
+        raise ValueError(
+            f"{name} lengths must be positive and sum to the packed row "
+            f"length {total}"
+        )
+
+
 def packed_row(batch):
     """Return the batch's packed layout, or None for a padded batch.
 
@@ -54,18 +62,50 @@ def packed_row(batch):
     if ids.ndim != 2 or ids.shape[0] != 1:
         raise ValueError("a varlen batch must be one packed [1, total] row")
     device, total = ids.device, ids.shape[1]
-    samples = batch["sample_lengths"].reshape(-1).to(device=device, dtype=torch.long)
-    documents = batch.get("lengths", samples)
-    documents = documents.reshape(-1).to(device=device, dtype=torch.long)
-    # one host read for both layouts
-    host = torch.cat((samples, documents)).tolist()
-    sample_host, document_host = host[: samples.numel()], host[samples.numel() :]
-    for name, lengths in (("sample", sample_host), ("document", document_host)):
-        if not lengths or min(lengths) < 1 or sum(lengths) != total:
-            raise ValueError(
-                f"{name} lengths must be positive and sum to the packed row "
-                f"length {total}"
+    raw_samples = batch["sample_lengths"].reshape(-1)
+    if "lengths" in batch:
+        raw_documents = batch["lengths"].reshape(-1)
+        if raw_samples.device.type == "cpu" and raw_documents.device.type == "cpu":
+            cpu_samples = raw_samples.to(dtype=torch.long)
+            cpu_documents = raw_documents.to(dtype=torch.long)
+            sample_host = cpu_samples.tolist()
+            document_host = cpu_documents.tolist()
+            _validate_partition("sample", sample_host, total)
+            _validate_partition("document", document_host, total)
+            if device.type == "cpu":
+                samples, documents = cpu_samples, cpu_documents
+            elif cpu_samples.is_pinned() and cpu_documents.is_pinned():
+                samples = cpu_samples.to(device=device, non_blocking=True)
+                documents = cpu_documents.to(device=device, non_blocking=True)
+            else:
+                both = torch.cat((cpu_samples, cpu_documents)).to(device=device)
+                split = cpu_samples.numel()
+                samples, documents = both[:split], both[split:]
+        else:
+            samples = raw_samples.to(device=device, dtype=torch.long)
+            documents = raw_documents.to(device=device, dtype=torch.long)
+            # one host read for both layouts
+            host = torch.cat((samples, documents)).tolist()
+            split = samples.numel()
+            sample_host, document_host = host[:split], host[split:]
+            _validate_partition("sample", sample_host, total)
+            _validate_partition("document", document_host, total)
+    else:
+        if raw_samples.device.type == "cpu":
+            cpu_samples = raw_samples.to(dtype=torch.long)
+            sample_host = cpu_samples.tolist()
+            _validate_partition("sample", sample_host, total)
+            samples = (
+                cpu_samples
+                if device.type == "cpu"
+                else cpu_samples.to(device=device, non_blocking=True)
             )
+        else:
+            samples = raw_samples.to(device=device, dtype=torch.long)
+            sample_host = samples.tolist()
+            _validate_partition("sample", sample_host, total)
+        documents = samples
+        document_host = sample_host
     bounds, documents_per_sample, cursor, first = [], [], 0, 0
     document_end = 0
     for length in sample_host:

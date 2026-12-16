@@ -161,10 +161,11 @@ def pack(features, *, keys):
 
     if not features:
         raise ValueError("cannot pack an empty feature batch")
+    device = features[0]["input_ids"].device
     columns = {key: [] for key in keys}
     documents, samples = [], []
     for feature in features:
-        if "position_ids" in feature:
+        if "position_ids" in feature or "shard_loss_denominator" in feature:
             raise ValueError(
                 "varlen packing assigns positions itself; records with "
                 "position_ids (sequence-parallel shards) cannot be packed"
@@ -175,7 +176,10 @@ def pack(features, *, keys):
         length = ids.shape[1]
         if "attention_mask" in feature:
             # A right-padded record contributes only its real tokens.
-            real = feature["attention_mask"].reshape(-1).bool()
+            mask = feature["attention_mask"]
+            if mask.shape != ids.shape:
+                raise ValueError("attention_mask must align with input_ids [1, length]")
+            real = mask.reshape(-1).bool()
             length = int(real.sum())
             if not real[:length].all():
                 raise ValueError("varlen packing requires right-padded records")
@@ -188,20 +192,24 @@ def pack(features, *, keys):
             columns[key].append(value[:, :length])
         if "lengths" in feature:
             own = feature["lengths"].reshape(-1).long()
-            starts = own.cumsum(0) - own
-            own = own.minimum(length - starts)[starts < length]
-            if own.sum() != length or (own <= 0).any():
+            total_own = int(own.sum()) if own.numel() else 0
+            if (own <= 0).any() or total_own not in (length, ids.shape[1]):
                 raise ValueError("sample document lengths must partition the sample")
-            documents.append(own)
+            if total_own != length:
+                starts = own.cumsum(0) - own
+                own = own.minimum(length - starts)[starts < length]
+            documents.append(own.to(device=device))
         else:
-            documents.append(torch.tensor([length]))
+            documents.append(torch.tensor([length], dtype=torch.long, device=device))
         samples.append(length)
     result = {key: torch.cat(columns[key], dim=1) for key in keys}
     total = sum(samples)
-    result["attention_mask"] = torch.ones(1, total, dtype=torch.bool)
-    result["position_ids"] = torch.cat([torch.arange(n) for n in samples])[None]
+    result["attention_mask"] = torch.ones(1, total, dtype=torch.bool, device=device)
+    result["position_ids"] = torch.cat(
+        [torch.arange(n, device=device) for n in samples]
+    )[None]
     result["lengths"] = torch.cat(documents)
-    result["sample_lengths"] = torch.tensor(samples)
+    result["sample_lengths"] = torch.tensor(samples, dtype=torch.long, device=device)
     return result
 
 
