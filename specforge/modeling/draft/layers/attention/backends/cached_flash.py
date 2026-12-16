@@ -48,21 +48,33 @@ class VarlenSegments:
         Args:
             active: Boolean ``[batch, length]`` mask of attending positions.
             counts: Active positions per segment, in row-major order. Empty
-                segments are allowed; FlashAttention skips them.
+                segments are allowed.
             sizes: Optional host ``(total, max)`` active counts. Without them
                 one device-to-host read derives both.
         """
         counts = counts.to(device=active.device, dtype=torch.int32).flatten()
-        cu_seqlens = torch.nn.functional.pad(
-            counts.cumsum(0, dtype=torch.int32), (1, 0)
-        )
+        cumsum = counts.cumsum(0, dtype=torch.int32)
         if sizes is None:
             sizes = (
-                torch.stack((cu_seqlens[-1], counts.max())).tolist()
+                torch.stack((cumsum[-1], counts.max())).tolist()
                 if counts.numel()
                 else (0, 0)
             )
         total, max_seqlen = sizes
+        if total < 0 or max_seqlen < 0 or (total == 0) != (max_seqlen == 0):
+            raise ValueError(
+                f"invalid varlen segment sizes (total={total}, max_seqlen={max_seqlen})"
+            )
+        # flash-attn's GQA max_seqlen==1 fast path assumes one active query per
+        # segment (total_q == len(cu_seqlens) - 1) and crashes on empty segments.
+        # When max_seqlen <= 1, every nonempty segment has length 1, so stripping
+        # empty segments yields range(total + 1) without reading the device.
+        if max_seqlen <= 1:
+            cu_seqlens = torch.arange(
+                total + 1, device=active.device, dtype=torch.int32
+            )
+        else:
+            cu_seqlens = torch.nn.functional.pad(cumsum, (1, 0))
         indices = torch.nonzero_static(active.flatten(), size=total).flatten()
         return cls(indices, cu_seqlens, max_seqlen)
 

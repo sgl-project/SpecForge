@@ -36,10 +36,31 @@ class RolloutDocuments:
     host_lengths: tuple[int, ...] | None = None
 
     def __post_init__(self):
-        if self.host_lengths is not None and len(self.host_lengths) != len(
-            self.lengths
+        if (
+            self.ids.ndim != 2
+            or self.ids.shape[0] != 1
+            or self.ids.shape[1] < 1
+            or self.ends.shape != self.ids.shape
         ):
-            raise ValueError("host_lengths must list the same documents as lengths")
+            raise ValueError(
+                "RolloutDocuments ids and ends must be matching nonempty [1, length] tensors"
+            )
+        if self.lengths.ndim != 1 or self.lengths.numel() < 1:
+            raise ValueError(
+                "RolloutDocuments lengths must be a nonempty 1D [documents] tensor"
+            )
+        if not (self.ids.device == self.ends.device == self.lengths.device):
+            raise ValueError("RolloutDocuments tensors must share a device")
+        if self.host_lengths is not None:
+            if len(self.host_lengths) != self.lengths.numel():
+                raise ValueError("host_lengths must list the same documents as lengths")
+            if (
+                min(self.host_lengths) < 1
+                or sum(self.host_lengths) != self.ids.shape[1]
+            ):
+                raise ValueError(
+                    "host_lengths must be positive and sum to the packed row length"
+                )
 
     def sizes(self, depth):
         """Host ``(total, max)`` anchors active at ``depth``, when known."""
@@ -140,6 +161,15 @@ class EagleCachedStep:
         attention, node = stage.self_attn, stage.self_attn.config
         hidden, residual = stage.prepare_fusion(embeds, features)
         batch, length = hidden.shape[:2]
+        if self.documents is not None:
+            if self.backend == "usp":
+                raise ValueError(
+                    "USP attention does not support packed RolloutDocuments"
+                )
+            if batch != 1 or self.documents.ids.shape[1] != length:
+                raise ValueError(
+                    "RolloutDocuments must match the [1, length] rollout row"
+                )
         query, gate = attention.project_query(hidden)
         key = (
             attention.k_proj(hidden)
@@ -168,8 +198,9 @@ class EagleCachedStep:
             key = attention._normalize(key, attention.k_norm)
         value = value.to(query.dtype)
         if self.backend in ("fa", "usp"):
-            output, key, value = self._flash(query, key, value, keys, values, depth)
-            active, _ = self.active(length, depth)
+            output, key, value, active = self._flash(
+                query, key, value, keys, values, depth
+            )
         else:
             all_keys, all_values = (*keys, key), (*values, value)
             logical_positions = positions[0] if positions.ndim == 3 else positions
@@ -202,7 +233,11 @@ class EagleCachedStep:
                 query_positions=logical_positions + depth,
                 key_positions=key_positions,
                 visibility=visible,
-                active_queries=self.active(length, depth)[0],
+                active_queries=(
+                    self.documents.active(depth)
+                    if self.documents is not None
+                    else self.active(length, depth)[0]
+                ),
                 shared_heads=True,
             )
             with AttentionPreparationScope() as scope:
@@ -234,7 +269,7 @@ class EagleCachedStep:
                 usp_cached_attention,
             )
 
-            return usp_cached_attention(
+            output, key, value = usp_cached_attention(
                 query,
                 key,
                 value,
@@ -243,6 +278,8 @@ class EagleCachedStep:
                 ulysses_group=self.ulysses_group,
                 ring_group=self.ring_group,
             )
+            active, _ = self.active(query.shape[2], depth)
+            return output, key, value, active
 
         from specforge.modeling.draft.layers.attention.backends.cached_flash import (
             _FlashCachedMergeFunc,
@@ -261,4 +298,4 @@ class EagleCachedStep:
         output = _FlashCachedMergeFunc.apply(
             query, all_keys, all_values, active, counts, scale, sizes
         )
-        return output.transpose(1, 2), key, value
+        return output.transpose(1, 2), key, value, active

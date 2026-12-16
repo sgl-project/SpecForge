@@ -273,6 +273,51 @@ class SharedHeadsTest(unittest.TestCase):
         self.assertEqual(mask.shape, (1, 1, 5, 5))
         self.assertTrue(torch.equal(mask[0, 0], same_document_causal(0, 0, q, k)))
 
+    def test_shared_heads_and_sequence_inputs_contracts(self):
+        from specforge.algorithms.objectives.inputs import sequence_inputs
+        from tests.test_config.draft_fixtures import draft_config
+
+        cfg = draft_config()
+        positions = torch.arange(5)[None]
+        active = torch.ones(1, 5, dtype=torch.bool)
+        tensor_vis = torch.tril(torch.ones(5, 5, dtype=torch.bool))[None]
+
+        def mask_fn(b, h, q, k):
+            return k <= q
+
+        shared_layers = sequence_inputs(cfg, positions, mask_fn, active_queries=active)
+        self.assertTrue(shared_layers[0].attention_layout.shared_heads)
+        self.assertIsNone(shared_layers[0].attention_layout.mask_heads(8))
+
+        per_head_layers = sequence_inputs(
+            cfg, positions, mask_fn, active_queries=active, shared_heads=False
+        )
+        self.assertFalse(per_head_layers[0].attention_layout.shared_heads)
+        self.assertEqual(per_head_layers[0].attention_layout.mask_heads(8), 8)
+
+        with self.assertRaisesRegex(ValueError, "callable visibility requires"):
+            sequence_inputs(cfg, positions, mask_fn)
+        with self.assertRaisesRegex(ValueError, "derives active_queries"):
+            sequence_inputs(cfg, positions, tensor_vis, active_queries=active)
+        with self.assertRaisesRegex(ValueError, "only applies to callable"):
+            sequence_inputs(cfg, positions, tensor_vis, shared_heads=True)
+        with self.assertRaisesRegex(ValueError, "only applies to callable"):
+            AttentionLayout(
+                query_positions=positions,
+                key_positions=positions,
+                visibility=tensor_vis[:, None].expand(1, 4, 5, 5),
+                active_queries=active,
+                shared_heads=True,
+            )
+        with self.assertRaises((TypeError, ValueError)):
+            AttentionLayout(
+                query_positions=positions,
+                key_positions=positions,
+                visibility=mask_fn,
+                active_queries=active,
+                shared_heads=1,
+            )
+
 
 class ContextBlocksTest(unittest.TestCase):
     def test_block_layout_equals_the_inline_prepare_blocks_mask(self):

@@ -30,19 +30,27 @@ def sequence_inputs(
     key_positions=None,
     rotary_positions=None,
     active_queries=None,
+    shared_heads=None,
 ):
     if callable(visibility):
         if active_queries is None:
             raise ValueError("callable visibility requires active_queries")
+        if shared_heads is None:
+            shared_heads = True
     else:
+        if active_queries is not None:
+            raise ValueError("tensor visibility derives active_queries automatically")
+        if shared_heads:
+            raise ValueError("shared_heads only applies to callable visibility")
         active_queries = visibility.any(-1)
         visibility = visibility[:, None]
+        shared_heads = False
     layout = AttentionLayout(
         query_positions=positions,
         key_positions=positions if key_positions is None else key_positions,
         visibility=visibility,
         active_queries=active_queries,
-        shared_heads=callable(visibility),
+        shared_heads=shared_heads,
     )
     return tuple(
         LayerInputs(
