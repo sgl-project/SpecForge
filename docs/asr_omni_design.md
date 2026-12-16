@@ -234,7 +234,279 @@ Extend `ServerCaptureSchema` and capture clients with an explicit `expansion_aut
 
 ---
 
-## 5. How to Onboard a New ASR or Omni Model
+## 5. Key Class & Function Pseudocode
+
+The pseudocode below specifies the exact classes, function signatures, and invariants to be introduced across PR 1–PR 4. Existing training-plane and control-plane types are referenced without modification.
+
+### 5.1 Unified Target Text Layout (`specforge/checkpoint/resolve.py`, `target.py`)
+
+```python
+# specforge/checkpoint/resolve.py
+def resolve_target_text_config(
+    raw_config: Mapping[str, Any],
+    *,
+    text_config_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """Extract the LLM text sub-config from flat or composite target checkpoints."""
+    node: Any = raw_config
+    tie_override = (
+        raw_config["tie_word_embeddings"]
+        if isinstance(raw_config.get("tie_word_embeddings"), bool)
+        else None
+    )
+
+    if text_config_path:
+        for part in text_config_path.split("."):
+            if not isinstance(node, Mapping) or part not in node:
+                raise KeyError(
+                    f"target_text_config_path {text_config_path!r} missing segment {part!r}"
+                )
+            if isinstance(node.get("tie_word_embeddings"), bool):
+                tie_override = node["tie_word_embeddings"]
+            node = node[part]
+    elif isinstance(raw_config.get("thinker_config"), Mapping) and isinstance(
+        raw_config["thinker_config"].get("text_config"), Mapping
+    ):
+        thinker = raw_config["thinker_config"]
+        if isinstance(thinker.get("tie_word_embeddings"), bool):
+            tie_override = thinker["tie_word_embeddings"]
+        node = thinker["text_config"]
+    elif isinstance(raw_config.get("text_config"), Mapping):
+        node = raw_config["text_config"]
+
+    text = dict(node)
+    if tie_override is not None and "tie_word_embeddings" not in text:
+        text["tie_word_embeddings"] = tie_override
+    if "num_hidden_layers" not in text and "num_layers" in text:
+        text["num_hidden_layers"] = text["num_layers"]
+    return text
+```
+
+```python
+# specforge/checkpoint/target.py (extending _TARGET_KEYS)
+_TARGET_KEYS = {
+    "embed_tokens": (
+        "thinker.model.embed_tokens.weight",
+        "llm.model.embed_tokens.weight",
+        "language_model.model.embed_tokens.weight",
+        # ... existing keys ...
+    ),
+    "lm_head": (
+        "thinker.lm_head.weight",
+        "llm.lm_head.weight",
+        "language_model.lm_head.weight",
+        # ... existing keys ...
+    ),
+}
+```
+
+---
+
+### 5.2 Composable Media Handlers & `ModalityRegistry` (`specforge/data/modalities/`)
+
+```python
+# specforge/data/modalities/registry.py
+class ModalityRegistry:
+    """Orthogonal registry mapping modality names/lists to ModalityInputAdapter."""
+
+    def __init__(self) -> None:
+        self._handlers: dict[str, MediaHandler] = {}
+        self._presets: dict[str, tuple[str, ...]] = {
+            "audio": ("audio",),
+            "vision": ("image",),
+            "omni": ("image", "audio", "video"),
+        }
+        self._custom_adapters: dict[str, Callable[[], ModalityInputAdapter]] = {}
+
+    def register_media_handler(self, handler: MediaHandler) -> None:
+        self._handlers[handler.media_type] = handler
+
+    def register_preset(self, name: str, media_types: Sequence[str]) -> None:
+        self._presets[name] = tuple(media_types)
+
+    def resolve(self, input_modality: str | Sequence[str]) -> ModalityInputAdapter:
+        if input_modality == "text":
+            return TextInputAdapter()
+        if isinstance(input_modality, str) and input_modality in self._custom_adapters:
+            return self._custom_adapters[input_modality]()
+
+        media_types = (
+            self._presets[input_modality]
+            if isinstance(input_modality, str) and input_modality in self._presets
+            else tuple(t for t in input_modality if t != "text")
+        )
+        handlers = {m: self._handlers[m] for m in media_types}
+        return MultimodalInputAdapter(name=str(input_modality), handlers=handlers)
+```
+
+```python
+# specforge/data/modalities/media/audio.py (example MediaHandler)
+class AudioMediaHandler:
+    media_type: Literal["audio"] = "audio"
+
+    def validate_and_normalize(
+        self, item: Mapping[str, Any], cfg: Config
+    ) -> dict[str, Any]:
+        # Accept OpenAI audio block or flat ASR {"audio": path_or_url}.
+        uri = item.get("audio") or item.get("audio_url") or item.get("path")
+        if not isinstance(uri, str) or not uri:
+            raise ValueError("audio media item must carry a non-empty path or URI")
+        # JSON-safe metadata only (never load waveform tensors here).
+        return {"type": "audio", "uri": uri}
+
+    def attach_request_fields(
+        self,
+        request_body: dict[str, Any],
+        batch_media: Sequence[list[dict[str, Any]]],
+        *,
+        backend: Literal["sglang", "vllm"],
+    ) -> None:
+        if backend == "sglang":
+            request_body["audio_data"] = [[m["uri"] for m in row] for row in batch_media]
+        # For vLLM /v1/chat/completions, audio blocks stay inline in messages.
+```
+
+---
+
+### 5.3 Unified `MultimodalInputAdapter` (`specforge/data/modalities/multimodal.py`)
+
+```python
+# specforge/data/modalities/multimodal.py
+class MultimodalInputAdapter:
+    """Single shared engine for ASR, VLM, and Omni (Online + Offline)."""
+
+    expansion_authority: Literal["server"] = "server"
+
+    def __init__(self, name: str, handlers: Mapping[str, MediaHandler]) -> None:
+        self.name = name
+        self.handlers = dict(handlers)
+
+    def load_input_tools(self, cfg: Config) -> Any:
+        # Lightweight tokenizer / chat-template tooling only; never loads model weights.
+        return load_tokenizer(cfg.model.target_model_path, trust_remote_code=cfg.model.trust_remote_code)
+
+    def prepare_prompts(
+        self, cfg: Config, tokenizer: Any, *, draft_config: Any
+    ) -> list[dict[str, Any]]:
+        prompts: list[dict[str, Any]] = []
+        for row in iter_dataset_rows(cfg.data.train_data_path):
+            messages = normalize_to_conversations(row)  # handles flat ASR {"audio", "transcript"} too
+            media_by_type: dict[str, list[dict[str, Any]]] = {k: [] for k in self.handlers}
+            for msg in messages:
+                for block in iter_content_blocks(msg):
+                    btype = block.get("type")
+                    if btype in self.handlers:
+                        media_by_type[btype].append(
+                            self.handlers[btype].validate_and_normalize(block, cfg)
+                        )
+            # Strictly JSON-safe: passes assert_no_tensors on PromptTask.
+            prompts.append({
+                "messages": messages,
+                "media": media_by_type,
+                "chat_template": cfg.data.chat_template,
+            })
+        return prompts
+
+    def build_request_inputs(
+        self, tasks: Sequence[PromptTask], *, backend: Literal["sglang", "vllm"]
+    ) -> dict[str, Any]:
+        request_body: dict[str, Any] = {}
+        if backend == "sglang":
+            request_body["text"] = [render_chat_text(t.payload["messages"]) for t in tasks]
+            for mtype, handler in self.handlers.items():
+                batch_media = [t.payload["media"].get(mtype, []) for t in tasks]
+                if any(batch_media):
+                    handler.attach_request_fields(request_body, batch_media, backend="sglang")
+        elif backend == "vllm":
+            request_body["messages"] = [t.payload["messages"] for t in tasks]
+        return request_body
+
+    def align_loss_mask(
+        self,
+        expanded_input_ids: Sequence[int],
+        task: PromptTask,
+        tokenizer: Any,
+    ) -> list[int]:
+        """Compute loss_mask strictly over server-expanded token IDs."""
+        mask = [0] * len(expanded_input_ids)
+        # Locate assistant turn spans on expanded_input_ids using template header/EOS token IDs.
+        for start, end in find_assistant_token_spans(expanded_input_ids, tokenizer, task):
+            for idx in range(start, end):
+                mask[idx] = 1
+        # Hard safety guard: media placeholder tokens are never supervised.
+        media_token_ids = get_media_placeholder_ids(tokenizer)
+        for idx, tok_id in enumerate(expanded_input_ids):
+            if tok_id in media_token_ids:
+                mask[idx] = 0
+        return mask
+```
+
+---
+
+### 5.4 Server-Authoritative Expansion in Capture Transport (`server_capture.py` & `offline_capture/client.py`)
+
+```python
+# specforge/inference/adapters/server_capture.py
+@dataclass(frozen=True)
+class ServerCaptureSchema:
+    aux_feature: Optional[str]
+    last_hidden_feature: Optional[str]
+    passthrough: Tuple[Tuple[str, str, Tuple[int, ...]], ...]
+    attention_mask_feature: Optional[str] = None
+    mtp_hidden_feature: Optional[str] = None
+    # NEW:
+    expansion_authority: Literal["client", "server"] = "client"
+    expanded_input_ids_feature: Optional[str] = None  # e.g. "input_ids" when server-expanded
+    position_ids_feature: Optional[str] = None        # opt-in for multi-axis RoPE
+```
+
+```python
+# Inside SGLangServerCaptureAdapter._spec_capture_payload(task):
+def _spec_capture_payload(self, task: PromptTask) -> Dict[str, Any]:
+    features = self._base_feature_map()
+    if self.schema.expansion_authority == "server":
+        # Server owns audio-tower expansion and writes authoritative input_ids.
+        if self.schema.expanded_input_ids_feature:
+            features["input_ids"] = self.schema.expanded_input_ids_feature
+        if self.schema.position_ids_feature:
+            features["position_ids"] = self.schema.position_ids_feature
+        # Do NOT pass pre-expanded input_ids / loss_mask from client.
+        passthrough = []
+    else:
+        # Existing client-authoritative text path (100% unchanged).
+        passthrough = self._build_client_passthrough(task)
+    return {
+        "store_id": self.store.store_id,
+        "sample_id": self._sample_id(task),
+        "gen": 1,
+        "replace": int(task.attempt) > 0,
+        "features": features,
+        "passthrough": passthrough,
+    }
+```
+
+```python
+# Inside OfflineCaptureClient (specforge/offline_capture/client.py):
+@contextmanager
+def capture_tasks(
+    self,
+    tasks: Sequence[PromptTask],
+    *,
+    input_adapter: ModalityInputAdapter,
+    input_tools: Any,
+):
+    """Unified offline capture supporting both text and server-expanded multimodal tasks."""
+    # 1. Dispatch tasks via adapter.build_request_inputs(tasks, backend="sglang")
+    # 2. Read server-written aux_hidden_states (+ expanded input_ids if server-authoritative)
+    # 3. Compute/verify loss_mask = input_adapter.align_loss_mask(expanded_input_ids, task, input_tools)
+    # 4. Enforce strict shape invariant before yielding to prepare_hidden_states.py:
+    #      assert len(input_ids) == aux_hidden_states.shape[1] == len(loss_mask)
+    ...
+```
+
+---
+
+## 6. How to Onboard a New ASR or Omni Model
 
 ### Standard Onboarding Checklist
 
@@ -335,7 +607,7 @@ data:
 
 ---
 
-## 6. Testing Strategy and Rollout Plan
+## 7. Testing Strategy and Rollout Plan
 
 ### Verification & Invariant Tests
 Every implementation PR must preserve existing boundary tests and add targeted coverage:
