@@ -86,12 +86,17 @@ def prepare_supervision(predictions, loss, weighting, execution, *, teacher_mass
     if "teacher_logits" in required:
         if execution.teacher_chunk_size:
             teacher, teacher_ids, mass = predictions.teacher.compact(
-                predictions.vocab_mask, execution.teacher_chunk_size
+                predictions.vocab_mask,
+                execution.teacher_chunk_size,
+                predictions.vocab_columns,
             )
         else:
             teacher = predictions.teacher.logits()
             teacher_ids = teacher.argmax(-1)
             if predictions.vocab_mask is not None:
+                columns = predictions.vocab_columns
+                if columns is None:
+                    columns = predictions.vocab_mask.nonzero().flatten()
                 # A callback may request a formula that reads the mass.
                 if (
                     teacher_mass
@@ -102,10 +107,8 @@ def prepare_supervision(predictions, loss, weighting, execution, *, teacher_mass
                         for selected in losses
                     )
                 ):
-                    mass = (
-                        teacher.float().softmax(-1)[..., predictions.vocab_mask].sum(-1)
-                    )
-                teacher = teacher[..., predictions.vocab_mask]
+                    mass = teacher.float().softmax(-1).index_select(-1, columns).sum(-1)
+                teacher = teacher.index_select(-1, columns)
     if predictions.vocab_mask is not None:
         mask = mask * predictions.vocab_mask[teacher_ids]
         labels = teacher.argmax(-1)
@@ -140,7 +143,7 @@ def evaluate_predictions(
     denominator=None,
     execution=LossExecution(),
     selection=None,
-    prediction_index=0,
+    prediction_index=None,
     context_counts=None,
 ):
     """Execute a prediction set and retain separate statistics per term.
@@ -224,7 +227,12 @@ def evaluate_predictions(
         frozen_head_precision=execution.frozen_head_precision,
     )
 
-    computation = LossComputation(request, selection, execution, prediction_index)
+    resolved_index = (
+        (0 if p.prediction_index is None else p.prediction_index)
+        if prediction_index is None
+        else prediction_index
+    )
+    computation = LossComputation(request, selection, execution, resolved_index)
     if p.compute is None:
         computation.run()
     else:
@@ -407,7 +415,7 @@ def evaluate_chunks(
     weights=None,
     denominator=None,
     selection=None,
-    prediction_index=0,
+    prediction_index=None,
 ):
     """Evaluate chunks and merge each term before denominator normalization.
 
@@ -506,7 +514,9 @@ def evaluate_chunks(
                     teacher = predictions.teacher.select(part)
                     if execution.teacher_chunk_size:
                         _, ids, _ = teacher.compact(
-                            predictions.vocab_mask, execution.teacher_chunk_size
+                            predictions.vocab_mask,
+                            execution.teacher_chunk_size,
+                            predictions.vocab_columns,
                         )
                     else:
                         ids = teacher.logits().argmax(-1)
@@ -697,7 +707,9 @@ def execute_batch(
                     projected=q,
                     execution=execution,
                     selection=selection,
-                    prediction_index=index,
+                    prediction_index=(
+                        index if p.prediction_index is None else p.prediction_index
+                    ),
                     weights=w.reshape_as(p.mask),
                     denominator=d.sum(),
                 )
@@ -740,7 +752,9 @@ def execute_batch(
                     chunk_size,
                     execution=execution,
                     selection=selection,
-                    prediction_index=index,
+                    prediction_index=(
+                        index if p.prediction_index is None else p.prediction_index
+                    ),
                     weights=w.reshape_as(p.mask),
                     denominator=d.reshape_as(p.mask),
                 )
@@ -755,7 +769,9 @@ def execute_batch(
                 chunk_size,
                 execution=execution,
                 selection=selection,
-                prediction_index=index,
+                prediction_index=(
+                    index if item.prediction_index is None else item.prediction_index
+                ),
             )
             for index, item in enumerate(batch.predictions)
         ]
@@ -775,9 +791,11 @@ def execute_batch(
                 )
         if batch.set_metrics is not None:
             ratios.update(batch.set_metrics(results))
+        # The runner divides by the denominators summed over the window and
+        # the ranks: the mean of per-sample losses over every sample.
         output = ObjectiveResult(
             sum(item.loss for item in results),
-            results[0].terms[0].denominator.new_ones(()),
+            results[0].terms[0].denominator.new_full((), batch.samples),
             ratios,
         )
     else:

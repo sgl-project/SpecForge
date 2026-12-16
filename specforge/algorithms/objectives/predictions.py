@@ -29,12 +29,13 @@ class Teacher:
         with torch.no_grad():
             return self.head(self.values) if self.head is not None else self.values
 
-    def compact(self, vocab_mask, chunk_size):
+    def compact(self, vocab_mask, chunk_size, columns=None):
         """Project a linear teacher in vocabulary tiles.
 
         Args:
             vocab_mask: Boolean mask of selected tokens in the full target vocabulary.
             chunk_size: Positive number of vocabulary columns per tile.
+            columns: Optional ascending indices of the mask's true entries.
 
         Returns:
             (selected_logits, full_vocabulary_argmax, retained_probability_mass),
@@ -60,7 +61,7 @@ class Teacher:
             raise ValueError(
                 "compact teacher requires a matching draft vocabulary mask"
             )
-        ids = vocab_mask.nonzero().flatten()
+        ids = vocab_mask.nonzero().flatten() if columns is None else columns
         log_z, argmax, logits = tiled_logsumexp_argmax(
             self.values, weight, chunk_size=chunk_size, selected_token_ids=ids
         )
@@ -112,8 +113,10 @@ class Predictions:
     default_loss: TokenLoss = field(default_factory=lambda: TokenLoss(kind="ce"))
     plan: LossPlan = field(default_factory=LossPlan)
     vocab_mask: Tensor | None = None
+    vocab_columns: Tensor | None = None
     draft_to_target: Tensor | None = None
     denominator: Tensor | None = None
+    prediction_index: int | None = None
     accuracy_name: str = "acc"
     acceptance_slots: Tensor | None = None
     chunk_safe: bool = True
@@ -138,6 +141,26 @@ class Predictions:
             raise ValueError(
                 "predictions must align [units, positions] with hidden states"
             )
+        if self.vocab_columns is not None:
+            if self.vocab_mask is None:
+                raise ValueError("vocab_columns index vocab_mask; pass both")
+            if (
+                self.vocab_columns.ndim != 1
+                or self.vocab_columns.dtype not in (torch.int32, torch.int64)
+                or self.vocab_columns.device != self.vocab_mask.device
+            ):
+                raise ValueError(
+                    "vocab_columns must be a 1D integer index tensor on vocab_mask's device"
+                )
+            if (
+                self.draft_to_target is not None
+                and self.vocab_columns.shape != self.draft_to_target.shape
+            ):
+                raise ValueError("vocab_columns must align with draft_to_target")
+        if self.prediction_index is not None and (
+            type(self.prediction_index) is not int or self.prediction_index < 0
+        ):
+            raise ValueError("prediction_index must be a non-negative integer")
         if self.labels is not None and self.labels.shape != shape:
             raise ValueError("prediction labels must align with hidden states")
         for value in (self.chain_ids, self.sequence_ids):
@@ -318,3 +341,10 @@ class PredictionBatch:
     aux_losses: Mapping[str, AuxLoss] = field(default_factory=dict)
     # This forward's after-step statistics by name (ObjectiveModel.collect_balancing).
     statistics: Mapping[str, Tensor] = field(default_factory=dict)
+    #: Under "sum_means": independent samples whose per-sample losses the
+    #: prediction sets add up; it becomes the batch denominator
+    samples: int = 1
+
+    def __post_init__(self):
+        if type(self.samples) is not int or self.samples < 1:
+            raise ValueError("samples must be a positive integer")
