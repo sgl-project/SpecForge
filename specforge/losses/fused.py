@@ -79,6 +79,7 @@ MAX_FUSED_SIZE = 131072
 # kernels perform (logits + targets per block) beyond 4096 elements per block;
 # triton-ascend raises "ub overflow" at BLOCK_SIZE >= 8192.
 MAX_FUSED_SIZE_NPU = 4096
+_MAX_NPU_GRID = 65535
 
 # tl.constexpr instances: Triton kernels may only read globals wrapped this way.
 # Plain values live at module scope so importing never needs Triton;
@@ -369,9 +370,9 @@ def _require_triton():
 
 
 def _launch_loss(kernel, logits, *args, **kwargs):
-    from ._fused_logits_loss_triton import _MAX_NPU_GRID
-
     rows = logits.shape[0]
+    if rows == 0:
+        return
     if logits.device.type != "npu" or rows <= _MAX_NPU_GRID:
         kernel[(rows,)](logits, *args, ROW_START=0, **kwargs)
         return

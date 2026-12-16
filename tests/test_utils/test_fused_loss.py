@@ -92,20 +92,47 @@ def _assert_fused_matches_eager(
 
 
 class TestFusedLoss(unittest.TestCase):
+    def test_launch_loss_grid(self):
+        class RecordingKernel:
+            def __getitem__(self, grid):
+                def launch(x, *, ROW_START):
+                    launches.append((grid[0], ROW_START))
+
+                return launch
+
+        for device, rows, expected in (
+            ("npu", 0, []),
+            ("npu", 65535, [(65535, 0)]),
+            ("npu", 65536, [(65535, 0), (1, 65535)]),
+            ("npu", 65537, [(65535, 0), (2, 65535)]),
+            ("cuda", 65536, [(65536, 0)]),
+        ):
+            with self.subTest(device=device, rows=rows):
+                launches = []
+                logits = SimpleNamespace(
+                    shape=(rows, 64), device=SimpleNamespace(type=device)
+                )
+                fused_loss._launch_loss(RecordingKernel(), logits)
+                self.assertEqual(launches, expected)
+
     @requires_fused
     def test_fused_loss_across_grid_boundary(self):
-        # Two rows past the Ascend grid limit exercise both a masked and
-        # an unmasked gradient in the second launch.
+        def soft_ce(logits, targets):
+            return -(targets.softmax(-1) * logits.log_softmax(-1)).sum(-1)
+
         torch.manual_seed(42)
-        logits = torch.randn(1, 65537, 64, device=DEVICE)
-        _assert_fused_matches_eager(
-            fused_loss.kl_div_loss,
-            fused_loss.fused_kl_div_loss,
-            logits,
-            torch.randn_like(logits),
-            LOSS_TOL,
-            GRAD_TOL,
-        )
+        # At 65537 rows the second launch has both a masked and a live gradient.
+        for rows in (0, 65535, 65536, 65537):
+            logits = torch.randn(1, rows, 64, device=DEVICE)
+            targets = torch.randn_like(logits)
+            for eager, fused in (
+                (fused_loss.kl_div_loss, fused_loss.fused_kl_div_loss),
+                (soft_ce, fused_loss.fused_soft_ce_loss),
+            ):
+                with self.subTest(rows=rows, op=fused.__name__):
+                    _assert_fused_matches_eager(
+                        eager, fused, logits, targets, LOSS_TOL, GRAD_TOL
+                    )
 
     @requires_fused
     def test_fused_matches_eager(self):

@@ -10,10 +10,9 @@ import torch
 import triton
 import triton.language as tl
 
-from .fused import _calculate_settings
+from .fused import _MAX_NPU_GRID, _calculate_settings
 
 MAX_FUSED_TOP_K = 64
-_MAX_NPU_GRID = 65535
 _MIN_NPU_TOPK_BLOCK = 16
 
 
