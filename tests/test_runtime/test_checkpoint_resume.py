@@ -492,12 +492,14 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 features = _write_feature_files(os.path.join(work, "features"), n=4)
                 out = os.path.join(work, "out")
                 writer = model_with(LossExecution(fused=recorded))
+                legacy = contract(writer)
+                del legacy["canonical_loss_execution"]["frozen_head_precision"]
                 trainer, _, _ = self._make_trainer(
                     out,
                     feat_dir=features,
                     max_steps=1,
                     model=writer,
-                    checkpoint_extra=contract(writer),
+                    checkpoint_extra=legacy,
                 )
                 if recorded:
                     writer.loss_implementations.names["0:0"] = "token_ce"
@@ -522,6 +524,22 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 )
                 self.assertEqual(state["global_step"], 2)
                 self.assertIs(state["canonical_loss_execution"]["fused"], recorded)
+                self.assertEqual(
+                    state["canonical_loss_execution"]["frozen_head_precision"], "none"
+                )
+                if recorded:
+                    quantized = model_with(
+                        LossExecution(fused=True, frozen_head_precision="fp8")
+                    )
+                    with self.assertRaisesRegex(ValueError, "canonical_loss_execution"):
+                        self._make_trainer(
+                            out,
+                            feat_dir=features,
+                            max_steps=3,
+                            model=quantized,
+                            checkpoint_extra=contract(quantized),
+                            resume_from=checkpoint,
+                        )
 
                 # An explicit setting is this run's own request and must match.
                 explicit = model_with(LossExecution(fused=not recorded))
@@ -878,6 +896,57 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 model=corrupt_model,
                 strategy_kwargs=runtime(corrupt_model),
             )
+
+    def test_legacy_kernel_choices_resume_as_eager(self):
+        from specforge.algorithms.common.providers import StepRuntimeConfig
+        from specforge.training.checkpoint import CheckpointManager
+
+        keys = (
+            "canonical_use_fused_qknorm_rope",
+            "canonical_use_fused_rmsnorm",
+            "canonical_use_split_context_attention",
+            "canonical_fp8_backbone",
+        )
+        with tempfile.TemporaryDirectory() as root:
+            features = _write_feature_files(os.path.join(root, "features"), n=4)
+            out = os.path.join(root, "out")
+
+            def runtime(choices):
+                return StepRuntimeConfig(
+                    options={},
+                    resume_contract=choices,
+                    allowed_missing_checkpoint_keys=frozenset(),
+                )
+
+            trainer, _, _ = self._make_trainer(
+                out, feat_dir=features, max_steps=1, strategy_kwargs=runtime({})
+            )
+            trainer.fit()
+            checkpoint = os.path.realpath(os.path.join(out, "rz-latest"))
+            for key in keys:
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                    self._make_trainer(
+                        out,
+                        feat_dir=features,
+                        max_steps=2,
+                        resume_from=checkpoint,
+                        strategy_kwargs=runtime(
+                            {other: other == key for other in keys}
+                        ),
+                    )
+            resumed, _, _ = self._make_trainer(
+                out,
+                feat_dir=features,
+                max_steps=2,
+                resume_from=checkpoint,
+                strategy_kwargs=runtime(dict.fromkeys(keys, False)),
+            )
+            resumed.fit()
+            state = CheckpointManager.recorded_state(
+                os.path.realpath(os.path.join(out, "rz-latest"))
+            )
+            for key in keys:
+                self.assertIs(state[key], False)
 
     def test_bound_algorithm_resume_contract_is_saved_and_validated(self):
         from specforge.algorithms.common.providers import StepRuntimeConfig

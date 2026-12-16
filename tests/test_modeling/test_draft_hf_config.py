@@ -13,6 +13,7 @@ from transformers import PreTrainedConfig
 from specforge.config.draft.codec import encode_config
 from specforge.modeling.draft.hf_config import _METADATA, SpecForgeDraftConfig
 from tests.test_config.draft_fixtures import draft_config
+from tests.test_config.test_draft_canonical_fixtures import EXPECTED
 
 
 class DraftHFConfigTest(unittest.TestCase):
@@ -43,6 +44,17 @@ class DraftHFConfigTest(unittest.TestCase):
                 with self.subTest(kwargs=kwargs):
                     loaded = SpecForgeDraftConfig.from_pretrained(directory, **kwargs)
                     self.assertEqual(loaded.dtype, dtype)
+
+    def test_pretrained_defaults_missing_shift_label(self):
+        with TemporaryDirectory() as directory:
+            for name in ("DFlashDraftModel", "DFlash2DraftModel", "DSpineDraftModel"):
+                with self.subTest(architecture=name):
+                    expected = EXPECTED[name]()
+                    payload = encode_config(expected)
+                    del payload["spec_config"]["block"]["shift_label"]
+                    (Path(directory) / "config.json").write_text(json.dumps(payload))
+                    loaded = SpecForgeDraftConfig.from_pretrained(directory)
+                    self.assertEqual(loaded.draft, expected)
 
     def test_runtime_metadata_and_minimal_serialization(self):
         self.assertLessEqual(

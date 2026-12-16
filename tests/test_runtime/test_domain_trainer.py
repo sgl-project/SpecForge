@@ -238,6 +238,7 @@ class DomainTrainerWiringTest(unittest.TestCase):
         self.assertEqual(cap["ctrl_kw"]["strategy_name"], "eagle3")
         self.assertEqual(cap["ctrl_kw"]["accumulation_steps"], 3)
         self.assertEqual(cap["ctrl_kw"]["data_parallel_size"], 8)
+        self.assertEqual(cap["ctrl_kw"]["sequence_parallel_size"], 1)
         # the run loop's rank and world size are the topology's
         self.assertEqual((cap["ctrl_kw"]["rank"], cap["ctrl_kw"]["world_size"]), (3, 8))
 
@@ -313,8 +314,10 @@ class DomainTrainerWiringTest(unittest.TestCase):
             {"refs": list(range(6))},
             topology=Topology(world_size=8, tp_size=2, sp_ulysses_size=2),
         )
-        # 8 ranks in groups of tp 2 x sp 2 receive 2 different sample streams
+        # 8 ranks in groups of tp 2 x sp 2 receive 2 different sample streams,
+        # each split over 2 sequence-parallel ranks.
         self.assertEqual(cap["ctrl_kw"]["data_parallel_size"], 2)
+        self.assertEqual(cap["ctrl_kw"]["sequence_parallel_size"], 2)
         self.assertEqual(
             {
                 key: cap["ctrl_kw"]["checkpoint_extra"][key]

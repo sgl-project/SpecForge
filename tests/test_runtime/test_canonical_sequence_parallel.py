@@ -145,13 +145,13 @@ class SequenceParallelTest(unittest.TestCase):
         }
         with TemporaryDirectory() as temp:
             target = target_directory(Path(temp))
-            for backend in ("fa", "flex_attention", "eager", "sdpa"):
+            for backend in ("fa", "flex_attention", "flex_flash", "eager", "sdpa"):
                 cfg = run_config(
                     target, model_config(), training={"attention_backend": backend}
                 )
                 provider = resolve_run(cfg).algorithm.providers.offline_for("text")
                 normalizer = provider.build_normalizer(5)
-                if backend in ("fa", "flex_attention"):
+                if backend in ("fa", "flex_attention", "flex_flash"):
                     with self.assertRaisesRegex(ValueError, "right-padding"):
                         normalizer(raw)
                 else:

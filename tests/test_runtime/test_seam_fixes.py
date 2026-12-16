@@ -157,6 +157,7 @@ class _FakeDFlashModel(ObjectiveModel):
         draft.register_parameter("w", nn.Parameter(torch.ones(1)))
         draft.config = SimpleNamespace(draft=None)
         draft._no_split_modules = []
+        draft.delayed_scales = None
         super().__init__(
             draft,
             objective=None,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import initialization as init
 
@@ -69,8 +70,8 @@ class CandidateSelector(nn.Module):
     ) -> torch.Tensor:
         """Add low-rank predecessor transitions to a candidate set's logits."""
 
-        predecessor = self.predecessor_codebook[predecessor_ids]
-        successor = self.successor_codebook[candidate_ids]
+        predecessor = F.embedding(predecessor_ids, self.predecessor_codebook)
+        successor = F.embedding(candidate_ids, self.successor_codebook)
         context = predecessor * self.hidden_projection(hidden_states)
         transition = torch.einsum("...r,...kr->...k", context, successor)
         return unary_logits + transition
@@ -92,8 +93,8 @@ class CandidateSelector(nn.Module):
             ],
             dim=1,
         )
-        predecessor = self.predecessor_codebook[predecessor_ids]
-        successor = self.successor_codebook[candidate_ids]
+        predecessor = F.embedding(predecessor_ids, self.predecessor_codebook)
+        successor = F.embedding(candidate_ids, self.successor_codebook)
         context = predecessor * self.hidden_projection(hidden_states)[:, :, None]
         return unary_logits[:, :, None] + torch.einsum(
             "blpr,blcr->blpc",

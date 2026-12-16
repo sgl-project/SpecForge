@@ -35,6 +35,7 @@ from specforge.benchmarks.report import (
 )
 from specforge.benchmarks.server import ManagedServer, build_server_args
 from specforge.benchmarks.tasks import TASKS, BenchmarkTask, Sample
+from specforge.benchmarks.tasks.answers import strip_reasoning
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,8 @@ class SampleOutcome:
     final_output: str
     requests: List[RequestStats] = field(default_factory=list)
     failed: bool = False
+    #: Prompt that produced ``final_output``; tells whether it opened reasoning.
+    final_prompt: str = ""
 
     @property
     def output_tokens(self) -> int:
@@ -132,12 +135,14 @@ class TaskRunner:
                 for prefix in sample.request_messages:
                     if stop_event is not None and stop_event.is_set():
                         return outcome
+                    prompt = self.renderer.render(prefix)
                     generation = self.client.generate(
-                        self.renderer.render(prefix),
+                        prompt,
                         self.sampling_params,
                         image_path=sample.image,
                     )
                     outcome.final_output = generation.text
+                    outcome.final_prompt = prompt
                     outcome.requests.append(
                         RequestStats(
                             completion_tokens=generation.completion_tokens,
@@ -159,13 +164,15 @@ class TaskRunner:
                 if stop_event is not None and stop_event.is_set():
                     return outcome
                 messages.append({"role": "user", "content": turn})
+                prompt = self.renderer.render(messages)
                 generation = self.client.generate(
-                    self.renderer.render(messages),
+                    prompt,
                     self.sampling_params,
                     image_path=sample.image,
                 )
                 messages.append({"role": "assistant", "content": generation.text})
                 outcome.final_output = generation.text
+                outcome.final_prompt = prompt
                 outcome.requests.append(
                     RequestStats(
                         completion_tokens=generation.completion_tokens,
@@ -221,7 +228,10 @@ class TaskRunner:
         num_scored = 0
         if self.task.scored:
             verdicts = [
-                self.task.score(outcome.final_output, sample.label)
+                self.task.score(
+                    strip_reasoning(outcome.final_output, outcome.final_prompt),
+                    sample.label,
+                )
                 for sample, outcome in zip(samples, outcomes)
                 if not outcome.failed
             ]

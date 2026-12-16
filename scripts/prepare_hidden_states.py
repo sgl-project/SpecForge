@@ -1,4 +1,4 @@
-"""Prepare offline features using a SGLang capture plugin server and Mooncake.
+"""Prepare offline features against SGLang or vLLM capture servers.
 
 Start the capture service separately (see docs/sections/basic_usage/offline_capture.md), then:
 
@@ -9,7 +9,17 @@ Start the capture service separately (see docs/sections/basic_usage/offline_capt
         --output-path ./cache/hidden_states/sharegpt_qwen3-8b \
         --chat-template qwen --draft specforge/config/draft/presets/qwen3-8b-eagle3.yaml
 
-Optional torchrun workers shard samples on CPU; model TP belongs to the server.
+Capture backends:
+- ``sglang`` (default): SGLang servers with ``specforge-sglang-capture`` and
+  Mooncake. Supports every offline algorithm and tap (EAGLE3/EAGLE4, P-EAGLE,
+  DSpark, MTP, DMTP, DFlash, DFlash2, Domino, DSpine, and HC ``hidden_source``).
+- ``vllm``: external ``vllm serve`` servers configured with
+  ``extract_hidden_states`` and ``ExampleHiddenStatesConnector`` on a shared
+  filesystem. Applicable only to pure pre-norm auxiliary-feature drafts
+  (standard DFlash, DFlash2, Domino, and DSpine with ``hidden_source=None`` and
+  without MTP conditioning or last-hidden losses such as KL).
+
+Optional torchrun workers shard samples on CPU. Model TP belongs to the server.
 """
 
 import argparse
@@ -34,11 +44,17 @@ from tqdm import tqdm
 from specforge.algorithms.common.providers import OfflineCaptureLayout
 from specforge.application import resolve_offline_capture
 from specforge.config import Config
+from specforge.config.draft.architecture.features import TargetFeatureSpec
 from specforge.data.preprocessing import (
     build_eagle3_dataset,
     generate_vocab_mapping_file,
 )
-from specforge.offline_capture import OfflineCaptureClient
+from specforge.offline_capture import (
+    OfflineCaptureClient,
+    VllmOfflineCaptureClient,
+    validate_vllm_capture_support,
+    vllm_server_args,
+)
 from specforge.utils import (
     load_tokenizer,
     print_args_with_dots,
@@ -101,6 +117,22 @@ def parse_args():
 
     inference_group = parser.add_argument_group("inference")
     inference_group.add_argument("--server-urls", nargs="+", required=True)
+    inference_group.add_argument(
+        "--capture-backend",
+        choices=("sglang", "vllm"),
+        default="sglang",
+        help=(
+            "sglang (default): SGLang servers with the capture plugin and "
+            "Mooncake, supporting all offline algorithms and feature taps. "
+            "vllm: external `vllm serve` endpoints with extract_hidden_states "
+            "and ExampleHiddenStatesConnector on a shared filesystem, "
+            "applicable only to pure pre-norm auxiliary-feature drafts "
+            "(standard DFlash, DFlash2, Domino, and DSpine with "
+            "hidden_source=None and without MTP conditioning or last-hidden "
+            "losses such as KL). EAGLE3/EAGLE4, P-EAGLE, DSpark, MTP, and "
+            "DMTP require sglang."
+        ),
+    )
     inference_group.add_argument("--capture-timeout", type=float, default=300.0)
     inference_group.add_argument("--batch-size", type=int, default=32)
 
@@ -304,6 +336,11 @@ def resolve_offline_capture_plan(
     )
 
 
+def _plan_target_hidden_source(plan):
+    features = plan.draft_config.spec_config.target_features
+    return features.hidden_source if isinstance(features, TargetFeatureSpec) else None
+
+
 def build_capture_client(args, model_config, plan):
     text_config = getattr(model_config, "text_config", model_config)
     hidden_size = (
@@ -320,8 +357,19 @@ def build_capture_client(args, model_config, plan):
             hidden_size,
             context="offline capture",
         )
-    target_features = getattr(plan.draft_config.spec_config, "target_features", None)
-    target_hidden_source = getattr(target_features, "hidden_source", None)
+    target_hidden_source = _plan_target_hidden_source(plan)
+    if args.capture_backend == "vllm":
+        return VllmOfflineCaptureClient(
+            args.server_urls,
+            target_model_path=args.target_model_path,
+            capture_layers=plan.capture_layers,
+            layout=plan.layout,
+            target_hidden_size=hidden_size,
+            mtp_hidden_size=mtp_hidden_size,
+            target_hidden_source=target_hidden_source,
+            max_input_length=args.max_length,
+            timeout_s=args.capture_timeout,
+        )
     return OfflineCaptureClient(
         args.server_urls,
         target_model_path=args.target_model_path,
@@ -570,6 +618,24 @@ def main():
             f"capture method {capture_plan.capture_method!r}, layers: "
             f"{list(capture_plan.capture_layers)}"
         )
+        if args.capture_backend == "vllm":
+            validate_vllm_capture_support(
+                capture_plan.layout,
+                capture_layers=capture_plan.capture_layers,
+                target_hidden_source=_plan_target_hidden_source(capture_plan),
+            )
+            if _rank() == 0:
+                import shlex
+
+                flags = vllm_server_args(
+                    capture_plan.capture_layers,
+                    "<shared dir>",
+                    served_model_name=args.target_model_path,
+                )
+                print(
+                    "vLLM capture servers need: "
+                    + " ".join(shlex.quote(flag) for flag in flags)
+                )
 
         target_vocab_size = capture_plan.draft_config.vocab_size
         if draft_vocab_size > target_vocab_size:

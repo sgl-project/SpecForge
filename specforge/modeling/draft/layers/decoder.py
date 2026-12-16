@@ -1,5 +1,6 @@
 """Compose pre-norm sublayers through independently owned residual connections."""
 
+import torch
 from torch import Tensor, nn
 
 from specforge.config.draft._validation import positive_int, positive_number
@@ -86,6 +87,9 @@ class DecoderLayer(nn.Module):
                 "norm", norm, hidden_size=hidden_size, device=device, dtype=dtype
             )
         )
+        # Set by configure_kernels: fuse the attention residual add into the
+        # post-attention RMSNorm.
+        self.use_fused_add_rmsnorm = False
 
     def forward(
         self, hidden: Tensor, inputs: LayerInputs, *, return_routing: bool = False
@@ -94,6 +98,27 @@ class DecoderLayer(nn.Module):
             raise TypeError("DecoderLayer requires LayerInputs")
         if not isinstance(inputs.attention, PreparedAttention):
             raise ValueError("DecoderLayer requires prepared attention")
+        if self.use_fused_add_rmsnorm:
+            if torch.compiler.is_compiling():
+                raise ValueError("use_fused_rmsnorm does not support torch.compile")
+            from .kernels_triton import fused_add_rmsnorm
+
+            attn_update = self._attention_update(hidden, inputs)
+            norm = self.post_attention_layernorm
+            hidden, normed = fused_add_rmsnorm(
+                attn_update,
+                hidden,
+                norm.weight,
+                norm.config.eps,
+                weight_offset=norm.config.weight_offset,
+            )
+            routing_out: list[ExpertRouting] = []
+            hidden = hidden + self._mlp_update_from_normed(
+                normed, hidden, routing_out if return_routing else None
+            )
+            if not routing_out:
+                return hidden
+            return MoELayerOutput(hidden=hidden, routing=routing_out[0])
         hidden = self.attention_connection(
             hidden, lambda stream: self._attention_update(stream, inputs)
         )
@@ -139,15 +164,12 @@ class DecoderLayer(nn.Module):
             update = self.attention_conv.finish(update, coefficients)
         return self._check_update(update, hidden, "attention")
 
-    def _mlp_update(
-        self, hidden: Tensor, routing_out: list[ExpertRouting] | None
+    def _mlp_update_from_normed(
+        self,
+        update: Tensor,
+        stream: Tensor,
+        routing_out: list[ExpertRouting] | None,
     ) -> Tensor:
-        self._check_stream(hidden)
-        update = (
-            hidden
-            if self.post_attention_layernorm is None
-            else self.post_attention_layernorm(hidden)
-        )
         if self.mlp_conv is not None:
             update, coefficients = self.mlp_conv.prepare(update)
         if routing_out is not None and isinstance(self.mlp, MoEFFN):
@@ -160,4 +182,15 @@ class DecoderLayer(nn.Module):
             update = self.mlp_conv.finish(update, coefficients)
         if self.mlp_output_clip is not None:
             update = update.clamp(-self.mlp_output_clip, self.mlp_output_clip)
-        return self._check_update(update, hidden, "mlp")
+        return self._check_update(update, stream, "mlp")
+
+    def _mlp_update(
+        self, hidden: Tensor, routing_out: list[ExpertRouting] | None
+    ) -> Tensor:
+        self._check_stream(hidden)
+        update = (
+            hidden
+            if self.post_attention_layernorm is None
+            else self.post_attention_layernorm(hidden)
+        )
+        return self._mlp_update_from_normed(update, hidden, routing_out)

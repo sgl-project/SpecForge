@@ -367,10 +367,16 @@ class Trainer:
                     state[STEP_OPTIONS_CONTRACT_KEY] = tuple(
                         sorted(step_options.items())
                     )
-            # Checkpoints written before anchor_sampling existed drew anchors
-            # on the device; pre-registry checkpoints used AdamW, the default
-            # param-group policy, min_lr_ratio=0.0, and no extra options.
+            # Checkpoints written before the Triton QK-Norm+RoPE, RMSNorm and
+            # split-attention kernels ran without them; checkpoints written
+            # before anchor_sampling existed drew anchors on the device;
+            # pre-registry checkpoints used AdamW, the default param-group
+            # policy, min_lr_ratio=0.0, and no extra options.
             for legacy_key, legacy_default in (
+                ("canonical_use_fused_qknorm_rope", False),
+                ("canonical_use_fused_rmsnorm", False),
+                ("canonical_use_split_context_attention", False),
+                ("canonical_fp8_backbone", False),
                 ("canonical_anchor_sampling", "device"),
                 ("canonical_optimizer", "adamw"),
                 ("canonical_param_group_policy", "default"),
@@ -380,6 +386,17 @@ class Trainer:
             ):
                 if legacy_key not in state:
                     state = {**state, legacy_key: legacy_default}
+            if "canonical_loss_execution" in state:
+                from specforge.algorithms.objectives.execution_options import (
+                    fill_absent_execution,
+                )
+
+                state = {
+                    **state,
+                    "canonical_loss_execution": fill_absent_execution(
+                        state["canonical_loss_execution"]
+                    ),
+                }
             # Every checkpoint written before named loss terms stores a flat
             # canonical_loss, whatever else its record holds.
             saved_loss = state.get("canonical_loss")
@@ -639,6 +656,7 @@ class Trainer:
             world_size=topology.world_size,
             accumulation_steps=accumulation_steps,
             data_parallel_size=topology.data_parallel_size,
+            sequence_parallel_size=topology.sp_size,
             run_id=run_id,
             output_dir=output_dir,
             num_epochs=num_epochs,
