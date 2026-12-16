@@ -18,6 +18,17 @@ CONVERSATION = (
     "tokens</think>  return x * 2<|eot|>\n<|user|>  héllo wörld\n<|assistant|><think>"
     "offsets</think>this is a small corpus <tool> x <|eot|>\n\n"
 )
+CONVERSATIONS = {
+    "chat": CONVERSATION,
+    # Plain text before the first added token.
+    "text_first": "system prompt\n\n  héllo " + CONVERSATION,
+    # Added tokens next to each other and around stripped whitespace.
+    "adjacent": "<|user|><|assistant|><think></think><|eot|>  <tool>  <tool><|eot|> "
+    "<tool>\n<|user|>x <tool><|assistant|>",
+    # No added token in the text; "j" is <unk> for the metaspace tokenizer, an
+    # added-token id that did not come from an added token.
+    "no_added": "just plain text, no added tokens at all\n\n",
+}
 
 
 def byte_level_tokenizer() -> PreTrainedTokenizerFast:
@@ -63,16 +74,22 @@ class PrefixTokenCounterTest(unittest.TestCase):
     def check_all_positions(self, max_length):
         kwargs = self.kwargs(max_length)
         for name, tokenizer in self.tokenizers.items():
-            counter = PrefixTokenCounter(tokenizer, CONVERSATION, kwargs)
-            self.assertIsNotNone(counter.ids)
-            expected_ids = tokenizer(
-                CONVERSATION, return_tensors="pt", **kwargs
-            ).input_ids[0]
-            self.assertTrue(counter.input_ids.equal(expected_ids))
-            for char in range(len(CONVERSATION) + 1):
-                with self.subTest(tokenizer=name, char=char, max_length=max_length):
-                    expected = len(tokenizer.encode(CONVERSATION[:char], **kwargs))
-                    self.assertEqual(counter(char), expected)
+            for conv_name, conversation in CONVERSATIONS.items():
+                counter = PrefixTokenCounter(tokenizer, conversation, kwargs)
+                self.assertIsNotNone(counter.ids)
+                expected_ids = tokenizer(
+                    conversation, return_tensors="pt", **kwargs
+                ).input_ids[0]
+                self.assertTrue(counter.input_ids.equal(expected_ids))
+                for char in range(len(conversation) + 1):
+                    with self.subTest(
+                        tokenizer=name,
+                        conversation=conv_name,
+                        char=char,
+                        max_length=max_length,
+                    ):
+                        expected = len(tokenizer.encode(conversation[:char], **kwargs))
+                        self.assertEqual(counter(char), expected)
 
     def test_every_position_matches_prefix_encode(self):
         self.check_all_positions(max_length=4096)

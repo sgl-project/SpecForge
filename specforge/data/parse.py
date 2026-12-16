@@ -70,13 +70,13 @@ class PrefixTokenCounter:
         self.encode_kwargs = encode_kwargs
         self.max_length = encode_kwargs.get("max_length") or float("inf")
         self.ids: Optional[List[int]] = None
-        added_ids = set()
+        added_vocab = {}
         if getattr(tokenizer, "is_fast", False):
             try:
-                added_ids = set(tokenizer.get_added_vocab().values())
+                added_vocab = {i: t for t, i in tokenizer.get_added_vocab().items()}
             except (AttributeError, NotImplementedError):
                 pass
-        if not added_ids:
+        if not added_vocab:
             self.input_ids = tokenizer(
                 conversation, return_tensors="pt", **encode_kwargs
             ).input_ids[0]
@@ -86,8 +86,15 @@ class PrefixTokenCounter:
         self.input_ids = torch.tensor(self.ids, dtype=torch.long)
         self.starts = [s for s, _ in enc.offset_mapping]
         self.ends = [e for _, e in enc.offset_mapping]
-        # Token indices of added tokens, with their end offsets (increasing).
-        self.added = [k for k, i in enumerate(self.ids) if i in added_ids]
+        # Token indices of added tokens matched in the text, with their end offsets
+        # (increasing). The text check skips ids that also come out of the model,
+        # e.g. ``<unk>`` for an unknown character.
+        self.added = [
+            k
+            for k, i in enumerate(self.ids)
+            if i in added_vocab
+            and conversation[self.starts[k] : self.ends[k]] == added_vocab[i]
+        ]
         self.added_ends = [self.ends[k] for k in self.added]
         self.added_set = set(self.added)
         tail_kwargs = dict(encode_kwargs)
