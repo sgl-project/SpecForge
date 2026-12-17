@@ -57,6 +57,16 @@ def resolve_target_logits(target: Mapping) -> TargetLogitSpec:
     return MuPLogitTransformSpec(multiplier=multiplier)
 
 
+def resolve_bound_head(target: Mapping, architecture: str | None) -> TargetLogitSpec:
+    # Muse DFlash2 applies scale and softcap after the shared linear head.
+    if (
+        architecture == "DFlash2DraftModel"
+        and target.get("model_type") == "muse_glimmer_text"
+    ):
+        target = {**target, "final_logit_softcapping": None}
+    return resolve_target_logits(target)
+
+
 def bound_vocab_size(target: Mapping) -> int:
     """Rows of the target's embedding and LM head: padded when the target pads."""
     value = target.get("padded_vocab_size") or target.get("vocab_size")
@@ -84,6 +94,15 @@ def validate_target(config: DraftConfig, target: Mapping) -> None:
                 "Draft input embedding size (vocab_size) must be at least target vocab_size"
             )
     if "lm_head" in config.target_bindings:
-        if config.target_logit_transform != resolve_target_logits(target):
+        if (
+            config.architecture == "DFlash2DraftModel"
+            and target.get("model_type") == "muse_glimmer_text"
+        ):
+            for field in ("output_multiplier", "final_logit_softcapping"):
+                if getattr(config.spec_config, field) != target.get(field):
+                    raise ValueError(f"DFlash2 {field} must match the Muse target")
+        if config.target_logit_transform != resolve_bound_head(
+            target, config.architecture
+        ):
             raise ValueError("target_logit_transform does not match target_config")
     config.spec_config.validate_target(target)
