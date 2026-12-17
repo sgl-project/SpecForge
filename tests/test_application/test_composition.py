@@ -93,6 +93,16 @@ class ApplicationCompositionTest(unittest.TestCase):
         self.assertEqual(stream.modality, "multimodal")
         self.assertIsNotNone(stream.create_input_adapter(resolved.config))
 
+    def test_muse_dflash2_capture_reads_the_next_layer_input(self):
+        from specforge.training.canonical import capture_layers
+        from tests.test_config.test_draft_canonical_fixtures import dflash2_config
+
+        draft = dflash2_config()
+        layers = list(draft.spec_config.target_features.target_layer_ids)
+        target = {"model_type": "muse_glimmer_text"}
+        self.assertEqual(capture_layers(None, draft, target), [i + 1 for i in layers])
+        self.assertEqual(capture_layers(None, draft, {}), layers)
+
     def test_unsupported_modality_fails_through_generic_provider_boundary(self):
         config = Config.model_validate(_payload(modality="future_vision_language"))
 

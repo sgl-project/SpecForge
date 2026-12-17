@@ -68,6 +68,12 @@ def capture_layers(cfg, draft, target_config):
             )
         # DFLASH capture requires an auxiliary tap; MTP discards this feature.
         return [0]
+    if (
+        target_config.get("model_type") == "muse_glimmer_text"
+        and draft.architecture == "DFlash2DraftModel"
+    ):
+        # Muse's capture-only hook takes layer inputs; DFlash2 stores layer outputs.
+        return [layer + 1 for layer in features.target_layer_ids]
     return list(features.target_layer_ids)
 
 
