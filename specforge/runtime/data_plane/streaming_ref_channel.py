@@ -432,14 +432,27 @@ class StreamingRefChannel:
                             )
                     end_offset = stream.seek(0, os.SEEK_END)
                     stream.seek(self._read_offset)
-                    chunk = stream.read(max(0, end_offset - self._read_offset))
-                parts = chunk.split(b"\n")
-                trailing = parts.pop()
-                truncated_by_limit = False
+                    remaining = max(0, end_offset - self._read_offset)
+                    if max_n is None:
+                        parts = stream.read(remaining).split(b"\n")
+                        trailing = parts.pop()
+                    else:
+                        parts = []
+                        trailing = b""
+                        records = 0
+                        while remaining:
+                            line = stream.readline(remaining)
+                            remaining -= len(line)
+                            if not line.endswith(b"\n"):
+                                trailing = line
+                                break
+                            # A complete lookahead defers the tail check to a later poll.
+                            if records >= max_n:
+                                break
+                            parts.append(line[:-1])
+                            if line.strip():
+                                records += 1
                 for line in parts:
-                    if max_n is not None and len(out) >= max_n:
-                        truncated_by_limit = True
-                        break
                     if line.strip():
                         raw = json.loads(line.decode("utf-8"))
                         try:
@@ -452,7 +465,7 @@ class StreamingRefChannel:
 
                         out.append(ref)
                     next_offset += len(line) + 1
-                if closed and not truncated_by_limit and trailing:
+                if closed and trailing:
                     try:
                         trailing.decode("utf-8")
                     except UnicodeDecodeError as exc:
