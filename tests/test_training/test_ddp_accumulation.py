@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from collections import Counter
 from copy import deepcopy
 from datetime import timedelta
 
@@ -7,13 +8,14 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as multiprocessing
 from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from specforge.algorithms.objectives.base import ObjectiveResult
 from specforge.runtime.contracts import TrainBatch
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
 from specforge.training.contracts import StepContext
 from specforge.training.frame import run_window
-from specforge.training.runner import DataParallelRunner
+from specforge.training.runner import DataParallelRunner, _reduce_ratio_metrics
 from tests.test_runtime._fixtures import FakeProgram, fake_spec
 
 
@@ -126,6 +128,106 @@ def _worker(rank, directory, replay):
             )
     finally:
         dist.destroy_process_group()
+
+
+def _ratio_worker(rank, directory):
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{directory}/ratios",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        metrics = _reduce_ratio_metrics(
+            {"rate": (1 + rank, 2 + rank), "pos": ([rank, 0], [1 + rank, 0])},
+            sums={"count": [rank, 2]},
+            device=torch.device("cpu"),
+            process_group=dist.group.WORLD,
+            reduce=True,
+        )
+        unittest.TestCase().assertEqual(
+            list(metrics), ["pos_0", "pos_1", "rate", "count_0", "count_1"]
+        )
+        torch.testing.assert_close(
+            torch.stack(list(metrics.values())),
+            torch.tensor([1 / 3, 0, 3 / 5, 1, 4]),
+            atol=0,
+            rtol=0,
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+class RatioReductionTest(unittest.TestCase):
+    def test_ratio_values_and_key_order(self):
+        empty = torch.empty(0)
+        values = {
+            "z": (3, 4),
+            "empty": (empty, empty),
+            "m": (torch.tensor([[1, 0], [2, 3]]), torch.tensor([[2, 0], [3, 2]])),
+            "a": ([1, 2], [0, 4]),
+        }
+        sums = {"tokens": [[4, 5]], "batches": 2, "unused": empty}
+        ratios = {
+            "a_0": 1e12,
+            "a_1": 0.5,
+            "m_0": 0.5,
+            "m_1": 0.0,
+            "m_2": 2 / 3,
+            "m_3": 1.5,
+            "z": 0.75,
+        }
+        totals = {"batches": 2.0, "tokens_0": 4.0, "tokens_1": 5.0}
+        for pairs, counts, expected in (
+            ({}, {}, {}),
+            ({"empty": (empty, empty)}, {}, {}),
+            ({}, sums, totals),
+            (values, {}, ratios),
+            (values, sums, {**ratios, **totals}),
+        ):
+            with self.subTest(ratios=list(pairs), sums=list(counts)):
+                actual = _reduce_ratio_metrics(
+                    pairs,
+                    sums=counts,
+                    device=torch.device("cpu"),
+                    process_group=None,
+                    reduce=False,
+                )
+                self.assertEqual(list(actual), list(expected))
+                for key, value in expected.items():
+                    torch.testing.assert_close(
+                        actual[key], torch.tensor(value), atol=0, rtol=0
+                    )
+
+    def test_one_clamp_and_division_for_all_ratios(self):
+        class RatioOps(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.calls = Counter()
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.calls[func] += 1
+                return func(*args, **(kwargs or {}))
+
+        with RatioOps() as trace:
+            _reduce_ratio_metrics(
+                {"a": (1, 2), "b": ([1, 0], [3, 0]), "c": (5, 7)},
+                device=torch.device("cpu"),
+                process_group=None,
+                reduce=False,
+            )
+        self.assertEqual(
+            (
+                trace.calls[torch.ops.aten.clamp_min.default],
+                trace.calls[torch.ops.aten.div.Tensor],
+            ),
+            (1, 1),
+        )
+
+    def test_ratio_reduction_across_two_ranks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            multiprocessing.spawn(_ratio_worker, args=(directory,), nprocs=2, join=True)
 
 
 class DDPAccumulationTest(unittest.TestCase):

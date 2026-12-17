@@ -401,7 +401,8 @@ class TestDataParallelRunner(unittest.TestCase):
     }
 
     def test_ratio_metrics_sum_numerators_and_denominators_before_dividing(self):
-        remote = torch.tensor([8.0, 6.0, 3.0, 1.0, 2.0, 2.0])
+        # Remote acc and ce_position numerators, followed by their denominators.
+        remote = torch.tensor([8.0, 3.0, 1.0, 6.0, 2.0, 2.0])
         reduced_groups = []
 
         def all_reduce(packed, *, group):
