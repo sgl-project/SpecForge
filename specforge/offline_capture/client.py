@@ -83,7 +83,8 @@ class OfflineCaptureClient:
                 ):
                     raise ValueError(
                         f"{url}: mtp_hidden capture requires launching the server "
-                        "with --enable-return-mtp-hidden-states and --disable-radix-cache"
+                        "with --enable-return-mtp-hidden-states or "
+                        "SPECFORGE_FROZEN_MTP_CAPTURE=1, plus --disable-radix-cache"
                     )
                 if state.get("spec_capture_aux_hidden_source") != target_hidden_source:
                     raise ValueError(

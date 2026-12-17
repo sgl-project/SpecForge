@@ -1,6 +1,10 @@
 """Frozen, text-only native Qwen MTP features for the capture plugin."""
 
+import json
+from pathlib import Path
+
 import torch
+from safetensors import safe_open
 from torch import nn
 from transformers import AutoConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
@@ -9,7 +13,73 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5TextRotaryEmbedding,
 )
 
-from specforge.checkpoint.tensors import TensorStore
+
+class _TensorStore:
+    def __init__(self, path):
+        self.metadata = set()
+        self.files = {}
+        root = Path(path)
+        weight_map = None
+        if root.is_file():
+            files = [root]
+        else:
+            index = root / "model.safetensors.index.json"
+            if index.is_file():
+                with index.open(encoding="utf-8") as handle:
+                    weight_map = json.load(handle).get("weight_map")
+                if (
+                    not isinstance(weight_map, dict)
+                    or not weight_map
+                    or not all(
+                        isinstance(key, str) and isinstance(filename, str)
+                        for key, filename in weight_map.items()
+                    )
+                ):
+                    raise ValueError(f"invalid checkpoint weight map: {index}")
+                for filename in dict.fromkeys(weight_map.values()):
+                    if Path(filename).name != filename:
+                        raise ValueError(
+                            f"checkpoint shard must be a file name: {filename!r}"
+                        )
+                files = [
+                    root / filename for filename in dict.fromkeys(weight_map.values())
+                ]
+            else:
+                files = sorted(root.glob("*.safetensors"))
+                if len(files) != 1:
+                    raise FileNotFoundError(
+                        f"expected one safetensors file or an indexed checkpoint in {root}"
+                    )
+        for file in files:
+            with safe_open(file, framework="pt", device="cpu") as handle:
+                for key in handle.keys():
+                    if key in self.metadata:
+                        raise ValueError(f"duplicate checkpoint tensor: {key}")
+                    self.metadata.add(key)
+                    self.files[key] = file
+        if weight_map is not None and self.metadata != weight_map.keys():
+            raise ValueError("checkpoint index and shard contents differ")
+
+    def read(self, key):
+        if key not in self.files:
+            raise ValueError(f"checkpoint is missing required MTP tensor: {key}")
+        with safe_open(self.files[key], framework="pt", device="cpu") as handle:
+            return handle.get_tensor(key)
+
+
+def _checkpoint_path(path, revision):
+    root = Path(path).expanduser()
+    if root.exists():
+        return root
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            path,
+            revision=revision,
+            allow_patterns=["*.safetensors", "*.safetensors.index.json"],
+        )
+    )
 
 
 class _FrozenMTPModel(nn.Module):
@@ -53,14 +123,16 @@ class FrozenMTPCapture:
         self.model = model.eval().requires_grad_(False)
 
     @classmethod
-    def from_pretrained(cls, path, *, device, dtype):
-        native = AutoConfig.from_pretrained(path, trust_remote_code=False)
+    def from_pretrained(cls, path, *, device, dtype, revision=None):
+        native = AutoConfig.from_pretrained(
+            path, revision=revision, trust_remote_code=False
+        )
         text = getattr(native, "text_config", native)
         if text.model_type != "qwen3_5_text" or getattr(text, "num_experts", 0):
             raise ValueError(
                 "mtp_hidden_states capture currently supports dense Qwen3.5/3.6 text MTP"
             )
-        if getattr(text, "mtp_num_hidden_layers", 1) != 1:
+        if getattr(text, "mtp_num_hidden_layers", None) != 1:
             raise ValueError(
                 "mtp_hidden_states capture requires a single native MTP layer"
             )
@@ -73,7 +145,7 @@ class FrozenMTPCapture:
         text._attn_implementation = "sdpa"
         with torch.device("meta"):
             model = _FrozenMTPModel(text)
-        store = TensorStore(path)
+        store = _TensorStore(_checkpoint_path(path, revision))
         embedding_key = next(
             (
                 key
@@ -91,7 +163,7 @@ class FrozenMTPCapture:
         weights = {key: store.read(key) for key in wanted | {embedding_key}}
         weights["embed_tokens.weight"] = weights.pop(embedding_key)
         model.load_state_dict(weights, strict=True, assign=True)
-        model.mtp.rotary_emb = Qwen3_5TextRotaryEmbedding(text)
+        model.mtp.rotary_emb = None
         model.to(device=device, dtype=dtype)
         model.mtp.rotary_emb = Qwen3_5TextRotaryEmbedding(text, device=device)
         return cls(model)

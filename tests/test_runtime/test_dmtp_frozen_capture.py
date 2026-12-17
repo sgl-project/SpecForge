@@ -1,14 +1,23 @@
 import json
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
 from safetensors.torch import save_file
+from torch import nn
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5DecoderLayer,
+    Qwen3_5RMSNorm,
+    Qwen3_5TextRotaryEmbedding,
+)
 
-from specforge.inference.mtp_capture import FrozenMTPCapture, _FrozenMTPModel
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[2] / "plugins/sglang-spec-capture")
+)
+from specforge_sglang_capture.mtp_capture import FrozenMTPCapture, _FrozenMTPModel
 
 
 def config():
@@ -22,6 +31,7 @@ def config():
         head_dim=8,
         layer_types=["full_attention"],
         max_position_embeddings=128,
+        mtp_num_hidden_layers=1,
         rope_parameters={
             "rope_type": "default",
             "rope_theta": 10000.0,
@@ -56,6 +66,101 @@ class FrozenMTPCaptureTest(unittest.TestCase):
                 torch.testing.assert_close(
                     restored.model.embed_tokens.weight, model.embed_tokens.weight
                 )
+
+    def test_from_pretrained_loads_sharded_checkpoint(self):
+        model = _FrozenMTPModel(config())
+        weights = {
+            key: value.detach().clone() for key, value in model.state_dict().items()
+        }
+        weights["model.embed_tokens.weight"] = weights.pop("embed_tokens.weight")
+        shards = {}
+        weight_map = {}
+        for index, key in enumerate(sorted(weights)):
+            filename = f"model-{index % 2 + 1:05d}-of-00002.safetensors"
+            shards.setdefault(filename, {})[key] = weights[key]
+            weight_map[key] = filename
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            native_config = config().to_dict()
+            native_config["model_type"] = "qwen3_5_text"
+            (root / "config.json").write_text(json.dumps(native_config))
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+            for filename, shard in shards.items():
+                save_file(shard, str(root / filename))
+            restored = FrozenMTPCapture.from_pretrained(
+                root, device="cpu", dtype=torch.float32
+            )
+        for key, value in restored.model.state_dict().items():
+            torch.testing.assert_close(value, model.state_dict()[key])
+
+    def test_non_mtp_checkpoint_fails_during_config_validation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            native_config = config().to_dict()
+            native_config["model_type"] = "qwen3_5_text"
+            native_config.pop("mtp_num_hidden_layers")
+            (root / "config.json").write_text(json.dumps(native_config))
+            with self.assertRaisesRegex(ValueError, "single native MTP layer"):
+                FrozenMTPCapture.from_pretrained(
+                    root, device="cpu", dtype=torch.float32
+                )
+
+    def test_matches_independent_decoder_reference(self):
+        torch.manual_seed(17)
+        cfg = config()
+        cfg._attn_implementation = "eager"
+        model = _FrozenMTPModel(cfg).eval()
+        reference = nn.Module()
+        reference.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        reference.pre_fc_norm_embedding = Qwen3_5RMSNorm(
+            cfg.hidden_size, eps=cfg.rms_norm_eps
+        )
+        reference.pre_fc_norm_hidden = Qwen3_5RMSNorm(
+            cfg.hidden_size, eps=cfg.rms_norm_eps
+        )
+        reference.fc = nn.Linear(2 * cfg.hidden_size, cfg.hidden_size, bias=False)
+        reference.layer = Qwen3_5DecoderLayer(cfg, layer_idx=0)
+        reference.norm = Qwen3_5RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        reference.rotary = Qwen3_5TextRotaryEmbedding(cfg)
+        reference.embed_tokens.load_state_dict(model.embed_tokens.state_dict())
+        reference.pre_fc_norm_embedding.load_state_dict(
+            model.mtp.pre_fc_norm_embedding.state_dict()
+        )
+        reference.pre_fc_norm_hidden.load_state_dict(
+            model.mtp.pre_fc_norm_hidden.state_dict()
+        )
+        reference.fc.load_state_dict(model.mtp.fc.state_dict())
+        reference.layer.load_state_dict(model.mtp.layers[0].state_dict())
+        reference.norm.load_state_dict(model.mtp.norm.state_dict())
+
+        ids = torch.tensor([1, 2, 3, 4, 5, 6])
+        target = torch.randn(6, cfg.hidden_size)
+        input_ids = ids[None, 1:]
+        hidden = reference.fc(
+            torch.cat(
+                (
+                    reference.pre_fc_norm_embedding(reference.embed_tokens(input_ids)),
+                    reference.pre_fc_norm_hidden(target[None, :-1]),
+                ),
+                dim=-1,
+            )
+        )
+        position_ids = torch.arange(input_ids.shape[1])[None]
+        position_embeddings = reference.rotary(hidden, position_ids)
+        causal = torch.full(
+            (input_ids.shape[1], input_ids.shape[1]), float("-inf")
+        ).triu(1)
+        expected = reference.layer(
+            hidden,
+            position_embeddings=position_embeddings,
+            attention_mask=causal[None, None],
+        )
+        expected = reference.norm(expected)
+
+        actual = FrozenMTPCapture(model)(ids, target)
+        torch.testing.assert_close(actual[1:], expected[0], atol=0, rtol=0)
 
     def test_bf16_checkpoint_recomputes_rope_in_fp32(self):
         torch.manual_seed(11)

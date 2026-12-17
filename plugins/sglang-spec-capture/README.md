@@ -39,10 +39,12 @@ The supported capture setup uses this SGLang revision with
 Torch 2.14.1 and Transformers 5.19.0. SpecForge does not install SGLang as a
 package dependency. They can run in the same environment;
 the server remains a separate process. Separate environments are also supported
-through `capture_servers[].python_executable`. Ordinary capture does not import the main SpecForge package. Optional
-`mtp_hidden` capture consumes SGLang's native
+through `capture_servers[].python_executable`. Capture does not import the main
+SpecForge package. Optional `mtp_hidden` capture consumes SGLang's native
 `--enable-return-mtp-hidden-states` output (`LogitsProcessorOutput.mtp_hidden_states`)
-directly. See [DMTP training](../../docs/sections/concepts/DMTP.md#training)
+directly. On supported dense Qwen checkpoints, `SPECFORGE_FROZEN_MTP_CAPTURE=1`
+enables the plugin's self-contained fallback when native output is unavailable.
+See [DMTP training](../../docs/sections/concepts/DMTP.md#training)
 for setup and the shifted `mtp_hidden` tensor contract. CI uses a separate `sf-capture` environment for
 the live server. Both CI environments install the revision specified by
 `SGLANG_COMMIT` in `.github/workflows/test.yaml`.

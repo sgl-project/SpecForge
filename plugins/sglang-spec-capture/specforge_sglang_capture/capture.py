@@ -243,7 +243,7 @@ class CaptureObserver:
                             "--enable-return-aux-hidden-states and "
                             "--return-hidden-states-mode full; mtp_hidden additionally "
                             "requires --enable-return-mtp-hidden-states and "
-                            "--disable-radix-cache, or SPECFORGE_MTP_MODEL_PATH"
+                            "--disable-radix-cache, or SPECFORGE_FROZEN_MTP_CAPTURE=1"
                         ),
                     )
                 elif (
@@ -779,42 +779,47 @@ def install(scheduler) -> CaptureRuntime:
         # size now rather than failing every capture batch.
         arena_bytes()
 
+    is_writer = get_parallel().attn_tp_rank == 0
+    native_mtp = bool(getattr(features, "enable_return_mtp_hidden_states", False))
+    frozen_mtp = (
+        os.environ.get("SPECFORGE_FROZEN_MTP_CAPTURE") == "1" and not native_mtp
+    )
+    if frozen_mtp:
+        if chunked_prefill_size is not None and chunked_prefill_size > 0:
+            raise RuntimeError(
+                "SPECFORGE_FROZEN_MTP_CAPTURE requires chunked prefill to be "
+                "disabled with --chunked-prefill-size -1; native "
+                "--enable-return-mtp-hidden-states supports contiguous chunks"
+            )
+        if not getattr(scheduler, "disable_radix_cache", False):
+            raise RuntimeError(
+                "SPECFORGE_FROZEN_MTP_CAPTURE requires --disable-radix-cache"
+            )
+
     aux_hidden_source = getattr(features, "return_aux_hidden_state_source", None)
     runtime = CaptureRuntime(
         sink=SpecCaptureSink(
             features.return_aux_hidden_state_layer_ids,
             aux_hidden_source=aux_hidden_source,
         ),
-        is_writer=get_parallel().attn_tp_rank == 0,
+        is_writer=is_writer,
         gpu_put=gpu_put_enabled(),
         max_pending_batches=int(os.environ.get(MAX_PENDING_BATCHES_ENV, "2")),
         defer_response=scheduler.defer_response,
     )
     method = features.aux_hidden_state_capture
     runtime.capture_method = str(getattr(method, "name", method)).lower()
-    runtime.mtp_hidden_enabled = bool(
-        getattr(features, "enable_return_mtp_hidden_states", False)
-    )
-    mtp_path = os.environ.get("SPECFORGE_MTP_MODEL_PATH")
-    if mtp_path and runtime.is_writer and not runtime.mtp_hidden_enabled:
-        if chunked_prefill_size != -1:
-            raise RuntimeError(
-                "SPECFORGE_MTP_MODEL_PATH requires --chunked-prefill-size -1; "
-                "native --enable-return-mtp-hidden-states supports contiguous chunks"
-            )
-        from specforge.inference.mtp_capture import FrozenMTPCapture
+    runtime.mtp_hidden_enabled = native_mtp or frozen_mtp
+    if frozen_mtp and runtime.is_writer:
+        from specforge_sglang_capture.mtp_capture import FrozenMTPCapture
 
-        target_path = model_runner.model_config.model_path
-        if os.path.realpath(mtp_path) != os.path.realpath(target_path):
-            raise ValueError(
-                "SPECFORGE_MTP_MODEL_PATH must match the served target checkpoint"
-            )
+        model_config = model_runner.model_config
         runtime.mtp_capture = FrozenMTPCapture.from_pretrained(
-            mtp_path,
+            model_config.model_path,
             device=model_runner.device,
             dtype=model_runner.dtype,
+            revision=getattr(model_config, "revision", None),
         )
-        runtime.mtp_hidden_enabled = True
     model_runner.forward_observer = runtime.observer
     scheduler.output_streamer.spec_capture_results = runtime.results
     scheduler._specforge_capture_runtime = runtime

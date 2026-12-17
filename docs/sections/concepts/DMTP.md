@@ -216,22 +216,29 @@ In your online training configuration, select FSDP1, SDPA, eager loss, and
 pageable host receive buffers over TCP. Keep the control and consumer-state
 directories on local POSIX storage.
 
-For an Ascend SGLang build without `--enable-return-mtp-hidden-states`, put the
-SpecForge checkout and `plugins/sglang-spec-capture` on the server's `PYTHONPATH`.
-Then replace that flag in the launch above with:
+For an Ascend SGLang build without `--enable-return-mtp-hidden-states`, put
+`plugins/sglang-spec-capture` on the server's `PYTHONPATH`. Then replace that
+flag in the launch above with:
 
 ```bash
-export SPECFORGE_MTP_MODEL_PATH=/path/to/Qwen3.6-27B
+export SPECFORGE_FROZEN_MTP_CAPTURE=1
 export MC_FORCE_TCP=1
 ```
 
 Add `--device npu --dtype bfloat16 --attention-backend ascend
 --mamba-ssm-dtype bfloat16 --disable-cuda-graph` to the server command, then run
-`specforge train` with that configuration.
+`specforge train` with that configuration. The fallback reads the local path or
+HF repo ID passed to `--model-path`; native MTP output takes priority when
+available.
+
+The validated single-rank 910B3 setup uses Qwen3.5-4B. The fallback loads an
+unsharded embedding and one MTP layer on the writer rank after SGLang has sized
+its static memory pool. For 27B or multi-rank TP, lower `--mem-fraction-static`
+as needed and validate the per-rank memory headroom before running training.
 The frozen fallback supports text-only, dense Qwen3.5/3.6 checkpoints with one
-native MTP layer and default RoPE; it requires unchunked prefill and takes no
-effect when native MTP output is available. BF16 GDN state is needed on 910B3;
-validate numerical parity before changing it.
+native MTP layer and default RoPE; it requires unchunked prefill and disabled
+RadixCache. BF16 GDN state is needed on 910B3; validate numerical parity before
+changing it.
 
 ### Offline preparation and training
 

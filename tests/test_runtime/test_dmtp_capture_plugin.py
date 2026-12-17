@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import types
 import unittest
@@ -43,6 +44,57 @@ class _BufferStore:
         for key, ptr, size in zip(keys, pointers, sizes):
             self.values[key] = ctypes.string_at(ptr, size)
         return [0] * len(keys)
+
+
+class _InstallMode:
+    NULL = "null"
+
+
+def _fake_sglang_modules(attn_tp_rank, *, mtp_enabled, chunked_prefill_size=-1):
+    disagg_mod = types.ModuleType("sglang.srt.disaggregation.mode")
+    disagg_mod.DisaggregationMode = _InstallMode
+    rt_mod = types.ModuleType("sglang.srt.runtime_context")
+    rt_mod.get_exec = lambda: SimpleNamespace(
+        features=SimpleNamespace(
+            aux_hidden_state_capture="dflash",
+            return_hidden_states_mode="full",
+            return_aux_hidden_state_layer_ids=[1],
+            enable_return_mtp_hidden_states=mtp_enabled,
+        )
+    )
+    rt_mod.get_parallel = lambda: SimpleNamespace(attn_tp_rank=attn_tp_rank)
+    rt_mod.get_schedule = lambda: SimpleNamespace(
+        chunked_prefill_size=chunked_prefill_size
+    )
+    return {
+        "sglang": types.ModuleType("sglang"),
+        "sglang.srt": types.ModuleType("sglang.srt"),
+        "sglang.srt.disaggregation": types.ModuleType("sglang.srt.disaggregation"),
+        "sglang.srt.disaggregation.mode": disagg_mod,
+        "sglang.srt.runtime_context": rt_mod,
+    }
+
+
+class _InstallRunner:
+    forward_observer = None
+
+    def __init__(self):
+        self.model_config = SimpleNamespace(
+            model_path="org/target", revision="test-revision"
+        )
+        self.device = "cpu"
+        self.dtype = torch.float32
+
+
+def _install_scheduler(*, disable_radix_cache=True):
+    return SimpleNamespace(
+        disaggregation_mode=_InstallMode.NULL,
+        disable_radix_cache=disable_radix_cache,
+        server_args=SimpleNamespace(),
+        tp_worker=SimpleNamespace(model_runner=_InstallRunner()),
+        defer_response=lambda *a, **k: None,
+        output_streamer=SimpleNamespace(spec_capture_results=None),
+    )
 
 
 class DMTPCapturePluginTest(unittest.TestCase):
@@ -195,48 +247,9 @@ class DMTPCapturePluginTest(unittest.TestCase):
         import specforge_sglang_capture as plugin
         from specforge_sglang_capture import capture as plugin_capture
 
-        class _Mode:
-            NULL = "null"
-
-        def _fake_sglang_modules(attn_tp_rank, *, mtp_enabled):
-            disagg_mod = types.ModuleType("sglang.srt.disaggregation.mode")
-            disagg_mod.DisaggregationMode = _Mode
-            rt_mod = types.ModuleType("sglang.srt.runtime_context")
-            rt_mod.get_exec = lambda: SimpleNamespace(
-                features=SimpleNamespace(
-                    aux_hidden_state_capture="dflash",
-                    return_hidden_states_mode="full",
-                    return_aux_hidden_state_layer_ids=[1],
-                    enable_return_mtp_hidden_states=mtp_enabled,
-                )
-            )
-            rt_mod.get_parallel = lambda: SimpleNamespace(attn_tp_rank=attn_tp_rank)
-            rt_mod.get_schedule = lambda: SimpleNamespace(chunked_prefill_size=-1)
-            return {
-                "sglang": types.ModuleType("sglang"),
-                "sglang.srt": types.ModuleType("sglang.srt"),
-                "sglang.srt.disaggregation": types.ModuleType(
-                    "sglang.srt.disaggregation"
-                ),
-                "sglang.srt.disaggregation.mode": disagg_mod,
-                "sglang.srt.runtime_context": rt_mod,
-            }
-
-        class _Runner:
-            forward_observer = None
-
-        def _scheduler():
-            return SimpleNamespace(
-                disaggregation_mode=_Mode.NULL,
-                server_args=SimpleNamespace(),
-                tp_worker=SimpleNamespace(model_runner=_Runner()),
-                defer_response=lambda *a, **k: None,
-                output_streamer=SimpleNamespace(spec_capture_results=None),
-            )
-
         for rank in (0, 1):
             with patch.dict(sys.modules, _fake_sglang_modules(rank, mtp_enabled=True)):
-                sched = _scheduler()
+                sched = _install_scheduler()
                 rt = plugin_capture.install(sched)
                 self.addCleanup(rt.sink._executor.shutdown)
                 self.assertTrue(rt.mtp_hidden_enabled)
@@ -245,13 +258,67 @@ class DMTPCapturePluginTest(unittest.TestCase):
                 self.assertIs(state.internal_state["spec_capture_mtp_hidden"], True)
 
         with patch.dict(sys.modules, _fake_sglang_modules(0, mtp_enabled=False)):
-            plain_sched = _scheduler()
+            plain_sched = _install_scheduler()
             plain_rt = plugin_capture.install(plain_sched)
             self.addCleanup(plain_rt.sink._executor.shutdown)
             self.assertFalse(plain_rt.mtp_hidden_enabled)
             state = SimpleNamespace(internal_state={})
             plugin._capture_internal_state(state, plain_sched)
             self.assertNotIn("spec_capture_mtp_hidden", state.internal_state)
+
+    def test_install_frozen_fallback_advertises_on_every_rank(self):
+        import specforge_sglang_capture as plugin
+        from specforge_sglang_capture import capture as plugin_capture
+
+        with (
+            patch.dict(os.environ, {"SPECFORGE_FROZEN_MTP_CAPTURE": "1"}),
+            patch(
+                "specforge_sglang_capture.mtp_capture.FrozenMTPCapture.from_pretrained",
+                return_value=lambda ids, hidden: hidden,
+            ) as load,
+        ):
+            for rank in (0, 1):
+                with patch.dict(
+                    sys.modules,
+                    _fake_sglang_modules(
+                        rank, mtp_enabled=False, chunked_prefill_size=None
+                    ),
+                ):
+                    sched = _install_scheduler()
+                    rt = plugin_capture.install(sched)
+                    self.addCleanup(rt.sink._executor.shutdown)
+                    self.assertTrue(rt.mtp_hidden_enabled)
+                    state = SimpleNamespace(internal_state={})
+                    plugin._capture_internal_state(state, sched)
+                    self.assertIs(state.internal_state["spec_capture_mtp_hidden"], True)
+                    if rank == 0:
+                        load.assert_called_once_with(
+                            "org/target",
+                            device="cpu",
+                            dtype=torch.float32,
+                            revision="test-revision",
+                        )
+                        self.assertIsNotNone(rt.mtp_capture)
+                    else:
+                        load.assert_not_called()
+                        self.assertIsNone(rt.mtp_capture)
+                load.reset_mock()
+
+    def test_install_frozen_fallback_rejects_invalid_server_configuration(self):
+        from specforge_sglang_capture import capture as plugin_capture
+
+        with patch.dict(os.environ, {"SPECFORGE_FROZEN_MTP_CAPTURE": "1"}):
+            with patch.dict(
+                sys.modules,
+                _fake_sglang_modules(0, mtp_enabled=False, chunked_prefill_size=8192),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "chunked prefill"):
+                    plugin_capture.install(_install_scheduler())
+            with patch.dict(sys.modules, _fake_sglang_modules(0, mtp_enabled=False)):
+                with self.assertRaisesRegex(RuntimeError, "disable-radix-cache"):
+                    plugin_capture.install(
+                        _install_scheduler(disable_radix_cache=False)
+                    )
 
 
 if __name__ == "__main__":
