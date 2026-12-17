@@ -4,7 +4,7 @@ import importlib.util
 import sys
 import types
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,12 +15,45 @@ from specforge.losses import fused as fused_loss
 from specforge.losses.fused import fused_ce_l1_loss
 
 
+@contextmanager
+def _temporary_modules(overrides):
+    # A snapshot of all sys.modules would undo unrelated lazy imports in PyTorch.
+    missing = object()
+    previous = {name: sys.modules.get(name, missing) for name in overrides}
+    try:
+        sys.modules.update(overrides)
+        yield
+    finally:
+        for name, module in previous.items():
+            if module is missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+def _load_triton_kernels():
+    name = "specforge.losses._fused_logits_loss_triton"
+    if importlib.util.find_spec("triton") is not None:
+        return importlib.import_module(name)
+
+    triton = types.ModuleType("triton")
+    triton.jit = lambda fn: fn
+    language = types.ModuleType("triton.language")
+    language.constexpr = object
+    # Keep the stub-backed module out of sys.modules and its parent package.
+    spec = importlib.util.find_spec(name)
+    kernels = importlib.util.module_from_spec(spec)
+    with _temporary_modules({"triton": triton, "triton.language": language}):
+        spec.loader.exec_module(kernels)
+    return kernels
+
+
 class CEL1InterfaceTest(unittest.TestCase):
     def test_eager_uses_explicit_labels_and_stops_teacher_gradients(self):
         logits = torch.tensor([[[1.0, 2.0, 0.0]]], requires_grad=True)
         teacher = torch.tensor([[[0.0, 4.0, 1.0]]], requires_grad=True)
         labels = torch.tensor([[0]])  # Deliberately differs from teacher argmax=1.
-        with patch.dict("sys.modules", {"triton": None}):
+        with _temporary_modules({"triton": None}):
             terms = fused_loss.ce_l1_loss(
                 logits, labels, teacher_logits=teacher, top_k=2
             )
@@ -75,178 +108,151 @@ class CEL1InterfaceTest(unittest.TestCase):
         self.assertIsNotNone(logits.grad)
 
     def test_npu_topk_fallback_and_row_grid_split_contracts(self):
-        import specforge.losses as losses_pkg
+        triton_kernels = _load_triton_kernels()
+        max_k = triton_kernels.MAX_FUSED_TOP_K
+        cuda_logits = SimpleNamespace(device=SimpleNamespace(type="cuda"))
+        npu_logits = SimpleNamespace(device=SimpleNamespace(type="npu"))
 
-        has_triton = importlib.util.find_spec("triton") is not None
-        had_triton_mod = hasattr(losses_pkg, "_fused_logits_loss_triton")
-        overrides = {}
-        if not has_triton:
-            triton_mod = types.ModuleType("triton")
-            triton_mod.jit = lambda fn: fn
-            tl_mod = types.ModuleType("triton.language")
-            tl_mod.constexpr = object
-            overrides = {"triton": triton_mod, "triton.language": tl_mod}
+        for k in (0, 1, 16, max_k):
+            self.assertEqual(triton_kernels._stats_top_k(cuda_logits, k), k)
+            self.assertEqual(triton_kernels._stats_top_k(npu_logits, k), 0)
+        self.assertEqual(triton_kernels._stats_top_k(cuda_logits, max_k + 1), 0)
+        self.assertEqual(triton_kernels._stats_top_k(npu_logits, max_k + 1), 0)
 
-        try:
-            with nullcontext() if has_triton else patch.dict(sys.modules, overrides):
-                triton_kernels = importlib.import_module(
-                    "specforge.losses._fused_logits_loss_triton"
-                )
-                max_k = triton_kernels.MAX_FUSED_TOP_K
-                cuda_logits = SimpleNamespace(device=SimpleNamespace(type="cuda"))
-                npu_logits = SimpleNamespace(device=SimpleNamespace(type="npu"))
+        logits = torch.tensor(
+            [[0.2, 1.5, -0.4, 3.1], [2.2, -1.0, 0.7, 0.5]],
+            dtype=torch.bfloat16,
+        )
+        targets = torch.tensor([3, 0], dtype=torch.long)
+        seen_topk_shapes = []
 
-                for k in (0, 1, 16, max_k):
-                    self.assertEqual(triton_kernels._stats_top_k(cuda_logits, k), k)
-                    self.assertEqual(triton_kernels._stats_top_k(npu_logits, k), 0)
-                self.assertEqual(triton_kernels._stats_top_k(cuda_logits, max_k + 1), 0)
-                self.assertEqual(triton_kernels._stats_top_k(npu_logits, max_k + 1), 0)
+        def fake_launch_stats(
+            _logits,
+            _targets,
+            lse,
+            target_logit,
+            argmax_ids,
+            topk_values,
+            topk_ids,
+            *_rest,
+            **_kwargs,
+        ):
+            seen_topk_shapes.append((topk_values.shape, topk_ids.shape))
+            lse.zero_()
+            target_logit.zero_()
+            argmax_ids.zero_()
 
-                logits = torch.tensor(
-                    [[0.2, 1.5, -0.4, 3.1], [2.2, -1.0, 0.7, 0.5]],
-                    dtype=torch.bfloat16,
-                )
-                targets = torch.tensor([3, 0], dtype=torch.long)
-                seen_topk_shapes = []
+        with patch.object(
+            triton_kernels, "_launch_stats", side_effect=fake_launch_stats
+        ):
+            _, _, _, _, topv, topi = triton_kernels._statistics(
+                logits, targets, top_k=2
+            )
 
-                def fake_launch_stats(
-                    _logits,
-                    _targets,
-                    lse,
-                    target_logit,
-                    argmax_ids,
-                    topk_values,
-                    topk_ids,
-                    *_rest,
-                    **_kwargs,
-                ):
-                    seen_topk_shapes.append((topk_values.shape, topk_ids.shape))
-                    lse.zero_()
-                    target_logit.zero_()
-                    argmax_ids.zero_()
+        self.assertEqual(seen_topk_shapes, [((2, 0), (2, 0))])
+        expected_topv, expected_topi = torch.topk(logits, 2, dim=-1)
+        self.assertEqual(topv.dtype, torch.float32)
+        torch.testing.assert_close(topv, expected_topv.float())
+        torch.testing.assert_close(topi, expected_topi)
 
-                with patch.object(
-                    triton_kernels, "_launch_stats", side_effect=fake_launch_stats
-                ):
-                    _, _, _, _, topv, topi = triton_kernels._statistics(
-                        logits, targets, top_k=2
-                    )
+        class DeviceTaggedTensor(torch.Tensor):
+            @staticmethod
+            def __new__(cls, tensor, device_type):
+                return torch.Tensor._make_subclass(cls, tensor)
 
-                self.assertEqual(seen_topk_shapes, [((2, 0), (2, 0))])
-                expected_topv, expected_topi = torch.topk(logits, 2, dim=-1)
-                self.assertEqual(topv.dtype, torch.float32)
-                torch.testing.assert_close(topv, expected_topv.float())
-                torch.testing.assert_close(topi, expected_topi)
+            def __init__(self, tensor, device_type):
+                self._device_type = device_type
 
-                class DeviceTaggedTensor(torch.Tensor):
-                    @staticmethod
-                    def __new__(cls, tensor, device_type):
-                        return torch.Tensor._make_subclass(cls, tensor)
+            @property
+            def device(self):
+                return SimpleNamespace(type=self._device_type)
 
-                    def __init__(self, tensor, device_type):
-                        self._device_type = device_type
+        calls = []
 
-                    @property
-                    def device(self):
-                        return SimpleNamespace(type=self._device_type)
-
-                calls = []
-
-                class FakeKernel:
-                    def __getitem__(self, grid):
-                        def launcher(*args, **kwargs):
-                            calls.append(
+        class FakeKernel:
+            def __getitem__(self, grid):
+                def launcher(*args, **kwargs):
+                    calls.append(
+                        (
+                            grid,
+                            [
                                 (
-                                    grid,
-                                    [
-                                        (
-                                            int(a.flatten()[0])
-                                            if isinstance(a, torch.Tensor)
-                                            else a
-                                        )
-                                        for a in args
-                                    ],
-                                    kwargs,
+                                    int(a.flatten()[0])
+                                    if isinstance(a, torch.Tensor)
+                                    else a
                                 )
-                            )
-
-                        return launcher
-
-                max_grid = triton_kernels._MAX_NPU_GRID
-                chunk_3 = max_grid // 3
-                rows_3 = chunk_3 + 18155
-                kernel = FakeKernel()
-                multi_x = DeviceTaggedTensor(
-                    torch.arange(rows_3, dtype=torch.float32)
-                    .unsqueeze(1)
-                    .expand(rows_3, 2)
-                    .contiguous(),
-                    "npu",
-                )
-                multi_y = DeviceTaggedTensor(
-                    torch.arange(rows_3, dtype=torch.float32), "npu"
-                )
-                triton_kernels._launch_rows(
-                    kernel, (rows_3, 3), multi_x, multi_y, 7, FLAG=True
-                )
-                self.assertEqual(
-                    calls,
-                    [
-                        ((chunk_3, 3), [0, 0, 7], {"FLAG": True}),
-                        ((rows_3 - chunk_3, 3), [chunk_3, chunk_3, 7], {"FLAG": True}),
-                    ],
-                )
-
-                calls.clear()
-                chunk_3d = max_grid // 6
-                triton_kernels._launch_rows(
-                    kernel, (chunk_3d + 5, 2, 3), multi_x, multi_y, 8
-                )
-                self.assertEqual(
-                    calls,
-                    [
-                        ((chunk_3d, 2, 3), [0, 0, 8], {}),
-                        ((5, 2, 3), [chunk_3d, chunk_3d, 8], {}),
-                    ],
-                )
-
-                with self.assertRaisesRegex(ValueError, "exceed"):
-                    triton_kernels._launch_rows(
-                        kernel, (2, max_grid + 1), multi_x, multi_y
+                                for a in args
+                            ],
+                            kwargs,
+                        )
                     )
 
-                calls.clear()
-                large_rows = max_grid + 4
-                large_x = DeviceTaggedTensor(
-                    torch.arange(large_rows, dtype=torch.float32)
-                    .unsqueeze(1)
-                    .expand(large_rows, 2)
-                    .contiguous(),
-                    "npu",
-                )
-                large_y = DeviceTaggedTensor(
-                    torch.arange(large_rows, dtype=torch.float32), "npu"
-                )
-                triton_kernels._launch_rows(
-                    kernel, (large_rows, 1), large_x, large_y, 9
-                )
-                self.assertEqual(
-                    calls,
-                    [
-                        ((max_grid, 1), [0, 0, 9], {}),
-                        ((4, 1), [max_grid, max_grid, 9], {}),
-                    ],
-                )
+                return launcher
 
-                calls.clear()
-                cuda_x = DeviceTaggedTensor(torch.zeros(100000, 2), "cuda")
-                cuda_y = DeviceTaggedTensor(torch.zeros(100000), "cuda")
-                triton_kernels._launch_rows(kernel, (100000, 4), cuda_x, cuda_y, 11)
-                self.assertEqual(calls, [((100000, 4), [0, 0, 11], {})])
-        finally:
-            if not has_triton and not had_triton_mod:
-                if hasattr(losses_pkg, "_fused_logits_loss_triton"):
-                    delattr(losses_pkg, "_fused_logits_loss_triton")
+        max_grid = triton_kernels._MAX_NPU_GRID
+        chunk_3 = max_grid // 3
+        rows_3 = chunk_3 + 18155
+        kernel = FakeKernel()
+        multi_x = DeviceTaggedTensor(
+            torch.arange(rows_3, dtype=torch.float32)
+            .unsqueeze(1)
+            .expand(rows_3, 2)
+            .contiguous(),
+            "npu",
+        )
+        multi_y = DeviceTaggedTensor(torch.arange(rows_3, dtype=torch.float32), "npu")
+        triton_kernels._launch_rows(kernel, (rows_3, 3), multi_x, multi_y, 7, FLAG=True)
+        self.assertEqual(
+            calls,
+            [
+                ((chunk_3, 3), [0, 0, 7], {"FLAG": True}),
+                ((rows_3 - chunk_3, 3), [chunk_3, chunk_3, 7], {"FLAG": True}),
+            ],
+        )
+
+        calls.clear()
+        chunk_3d = max_grid // 6
+        triton_kernels._launch_rows(kernel, (chunk_3d + 5, 2, 3), multi_x, multi_y, 8)
+        self.assertEqual(
+            calls,
+            [
+                ((chunk_3d, 2, 3), [0, 0, 8], {}),
+                ((5, 2, 3), [chunk_3d, chunk_3d, 8], {}),
+            ],
+        )
+
+        with self.assertRaisesRegex(ValueError, "exceed"):
+            triton_kernels._launch_rows(kernel, (2, max_grid + 1), multi_x, multi_y)
+
+        calls.clear()
+        large_rows = max_grid + 4
+        large_x = DeviceTaggedTensor(
+            torch.arange(large_rows, dtype=torch.float32)
+            .unsqueeze(1)
+            .expand(large_rows, 2)
+            .contiguous(),
+            "npu",
+        )
+        large_y = DeviceTaggedTensor(
+            torch.arange(large_rows, dtype=torch.float32), "npu"
+        )
+        triton_kernels._launch_rows(kernel, (large_rows, 1), large_x, large_y, 9)
+        self.assertEqual(
+            calls,
+            [
+                ((max_grid, 1), [0, 0, 9], {}),
+                ((4, 1), [max_grid, max_grid, 9], {}),
+            ],
+        )
+
+        calls.clear()
+        cuda_x = DeviceTaggedTensor(torch.zeros(100000, 2), "cuda")
+        cuda_y = DeviceTaggedTensor(torch.zeros(100000), "cuda")
+        triton_kernels._launch_rows(kernel, (100000, 4), cuda_x, cuda_y, 11)
+        self.assertEqual(calls, [((100000, 4), [0, 0, 11], {})])
+        # A second registration of c10d_functional would fail on this import.
+        if torch.distributed.is_available():
+            importlib.import_module("torch.distributed.tensor")
 
 
 @unittest.skipUnless(
