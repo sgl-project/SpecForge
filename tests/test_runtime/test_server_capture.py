@@ -519,6 +519,33 @@ class TestServerCaptureAdapter(unittest.TestCase):
         self.assertEqual(2, len(set(request["extra_key"])))
         self.assertTrue(all(len(value) == 32 for value in request["extra_key"]))
 
+    def test_prompt_ids_must_match_before_adoption(self):
+        backend = _FakeMooncakeStore()
+        server = _StubCaptureServer(backend)
+        tasks = [_task(i, 4) for i in range(3)]
+        ids = [task.payload["input_ids"] for task in tasks]
+
+        def post(url, json_body, timeout):
+            self.assertTrue(json_body["return_prompt_token_ids"])
+            rows = server(url, {**json_body, "input_ids": ids}, timeout)
+            rows[0]["prompt_token_ids"] = ids[0]
+            rows[1]["prompt_token_ids"] = [ids[1][0] + 1, *ids[1][1:]]
+            return rows
+
+        inputs = _GenericRequestInputAdapter(
+            {"text": ["a", "b", "c"], "return_prompt_token_ids": True}
+        )
+        _, _, _, adapter = _mk(
+            server=post, backend=backend, request_input_adapter=inputs
+        )
+        ref, mismatch, missing = adapter.produce_refs(tasks, capture=_eagle3_contract())
+        self.assertIsInstance(ref, SampleRef)
+        for failure in (mismatch, missing):
+            self.assertFalse(failure.retryable)
+            self.assertIn("prompt token IDs", failure.reason)
+        self.assertTrue(backend._d)
+        self.assertTrue(all(ref.sample_id in key for key in backend._d))
+
     def test_generic_adapter_cannot_override_runtime_owned_request_fields(self):
         task = _task(0, 4)
         for reserved_field in ("extra_key", "sampling_params", "spec_capture"):

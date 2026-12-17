@@ -349,7 +349,8 @@ def resolve_run(cfg, *, target_config=None):
         capture_layout=layout,
     )
     streaming = ()
-    if layout is not None:
+    modality = cfg.model.input_modality
+    if layout is not None and modality in ("text", "multimodal"):
         server_layout = ServerCaptureLayout(
             aux_feature=layout.aux_feature,
             last_hidden_feature=layout.last_hidden_feature,
@@ -359,24 +360,38 @@ def resolve_run(cfg, *, target_config=None):
             ),
             mtp_hidden_feature=layout.mtp_hidden_feature,
         )
+        adapter = None
+        if modality == "multimodal":
+            from specforge.data.multimodal import build_multimodal_input_adapter
+
+            adapter = partial(
+                build_multimodal_input_adapter,
+                min_loss_tokens=min_loss_tokens,
+                loss_mask_filter=loss_mask_filter,
+            )
         streaming = (
             ServerStreamingProvider(
-                modality="text",
+                modality=modality,
                 capture_method=requirements.capture_method,
                 target_representation=target_repr,
                 layout=server_layout,
                 build_collator=partial(canonical_data.build_collator, keys=keys),
+                build_input_adapter=adapter,
                 build_sample_transform=partial(
                     canonical_data.build_streaming_transform,
                     keys=keys,
                     loss_mask_filter=loss_mask_filter,
                     overlap=overlap,
                 ),
-                select_layout=None,
             ),
         )
         contracts.append(
-            replace(contracts[0], mode=FeatureMode.STREAMING, storage=None)
+            replace(
+                contracts[0],
+                mode=FeatureMode.STREAMING,
+                modality=modality,
+                storage=None,
+            )
         )
     vocab = requirements.supports_vocab_mapping
     if cfg.model.vocab_mapping_path and not vocab:

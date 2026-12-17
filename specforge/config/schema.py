@@ -285,8 +285,8 @@ class ModelConfig(StrictConfigModel):
     #: transports complete feature records and does not shard target outputs in
     #: the trainer.
     shard_target_output: bool = False
-    #: Input family consumed by the capture provider. Built-in algorithms support
-    #: text only; unsupported modalities fail during application resolution.
+    #: Input family consumed by the capture provider ("text" by default or
+    #: "multimodal" for online SGLang server capture); unknown names fail.
     input_modality: str = "text"
     trust_remote_code: bool = False
     #: Liger kernels for RMSNorm and SwiGLU. ``None`` (auto) uses them on a

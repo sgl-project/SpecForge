@@ -86,6 +86,13 @@ class ApplicationCompositionTest(unittest.TestCase):
             {"deployment_mode", "server_urls", "metadata_db_path"}.isdisjoint(fields)
         )
 
+    def test_multimodal_modality_resolves_builtin_streaming_input_adapter(self):
+        resolved = resolve_run(Config.model_validate(_payload(modality="multimodal")))
+
+        (stream,) = resolved.algorithm.providers.server_streaming
+        self.assertEqual(stream.modality, "multimodal")
+        self.assertIsNotNone(stream.create_input_adapter(resolved.config))
+
     def test_unsupported_modality_fails_through_generic_provider_boundary(self):
         config = Config.model_validate(_payload(modality="future_vision_language"))
 
