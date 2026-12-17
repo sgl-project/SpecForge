@@ -187,6 +187,7 @@ with RDMA NICs. Without it, Mooncake installs its RDMA transport instead.
 | Variable | Meaning |
 |---|---|
 | `SPECFORGE_SPEC_CAPTURE=1` | Enable the plugin (otherwise it does nothing). Native `mtp_hidden` capture is controlled by SGLang's `--enable-return-mtp-hidden-states` flag (with `--disable-radix-cache`). |
+| `SPECFORGE_FROZEN_MTP_CAPTURE=1` | Enable the self-contained frozen MTP fallback on supported dense Qwen checkpoints when native MTP output is unavailable. |
 | `SGLANG_SPEC_CAPTURE_GPU_PUT` | `1`: publish device tensors (needs RDMA). `0`: publish from pinned host memory. Unset: device on RDMA+CUDA or NVLink, host otherwise. |
 | `SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES` | Scheduler batches the writer may hold (default 2). |
 | `SGLANG_SPEC_CAPTURE_TIMING=1` | Log per-batch publish timings. |

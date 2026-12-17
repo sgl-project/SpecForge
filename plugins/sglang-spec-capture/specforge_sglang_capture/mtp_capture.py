@@ -148,7 +148,7 @@ class FrozenMTPCapture:
     @classmethod
     def from_pretrained(cls, path, *, device, dtype, revision=None, download_dir=None):
         native = AutoConfig.from_pretrained(
-            path, revision=revision, cache_dir=download_dir, trust_remote_code=False
+            path, revision=revision, trust_remote_code=False
         )
         text = getattr(native, "text_config", native)
         if text.model_type != "qwen3_5_text" or getattr(text, "num_experts", 0):

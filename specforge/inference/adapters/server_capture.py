@@ -288,7 +288,8 @@ class SGLangServerCaptureAdapter:
                         raise RuntimeError(
                             f"{self.base_url} does not advertise mtp_hidden capture "
                             "in /server_info; launch the capture server with "
-                            "--enable-return-mtp-hidden-states and --disable-radix-cache"
+                            "--enable-return-mtp-hidden-states or "
+                            "SPECFORGE_FROZEN_MTP_CAPTURE=1, plus --disable-radix-cache"
                         )
                 if needs_hidden_source:
                     if not any(

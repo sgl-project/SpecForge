@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -147,6 +148,66 @@ class FrozenMTPCaptureTest(unittest.TestCase):
                 revision="test-revision",
                 cache_dir="/custom/hf-cache",
                 allow_patterns=["*.safetensors", "*.safetensors.index.json"],
+            )
+
+    def test_split_config_and_weight_caches_work_offline(self):
+        model = _FrozenMTPModel(config())
+        weights = {
+            key: value.detach().clone() for key, value in model.state_dict().items()
+        }
+        weights["model.embed_tokens.weight"] = weights.pop("embed_tokens.weight")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            default_home = root / "default-home"
+            config_dir = (
+                default_home
+                / "hub"
+                / "models--org--target"
+                / "snapshots"
+                / "default-snapshot"
+            )
+            config_dir.mkdir(parents=True)
+            (config_dir.parent.parent / "refs").mkdir()
+            (config_dir.parent.parent / "refs" / "main").write_text("default-snapshot")
+            native_config = config().to_dict()
+            native_config["model_type"] = "qwen3_5_text"
+            (config_dir / "config.json").write_text(json.dumps(native_config))
+            download_dir = root / "custom-weights"
+            download_dir.mkdir()
+            save_file(weights, str(download_dir / "model.safetensors"))
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "HF_HOME": str(default_home),
+                        "HF_HUB_OFFLINE": "1",
+                        "TRANSFORMERS_OFFLINE": "1",
+                    },
+                ),
+                patch("transformers.utils.hub.is_offline_mode", return_value=True),
+                patch(
+                    "huggingface_hub.constants.HF_HUB_CACHE",
+                    str(default_home / "hub"),
+                ),
+                patch(
+                    "huggingface_hub.snapshot_download",
+                    return_value=str(download_dir),
+                ) as download,
+            ):
+                restored = FrozenMTPCapture.from_pretrained(
+                    "org/target",
+                    device="cpu",
+                    dtype=torch.float32,
+                    download_dir=str(download_dir),
+                )
+            download.assert_called_once_with(
+                "org/target",
+                revision=None,
+                cache_dir=str(download_dir),
+                allow_patterns=["*.safetensors", "*.safetensors.index.json"],
+            )
+            torch.testing.assert_close(
+                restored.model.embed_tokens.weight, model.embed_tokens.weight
             )
 
     def test_quantized_mtp_checkpoint_is_rejected(self):
