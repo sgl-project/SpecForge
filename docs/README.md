@@ -33,6 +33,7 @@ docs/
     ├── .vitepress/config.mts     nav, sidebar, search, edit links, URL rewrites
     ├── .vitepress/theme/         brand CSS and Vue components (gallery, dashboard, recipe cards)
     ├── index.md                  landing page
+    ├── onboarding.md             Onboarding Cookbook: interactive recipe builder (auto-indexed at build time)
     ├── specbundle.md             SpecBundle page: gallery + performance dashboard
     ├── data -> ../data           symlink so the site can import the JSON above
     ├── scripts/update_specbundle.py
@@ -47,6 +48,7 @@ URL mapping:
 | `docs/sections/basic_usage/training.md`      | `/basic_usage/training.html`      |
 | `docs/recipes/kimi-k3-dspark-disaggregated.md` | `/recipes/kimi-k3-dspark-disaggregated.html` |
 | `docs/web/index.md`                          | `/`                               |
+| `docs/web/onboarding.md`                     | `/onboarding.html`                |
 | `docs/web/specbundle.md`                     | `/specbundle.html`                |
 
 Pages under `docs/sections/` lose the `sections/` prefix; everything else

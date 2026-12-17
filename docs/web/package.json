@@ -11,6 +11,8 @@
     "update-specbundle": "python3 scripts/update_specbundle.py"
   },
   "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "js-yaml": "^5.6.0",
     "markdown-it-mathjax3": "^4.3.2",
     "vitepress": "^1.6.3",
     "vue": "^3.5.24"

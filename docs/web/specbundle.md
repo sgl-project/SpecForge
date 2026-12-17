@@ -24,6 +24,7 @@ import { withBase } from 'vitepress'
     <a href="https://huggingface.co/collections/lmsys/specbundle" target="_blank" rel="noopener"><span aria-hidden="true">🤗</span> Collection on Hugging Face</a>
     <a href="#performance-dashboard"><span aria-hidden="true">📈</span> Performance Dashboard</a>
     <a href="#usage"><span aria-hidden="true">🚀</span> Usage</a>
+    <a :href="withBase('/onboarding.html')">Train Your Own Draft →</a>
   </p>
 </div>
 
