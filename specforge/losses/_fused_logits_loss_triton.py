@@ -135,6 +135,9 @@ class _FusedCEL1Loss(torch.autograd.Function):
                     TILES=tiles,
                     ROW_LOOP=row_loop,
                     BLOCK=4096,
+                    # Round both probabilities before subtracting. Fusing one
+                    # multiply into p - q can give nonzero L1 for identical logits.
+                    **({} if row_loop else {"enable_fp_fusion": False}),
                 )
             l1, l1_dot = partial.sum(-1).unbind(0)
         if teacher_l1_grad:
