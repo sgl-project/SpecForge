@@ -4,9 +4,12 @@ import unittest
 from dataclasses import replace
 from functools import partial
 from pkgutil import resolve_name
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from specforge.algorithms.metrics.domino import measure as domino_measure
 from specforge.algorithms.metrics.dspark import measure as dspark_measure
@@ -16,7 +19,10 @@ from specforge.algorithms.objectives.diagnostics import (
     diagnostic_slices,
 )
 from specforge.algorithms.objectives.inputs import prepare_blocks
+from specforge.algorithms.objectives.losses import PositionWeighting, TokenLoss
 from specforge.algorithms.objectives.plan import LossPlan, LossTerm
+from specforge.algorithms.objectives.predictions import Predictions, Teacher
+from specforge.algorithms.objectives.projection import Projection
 from specforge.training.runner import _reduce_ratio_metrics
 from tests.test_algorithms.test_objective_contracts import build_runtime
 from tests.test_algorithms.test_objectives import training_batch
@@ -44,7 +50,93 @@ def wide_batch(config, *, rows=2, length=140):
     )
 
 
+class _VocabularyStorage(TorchDispatchMode):
+    """Observe live vocabulary outputs without retaining tensors or double-counting views."""
+
+    def __init__(self, vocab_size):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.storages = {}
+        self.peak = 0
+
+    def live_bytes(self):
+        return sum(size for ref, size in self.storages.items() if not ref.expired())
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        for tensor in result if isinstance(result, tuple) else (result,):
+            if isinstance(tensor, torch.Tensor) and tensor.shape[-1:] == (
+                self.vocab_size,
+            ):
+                storage = tensor.untyped_storage()
+                self.storages[StorageWeakRef(storage)] = storage.nbytes()
+                self.peak = max(self.peak, self.live_bytes())
+        return result
+
+
+def _block_report(units, chunk_size, teacher_metrics):
+    # Uniform predictions over a power-of-two vocabulary keep chunk sums exact.
+    vocab = 64
+    mask = torch.ones(units, 4, dtype=torch.float32)
+    labels = torch.arange(mask.numel()).view_as(mask) % vocab
+    trace = _VocabularyStorage(vocab)
+    before_projection = []
+
+    def project(hidden):
+        before_projection.append(trace.live_bytes())
+        return {"logits": hidden.new_zeros((*hidden.shape[:2], vocab))}
+
+    predictions = Predictions(
+        hidden=mask.unsqueeze(-1),
+        labels=labels,
+        mask=mask,
+        positions=labels,
+        projection=Projection(project),
+        teacher=Teacher(mask, lambda x: x.new_zeros((*x.shape, vocab))),
+        plan=LossPlan((LossTerm(loss=TokenLoss(kind="ce")),)),
+    )
+    blocks = SimpleNamespace(
+        weights=mask[None], predecessors=labels, anchors=torch.arange(units)[None]
+    )
+    runtime = SimpleNamespace(
+        weighting=PositionWeighting(),
+        execution=SimpleNamespace(chunk_size=None),
+        sequence_parallel=None,
+    )
+    with trace:
+        report = collect_block_metrics(
+            runtime,
+            predictions,
+            blocks,
+            chunk_size=chunk_size,
+            top_k=4,
+            selector=None,
+            teacher_metrics=teacher_metrics,
+        )
+    return report, before_projection, trace.peak
+
+
 class BlockDiagnosticsTest(unittest.TestCase):
+    def test_exact_chunked_block_metrics(self):
+        for teacher in (False, True):
+            for units in (0, 2, 5):
+                with self.subTest(teacher=teacher, units=units):
+                    expected, _, _ = _block_report(units, 0, teacher)
+                    actual, _, _ = _block_report(units, 2, teacher)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_vocabulary_storage_is_released_between_chunks(self):
+        for teacher in (False, True):
+            _, before, peak = _block_report(5, 2, teacher)
+            with self.subTest(teacher=teacher, check="projection"):
+                self.assertEqual(before, [0, 0, 0])
+            with self.subTest(teacher=teacher, check="peak"):
+                # Draft logits + probabilities, or draft probabilities with
+                # teacher logits, probabilities, difference and absolute value.
+                chunk_bytes = 2 * 4 * 64 * 4
+                self.assertGreaterEqual(peak, chunk_bytes)
+                self.assertLessEqual(peak, chunk_bytes * (5 if teacher else 2))
+
     def test_diagnostics_preserve_loss_gradients_and_rng(self):
         for architecture, weighting in (
             ("DFlashDraftModel", None),

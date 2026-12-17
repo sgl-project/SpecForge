@@ -147,6 +147,7 @@ def collect_block_metrics(
         logits = p.project()["logits"].float().unsqueeze(0)
         width = min(top_k, logits.shape[-1])
         unary = dflash_unary_diagnostics(logits, labels, top_k=width)
+        del logits
         loss_weights = weights[part].unsqueeze(0)
         position_den = mask.sum((0, 1))
         predecessors = blocks.predecessors.reshape(units, size)[part].unsqueeze(0)
@@ -198,6 +199,7 @@ def collect_block_metrics(
             total_blocks=units,
             prediction_start=prediction_start,
         )
+        del unary, teacher_logits
         terms = (
             chunk
             if terms is None
