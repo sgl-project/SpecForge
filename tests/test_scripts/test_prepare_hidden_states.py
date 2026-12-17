@@ -382,5 +382,238 @@ class CanonicalCaptureTest(unittest.TestCase):
                 self.assertEqual(sample["input_ids"].tolist(), [[1, 2, 3]])
 
 
+class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
+    """Dataset caches in prepare_hidden_states.py must track content, slicing, and rank-0 broadcast."""
+
+    @staticmethod
+    def _tokenizer(chat_template=None):
+        from tests.test_data.test_parser_and_preprocessing_contracts import (
+            _offline_hf_tokenizer,
+        )
+
+        tok = _offline_hf_tokenizer()
+        if chat_template is not None:
+            tok.chat_template = chat_template
+        return tok
+
+    def _run_main_capture(
+        self,
+        root: str,
+        data_path: str,
+        *,
+        num_samples=None,
+        loss_mask_filter=None,
+        tokenizer=None,
+    ):
+        from contextlib import nullcontext
+
+        import scripts.prepare_hidden_states as script
+
+        tok = self._tokenizer() if tokenizer is None else tokenizer
+        args = SimpleNamespace(
+            num_io_threads=1,
+            output_path=str(Path(root) / "out"),
+            cache_dir=str(Path(root) / "cache"),
+            target_model_path="target",
+            dist_timeout=1,
+            capture_backend="sglang",
+            data_path=data_path,
+            build_dataset_num_proc=1,
+            num_samples=num_samples,
+            trust_remote_code=False,
+            chat_template="qwen",
+            max_length=512,
+            is_preformatted=False,
+            batch_size=1,
+            num_workers=0,
+            io_queue_size=1,
+            file_group_size=1,
+            compress=False,
+            compression_level=1,
+        )
+        plan = SimpleNamespace(
+            draft_config=SimpleNamespace(draft_vocab_size=8, vocab_size=128),
+            strategy="dflash" if loss_mask_filter is not None else "eagle3",
+            capture_method="dflash" if loss_mask_filter is not None else "eagle3",
+            capture_layers=(1,),
+            loss_mask_filter=loss_mask_filter,
+            layout=None,
+        )
+        captured = []
+
+        class RecordingGenerator:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def generate(self, data_loader, **kwargs):
+                captured.extend(data_loader.dataset)
+
+        with (
+            mock.patch.object(script, "parse_args", return_value=args),
+            mock.patch(
+                "specforge.checkpoint.resolve.read_target_config", return_value={}
+            ),
+            mock.patch.object(
+                script, "resolve_offline_capture_plan", return_value=plan
+            ),
+            mock.patch("specforge.config.draft.codec.encode_config", return_value={}),
+            mock.patch.object(script, "load_tokenizer", return_value=tok),
+            mock.patch.object(script, "_generate_shared_vocab_mapping"),
+            mock.patch.object(
+                script, "build_capture_client", return_value=nullcontext()
+            ),
+            mock.patch.object(script, "HiddenStatesGenerator", RecordingGenerator),
+            mock.patch.dict("os.environ", {"WORLD_SIZE": "1"}),
+        ):
+            script.main()
+        return [row["input_ids"].flatten().tolist() for row in captured]
+
+    def test_rewritten_data_file_is_reloaded_and_retokenized(self):
+        import json
+
+        tokenizer = self._tokenizer()
+
+        def has_word(ids, word):
+            needle = tokenizer.encode(word, add_special_tokens=False)
+            return any(
+                ids[i : i + len(needle)] == needle
+                for i in range(len(ids) - len(needle) + 1)
+            )
+
+        with tempfile.TemporaryDirectory() as root:
+            data_path = str(Path(root) / "train.jsonl")
+            for answer, stale in (("Paris", "Berlin"), ("Berlin", "Paris")):
+                row = {
+                    "id": "0",
+                    "conversations": [
+                        {"role": "user", "content": "Where?"},
+                        {"role": "assistant", "content": answer},
+                    ],
+                }
+                Path(data_path).write_text(json.dumps(row) + "\n", encoding="utf-8")
+                rows = self._run_main_capture(root, data_path, tokenizer=tokenizer)
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(has_word(rows[0], answer))
+                self.assertFalse(has_word(rows[0], stale))
+
+            self.assertTrue((Path(root) / "cache" / "hf_dataset").is_dir())
+            self.assertTrue((Path(root) / "cache" / "processed_dataset").is_dir())
+
+    def test_preselected_num_samples_cache_does_not_poison_filtered_capture(self):
+        import json
+
+        tokenizer = self._tokenizer()
+        with tempfile.TemporaryDirectory() as root:
+            data_path = str(Path(root) / "two_rows.jsonl")
+            rows = [
+                {
+                    "id": "0",
+                    "conversations": [
+                        {"role": "user", "content": "Q1"},
+                        {"role": "assistant", "content": "Hi"},
+                    ],
+                },
+                {
+                    "id": "1",
+                    "conversations": [
+                        {"role": "user", "content": "Q2"},
+                        {
+                            "role": "assistant",
+                            "content": "A much longer eligible assistant response here",
+                        },
+                    ],
+                },
+            ]
+            Path(data_path).write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+
+            # First run: unfiltered strategy with num_samples=1 pre-slices dataset to 1 row.
+            unfiltered = self._run_main_capture(
+                root,
+                data_path,
+                num_samples=1,
+                loss_mask_filter=None,
+                tokenizer=tokenizer,
+            )
+            self.assertEqual(len(unfiltered), 1)
+
+            # Second run: filtered strategy requiring > 4 supervised tokens with num_samples=1
+            # must tokenize the full 2-row dataset rather than reusing the 1-row cache.
+            filtered = self._run_main_capture(
+                root,
+                data_path,
+                num_samples=1,
+                loss_mask_filter=lambda mask: sum(int(x) for x in mask) > 4,
+                tokenizer=tokenizer,
+            )
+            self.assertEqual(len(filtered), 1)
+            self.assertGreater(len(filtered[0]), len(unfiltered[0]))
+
+    def test_shared_fingerprint_hashes_only_on_rank_zero_and_propagates_errors(self):
+        import scripts.prepare_hidden_states as script
+
+        # Rank 0 computes and broadcasts.
+        sent = []
+        with (
+            mock.patch.object(script.dist, "is_initialized", return_value=True),
+            mock.patch.object(script, "_rank", return_value=0),
+            mock.patch.object(
+                script, "data_file_fingerprint", return_value="digest-123"
+            ) as fp_mock,
+            mock.patch.object(
+                script.dist,
+                "broadcast_object_list",
+                side_effect=lambda obj, src=0: sent.append(obj[0]),
+            ),
+        ):
+            self.assertEqual(
+                script._resolve_shared_data_fingerprint("train.jsonl"), "digest-123"
+            )
+            fp_mock.assert_called_once_with("train.jsonl")
+            self.assertEqual(sent, [{"fingerprint": "digest-123"}])
+
+        # Non-zero rank never touches disk and receives rank 0's digest.
+        with (
+            mock.patch.object(script.dist, "is_initialized", return_value=True),
+            mock.patch.object(script, "_rank", return_value=2),
+            mock.patch.object(script, "data_file_fingerprint") as fp_mock,
+            mock.patch.object(
+                script.dist,
+                "broadcast_object_list",
+                side_effect=lambda obj, src=0: obj.__setitem__(
+                    0, {"fingerprint": "digest-123"}
+                ),
+            ),
+        ):
+            self.assertEqual(
+                script._resolve_shared_data_fingerprint("train.jsonl"), "digest-123"
+            )
+            fp_mock.assert_not_called()
+
+        # Rank 0 failure propagates cleanly to peers without hanging.
+        with (
+            mock.patch.object(script.dist, "is_initialized", return_value=True),
+            mock.patch.object(script, "_rank", return_value=1),
+            mock.patch.object(script, "data_file_fingerprint") as fp_mock,
+            mock.patch.object(
+                script.dist,
+                "broadcast_object_list",
+                side_effect=lambda obj, src=0: obj.__setitem__(
+                    0, {"error": "FileNotFoundError: missing"}
+                ),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "FileNotFoundError: missing"):
+                script._resolve_shared_data_fingerprint("missing.jsonl")
+            fp_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
