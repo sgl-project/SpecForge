@@ -812,6 +812,15 @@ def _managed_local_services(
                 if gpu_put is not None
                 else {}
             ),
+            **(
+                {
+                    "SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES": str(
+                        server.prefix_cache_bytes
+                    )
+                }
+                if server.prefix_cache_bytes is not None
+                else {}
+            ),
             **({"SPECFORGE_SPEC_CAPTURE": "1"} if server_capture is not None else {}),
             "FLASHINFER_DISABLE_VERSION_CHECK": "1",
             "MOONCAKE_GLOBAL_SEGMENT_SIZE": str(mooncake.global_segment_size_bytes),

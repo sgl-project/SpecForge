@@ -332,6 +332,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
                 is_writer=True,
                 sink=self.sink,
                 capture_method="eagle3",
+                prefix_capacity_tokens=0,
                 mtp_hidden_enabled=False,
             )
         )
