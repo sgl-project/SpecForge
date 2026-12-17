@@ -33,21 +33,55 @@ def build_model(args):
     )
     if default_objective(config.architecture) != args.method:
         raise ValueError("--method must match the draft architecture")
-    config = replace(config, target_bindings=(), target_logit_transform=None)
-    draft = build_draft_model(config, backend="sdpa")
-    draft.embed_tokens.requires_grad_(False)
-    draft.lm_head.requires_grad_(False)
-    with torch.no_grad():
-        draft.lm_head.weight[:128].mul_(4)
-        if args.method == "dflash2":
+    draft = build_draft_model(
+        config, backend="sdpa", device="cuda", dtype=torch.bfloat16
+    )
+    bound_width = (
+        config.spec_config.bound_table_width(config.hidden_size)
+        if config.target_bindings
+        else config.hidden_size
+    )
+    for name in ("embed_tokens", "lm_head"):
+        table = getattr(draft, name)
+        if name in config.target_bindings:
+            weight = (
+                torch.randn(
+                    config.vocab_size,
+                    bound_width,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                )
+                * config.initializer_range
+            )
+            if name == "lm_head":
+                weight[:128].mul_(4)
+            table.load_target_weight(weight)
+        else:
+            table.requires_grad_(False)
+            if name == "lm_head":
+                with torch.no_grad():
+                    table.weight[:128].mul_(4)
+    if args.method == "dflash2":
+        with torch.no_grad():
             draft.candidate_selector.successor_codebook.normal_(std=0.02)
+    target_width = config.spec_config.target_features.hidden_size
+    if "lm_head" in config.target_bindings or target_width == config.hidden_size:
+        target_head = draft.lm_head
+    else:
+        target_head = torch.nn.Linear(
+            target_width,
+            config.vocab_size,
+            bias=False,
+            device="cuda",
+            dtype=torch.bfloat16,
+        ).requires_grad_(False)
     model = build_objective_model(
         draft,
         options={"num_anchors": args.anchors},
-        target_head=draft.lm_head,
+        target_head=target_head,
         loss={"execution": {"chunk_size": args.chunk, "checkpoint": False}},
     )
-    model.to(device="cuda", dtype=torch.bfloat16).train()
+    model.train()
     return model, config
 
 
@@ -183,6 +217,7 @@ def main():
         flush=True,
     )
     torch.manual_seed(19)
+    features_spec = config.spec_config.target_features
     batch = dict(
         input_ids=torch.randint(
             min(128, config.vocab_size), (1, args.sequence), device="cuda"
@@ -190,8 +225,7 @@ def main():
         hidden_states=torch.randn(
             1,
             args.sequence,
-            len(config.spec_config.target_features.target_layer_ids)
-            * config.hidden_size,
+            features_spec.input_width(),
             device="cuda",
             dtype=torch.bfloat16,
         ),
@@ -199,7 +233,19 @@ def main():
     )
     if args.method == "dspark":
         batch["target_last_hidden_states"] = torch.randn(
-            1, args.sequence, config.hidden_size, device="cuda", dtype=torch.bfloat16
+            1,
+            args.sequence,
+            features_spec.hidden_size,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+    if config.spec_config.mtp_conditioning is not None:
+        batch["mtp_hidden_states"] = torch.randn(
+            1,
+            args.sequence,
+            config.spec_config.mtp_conditioning.hidden_size,
+            device="cuda",
+            dtype=torch.bfloat16,
         )
     optimizer = BF16Optimizer(
         model, lr=0.0, max_grad_norm=1.0, warmup_ratio=0.0, lr_scheduler="constant"
