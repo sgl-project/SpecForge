@@ -40,6 +40,7 @@ from .parse import (
     GLMParser,
     HarmonyParser,
     MuseParser,
+    Qwen4Parser,
     ThinkingParser,
     require_right_truncation,
 )
@@ -55,6 +56,7 @@ _PARSER_CLASSES = {
     "glm": GLMParser,
     "openai-harmony": HarmonyParser,
     "muse": MuseParser,
+    "qwen4": Qwen4Parser,
 }
 
 
@@ -63,6 +65,11 @@ def _resolve_parser_class(chat_template: ChatTemplate):
     if parser_cls is None:
         raise ValueError(f"Invalid parser type: {chat_template.parser_type}")
     return parser_cls
+
+
+def _accepted_dataset_columns(chat_template: ChatTemplate) -> Tuple[str, ...]:
+    """Return accepted extra columns as a sorted tuple for deterministic HF closure hashing."""
+    return tuple(sorted(_resolve_parser_class(chat_template).accepted_dataset_columns))
 
 
 def _require_int(
@@ -216,7 +223,7 @@ def build_eagle3_dataset(
     ), f"Chat template {chat_template} not found in TEMPLATE_REGISTRY, you may need to register it first"
 
     template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template)
-    accepted_columns = _resolve_parser_class(template).accepted_dataset_columns
+    accepted_columns = _accepted_dataset_columns(template)
 
     dataset = dataset.shuffle(seed=shuffle_seed)
     original_cols = dataset.column_names

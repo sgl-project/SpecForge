@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import math
 import os
-import socket
 import tempfile
 import unittest
 import uuid
@@ -42,15 +41,10 @@ from specforge.training.runner import DataParallelRunner
 from tests.test_algorithms.test_objectives import training_batch
 from tests.test_runtime import _fixtures as fx
 from tests.test_runtime.test_canonical_end_to_end import drafts
+from tests.test_runtime.test_fsdp2_runtime import _replica_drift_worker
 
 CUDA = torch.cuda.is_available()
 NGPU = torch.cuda.device_count() if CUDA else 0
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _has_flash_attention() -> bool:
@@ -71,11 +65,11 @@ def _has_liger() -> bool:
     return True
 
 
-def _nccl_worker_entry(rank, world, port, out_dir, prefix, worker, args):
+def _nccl_worker_entry(rank, world, out_dir, prefix, worker, args):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{os.path.join(out_dir, 'rendezvous')}",
         rank=rank,
         world_size=world,
         device_id=torch.device("cuda", rank),
@@ -94,7 +88,7 @@ def _spawn_nccl(worker, *args, world=2):
         prefix = f"nccl_{worker.__name__}_{uuid.uuid4().hex[:8]}"
         mp.spawn(
             _nccl_worker_entry,
-            args=(world, _free_port(), directory, prefix, worker, args),
+            args=(world, directory, prefix, worker, args),
             nprocs=world,
             join=True,
         )
@@ -594,6 +588,10 @@ class FSDP2CudaTest(unittest.TestCase):
             for case, syncs in counts.items():
                 with self.subTest(case=case):
                     self.assertEqual(syncs, (0, 1))
+
+    def test_differing_no_shard_replicas_stop_both_nccl_ranks(self):
+        for report in _spawn_nccl(_replica_drift_worker, "cuda", world=2):
+            self.assertIn("head.weight", report["refused"])
 
     def test_live_nccl_fsdp1_to_fsdp2_migration(self):
         reports = _spawn_nccl(_nccl_fsdp1_to_fsdp2_worker, world=2)

@@ -36,7 +36,7 @@ import os
 import random
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from tqdm import tqdm
 
@@ -71,6 +71,26 @@ def set_skipped(data: Any, error: str) -> Dict[str, Any]:
     data["status"] = "skipped"
     data["error"] = error
     return data
+
+
+def resolve_output_paths(
+    input_file_path: str, output_file_path: str
+) -> Tuple[str, str]:
+    """Validate the ``.jsonl`` output path and return distinct error/skipped paths."""
+    basename = os.path.basename(output_file_path)
+    if not basename.endswith(".jsonl") or basename == ".jsonl":
+        raise ValueError(
+            f"--output-file-path must end with '.jsonl', got {output_file_path!r}"
+        )
+    stem = output_file_path.removesuffix(".jsonl")
+    error_path, skipped_path = f"{stem}_error.jsonl", f"{stem}_skipped.jsonl"
+    input_real = os.path.realpath(input_file_path)
+    for path in (output_file_path, error_path, skipped_path):
+        if os.path.realpath(path) == input_real:
+            raise ValueError(
+                f"--input-file-path ({input_file_path!r}) conflicts with output path {path!r}"
+            )
+    return error_path, skipped_path
 
 
 def count_lines(path: str) -> int:
@@ -126,7 +146,16 @@ def parse_arguments():
         "--repetition-penalty",
         type=float,
         default=None,
-        help="Mapped to presence_penalty in the OpenAI API",
+        help=(
+            "Multiplicative repetition penalty (1.0 = none), sent via extra_body "
+            "as the server's repetition_penalty sampling parameter"
+        ),
+    )
+    sampling_params_group.add_argument(
+        "--presence-penalty",
+        type=float,
+        default=None,
+        help="Additive OpenAI presence_penalty (0.0 = none)",
     )
     sampling_params_group.add_argument(
         "--max-tokens",
@@ -229,15 +258,21 @@ def build_query_kwargs(args, messages, max_tokens=None):
     )
     if args.top_p is not None:
         query_kwargs["top_p"] = args.top_p
-    if args.repetition_penalty is not None:
-        query_kwargs["presence_penalty"] = args.repetition_penalty
+    if args.presence_penalty is not None:
+        query_kwargs["presence_penalty"] = args.presence_penalty
     extra_body = {}
     if args.top_k is not None:
         extra_body["top_k"] = args.top_k
-    if args.reasoning == "disable":
-        extra_body["chat_template_kwargs"] = {"enable_thinking": False}
-    elif args.reasoning == "save":
-        extra_body["chat_template_kwargs"] = {"enable_thinking": True}
+    if args.repetition_penalty is not None:
+        # Not an OpenAI field; SGLang and vLLM read it from the request body.
+        extra_body["repetition_penalty"] = args.repetition_penalty
+    if args.reasoning in ("disable", "save"):
+        # Most chat templates read enable_thinking; SGLang's DeepSeek-V4.1 renderer reads thinking.
+        thinking = args.reasoning == "save"
+        extra_body["chat_template_kwargs"] = {
+            "enable_thinking": thinking,
+            "thinking": thinking,
+        }
     if extra_body:
         query_kwargs["extra_body"] = extra_body
     if args.is_gpt_oss:
@@ -347,6 +382,13 @@ def main():
     if args.max_tokens <= 0:
         raise ValueError("Max tokens must be greater than 0")
 
+    if args.repetition_penalty is not None and args.repetition_penalty <= 0:
+        raise ValueError("Repetition penalty must be greater than 0 (1.0 = none)")
+
+    error_file_path, skipped_file_path = resolve_output_paths(
+        args.input_file_path, args.output_file_path
+    )
+
     print(f"Configuration:")
     print(f"  Model path: {args.model}")
     print(f"  Max tokens: {args.max_tokens}")
@@ -360,8 +402,6 @@ def main():
     total_lines = count_lines(args.input_file_path)
 
     skip_lines = 0
-    error_file_path = args.output_file_path.replace(".jsonl", "_error.jsonl")
-    skipped_file_path = args.output_file_path.replace(".jsonl", "_skipped.jsonl")
 
     if args.resume and os.path.exists(args.output_file_path):
         existing_success = count_lines(args.output_file_path)

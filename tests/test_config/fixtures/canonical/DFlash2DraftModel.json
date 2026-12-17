@@ -73,7 +73,8 @@
   },
   "spec_config": {
     "block": {
-      "block_size": 8
+      "block_size": 8,
+      "shift_label": false
     },
     "target_features": {
       "hidden_size": 32,

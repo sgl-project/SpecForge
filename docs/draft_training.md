@@ -34,9 +34,13 @@ plus a frozen head. Omitting a term preserves its algorithm default. Selector,
 confidence, refinement and alignment supervision remain owned by the algorithm.
 Weighting accepts `uniform`, `exponential` (gamma), `geometric` (factor),
 `dpace`, `dpace-cumulative-confidence-only`, `dpace-continuation-value-only`
-(alpha, default 0.5), or [D-PAL](/concepts/dpal) (`kind: dpal`,
+(alpha, default 0.5), [D-PAL](/concepts/dpal) (`kind: dpal`,
 alpha default 0.3, requiring `acceptance_chain` and `teacher_logits`, validated
-on DFlash).
+on DFlash), or end-to-end TV weighting (`kind: e2e_tv`, alpha default 0.0,
+requiring `acceptance_chain` and `teacher_logits`; pairs with linear `tv` or
+`lk_tv` (`target: teacher`) for the exact first-order gradient of negative
+expected accepted length, or with teacher-overlap hybrids `lk`, `lk_lambda`
+(`target: teacher`), or `ce_l1` for cold-start bootstrapping).
 Omitting it preserves block loss decay and EAGLE's geometric factor of 0.8.
 An explicit weighting replaces that default; EAGLE does not apply another depth
 factor, and `loss_decay_gamma` or `depth_decay` given with it is rejected, rather than silently ignored. EAGLE/P-EAGLE apply weighting to rollout depth; MTP proposes one token per
@@ -51,10 +55,12 @@ A block draft with `spec_config.mtp` (DMTP conditioning on DFlash, DFlash2, DSpa
 or Domino) additionally requires `mtp_hidden_states` from a frozen MTP provider: state
 at anchor A fuses with token A+1, and the objective supervises A+2 onward. Objectives
 never run the target or frozen MTP themselves. P-EAGLE additionally needs an
-`PEagleSpec.mask_token_id` configuration and currently requires batch size one.
+`PEagleSpec.mask_token_id` configuration and requires batch size one unless
+batches are packed (see [varlen batching](#variable-length-varlen-batching)).
 
 `ObjectiveResult` exposes an additive numerator, denominator and metric ratios.
-EAGLE/P-EAGLE return each microbatch mean with denominator one. Other objectives
+EAGLE/P-EAGLE return each microbatch mean with denominator one, or for a
+packed row the sum of its per-sample means with the sample count. Other objectives
 return token-weighted sums. Pooling these pairs preserves each method's existing
 accumulation semantics. DSpark is the exception in training: its microbatch mean
 normalizes each loss term over all ranks, so a training call also returns
@@ -72,8 +78,9 @@ alignment multiplier uses the global backbone CE for the optimizer window; with
 accumulation, a graph-free prepass followed by RNG-preserving replay supplies that
 multiplier. Its transfer space must be initialized or restored before the first
 forward. Callers pass `step` and `total_steps` explicitly (`None` when no total-step
-schedule is used). EAGLE and block objectives reject packed sequences. P-EAGLE
-supports packed documents and excludes shifted labels crossing document ends.
+schedule is used). Block objectives reject packed sequences; EAGLE
+accepts only varlen rows of single-document samples. P-EAGLE supports packed
+documents and excludes shifted labels crossing document ends.
 
 Each protocol owns sampling, model execution and auxiliary supervision. It returns
 `Predictions` containing hidden states, aligned labels/masks, a deferred teacher
@@ -240,10 +247,12 @@ and fails with that rule rather than falling back.
 
 A draft's FFN may be a mixture of experts. The `mlp_configs` node `type: moe`
 holds the expert count, top-k, an `experts` sub-node (per-expert
-`intermediate_size`, `hidden_act`, `gated`), an optional `shared_expert` sub-node
+`intermediate_size`, `hidden_act`, `gated`, and `swiglu_limit`: a clamp of a SwiGLU
+expert, the gate from above and the up branch on both sides, or `null`), an
+optional `shared_expert` sub-node
 of the same shape (gated as in Qwen and DeepSeek, or Nemotron's non-gated `relu2`
-MLP) with an optional sigmoid `shared_expert_gate`, and a `router` sub-node: `softmax` or
-`sigmoid` scoring, top-k renormalization (rejected with top-1, where it would fix
+MLP) with an optional sigmoid `shared_expert_gate`, and a `router` sub-node: `softmax`,
+`sigmoid` or DeepSeek-V4's `sqrtsoftplus` scoring, top-k renormalization (rejected with top-1, where it would fix
 every weight at 1 and leave the router no task-loss gradient), `route_scale`, and
 a fp32 `expert_bias` that shifts the choice only. Experts are stored and exported fused (`experts.gate_up_proj`,
 `experts.down_proj`).
@@ -368,7 +377,8 @@ implementation, including joint optimizations. Unsupported groups split into
 individual terms; unsupported terms use reference formulas. Selection and fallback
 reasons are logged. Missing dependencies and execution failures propagate.
 
-Execution accepts chunk_size, checkpoint, trim and teacher_chunk_size.
+Execution accepts chunk_size, checkpoint, trim, teacher_chunk_size and
+frozen_head_precision.
 Chunking and checkpointing are independent of fusion; checkpointing applies
 only when the prediction set spans multiple chunks. Losses needing whole-set statistics stay unsplit with a warning
 when a requested split cannot be honored. Unsafe replay disables checkpointing
@@ -412,10 +422,24 @@ separate `loss_execution`, old top-level loss flags, and loss coefficients in
   vocabulary-aware protocols with a reduced vocabulary and a frozen linear
   teacher. It preserves full-vocabulary argmax and retained probability mass
   while projecting vocabulary tiles; no full-vocabulary logits are retained.
+- `frozen_head_precision` (`none` by default) projects a frozen, bias-free
+  `lm_head` in low precision for a `token` term of plain `kind: ce`: `fp8`
+  (FP8 forward and backward, CUDA sm>=8.9), `nvfp4_fwd` (NVFP4 forward, FP8
+  backward) or `nvfp4` (NVFP4 both ways); the NVFP4 modes need Blackwell and
+  FlashInfer. The backward quantizes the logit gradient too. FP8 uses one
+  scale per tensor (its largest entry / 448), so on real vocabularies most
+  small entries flush to zero: an emulation at a 152k vocabulary flushed
+  55-97% of them and changed the hidden-state gradient by 2-17%. NVFP4 scales
+  blocks of 16 columns but still rounds entries below about 1/24 of their
+  block's largest to zero. The quantized modes are a biased approximation;
+  `none` is exact. Unmet preconditions raise instead of falling back. The
+  quantized modes save the `[rows, vocab]` logits for the backward; pair them
+  with `chunk_size` at large vocabularies to bound peak activation memory.
 
 `loss.fused` has three settings. Unset (auto) uses an optimized implementation
-wherever one applies and the reference formula elsewhere: off CUDA/ROCm, outside
-FP16/BF16/FP32, or without Triton, the run simply uses the reference. `true`
+wherever one applies. Unsupported devices, dtypes and missing optional kernels
+use the reference formula. On Ascend, Triton Ascend supports FP16/BF16/FP32
+`ce` and `ce_l1` for reduced token losses without top-k candidates. `true`
 requires optimized execution and raises where a categorical loss cannot be
 optimized. `false` always evaluates the reference. The implementations chosen for
 each loss group are logged once and recorded for resume. On resume an unset
@@ -526,7 +550,7 @@ entry chooses how to evaluate them:
 
 | Mode | Configuration | Selection |
 | --- | --- | --- |
-| Default | fused unset | A default-enabled optimization where one applies (CUDA/ROCm, plus Ascend NPU for Triton distillation kernels), otherwise the reference formula. Unsupported devices, dtypes, or missing kernel packages fall back silently. |
+| Default | fused unset | A default-enabled optimization where one applies (CUDA/ROCm, plus Ascend NPU for Triton CE, teacher L1 and distillation kernels), otherwise the reference formula. Unsupported devices, dtypes, or missing kernel packages fall back silently. |
 | Reference | fused: false | Registered mathematical formulas |
 | Required | fused: true | Compatible joint or per-term optimization, including opt-in kernels such as `linear_ce`. Categorical losses require an optimized kernel on a supported device and FP16/BF16/FP32 dtype and raise otherwise; non-categorical losses fall back to their reference implementations. |
 
@@ -539,7 +563,10 @@ Register formulas with `register_loss`; its optional `outputs` callback provides
 extra reference results without changing the formula. CE's L1/top-k outputs use
 the same reference and token CE paths, not separate statistics registrations.
 Register implementations with `register_implementation(category=..., losses=...)`,
-or use `register_token_kernel` for generic per-token optimization.
+or use `register_token_kernel` for generic per-token optimization. An
+implementation registered with `quantizes_frozen_head=True` alone serves the
+logits term under `frozen_head_precision`, and its `losses` are the token losses
+that setting accepts.
 `implementation_registrations()` exposes the names, categories, loss mapping and
 applicability callbacks for inspection without a second routing table.
 
@@ -649,8 +676,7 @@ need explicit compatible projection implementations before using these fused pat
 ### Canonical training requirements
 
 `register_protocol(..., training=TrainingRequirements(...))` declares capture
-method, vocabulary mapping, batch-size constraints, `attention_backends` and an
-optional `loss_mask_filter` callable. EAGLE3 and MTP also accept `sdpa`; the other objectives keep
+method, vocabulary mapping, batch-size constraints, `attention_backends`, `varlen_attention_backends` and an optional `loss_mask_filter` callable. EAGLE3 and MTP also accept `sdpa`; the other objectives keep
 eager attention; block objectives register the shared consecutive-supervision filter.
 `explicit_initialization=True` makes training refuse to start without an
 initialization choice or resume, and `host_inputs` computes extra batch tensors on
@@ -693,6 +719,35 @@ python scripts/prepare_hidden_states.py -c /configs/run.yaml \
 `-c` and `--draft` are mutually exclusive. The
 canonical YAML selects the architecture, capture layers and output schema.
 
+### Variable-length (varlen) batching
+
+`training.batching: varlen` packs each micro-batch's `batch_size` samples into
+one `[1, total_length]` row instead of padding them to `[batch_size,
+max_length]`. Only the layout changes: the sampler, resume position,
+accumulation and step counts are those of a padded run with the same
+`batch_size`.
+
+| Objective | Varlen attention backends |
+| --- | --- |
+| EAGLE3 / `eagle4_candidates` | `fa`, `flex_attention`, `flex_flash`; `eager` and `sdpa` as dense reference paths |
+| P-EAGLE | `flex_attention`, `flex_flash`; `eager` and `sdpa` as dense reference paths. `batch_size` may exceed 1 |
+
+Other objectives, `attention_backend: usp` and online features are rejected at
+configuration time, and EAGLE3 requires each sample to be one document.
+
+Samples never attend to each other. A packed micro-batch of B samples trains
+like B micro-batches of one sample: each sample's loss is normalized as at
+batch size one, and the micro-batch loss is their mean. Padded EAGLE3 instead
+divides each depth by `batch_size * padded_length`, so at `batch_size > 1` its
+loss scale differs from varlen's, which matches a `batch_size: 1` run. To
+migrate, keep `batch_size` and `accumulation_steps` and add `batching: varlen`.
+
+On `fa`, `flex_attention` and `flex_flash` memory grows linearly with the packed row's
+tokens; `eager` and `sdpa` materialize a dense mask that grows with the square
+of `batch_size * max_length`, and configuration warns about them. To bound
+memory, lower `batch_size` and raise `accumulation_steps` by the same factor:
+under varlen the two train identically. `perf/global_tokens_per_second` and
+`perf/padding_fraction` in the training log show the effect of either layout.
 
 ### Checkpoint and configuration boundary
 

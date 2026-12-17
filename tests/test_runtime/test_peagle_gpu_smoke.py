@@ -17,6 +17,7 @@ from tests.test_modeling.test_canonical_peagle import model_config
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class PEagleTrainingTest(unittest.TestCase):
     def test_packed_training_and_reload(self):
+        torch.manual_seed(0)
         config = model_config(target_width=32)
         draft = build_draft_model(config, device="cuda", dtype=torch.bfloat16)
         install_mapping(draft)

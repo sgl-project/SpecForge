@@ -66,7 +66,7 @@ def _dual_anchor_dflash2_dmtp_draft(*, block_size: int = 5):
         },
         spec_config=replace(
             base.spec_config,
-            block=AnchoredBlockSpec(block_size=block_size),
+            block=AnchoredBlockSpec(block_size=block_size, shift_label=False),
             mtp=MTPConditioningSpec(
                 hidden_size=base.spec_config.target_features.hidden_size,
                 conditioning="residual_lowrank",
@@ -319,6 +319,8 @@ class DMTPAdapterAndOfflinePipelineTest(unittest.TestCase):
         args = SimpleNamespace(
             server_urls=["http://capture"],
             target_model_path="target",
+            capture_backend="sglang",
+            max_length=2048,
             capture_timeout=30.0,
         )
         # Mismatched mtp_features.hidden_size (48 != target 32) raises before connecting.

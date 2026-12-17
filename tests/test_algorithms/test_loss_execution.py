@@ -695,12 +695,14 @@ class AcceptedDraftTokensTest(unittest.TestCase):
         runtime.eval()
 
         # Make the unary head rank the wrong token 1st and the true label 2nd
-        # (inside top_k), while the selector prefers the true label.
+        # (inside top_k), while the selector prefers the true label. The loss
+        # sees each block without its leading unsupervised slots.
         def controlled_score(
             *, candidate_ids, unary_logits, hidden_states, predecessor_ids
         ):
+            labels = true_labels[:, -candidate_ids.shape[1] :]
             return torch.where(
-                candidate_ids == true_labels[..., None],
+                candidate_ids == labels[..., None],
                 torch.full_like(unary_logits, 10.0),
                 torch.full_like(unary_logits, -10.0),
             )
@@ -719,7 +721,7 @@ class AcceptedDraftTokensTest(unittest.TestCase):
             logits.scatter_(-1, wrong[..., None], 5.0)
             return replace(
                 pred,
-                projection=Projection(lambda h: {"logits": logits}),
+                projection=Projection(lambda h: {"logits": logits[:, -h.shape[1] :]}),
             )
 
         with (

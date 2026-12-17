@@ -229,6 +229,25 @@ class TrainingRuntime:
     precision: PrecisionSpec
     #: False when the run's config left ``training.runtime`` to its default.
     named: bool = True
+    #: ``fsdp2`` with ``NO_SHARD``: optimizer steps between checks that the
+    #: ranks' copies of the trainable parameters are still identical; 0 = never.
+    replica_check_interval: int = 0
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.replica_check_interval, bool)
+            or not isinstance(self.replica_check_interval, int)
+            or self.replica_check_interval < 0
+        ):
+            raise ValueError(
+                "replica_check_interval must be an int >= 0, "
+                f"got {self.replica_check_interval!r}"
+            )
+        if self.replica_check_interval and self.name != "fsdp2":
+            raise ValueError(
+                "replica_check_interval is only supported by training.runtime='fsdp2', "
+                f"not {self.name!r}"
+            )
 
     @classmethod
     def resolve(
@@ -239,6 +258,7 @@ class TrainingRuntime:
         sharding_strategy: Optional[str] = None,
         gradient_dtype: Optional[torch.dtype] = None,
         named: bool = True,
+        replica_check_interval: int = 0,
     ) -> "TrainingRuntime":
         return cls(
             name,
@@ -249,6 +269,7 @@ class TrainingRuntime:
                 gradient_dtype=gradient_dtype,
             ),
             named,
+            replica_check_interval,
         )
 
 
@@ -301,6 +322,24 @@ class ProgramSpec:
             )
 
 
+class DelayedScales(Protocol):
+    """Local scaling history. The runner pools maxima and saturation after each update.
+
+    ``saturation`` is the largest local maximum over the range its active scale
+    covered on this rank: above 1, the step clamped values.
+    """
+
+    def maxima(self) -> torch.Tensor: ...
+
+    def saturation(self, maxima: torch.Tensor) -> torch.Tensor: ...
+
+    def update(self, maxima: torch.Tensor) -> None: ...
+
+    def state_dict(self) -> Dict[str, Any]: ...
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None: ...
+
+
 class TrainingProgram(Protocol):
     """A draft and the objective that drives it: what a runner executes.
 
@@ -314,6 +353,9 @@ class TrainingProgram(Protocol):
     #: Frozen modules a runner neither shards nor optimizes (target tables,
     #: the teacher head), as declared when the program was built.
     frozen_modules: Tuple[torch.nn.Module, ...]
+
+    #: Optional delayed scaling for low-precision kernels, outside the exported weights.
+    delayed_scales: Optional[DelayedScales]
 
     #: The module's mode; a runner sets it with ``train()`` and ``eval()``.
     training: bool

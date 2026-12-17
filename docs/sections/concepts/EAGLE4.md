@@ -9,7 +9,7 @@ pruned vocabulary (`draft_vocab_size < vocab_size`) mapped through `t2d`/`d2t`
 tables. For large-vocabulary models, pruning drops tail tokens and introduces
 extra mapping management between capture, training, and serving.
 
-EAGLE4 keeps the same recurrent multi-layer feature-fusion backbone as
+[EAGLE4](https://github.com/eagle-hq/eagle-4) keeps the same recurrent multi-layer feature-fusion backbone as
 [EAGLE3](./EAGLE3.md), but trains over the **full target vocabulary** and uses
 a two-stage **retrieve-and-rescore head** during inference. In SpecForge,
 EAGLE4 stage 1 is expressed directly on the canonical `Eagle3DraftModel` and
@@ -97,6 +97,58 @@ extra training parameters during stage 1. Because the vocabulary is full,
 `DraftVocabulary` uses an identity mapping automatically and no external
 `vocab_mapping_path` is required (including in disaggregated runs).
 
+### Stage-2 candidate retrieval training
+
+Stage 2 refines the low-rank retrieval factors while keeping the stage-1
+drafter (backbone, auxiliary feature projection, token embeddings, and dense
+`lm_head`) frozen. Only `efficient_lm_head_down_proj.weight` and
+`efficient_lm_head.weight` are trainable.
+
+Stage 2 uses a draft configuration with `spec_config.retrieval_head.learned:
+true` (requiring `4 <= num_candidates < vocab_size`) and `training.objective:
+eagle4_candidates`. Copy an EAGLE4 preset (such as `qwen3-4b-eagle4.yaml` or
+`qwen3.8-27b-eagle4.yaml`), set `retrieval_head.learned: true`, and pass the
+edited file as `draft`:
+
+```yaml
+draft: ./qwen3.8-27b-eagle4-stage2.yaml  # copy of qwen3.8-27b-eagle4.yaml with learned: true
+initialization:
+  weights_from:
+    checkpoint: ./outputs/qwen3.8-27b-eagle4-offline
+    allow_new: [efficient_lm_head, efficient_lm_head_down_proj]
+training:
+  objective: eagle4_candidates
+  loss: {}
+  objective_options:
+    ttt_length: 7
+```
+
+All frozen tensors must load from the stage-1 checkpoint or declared target
+bindings; scratch initialization and partial factor pairs are rejected. When
+both retrieval factors are absent during warm start, `finalize_initialization`
+initializes `efficient_lm_head_down_proj.weight` with $V_r^{\top}$ and
+`efficient_lm_head.weight` with $U_r \Sigma_r$ from an FP32 truncated SVD of
+the loaded dense `lm_head.weight`. When both factors are already present
+(stage-2 continuation or `weights_from` a stage-2 checkpoint), their weights
+are preserved verbatim.
+
+The `eagle4_candidates` objective runs the frozen rollout under `torch.no_grad()`
+and trains `eagle4_retrieval` cutoff loss against the frozen drafter's own dense
+`lm_head` (so no target teacher head or `target_last_hidden_states` is required).
+For candidate budget $C$ (read from `spec_config.retrieval_head.num_candidates`),
+let $m = \min(32, \lfloor C / 4 \rfloor)$. Using the teacher's top-$m$ tokens
+weighted by their full-vocabulary softmax probabilities $p_i$, and letting $c$
+be the $(C - m + 1)$-th largest retrieval score among the remaining tokens:
+
+$$
+\mathcal{L}_{\mathrm{retrieval}} = \sum_{i=1}^{m} p_i \, \mathrm{softplus}(c - s_i) \, \mathbb{1}[s_i \le c].
+$$
+
+Depths have equal weight by default (`depth_decay: 1.0`), projection runs in
+chunks of 128 positions unless `training.loss.execution.chunk_size` overrides
+it, and diagnostics report `retrieval_top1_hit`, `retrieval_recall`, and
+`retrieval_mass` (pooled and per depth).
+
 ## Inference and serving export
 
 Declare the retrieval head under `spec_config.retrieval_head`:
@@ -106,6 +158,7 @@ spec_config:
   retrieval_head:
     rank: 128
     num_candidates: 128
+    learned: false
 ```
 
 Export a canonical stage-1 checkpoint to SGLang with:
@@ -120,10 +173,14 @@ When an `Eagle3DraftModel` enables any EAGLE4 serving feature
 attention, or disabled RoPE), `--converter sglang` emits the
 `LlamaForCausalLMEagle4` configuration and weight layout; ordinary EAGLE3
 drafts continue exporting as `LlamaForCausalLMEagle3`. When `retrieval_head` is
-configured, export writes `efficient_lm_head.weight` ($U_r \Sigma_r$) and
+configured with `learned: false` (stage 1), export
+writes `efficient_lm_head.weight` ($U_r \Sigma_r$) and
 `efficient_lm_head_down_proj.weight` ($V_r^{\top}$) in the dense head's dtype
-while keeping `lm_head.weight` unchanged. The SVD runs on GPU automatically when CUDA is available (and falls back to
-CPU otherwise). Plain standalone export (without `--converter sglang`) preserves the
+via FP32 truncated SVD (running on GPU automatically when CUDA is available, or
+CPU otherwise). When `learned: true` (stage 2), export preserves the learned
+factors verbatim without recomputing SVD, while keeping `lm_head.weight`
+unchanged for exact candidate rescoring. Plain standalone export (without
+`--converter sglang`) preserves the
 canonical training layout.
 
 ## Using EAGLE4 in SpecForge
@@ -139,11 +196,23 @@ Start from the checked-in presets and recipes:
   and [offline recipe](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml):
   dense MLP, RoPE, 4,096-token sliding window, and a rank-128 retrieval head.
 
-Run stage-1 training with the shared entry point:
+Run stage-1 and stage-2 training with the shared entry point:
 
 ```bash
+# Stage 1 (dense full-vocabulary draft)
 specforge train --config examples/configs/offline/colocated/qwen3-4b-eagle4.yaml
 specforge train --config examples/configs/offline/colocated/qwen3.8-27b-eagle4.yaml
+
+# Stage 2 (optional candidate retrieval refinement, reusing the stage-1 recipe)
+sed 's/learned: false/learned: true/' \
+  specforge/config/draft/presets/qwen3-4b-eagle4.yaml > ./qwen3-4b-eagle4-stage2.yaml
+specforge train --config examples/configs/offline/colocated/qwen3-4b-eagle4.yaml \
+  draft=./qwen3-4b-eagle4-stage2.yaml \
+  training.objective=eagle4_candidates \
+  training.loss='{}' \
+  initialization='{weights_from: {checkpoint: ./outputs/qwen3-4b-eagle4-offline, allow_new: [efficient_lm_head, efficient_lm_head_down_proj]}}' \
+  run_id=qwen3-4b-eagle4-candidates \
+  output_dir=./outputs/qwen3-4b-eagle4-candidates
 ```
 
 The [training guide](../basic_usage/training.md) covers configuration,

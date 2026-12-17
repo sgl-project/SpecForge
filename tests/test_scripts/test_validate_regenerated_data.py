@@ -10,9 +10,13 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from scripts.regenerate_train_data import call_sglang
+from scripts.regenerate_train_data import build_query_kwargs, call_sglang
 from scripts.regenerate_train_data import main as regenerate_main
-from scripts.regenerate_train_data import set_skipped, validate_regen_input
+from scripts.regenerate_train_data import (
+    parse_arguments,
+    set_skipped,
+    validate_regen_input,
+)
 from scripts.validate_regenerated_data import validate_dataset, validate_row
 
 
@@ -152,6 +156,48 @@ class TestRegenerationGuards(TestCase):
         self.assertIn("role order", validate_regen_input(bad_order))
         self.assertIn("non-empty string", validate_regen_input(empty_content))
 
+    def test_penalty_flags_reach_their_own_sampling_parameters(self):
+        base_argv = [
+            "regenerate_train_data.py",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--input-file-path",
+            "in.jsonl",
+            "--output-file-path",
+            "out.jsonl",
+        ]
+        messages = [{"role": "user", "content": "question"}]
+
+        with patch.object(sys, "argv", [*base_argv, "--repetition-penalty", "1.05"]):
+            kwargs = build_query_kwargs(parse_arguments(), messages)
+        # repetition_penalty is multiplicative (1.0 = none); presence_penalty
+        # is additive (0.0 = none), so 1.05 must not become a presence penalty.
+        self.assertNotIn("presence_penalty", kwargs)
+        self.assertEqual(kwargs["extra_body"]["repetition_penalty"], 1.05)
+
+        with patch.object(sys, "argv", [*base_argv, "--presence-penalty", "0.5"]):
+            kwargs = build_query_kwargs(parse_arguments(), messages)
+        self.assertEqual(kwargs["presence_penalty"], 0.5)
+        self.assertNotIn("extra_body", kwargs)
+
+    def test_rejects_nonpositive_repetition_penalty(self):
+        argv = [
+            "regenerate_train_data.py",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--input-file-path",
+            "in.jsonl",
+            "--output-file-path",
+            "out.jsonl",
+            "--repetition-penalty",
+            "0",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            self.assertRaisesRegex(ValueError, "Repetition penalty"),
+        ):
+            regenerate_main()
+
     def test_non_object_input_can_be_recorded_as_skipped(self):
         skipped = set_skipped([], "Expected a JSON object")
 
@@ -165,6 +211,7 @@ class TestRegenerationGuards(TestCase):
             temperature=0,
             top_p=None,
             repetition_penalty=None,
+            presence_penalty=None,
             top_k=None,
             reasoning="disable",
             is_gpt_oss=False,
@@ -176,10 +223,14 @@ class TestRegenerationGuards(TestCase):
                 )
             ]
         )
+        calls = []
+
+        def create(**kwargs):
+            calls.append(kwargs)
+            return response
+
         client = SimpleNamespace(
-            chat=SimpleNamespace(
-                completions=SimpleNamespace(create=lambda **kwargs: response)
-            )
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
         )
 
         with patch("scripts.regenerate_train_data.OpenAI", return_value=client):
@@ -191,6 +242,10 @@ class TestRegenerationGuards(TestCase):
 
         self.assertEqual(result["status"], "skipped")
         self.assertIn("thinking marker", result["error"])
+        self.assertEqual(
+            calls[0]["extra_body"]["chat_template_kwargs"],
+            {"enable_thinking": False, "thinking": False},
+        )
 
     def test_save_reasoning_sets_contract_and_strips_history_reasoning(self):
         args = SimpleNamespace(
@@ -199,6 +254,7 @@ class TestRegenerationGuards(TestCase):
             temperature=0,
             top_p=None,
             repetition_penalty=None,
+            presence_penalty=None,
             top_k=None,
             reasoning="save",
             is_gpt_oss=False,
@@ -249,8 +305,8 @@ class TestRegenerationGuards(TestCase):
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(
-            calls[0]["extra_body"]["chat_template_kwargs"]["enable_thinking"],
-            True,
+            calls[0]["extra_body"]["chat_template_kwargs"],
+            {"enable_thinking": True, "thinking": True},
         )
         history_assistant = calls[1]["messages"][1]
         self.assertEqual(history_assistant["content"], "first answer")
@@ -266,6 +322,7 @@ class TestRegenerationGuards(TestCase):
             temperature=0,
             top_p=None,
             repetition_penalty=None,
+            presence_penalty=None,
             top_k=None,
             reasoning="save",
             is_gpt_oss=False,
@@ -439,6 +496,99 @@ class TestRegenerationGuards(TestCase):
             ]
             self.assertEqual(written_ids, ["0", "1", "3", "4", "5"])
             self.assertEqual(skipped_ids, ["2"])
+
+    def _run_regeneration(self, input_path, output_path, extra_args=()):
+        def fake_call(args, server_address, data, max_tokens=None):
+            if max_tokens is not None:
+                return {"status": "success", "conversations": []}
+            if data["id"] == "error":
+                return {**data, "status": "error", "error": "server error"}
+            return {
+                **data,
+                "status": "success",
+                "conversations": [
+                    *data["conversations"],
+                    {"role": "assistant", "content": f"answer {data['id']}"},
+                ],
+            }
+
+        argv = [
+            "regenerate_train_data.py",
+            "--model",
+            "Qwen/Qwen3-8B",
+            "--server-address",
+            "localhost:30000",
+            "--input-file-path",
+            str(input_path),
+            "--output-file-path",
+            str(output_path),
+            "--concurrency",
+            "1",
+            *extra_args,
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch("scripts.regenerate_train_data.call_sglang", fake_call),
+        ):
+            regenerate_main()
+
+    @staticmethod
+    def _write_rows(path, ids):
+        rows = [
+            {
+                "id": row_id,
+                "conversations": (
+                    []
+                    if row_id == "skip"
+                    else [{"role": "user", "content": f"question {row_id}"}]
+                ),
+            }
+            for row_id in ids
+        ]
+        path.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+
+    @staticmethod
+    def _ids(path):
+        return [json.loads(line)["id"] for line in path.read_text().splitlines()]
+
+    def test_rejects_output_without_jsonl_suffix(self):
+        with TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "input.jsonl"
+            self._write_rows(input_path, ["0"])
+            for name in ("regen.json", "qwen3.6-27b-regen", ".jsonl"):
+                with self.assertRaisesRegex(ValueError, "must end with '.jsonl'"):
+                    self._run_regeneration(input_path, Path(tmpdir) / name)
+
+    def test_jsonl_in_a_directory_name_keeps_logs_next_to_the_output(self):
+        with TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "input.jsonl"
+            run_dir = Path(tmpdir) / "sharegpt.jsonl.runs"
+            run_dir.mkdir()
+            output_path = run_dir / "regen.jsonl"
+            self._write_rows(input_path, ["0", "skip", "error"])
+
+            self._run_regeneration(input_path, output_path)
+
+            self.assertEqual(self._ids(output_path), ["0"])
+            self.assertEqual(self._ids(run_dir / "regen_error.jsonl"), ["error"])
+            self.assertEqual(self._ids(run_dir / "regen_skipped.jsonl"), ["skip"])
+
+    def test_refuses_to_write_over_the_input_file(self):
+        with TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "data_error.jsonl"
+            self._write_rows(input_path, ["0", "1"])
+            original = input_path.read_text(encoding="utf-8")
+
+            for output_path in (
+                input_path,
+                Path(tmpdir) / "." / "data_error.jsonl",
+                Path(tmpdir) / "data.jsonl",
+            ):
+                with self.assertRaisesRegex(ValueError, "conflicts with output path"):
+                    self._run_regeneration(input_path, output_path)
+            self.assertEqual(input_path.read_text(encoding="utf-8"), original)
 
 
 class TestQwenRegenerationRecipe(TestCase):

@@ -63,6 +63,12 @@ class LossTerm:
         """
         return replace(self, mask=None if self.mask is None else self.mask[units])
 
+    def select_positions(self, positions):
+        """Return a term with its mask indexed along the position dimension."""
+        return replace(
+            self, mask=None if self.mask is None else self.mask[:, positions]
+        )
+
 
 @dataclass(frozen=True)
 class LossPlan:
@@ -123,4 +129,11 @@ class LossPlan:
         return replace(
             self,
             terms=tuple(term.select(units) for term in self.terms),
+        )
+
+    def select_positions(self, positions):
+        """Return a plan whose per-term masks select the given positions."""
+        return replace(
+            self,
+            terms=tuple(term.select_positions(positions) for term in self.terms),
         )

@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from specforge.config.draft import DraftConfig
-from specforge.config.draft.codec import fill_absent_mtp
 from specforge.config.draft.codec.target import validate_target
 from specforge.modeling.draft.hf_config import _METADATA, SpecForgeDraftConfig
 
@@ -169,7 +168,7 @@ class DraftCheckpoint:
 
 
 def _canonical(payload, store, target):
-    shell = SpecForgeDraftConfig.from_dict(fill_absent_mtp(payload))
+    shell = SpecForgeDraftConfig.from_dict(payload)
     if target is not None:
         validate_target(shell.draft, target)
     metadata = {k: v for k, v in payload.items() if k in _METADATA}

@@ -32,7 +32,7 @@ import logging
 import threading
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
 
 from specforge.inference.capture import (
     CaptureConfig,
@@ -201,6 +201,9 @@ class SGLangServerCaptureAdapter:
         target_model_version: str = "unknown",
         server_capture: str = "plugin",
         server_info_fn: Optional[Callable[[str, float], Mapping[str, Any]]] = None,
+        prefix_cache: bool | Literal["auto"] = False,
+        prefix_auto_plan: Any = None,
+        prefix_cache_verified: bool = False,
         mtp_verified: bool = False,
         target_hidden_source: Optional[str] = None,
         aux_hidden_source_verified: bool = False,
@@ -253,7 +256,44 @@ class SGLangServerCaptureAdapter:
         self._aux_hidden_source_verified = (
             bool(aux_hidden_source_verified) or target_hidden_source is None
         )
+        if (
+            prefix_cache is not False
+            and prefix_cache is not True
+            and prefix_cache != "auto"
+        ):
+            raise ValueError(
+                "prefix_cache must be False, True, or 'auto', " f"got {prefix_cache!r}"
+            )
+        if prefix_cache is True:
+            if self.request_input_adapter is not None:
+                raise ValueError(
+                    "prefix_cache=True requires standard text capture without "
+                    "a custom request_input_adapter"
+                )
+            if self.schema.mtp_hidden_feature is not None:
+                raise ValueError(
+                    "prefix_cache=True is incompatible with mtp_hidden capture"
+                )
+        elif prefix_cache == "auto":
+            if (
+                self.request_input_adapter is not None
+                or self.schema.mtp_hidden_feature is not None
+            ):
+                prefix_cache = False
+                prefix_auto_plan = None
+            elif prefix_auto_plan is None:
+                raise ValueError("prefix_cache='auto' requires prefix_auto_plan")
+        self._prefix_cache_mode = prefix_cache
+        self._prefix_auto_plan = prefix_auto_plan
+        self._prefix_verified = prefix_cache is False or (
+            prefix_cache is True and bool(prefix_cache_verified)
+        )
         self._server_capture_lock = threading.Lock()
+        self._prefix_namespace = (
+            uuid.uuid4().hex
+            if prefix_cache is True and bool(prefix_cache_verified)
+            else None
+        )
         self._healthy = True
 
     def _resolve_server_capture(self) -> str:
@@ -261,7 +301,8 @@ class SGLangServerCaptureAdapter:
             needs_backend = self.server_capture == "auto"
             needs_mtp = not self._mtp_verified
             needs_hidden_source = not self._aux_hidden_source_verified
-            if needs_backend or needs_mtp or needs_hidden_source:
+            needs_prefix = not self._prefix_verified
+            if needs_backend or needs_mtp or needs_hidden_source or needs_prefix:
                 try:
                     info = self.server_info_fn(
                         f"{self.base_url}/server_info", _SERVER_INFO_TIMEOUT_S
@@ -304,9 +345,32 @@ class SGLangServerCaptureAdapter:
                             "launch the capture server with "
                             "--return-aux-hidden-state-source to match the draft config"
                         )
+                if needs_prefix:
+                    from specforge.inference.prefix_cache import (
+                        resolve_auto_prefix_cache,
+                        server_prefix_geometry,
+                    )
+
+                    if self._prefix_cache_mode is True:
+                        page_size, _, _ = server_prefix_geometry(info)
+                        if page_size <= 0:
+                            raise RuntimeError(
+                                f"{self.base_url} does not advertise prefix-cache "
+                                "capacity in /server_info; launch the capture server "
+                                "with SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES>0 on a "
+                                "compatible unchunked UnifiedRadixCache target"
+                            )
+                        self._prefix_namespace = uuid.uuid4().hex
+                    else:
+                        enabled = resolve_auto_prefix_cache(
+                            self.base_url, info, self._prefix_auto_plan
+                        )
+                        self._prefix_namespace = uuid.uuid4().hex if enabled else None
+                        self._prefix_auto_plan = None
                 self.server_capture = resolved
                 self._mtp_verified = True
                 self._aux_hidden_source_verified = True
+                self._prefix_verified = True
                 if needs_backend:
                     logger.info(
                         "%s runs spec capture via the %s",
@@ -471,6 +535,61 @@ class SGLangServerCaptureAdapter:
         return ref
 
     # -- the RefSource entry point ----------------------------------------------
+    def _post_capture(self, body, count):
+        rows = _flatten_list_wrappers(
+            self.post_fn(
+                f"{self.base_url}/generate", json_body=body, timeout=self.timeout_s
+            )
+        )
+        if len(rows) != count:
+            raise RuntimeError(
+                f"spec-capture server returned {len(rows)} rows for {count} tasks"
+            )
+        return rows
+
+    @staticmethod
+    def _capture_sampling_params(payload):
+        # custom_params values are JSON scalars: one encoded spec per request.
+        return {
+            "temperature": 0.0,
+            "max_new_tokens": 0,
+            "custom_params": {
+                "spec_capture": json.dumps(payload, separators=(",", ":"))
+            },
+        }
+
+    def _retry_prefix_misses(self, tasks, body, payloads, rows):
+        misses = []
+        for i, (task, payload, row) in enumerate(
+            zip(tasks, payloads, rows, strict=True)
+        ):
+            if not payload.get("reuse_prefix") or not isinstance(row, dict):
+                continue
+            result = _capture_result_for_task(
+                (row.get("meta_info") or {}).get("spec_capture"),
+                task_id=task.task_id,
+                expected_sample_id=payload["sample_id"],
+            )
+            if result and result.get("error_code") == "prefix_cache_miss":
+                if str(result.get("sample_id")) != payload["sample_id"]:
+                    raise RuntimeError(
+                        f"prefix cache miss returned for the wrong task: {task.task_id}"
+                    )
+                misses.append(i)
+        if misses:
+            retry_body = {
+                "input_ids": [body["input_ids"][i] for i in misses],
+                "extra_key": [uuid.uuid4().hex for _ in misses],
+                "sampling_params": [
+                    self._capture_sampling_params(dict(payloads[i], reuse_prefix=False))
+                    for i in misses
+                ],
+            }
+            for i, row in zip(
+                misses, self._post_capture(retry_body, len(misses)), strict=True
+            ):
+                rows[i] = row
+
     def produce_refs(
         self, tasks: List[PromptTask], *, capture: CaptureConfig
     ) -> List[Union["SampleRef", ServerCaptureFailure]]:  # noqa: F821
@@ -488,17 +607,16 @@ class SGLangServerCaptureAdapter:
         # targets. Retries need a new key because the prior attempt may have
         # populated its namespace before the response was lost.
         body["extra_key"] = [uuid.uuid4().hex for _ in tasks]
-        sampling_params = {"temperature": 0.0, "max_new_tokens": 0}
         capture_payloads = [self._spec_capture_payload(t) for t in tasks]
-        # custom_params values are JSON scalars: one encoded spec per request.
+        if self._prefix_namespace and self.request_input_adapter is None:
+            for i, (task, payload) in enumerate(
+                zip(tasks, capture_payloads, strict=True)
+            ):
+                if not task.attempt:
+                    body["extra_key"][i] = self._prefix_namespace
+                    payload["reuse_prefix"] = True
         body["sampling_params"] = [
-            {
-                **sampling_params,
-                "custom_params": {
-                    "spec_capture": json.dumps(payload, separators=(",", ":"))
-                },
-            }
-            for payload in capture_payloads
+            self._capture_sampling_params(payload) for payload in capture_payloads
         ]
         for payload in capture_payloads:
             feature_names = list(payload["features"].values())
@@ -511,15 +629,9 @@ class SGLangServerCaptureAdapter:
                 feature_names=feature_names,
                 server_url=self.base_url,
             )
-        rows = self.post_fn(
-            f"{self.base_url}/generate", json_body=body, timeout=self.timeout_s
-        )
-        rows = _flatten_list_wrappers(rows)
-        if len(rows) != len(tasks):
-            raise RuntimeError(
-                f"spec-capture server returned {len(rows)} rows for "
-                f"{len(tasks)} tasks"
-            )
+        rows = self._post_capture(body, len(tasks))
+        if self._prefix_namespace is not None:
+            self._retry_prefix_misses(tasks, body, capture_payloads, rows)
         capture_hint = _CAPTURE_HINTS[server_capture]
         out: List[Union[Any, ServerCaptureFailure]] = []
         successful_refs = []

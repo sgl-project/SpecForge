@@ -1,4 +1,4 @@
-"""Prepare offline features using a SGLang capture plugin server and Mooncake.
+"""Prepare offline features against SGLang or vLLM capture servers.
 
 Start the capture service separately (see docs/sections/basic_usage/offline_capture.md), then:
 
@@ -9,12 +9,21 @@ Start the capture service separately (see docs/sections/basic_usage/offline_capt
         --output-path ./cache/hidden_states/sharegpt_qwen3-8b \
         --chat-template qwen --draft specforge/config/draft/presets/qwen3-8b-eagle3.yaml
 
-Optional torchrun workers shard samples on CPU; model TP belongs to the server.
+Capture backends:
+- ``sglang`` (default): SGLang servers with ``specforge-sglang-capture`` and
+  Mooncake. Supports every offline algorithm and tap (EAGLE3/EAGLE4, P-EAGLE,
+  DSpark, MTP, DMTP, DFlash, DFlash2, Domino, DSpine, and HC ``hidden_source``).
+- ``vllm``: external ``vllm serve`` servers configured with
+  ``extract_hidden_states`` and ``ExampleHiddenStatesConnector`` on a shared
+  filesystem. Applicable only to pure pre-norm auxiliary-feature drafts
+  (standard DFlash, DFlash2, Domino, and DSpine with ``hidden_source=None`` and
+  without MTP conditioning or last-hidden losses such as KL).
+
+Optional torchrun workers shard samples on CPU. Model TP belongs to the server.
 """
 
 import argparse
 import gzip
-import hashlib
 import os
 import tempfile
 import uuid
@@ -27,23 +36,29 @@ from typing import Callable, Mapping, Optional
 
 import torch
 import torch.distributed as dist
-from datasets import Dataset
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from specforge.algorithms.common.providers import OfflineCaptureLayout
 from specforge.application import resolve_offline_capture
 from specforge.config import Config
+from specforge.config.draft.architecture.features import TargetFeatureSpec
+from specforge.data.cache import (
+    data_file_fingerprint,
+    load_cached_conversations_dataset,
+    tokenized_dataset_cache_key,
+)
 from specforge.data.preprocessing import (
     build_eagle3_dataset,
     generate_vocab_mapping_file,
 )
-from specforge.offline_capture import OfflineCaptureClient
-from specforge.utils import (
-    load_tokenizer,
-    print_args_with_dots,
-    safe_conversations_generator,
+from specforge.offline_capture import (
+    OfflineCaptureClient,
+    VllmOfflineCaptureClient,
+    validate_vllm_capture_support,
+    vllm_server_args,
 )
+from specforge.utils import load_tokenizer, print_args_with_dots
 
 
 @dataclass(frozen=True)
@@ -101,6 +116,22 @@ def parse_args():
 
     inference_group = parser.add_argument_group("inference")
     inference_group.add_argument("--server-urls", nargs="+", required=True)
+    inference_group.add_argument(
+        "--capture-backend",
+        choices=("sglang", "vllm"),
+        default="sglang",
+        help=(
+            "sglang (default): SGLang servers with the capture plugin and "
+            "Mooncake, supporting all offline algorithms and feature taps. "
+            "vllm: external `vllm serve` endpoints with extract_hidden_states "
+            "and ExampleHiddenStatesConnector on a shared filesystem, "
+            "applicable only to pure pre-norm auxiliary-feature drafts "
+            "(standard DFlash, DFlash2, Domino, and DSpine with "
+            "hidden_source=None and without MTP conditioning or last-hidden "
+            "losses such as KL). EAGLE3/EAGLE4, P-EAGLE, DSpark, MTP, and "
+            "DMTP require sglang."
+        ),
+    )
     inference_group.add_argument("--capture-timeout", type=float, default=300.0)
     inference_group.add_argument("--batch-size", type=int, default=32)
 
@@ -179,6 +210,34 @@ def _resolve_draft_vocab_size(draft_config: object) -> int:
             f"draft_vocab_size (or vocab_size fallback), got {value!r}"
         )
     return value
+
+
+def _resolve_shared_data_fingerprint(data_path: str) -> str:
+    """Fingerprint data_path once on global rank 0 and broadcast to peers."""
+
+    if not dist.is_initialized():
+        return data_file_fingerprint(data_path)
+
+    result = [None]
+    rank0_error: Optional[BaseException] = None
+    if _rank() == 0:
+        try:
+            result[0] = {"fingerprint": data_file_fingerprint(data_path)}
+        except BaseException as exc:
+            rank0_error = exc
+            result[0] = {"error": f"{type(exc).__name__}: {exc}"}
+
+    dist.broadcast_object_list(result, src=0)
+    if rank0_error is not None:
+        raise rank0_error
+    if result[0] is None or "error" in result[0]:
+        reason = (
+            "rank 0 did not publish a result"
+            if result[0] is None
+            else result[0]["error"]
+        )
+        raise RuntimeError(f"failed to fingerprint data file {data_path!r}: {reason}")
+    return result[0]["fingerprint"]
 
 
 def _generate_shared_vocab_mapping(
@@ -304,6 +363,11 @@ def resolve_offline_capture_plan(
     )
 
 
+def _plan_target_hidden_source(plan):
+    features = plan.draft_config.spec_config.target_features
+    return features.hidden_source if isinstance(features, TargetFeatureSpec) else None
+
+
 def build_capture_client(args, model_config, plan):
     text_config = getattr(model_config, "text_config", model_config)
     hidden_size = (
@@ -320,8 +384,19 @@ def build_capture_client(args, model_config, plan):
             hidden_size,
             context="offline capture",
         )
-    target_features = getattr(plan.draft_config.spec_config, "target_features", None)
-    target_hidden_source = getattr(target_features, "hidden_source", None)
+    target_hidden_source = _plan_target_hidden_source(plan)
+    if args.capture_backend == "vllm":
+        return VllmOfflineCaptureClient(
+            args.server_urls,
+            target_model_path=args.target_model_path,
+            capture_layers=plan.capture_layers,
+            layout=plan.layout,
+            target_hidden_size=hidden_size,
+            mtp_hidden_size=mtp_hidden_size,
+            target_hidden_source=target_hidden_source,
+            max_input_length=args.max_length,
+            timeout_s=args.capture_timeout,
+        )
     return OfflineCaptureClient(
         args.server_urls,
         target_model_path=args.target_model_path,
@@ -570,6 +645,24 @@ def main():
             f"capture method {capture_plan.capture_method!r}, layers: "
             f"{list(capture_plan.capture_layers)}"
         )
+        if args.capture_backend == "vllm":
+            validate_vllm_capture_support(
+                capture_plan.layout,
+                capture_layers=capture_plan.capture_layers,
+                target_hidden_source=_plan_target_hidden_source(capture_plan),
+            )
+            if _rank() == 0:
+                import shlex
+
+                flags = vllm_server_args(
+                    capture_plan.capture_layers,
+                    "<shared dir>",
+                    served_model_name=args.target_model_path,
+                )
+                print(
+                    "vLLM capture servers need: "
+                    + " ".join(shlex.quote(flag) for flag in flags)
+                )
 
         target_vocab_size = capture_plan.draft_config.vocab_size
         if draft_vocab_size > target_vocab_size:
@@ -578,31 +671,38 @@ def main():
                 f"vocab_size={target_vocab_size}"
             )
 
-        # Load complete dataset
-        assert os.path.exists(
-            args.data_path
-        ), f"Dataset path {args.data_path} does not exist"
+        # Fingerprint once on rank 0 so every worker uses identical cache keys
+        file_fingerprint = _resolve_shared_data_fingerprint(args.data_path)
 
         with rank_0_priority():
             print_with_rank("Loading/building dataset cache...")
-            dataset = Dataset.from_generator(
-                generator=safe_conversations_generator,
-                gen_kwargs={"file_path": args.data_path},
-                cache_dir=os.path.join(
-                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                    "cache",
-                    "hf_dataset",
-                ),
+            dataset = load_cached_conversations_dataset(
+                args.data_path,
+                cache_dir=os.path.join(args.cache_dir, "hf_dataset"),
+                file_fingerprint=file_fingerprint,
                 num_proc=min(args.build_dataset_num_proc, 32),
             )
-        if args.num_samples is not None and capture_plan.loss_mask_filter is None:
-            dataset = dataset.select(range(min(args.num_samples, len(dataset))))
+        preselected_samples = (
+            args.num_samples
+            if args.num_samples is not None and capture_plan.loss_mask_filter is None
+            else None
+        )
+        if preselected_samples is not None:
+            dataset = dataset.select(range(min(preselected_samples, len(dataset))))
         # Tokenizer and cache key
         tokenizer = load_tokenizer(
             args.target_model_path, trust_remote_code=args.trust_remote_code
         )
-        cache_params_string = f"{args.data_path}-{args.max_length}-{args.chat_template}-{args.target_model_path}-{args.num_samples}-{args.is_preformatted}"
-        cache_key = hashlib.md5(cache_params_string.encode()).hexdigest()
+        cache_key = tokenized_dataset_cache_key(
+            data_path=args.data_path,
+            file_fingerprint=file_fingerprint,
+            target_model_path=args.target_model_path,
+            chat_template=args.chat_template,
+            tokenizer=tokenizer,
+            max_length=args.max_length,
+            is_preformatted=args.is_preformatted,
+            preselected_samples=preselected_samples,
+        )
 
         # Preprocess on complete, un-sharded dataset
         with rank_0_priority():

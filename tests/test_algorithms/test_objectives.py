@@ -39,16 +39,18 @@ def configurations():
 
 def training_batch(config, device="cpu"):
     spec = config.spec_config
-    width = (
-        3 * spec.target_features.hidden_size
-        if config.architecture in ("Eagle3DraftModel", "PEagleDraftModel")
-        else 64
-    )
-    final_width = (
-        spec.target_features.hidden_size
-        if config.architecture == "MTPDraftModel"
-        else config.hidden_size
-    )
+    if config.architecture in ("Eagle3DraftModel", "PEagleDraftModel"):
+        width = spec.target_features.input_width
+    elif config.architecture == "MTPDraftModel":
+        width = 64
+    else:
+        width = spec.target_features.input_width()
+    if config.architecture == "MTPDraftModel":
+        final_width = spec.target_features.hidden_size
+    elif config.target_bindings:
+        final_width = spec.bound_table_width(config.hidden_size)
+    else:
+        final_width = config.hidden_size
     return dict(
         input_ids=torch.arange(9, device=device)[None],
         loss_mask=torch.tensor([[0, 0, 1, 1, 1, 1, 1, 1, 0]], device=device),
@@ -137,7 +139,7 @@ class ObjectiveTest(unittest.TestCase):
                     self.assertTrue(
                         all(t.grad is None for t in batch.values() if t.requires_grad)
                     )
-        self.assertEqual(len(objective_registrations()), 8)
+        self.assertEqual(len(objective_registrations()), 9)
 
     def test_block_alignment_and_empty_supervision(self):
         config = dmtp_config()

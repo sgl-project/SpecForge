@@ -152,9 +152,11 @@ _OWNED_SERVER_ENV = {
     "CUDA_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ASCEND_RT_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ASCEND_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
+    "MUSA_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "HIP_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ROCR_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "SGLANG_SPEC_CAPTURE_GPU_PUT": "capture_servers[].gpu_put",
+    "SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES": ("capture_servers[].prefix_cache_bytes"),
     "SPECFORGE_SPEC_CAPTURE": "deployment.disaggregated.server_capture",
     "SGLANG_SPEC_CAPTURE_ARENA_BYTES": "mooncake.arena_bytes",
     "FLASHINFER_DISABLE_VERSION_CHECK": "the capture launcher",
@@ -299,6 +301,29 @@ class ModelConfig(StrictConfigModel):
     #: it (CUDA/ROCm, FP16/BF16/FP32, power-of-two group size up to 1024);
     #: ``true`` fails when it cannot be used; ``false`` keeps the eager one.
     use_fused_conv: Optional[bool] = None
+    #: Triton kernel fusing head-wise RMSNorm, full-head non-interleaved RoPE,
+    #: and layout transpose in GQA/MHA attention. On by default: ``None`` (auto)
+    #: uses it on CUDA/ROCm FP16/BF16 attentions that support it; ``true`` fails
+    #: when unsupported; ``false`` keeps the eager path. It differs from eager
+    #: at rounding level (about one bf16 ULP); set ``false`` for main's exact
+    #: numerics. On resume, unset follows the checkpoint.
+    use_fused_qknorm_rope: Optional[bool] = None
+    #: Enable Triton RMSNorm and residual Add+RMSNorm independently of Liger.
+    use_fused_rmsnorm: bool = False
+    #: Split block attention into a context-only FlexAttention pass and a
+    #: Triton intra-block merge. On by default: ``None`` (auto) uses it when
+    #: ``training.attention_backend`` is ``flex_attention``, ``flex_flash`` or
+    #: ``usp`` with a Flex local backend on CUDA/ROCm; ``true`` requires such a
+    #: backend; ``false`` keeps the joint mask. It differs from the joint mask
+    #: at rounding level (about one bf16 ULP); set ``false`` for main's exact
+    #: numerics. On resume, unset follows the checkpoint.
+    use_split_context_attention: Optional[bool] = None
+    #: Opt-in delayed-scale single-pass FP8 GEMMs for draft backbone attention,
+    #: dense FFN (including fused SwiGLU->FP8), and target-feature fusion
+    #: projections. Preserves exact ``nn.Linear`` parameter names and checkpoint
+    #: ``state_dict`` keys. Requires CUDA sm>=8.9, Triton, FP16/BF16, and
+    #: 16-aligned dimensions; fails loudly if unsupported.
+    fp8_backbone: bool = False
     embedding_key: str = "model.embed_tokens.weight"
     lm_head_key: str = "lm_head.weight"
     #: t2d/d2t vocab-mapping tensor file for the draft ("" = model has none).
@@ -702,6 +727,10 @@ class ManagedLocalCaptureServerConfig(StrictConfigModel):
     #: mooncake.protocol is rdma explicitly, and host publication when the
     #: protocol is left unset (CUDA publication also needs GPUDirect RDMA).
     gpu_put: Optional[bool] = None
+    #: Device-memory byte budget for hidden-state prefix reuse on this capture
+    #: server (exported as ``SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES``). ``None``
+    #: or ``0`` leaves prefix reuse disabled with zero radix-cache hooks.
+    prefix_cache_bytes: Optional[int] = Field(default=None, ge=0, strict=True)
     #: SGLang's generation-based /health waits at least one second internally.
     probe_timeout_s: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     #: SGLang CLI tokens for this server only, appended after
@@ -872,6 +901,8 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
     #: backend: managed_local probes each capture server's interpreter while
     #: planning; the producer reads an external server's ``/server_info``.
     server_capture: Literal["auto", "plugin"] = "auto"
+    #: Estimate radix-prefix reuse from prepared text prompts by default.
+    server_capture_prefix_cache: bool | Literal["auto"] = "auto"
     mooncake_metadata_server: Optional[str] = None
     mooncake_master_server_addr: Optional[str] = None
     mooncake_local_hostname: Optional[str] = None
@@ -953,6 +984,15 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
         if self.managed_local is not None:
             if self.backend != "mooncake":
                 raise ValueError("managed_local requires backend=mooncake")
+            if self.server_capture_prefix_cache is True and any(
+                (server.prefix_cache_bytes or 0) <= 0
+                for server in self.managed_local.capture_servers
+            ):
+                raise ValueError(
+                    "deployment.disaggregated.server_capture_prefix_cache=true "
+                    "with managed_local requires a positive "
+                    "capture_servers[].prefix_cache_bytes on every capture server"
+                )
             if self.store_root:
                 raise ValueError("managed_local does not use store_root")
             if self.server_urls:
@@ -1046,6 +1086,9 @@ class LossExecutionConfig(StrictConfigModel):
     checkpoint: bool = Field(default=True, strict=True)
     trim: bool = Field(default=False, strict=True)
     teacher_chunk_size: int | None = Field(default=None, strict=True, gt=0)
+    #: Opt-in quantized frozen LM-head CE projection ("none", "fp8",
+    #: "nvfp4_fwd", or "nvfp4"). Default "none" preserves BF16/FP16/FP32.
+    frozen_head_precision: Literal["none", "fp8", "nvfp4_fwd", "nvfp4"] = "none"
 
 
 class LossConfig(StrictConfigModel):
@@ -1073,6 +1116,7 @@ class TrainingConfig(StrictConfigModel):
     max_steps: Optional[int] = Field(default=None, gt=0)
     total_steps: Optional[int] = Field(default=None, gt=0)
     batch_size: int = Field(default=1, gt=0)
+    batching: Literal["padded", "varlen"] = "padded"
     accumulation_steps: int = Field(default=1, gt=0)
     fsdp_sharding: Literal["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"] = "SHARD_GRAD_OP"
     #: The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which
@@ -1092,6 +1136,11 @@ class TrainingConfig(StrictConfigModel):
     #: gradient buffers across micro-batches and gives FSDP1 parity.
     gradient_dtype: Optional[Literal["bfloat16", "float16", "float32"]] = None
     ddp_bucket_cap_mb: Optional[float] = Field(default=None, gt=0)
+    #: ``fsdp2`` with ``NO_SHARD`` only: every that many optimizer steps, stop
+    #: the run when the ranks' copies of a trainable parameter differ. ``NO_SHARD``
+    #: never resynchronizes the copies, so they stay equal only while every rank
+    #: computes bit-identical updates. 0 never checks.
+    replica_check_interval: int = Field(default=0, ge=0)
     optimizer: str = Field(default="adamw", min_length=1)
     optimizer_options: dict = Field(default_factory=dict)
     param_group_policy: str = Field(default="default", min_length=1)
@@ -1105,9 +1154,9 @@ class TrainingConfig(StrictConfigModel):
     #: Keep FP32 Adam masters and moments on CPU while the trainable draft
     #: remains on the accelerator.
     optimizer_cpu_offload: bool = False
-    attention_backend: Literal["eager", "sdpa", "flex_attention", "fa", "usp"] = (
-        "flex_attention"
-    )
+    attention_backend: Literal[
+        "eager", "sdpa", "flex_attention", "flex_flash", "fa", "usp"
+    ] = "flex_attention"
     #: Trainer tensor parallelism. The unified runtime currently requires one;
     #: target-model TP belongs to external or managed capture servers.
     tp_size: int = Field(default=1, gt=0)
@@ -1157,6 +1206,11 @@ class TrainingConfig(StrictConfigModel):
     def _validate_training_shape(self):
         sp_size = self.sp_ulysses_size * self.sp_ring_size
         if self.attention_backend == "usp":
+            if self.batching == "varlen":
+                raise ValueError(
+                    "training.batching=varlen does not support attention_backend=usp; "
+                    "use fa or flex_attention"
+                )
             if self.batch_size != 1:
                 raise ValueError(
                     "USP attention currently requires training.batch_size=1"
@@ -1170,11 +1224,26 @@ class TrainingConfig(StrictConfigModel):
                 "training.sp_ulysses_size/sp_ring_size require "
                 "training.attention_backend=usp"
             )
+        from specforge.optimizer import optimizer_requires_fsdp2
+
+        if optimizer_requires_fsdp2(self.optimizer) and self.runtime_name != "fsdp2":
+            raise ValueError(
+                f"training.optimizer={self.optimizer!r} is fsdp2-only and "
+                "requires training.runtime='fsdp2'"
+            )
         if self.runtime_name == "fsdp2" and self.optimizer_cpu_offload:
             raise ValueError(
                 "training.runtime=fsdp2 keeps the fp32 masters in the "
                 "parameters; training.optimizer_cpu_offload has no copy to "
                 "move to the host. Set training.runtime=fsdp to keep the offload."
+            )
+        if self.replica_check_interval and not (
+            self.runtime_name == "fsdp2" and self.fsdp_sharding == "NO_SHARD"
+        ):
+            raise ValueError(
+                "training.replica_check_interval compares the copies that "
+                "training.runtime=fsdp2 keeps on every rank under "
+                "training.fsdp_sharding=NO_SHARD; this run keeps none to compare"
             )
         return self
 
@@ -1366,6 +1435,17 @@ class Config(StrictConfigModel):
                 )
             if self.resume_path is not None:
                 raise ValueError("managed_local does not support resume")
+            if (
+                self.deployment.disaggregated.server_capture_prefix_cache is True
+                or any(
+                    (server.prefix_cache_bytes or 0) > 0
+                    for server in managed_local.capture_servers
+                )
+            ) and self.model.sglang_disable_radix_cache:
+                raise ValueError(
+                    "managed_local prefix caching requires "
+                    "model.sglang_disable_radix_cache=false"
+                )
             mooncake = managed_local.mooncake
             if mooncake.protocol == "nvlink":
                 arenas = mooncake.arena_bytes * len(managed_local.capture_servers)

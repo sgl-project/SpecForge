@@ -88,6 +88,54 @@ def _batch(loss_mask_device):
     )
 
 
+def _tiny_dspark(attention_backend="sdpa"):
+    import copy
+    from dataclasses import replace
+
+    from specforge.algorithms.objectives import build_objective_model
+    from specforge.modeling import build_draft_model
+    from tests.test_modeling.test_canonical_dspark import model_config
+
+    config = model_config()
+    config = replace(
+        config,
+        hidden_size=64,
+        attention_configs={
+            k: replace(v, head_dim=16) for k, v in config.attention_configs.items()
+        },
+        mlp_configs={
+            "dense": replace(config.mlp_configs["dense"], intermediate_size=128)
+        },
+        spec_config=replace(
+            config.spec_config,
+            target_features=replace(config.spec_config.target_features, hidden_size=64),
+            block=replace(config.spec_config.block, block_size=4),
+        ),
+    )
+    draft = build_draft_model(
+        config, backend=attention_backend, device="cuda", dtype=torch.bfloat16
+    )
+    return build_objective_model(
+        draft,
+        options=dict(num_anchors=16),
+        target_head=copy.deepcopy(draft.lm_head),
+    )
+
+
+def _dspark_batch(loss_mask_device="cpu", seed=0):
+    batch = _batch(loss_mask_device)
+    generator = torch.Generator().manual_seed(seed + 10)
+    batch.tensors["target_last_hidden_states"] = torch.randn(
+        2, 256, 64, generator=generator, dtype=torch.bfloat16
+    ).cuda()
+    return TrainBatch(
+        sample_ids=batch.sample_ids,
+        strategy="dspark",
+        tensors=batch.tensors,
+        metadata=batch.metadata,
+    )
+
+
 def _micro_step(model, batch):
     forward_program(model, batch, _CTX).loss.backward()
 
@@ -128,6 +176,7 @@ class _RecordingModel(ObjectiveModel):
         draft = nn.Linear(4, 4)
         draft.config = SimpleNamespace(draft=draft_config())
         draft._no_split_modules = []
+        draft.delayed_scales = None
         super().__init__(
             draft,
             objective=None,
@@ -175,6 +224,18 @@ class TestDFlashMicroStepSyncs(unittest.TestCase):
                     _micro_step(model, batch)
                 finally:
                     torch.cuda.set_sync_debug_mode("default")
+
+    def test_dspark_micro_step_is_sync_free_with_host_loss_mask(self):
+        model = _tiny_dspark("sdpa")
+        for seed in range(2):  # compile / allocator warm-up
+            _micro_step(model, _dspark_batch("cpu", seed=seed))
+        batch = _dspark_batch("cpu", seed=2)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            _micro_step(model, batch)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
 
     def test_device_loss_mask_still_falls_back_to_a_detected_sync(self):
         model = _tiny_dflash2("sdpa", sliding=False)

@@ -227,12 +227,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def prepare_blocks_visibility(anchors, keep, padding, size, offset):
+def prepare_blocks_visibility(anchors, keep, padding, size, offset, window=None):
     """The mask `prepare_blocks` built inline before ContextBlocks existed."""
     batch, count = anchors.shape
     rows = padding.shape[1]
     context = torch.arange(rows).expand(batch, -1)
     context_visible = context[:, None, None, :] < (anchors + offset)[..., None, None]
+    if window is not None:
+        # Block-anchored: the last `window` rows before the block's context end.
+        first = (anchors + offset).clamp(0, rows) - window
+        context_visible &= context[:, None, None, :] >= first[..., None, None]
     context_visible = context_visible & padding[:, None, None, :].bool()
     context_visible = context_visible.expand(-1, -1, size, -1).reshape(batch, -1, rows)
     block_ids = torch.arange(count).repeat_interleave(size)
@@ -240,6 +244,79 @@ def prepare_blocks_visibility(anchors, keep, padding, size, offset):
     visible = torch.cat((context_visible, draft_visible), dim=-1)
     visible &= keep.repeat_interleave(size, dim=1)[..., None]
     return visible[:, None], keep.repeat_interleave(size, dim=1)
+
+
+class SharedHeadsTest(unittest.TestCase):
+    def test_one_mask_serves_every_head(self):
+        documents = torch.tensor([[0, 0, 0, 1, 1]])
+
+        def same_document_causal(b, h, q, k):
+            return (documents[b, q] == documents[b, k]) & (k <= q)
+
+        positions = torch.arange(5)[None]
+        active = torch.ones(1, 5, dtype=torch.bool)
+        shared = AttentionLayout(
+            query_positions=positions,
+            key_positions=positions,
+            visibility=same_document_causal,
+            active_queries=active,
+            shared_heads=True,
+        )
+        self.assertIsNone(shared.mask_heads(8))
+        # without the flag a mask_mod may read its head index: one mask per head
+        per_head = dataclasses.replace(shared, shared_heads=False)
+        self.assertEqual(per_head.mask_heads(8), 8)
+        mask = dense_attention_mask(
+            shared, is_causal=False, sliding_window=None, batch_size=1, num_heads=8
+        )
+        q, k = torch.arange(5)[:, None], torch.arange(5)[None]
+        self.assertEqual(mask.shape, (1, 1, 5, 5))
+        self.assertTrue(torch.equal(mask[0, 0], same_document_causal(0, 0, q, k)))
+
+    def test_shared_heads_and_sequence_inputs_contracts(self):
+        from specforge.algorithms.objectives.inputs import sequence_inputs
+        from tests.test_config.draft_fixtures import draft_config
+
+        cfg = draft_config()
+        positions = torch.arange(5)[None]
+        active = torch.ones(1, 5, dtype=torch.bool)
+        tensor_vis = torch.tril(torch.ones(5, 5, dtype=torch.bool))[None]
+
+        def mask_fn(b, h, q, k):
+            return k <= q
+
+        shared_layers = sequence_inputs(cfg, positions, mask_fn, active_queries=active)
+        self.assertTrue(shared_layers[0].attention_layout.shared_heads)
+        self.assertIsNone(shared_layers[0].attention_layout.mask_heads(8))
+
+        per_head_layers = sequence_inputs(
+            cfg, positions, mask_fn, active_queries=active, shared_heads=False
+        )
+        self.assertFalse(per_head_layers[0].attention_layout.shared_heads)
+        self.assertEqual(per_head_layers[0].attention_layout.mask_heads(8), 8)
+
+        with self.assertRaisesRegex(ValueError, "callable visibility requires"):
+            sequence_inputs(cfg, positions, mask_fn)
+        with self.assertRaisesRegex(ValueError, "derives active_queries"):
+            sequence_inputs(cfg, positions, tensor_vis, active_queries=active)
+        with self.assertRaisesRegex(ValueError, "only applies to callable"):
+            sequence_inputs(cfg, positions, tensor_vis, shared_heads=True)
+        with self.assertRaisesRegex(ValueError, "only applies to callable"):
+            AttentionLayout(
+                query_positions=positions,
+                key_positions=positions,
+                visibility=tensor_vis[:, None].expand(1, 4, 5, 5),
+                active_queries=active,
+                shared_heads=True,
+            )
+        with self.assertRaises((TypeError, ValueError)):
+            AttentionLayout(
+                query_positions=positions,
+                key_positions=positions,
+                visibility=mask_fn,
+                active_queries=active,
+                shared_heads=1,
+            )
 
 
 class ContextBlocksTest(unittest.TestCase):
@@ -258,6 +335,7 @@ class ContextBlocksTest(unittest.TestCase):
             padding = torch.arange(rows) < valid
             if trial % 4 == 0:
                 padding = torch.rand(batch, rows, generator=generator) < 0.8
+            window = (None, 1, 4, 64)[trial // 5 % 4]
             with self.subTest(trial=trial):
                 queries = (anchors[..., None] + torch.arange(size)).flatten(1)
                 blocks = ContextBlocks(
@@ -265,6 +343,7 @@ class ContextBlocksTest(unittest.TestCase):
                     context_lengths=(anchors + offset).clamp(0, rows),
                     context_valid=padding,
                     active_blocks=keep,
+                    context_window=window,
                 )
                 layout = AttentionLayout(
                     query_positions=queries,
@@ -274,7 +353,7 @@ class ContextBlocksTest(unittest.TestCase):
                     context_blocks=blocks,
                 )
                 visible, active = prepare_blocks_visibility(
-                    anchors, keep, padding, size, offset
+                    anchors, keep, padding, size, offset, window
                 )
                 self.assertIs(layout.visibility, blocks)
                 self.assertTrue(
@@ -341,6 +420,42 @@ class ContextBlocksTest(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "context_lengths"):
             dataclasses.replace(blocks, context_lengths=torch.ones(1, 2))
+        for window in (0, -1, True, 2.0):
+            with self.assertRaisesRegex(ValueError, "context_window"):
+                dataclasses.replace(blocks, context_window=window)
+        # Every slot of a block reads the same last rows; a window past the start clips.
+        windowed = dataclasses.replace(
+            blocks, context_window=2, active_blocks=torch.tensor([[True, True]])
+        )
+        self.assertEqual(
+            windowed.compute_visibility()[0, 0, :, :4].int().tolist(),
+            [[1, 0, 0, 0], [1, 0, 0, 0], [0, 1, 1, 0], [0, 1, 1, 0]],
+        )
+        # A window at or beyond context_lengths.dtype's max must not wrap in int32.
+        int32_blocks = ContextBlocks(
+            block_size=2,
+            context_lengths=torch.tensor([[1, 3]], dtype=torch.int32),
+            context_valid=torch.tensor([[True, True, True, False]]),
+            active_blocks=torch.tensor([[True, True]]),
+        )
+        full = int32_blocks.compute_visibility()
+        for huge in (torch.iinfo(torch.int32).max, torch.iinfo(torch.int32).max + 10):
+            large = dataclasses.replace(int32_blocks, context_window=huge)
+            self.assertTrue(torch.equal(large.compute_visibility(), full))
+            queries = torch.arange(4, dtype=torch.int32)[None]
+            keys = torch.arange(8, dtype=torch.int32)[None]
+            layout = AttentionLayout(
+                query_positions=queries, key_positions=keys, context_blocks=large
+            )
+            mask = create_mask(
+                layout.mask_mod(is_causal=False, sliding_window=None),
+                1,
+                None,
+                4,
+                8,
+                device=queries.device,
+            )
+            self.assertTrue(torch.equal(mask, full))
 
     def test_context_blocks_stays_lazy_until_dense_materialization(self):
         blocks = ContextBlocks(

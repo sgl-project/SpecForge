@@ -52,6 +52,9 @@ class TrainingRequirements:
     supports_sequence_parallel: bool = False
     supports_ring_sequence_parallel: bool = False
     attention_backends: frozenset[str] = frozenset({"eager", "sdpa", "flex_attention"})
+    #: Backends accepting ``training.batching=varlen``: one packed row whose
+    #: samples are isolated by sequence metadata. Empty means padded only.
+    varlen_attention_backends: frozenset[str] = frozenset()
     window_statistic: WindowStatistic | None = None
     #: Additive statistics returned in ``ObjectiveResult.statistics`` on every
     #: training forward, summed over the window and all data-parallel ranks and
@@ -117,10 +120,12 @@ class ProtocolRegistration:
     inputs: tuple[str, ...]
     provides: frozenset[str]
     trains: tuple[str, ...]
+    frozen: tuple[str, ...] = ()
     requires: frozenset[str] = frozenset()
     training: TrainingRequirements = TrainingRequirements()
     runtime_name: str | None = None  # Preserve existing data/rendezvous identifiers.
     resolve_requires: Callable | None = None
+    validate_draft: Callable | None = None
 
 
 _PROTOCOLS = {}
@@ -134,11 +139,13 @@ def register_protocol(
     inputs,
     provides,
     trains,
+    frozen=(),
     requires=(),
     default=True,
     training=TrainingRequirements(),
     runtime_name=None,
     resolve_requires=None,
+    validate_draft=None,
 ):
     """Register an algorithm objective and its training requirements.
 
@@ -174,10 +181,12 @@ def register_protocol(
             tuple(inputs),
             frozenset(provides),
             tuple(trains),
+            tuple(frozen),
             frozenset(requires),
             training,
             runtime_name,
             resolve_requires,
+            validate_draft,
         )
         if default:
             _DEFAULTS.update(dict.fromkeys(architectures, name))
@@ -197,7 +206,9 @@ class ResolvedObjective:
     statistics_settings: dict = field(default_factory=dict)
 
     def required_inputs(self, draft_config) -> tuple[str, ...]:
-        """Union protocol inputs with any active MTP conditioning inputs."""
+        """Validate protocol draft constraints and union active MTP inputs."""
+        if self.registration.validate_draft is not None:
+            self.registration.validate_draft(draft_config)
         mtp = draft_config.spec_config.mtp_conditioning
         if mtp is None:
             return self.registration.inputs
@@ -233,13 +244,14 @@ class ResolvedObjective:
 
     @property
     def frozen_parameters(self):
-        """Optional modules disabled by zero loss coefficients."""
-        return tuple(
+        """Modules frozen by the protocol or disabled by zero loss coefficients."""
+        disabled = tuple(
             module
             for key, definition in loss_definitions(self.objective).items()
             if self.losses.terms[key].coefficient == 0
             for module in definition.modules
         )
+        return tuple(dict.fromkeys(self.registration.frozen + disabled))
 
     @property
     def requires_teacher(self):
@@ -333,6 +345,7 @@ def resolve_objective(
         raise ValueError(
             f"protocol {name!r} lacks required capabilities: {sorted(missing)}"
         )
+    position_weighting.validate_losses(loss_configuration)
     entry = replace(
         entry,
         inputs=tuple(
