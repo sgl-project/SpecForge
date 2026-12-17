@@ -260,7 +260,7 @@ class CaptureObserver:
                     mtp_hidden is None
                     and frozen_mtp is not None
                     and ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
-                    and getattr(reqs[item.rid], "multimodal_inputs", None) is not None
+                    and reqs[item.rid].multimodal_inputs is not None
                 ):
                     item = dataclasses.replace(
                         item, error="frozen MTP capture supports text-only requests"
@@ -791,7 +791,7 @@ def install(scheduler) -> CaptureRuntime:
                 "disabled with --chunked-prefill-size -1; native "
                 "--enable-return-mtp-hidden-states supports contiguous chunks"
             )
-        if not getattr(scheduler, "disable_radix_cache", False):
+        if not scheduler.disable_radix_cache:
             raise RuntimeError(
                 "SPECFORGE_FROZEN_MTP_CAPTURE requires --disable-radix-cache"
             )
@@ -818,7 +818,7 @@ def install(scheduler) -> CaptureRuntime:
             model_config.model_path,
             device=model_runner.device,
             dtype=model_runner.dtype,
-            revision=getattr(model_config, "revision", None),
+            revision=model_config.revision,
             download_dir=getattr(model_runner.load_config, "download_dir", None),
         )
     model_runner.forward_observer = runtime.observer

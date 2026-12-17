@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
@@ -22,6 +23,7 @@ from specforge_sglang_capture.mtp_capture import (
     FrozenMTPCapture,
     _checkpoint_path,
     _FrozenMTPModel,
+    _TensorStore,
 )
 
 
@@ -100,6 +102,37 @@ class FrozenMTPCaptureTest(unittest.TestCase):
         for key, value in restored.model.state_dict().items():
             torch.testing.assert_close(value, model.state_dict()[key])
 
+    def test_indexed_checkpoint_opens_shards_on_demand(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_file(
+                {"model.embed_tokens.weight": torch.zeros(2, 2)},
+                str(root / "model-00001-of-00002.safetensors"),
+            )
+            save_file(
+                {"unused.weight": torch.zeros(1)},
+                str(root / "model-00002-of-00002.safetensors"),
+            )
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                            "unused.weight": "model-00002-of-00002.safetensors",
+                        }
+                    }
+                )
+            )
+            with patch(
+                "specforge_sglang_capture.mtp_capture.safe_open", wraps=safe_open
+            ) as open_shard:
+                store = _TensorStore(root)
+                open_shard.assert_not_called()
+                store.validate_unquantized({"model.embed_tokens.weight"})
+                self.assertEqual(open_shard.call_count, 1)
+                store.read("unused.weight")
+                self.assertEqual(open_shard.call_count, 2)
+
     def test_hf_checkpoint_uses_custom_download_dir(self):
         with TemporaryDirectory() as directory:
             with patch(
@@ -153,6 +186,28 @@ class FrozenMTPCaptureTest(unittest.TestCase):
                 FrozenMTPCapture.from_pretrained(
                     root, device="cpu", dtype=torch.float32
                 )
+
+    def test_unsupported_checkpoint_guards(self):
+        cases = (
+            ({"num_experts": 1}, "dense Qwen3.5/3.6"),
+            ({"mtp_use_dedicated_embeddings": True}, "dedicated MTP embeddings"),
+            (
+                {"rope_parameters": {"rope_type": "yarn", "factor": 4.0}},
+                "default native RoPE",
+            ),
+        )
+        for update, error in cases:
+            with self.subTest(update=update):
+                with TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    native_config = config().to_dict()
+                    native_config["model_type"] = "qwen3_5_text"
+                    native_config.update(update)
+                    (root / "config.json").write_text(json.dumps(native_config))
+                    with self.assertRaisesRegex(ValueError, error):
+                        FrozenMTPCapture.from_pretrained(
+                            root, device="cpu", dtype=torch.float32
+                        )
 
     def test_matches_independent_decoder_reference(self):
         torch.manual_seed(17)

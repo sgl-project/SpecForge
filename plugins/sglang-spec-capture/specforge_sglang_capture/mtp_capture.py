@@ -41,9 +41,10 @@ class _TensorStore:
                         raise ValueError(
                             f"checkpoint shard must be a file name: {filename!r}"
                         )
-                files = [
-                    root / filename for filename in dict.fromkeys(weight_map.values())
-                ]
+                for key, filename in weight_map.items():
+                    self.metadata[key] = None
+                    self.files[key] = root / filename
+                files = []
             else:
                 files = sorted(root.glob("*.safetensors"))
                 if len(files) != 1:
@@ -60,6 +61,12 @@ class _TensorStore:
         if weight_map is not None and self.metadata.keys() != weight_map.keys():
             raise ValueError("checkpoint index and shard contents differ")
 
+    def _dtype(self, key):
+        if self.metadata[key] is None:
+            with safe_open(self.files[key], framework="pt", device="cpu") as handle:
+                self.metadata[key] = handle.get_slice(key).get_dtype()
+        return self.metadata[key]
+
     def validate_unquantized(self, keys):
         for key in keys:
             if key not in self.metadata:
@@ -69,10 +76,10 @@ class _TensorStore:
                 for suffix in ("_scale", "_scale_inv")
                 if key + suffix in self.metadata
             )
-            if self.metadata[key] not in {"F64", "F32", "F16", "BF16"} or scales:
+            if self._dtype(key) not in {"F64", "F32", "F16", "BF16"} or scales:
                 raise ValueError(
                     "frozen MTP capture does not support quantized weights or "
-                    f"dequantization: {key} ({self.metadata[key]})"
+                    f"dequantization: {key} ({self._dtype(key)})"
                 )
 
     def read(self, key):
