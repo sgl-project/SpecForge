@@ -703,6 +703,21 @@ class AscendHostPublicationTest(unittest.TestCase):
                 npu_module.set_device.assert_not_called()
                 xpu_module.set_device.assert_not_called()
 
+    def test_explicit_gpu_put_skips_per_batch_env_resolution(self):
+        store = _BufferStore()
+        capture_sink = sink.SpecCaptureSink(device=torch.device("cpu"), gpu_put=False)
+        self.addCleanup(capture_sink._executor.shutdown)
+        capture_sink._store = store
+        capture_sink._put_config = types.SimpleNamespace()
+        sample = (_spec("id"), torch.ones((2, 4), dtype=torch.float32), None, None)
+        with (
+            mock.patch.dict(os.environ, {"MOONCAKE_PROTOCOL": "tcp"}, clear=True),
+            mock.patch.object(sink, "gpu_put_enabled") as probe,
+        ):
+            results = capture_sink.put_samples([sample])
+        self.assertEqual(len(results), 1)
+        probe.assert_not_called()
+
     def test_gpu_put_follows_the_model_device(self):
         env = {"MOONCAKE_PROTOCOL": "rdma", "SGLANG_SPEC_CAPTURE_GPU_PUT": "1"}
         npu = SimpleNamespace(type="npu", index=0)

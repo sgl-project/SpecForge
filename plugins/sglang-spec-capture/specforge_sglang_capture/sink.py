@@ -352,6 +352,7 @@ class SpecCaptureSink:
         *,
         aux_hidden_source: Optional[str] = None,
         device: Optional[torch.device] = None,
+        gpu_put: Optional[bool] = None,
     ) -> None:
         self.aux_layer_ids = list(aux_layer_ids) if aux_layer_ids else None
         self.aux_hidden_source = aux_hidden_source
@@ -359,6 +360,7 @@ class SpecCaptureSink:
         # remapping already applied). None means callers never learned it and
         # every platform decision falls back to environment hints.
         self.device = device
+        self.gpu_put = gpu_put
         self._store = None
         self._put_config = None
         self._nvlink: Optional[NvlinkArena] = None
@@ -575,7 +577,7 @@ class SpecCaptureSink:
 
         store = None if nvlink_enabled() else self._connect()
         timing_enabled = os.environ.get("SGLANG_SPEC_CAPTURE_TIMING", "0") == "1"
-        gpu_put = gpu_put_enabled(self.device)
+        gpu_put = gpu_put_enabled(self.device) if self.gpu_put is None else self.gpu_put
         started = time.perf_counter()
         keys: List[str] = []
         tensors: List[torch.Tensor] = []

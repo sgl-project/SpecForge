@@ -601,6 +601,7 @@ class TestInstall(unittest.TestCase):
             _, runtime = self._install(scheduler, env=env)
         self.addCleanup(runtime.sink._executor.shutdown)
         self.assertFalse(runtime.gpu_put)
+        self.assertFalse(runtime.sink.gpu_put)
         self.assertEqual(
             (runtime.sink.device.type, runtime.sink.device.index), ("npu", 1)
         )
@@ -644,6 +645,7 @@ class TestInstall(unittest.TestCase):
             _, runtime = self._install(scheduler, env=env)
         self.addCleanup(runtime.sink._executor.shutdown)
         self.assertTrue(runtime.gpu_put)
+        self.assertTrue(runtime.sink.gpu_put)
 
     def test_rocm_auto_mode_stays_on_host_publication(self):
         # ROCm also reports device.type "cuda", but torch.version.cuda is

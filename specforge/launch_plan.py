@@ -571,7 +571,16 @@ def _managed_rdma_memlock_bytes(
 
 def _mooncake_transport_env(protocol: str) -> dict[str, str]:
     # Mooncake picks NVLink over present RDMA NICs only when this is set.
-    return {"MC_FORCE_MNNVL": "1"} if protocol == "nvlink" else {}
+    if protocol == "nvlink":
+        return {"MC_FORCE_MNNVL": "1"}
+    if (
+        protocol == "tcp"
+        and _device_visibility_env_var() == "ASCEND_RT_VISIBLE_DEVICES"
+    ):
+        # mooncake-transfer-engine-npu still probes the Ascend transport on TCP
+        # unless MC_FORCE_TCP=1 forces the pure TCP transport.
+        return {"MC_FORCE_TCP": "1"}
+    return {}
 
 
 def _device_visibility_env_var() -> str:

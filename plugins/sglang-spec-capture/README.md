@@ -165,8 +165,10 @@ for a complete launch recipe.
   capture. Explicit `GPU_PUT=1` on CUDA-type devices (ROCm included) keeps its
   previous behavior.
 - With `mooncake-transfer-engine-npu`, set `MC_FORCE_TCP=1` together with
-  `MOONCAKE_PROTOCOL=tcp`. Protocol selection alone can still initialize the
-  Ascend transport and attempt host-buffer registration.
+  `MOONCAKE_PROTOCOL=tcp` when starting external capture servers by hand
+  (`specforge train` sets it automatically for managed-local and trainer roles
+  on Ascend TCP). Protocol selection alone can still initialize the Ascend
+  transport and attempt host-buffer registration.
 - The Ascend CPU-segment mount (`setup(0, 0)` +
   `allocate_and_mount_segment(size, protocol, "cpu")`) is built into the sink;
   no source patch is needed.

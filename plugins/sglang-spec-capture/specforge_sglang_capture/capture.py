@@ -771,6 +771,7 @@ def install(scheduler) -> CaptureRuntime:
             features.return_aux_hidden_state_layer_ids,
             aux_hidden_source=aux_hidden_source,
             device=device,
+            gpu_put=gpu_put,
         ),
         is_writer=get_parallel().attn_tp_rank == 0,
         gpu_put=gpu_put,
