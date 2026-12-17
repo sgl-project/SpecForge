@@ -1,13 +1,16 @@
 # coding=utf-8
 """Disaggregated FeatureStore: cross-process boundary, B5 use-after-free, B9 auth."""
 
+import os
 import tempfile
 import unittest
+from unittest import mock
 
 import torch
 
 from specforge.runtime.contracts import assert_no_tensors
 from specforge.runtime.data_plane.disaggregated import AuthPolicy, SharedDirFeatureStore
+from specforge.runtime.data_plane.feature_dataloader import FeatureDataLoader
 
 
 class _FakeClock:
@@ -74,15 +77,64 @@ class TestDisaggregatedStore(unittest.TestCase):
         with self.assertRaises(KeyError):  # old handle must not alias new data
             store.get(ref_old)
 
-    def test_clone_on_fetch_is_independent(self):
+    def test_retained_reads_are_independent(self):
+        store = SharedDirFeatureStore(self.root, retain_on_release=True)
+        ref = store.put({"x": torch.arange(4)}, sample_id="s0", metadata={})
+        first, handle = store.get(ref)
+        first["x"].zero_()
+        store.release(handle)
+        second, handle = store.get(ref)
+        torch.testing.assert_close(second["x"], torch.arange(4))
+        store.release(handle)
+
+    def test_fetched_tensors_remain_writable_after_unlink(self):
+        store = SharedDirFeatureStore(self.root, retain_on_release=False)
+        ref = store.put({"x": torch.arange(4)}, sample_id="s0", metadata={})
+        out, handle = store.get(ref)
+        store.release(handle)
+        self.assertEqual(os.listdir(store.root), [])
+        out["x"].add_(1)
+        torch.testing.assert_close(out["x"], torch.arange(1, 5))
+
+    def test_loader_uses_store_fresh_tensor_contract(self):
         store = SharedDirFeatureStore(self.root)
-        ref = store.put({"x": torch.zeros(1, 4)}, sample_id="s0", metadata={})
-        out, h = store.get(ref)
-        out["x"].add_(1.0)  # mutate the fetched copy
-        store.release(h)
-        ref2 = store.put({"x": torch.zeros(1, 4)}, sample_id="s1", metadata={})
-        out2, _ = store.get(ref2)
-        self.assertEqual(out2["x"].sum().item(), 0.0)  # store data untouched
+        self.assertIs(store.get_returns_fresh_tensors, True)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CLONE_ON_FETCH", None)
+            self.assertFalse(FeatureDataLoader(store, refs=[]).clone_on_fetch)
+
+    def test_loader_only_copies_fresh_tensors_when_requested(self):
+        class RecordingStore(SharedDirFeatureStore):
+            def get(self, *args, **kwargs):
+                tensors, handle = super().get(*args, **kwargs)
+                self.fetched = tensors["x"]
+                return tensors, handle
+
+        store = RecordingStore(self.root, retain_on_release=True)
+        ref = store.put({"x": torch.arange(4)}, sample_id="s0", metadata={})
+        for option, env, cloned in (
+            (None, None, False),
+            (True, None, True),
+            (None, "1", True),
+        ):
+            with self.subTest(option=option, env=env), mock.patch.dict(os.environ):
+                if env is None:
+                    os.environ.pop("CLONE_ON_FETCH", None)
+                else:
+                    os.environ["CLONE_ON_FETCH"] = env
+                loader = FeatureDataLoader(
+                    store,
+                    refs=[ref],
+                    clone_on_fetch=option,
+                    collate_fn=lambda rows: rows[0],
+                )
+                tensor = next(iter(loader)).tensors["x"]
+                if cloned:
+                    self.assertIsNot(tensor, store.fetched)
+                else:
+                    self.assertIs(tensor, store.fetched)
+                self.assertIs(loader.clone_on_fetch, cloned)
+                torch.testing.assert_close(tensor, store.fetched)
 
     def test_release_refcounted_last_lease_frees(self):
         store = SharedDirFeatureStore(self.root)

@@ -24,8 +24,8 @@ Contract this backend locks down:
   (``{sample_id}.g{gen}.ckpt``) published by a single atomic rename, and a
   re-``put`` removes superseded generations — so a stale ref's file is gone and
   its ``get()`` raises ``KeyError`` rather than aliasing fresh data. ``release()``
-  is generation-aware (frees only the generation its lease held); clone-on-fetch
-  is the default.
+  frees only the generation its lease held. The loader can use the returned
+  tensors directly after release.
 * **Authentication.** A missing or mismatched shared credential is
   a ``PermissionError`` at attach time and on the data path.
 """
@@ -68,6 +68,9 @@ class AuthPolicy:
 
 class SharedDirFeatureStore(FeatureStore):
     """A disaggregated ``FeatureStore`` backed by a shared directory."""
+
+    # get() clones each tensor out of load_feature_file()'s mmap before returning.
+    get_returns_fresh_tensors = True
 
     def __init__(
         self,
@@ -205,7 +208,6 @@ class SharedDirFeatureStore(FeatureStore):
             raw_key = raw_key.split("/")[-1] if "/" in raw_key else raw_key
             if raw_key not in raw:
                 raise KeyError(f"{data_path} missing key {raw_key!r} for feature {n!r}")
-            # Clone-on-fetch keeps the returned tensor independent of the store.
             out[n] = raw[raw_key].clone()
         if str(device) != "cpu":
             out = {k: v.to(device) for k, v in out.items()}
