@@ -35,12 +35,13 @@ EXPECTED = json.loads(
 
 
 @cache
-def protocol_chunk(architecture):
+def protocol_chunk(architecture, objective=None):
     """(chunk size for one batch row, whether it scales with the rows)."""
     from tests.test_algorithms.test_objective_contracts import build_runtime
     from tests.test_algorithms.test_objectives import training_batch
 
-    config, runtime = build_runtime(architecture)
+    kwargs = {"name": objective} if objective is not None else {}
+    config, runtime = build_runtime(architecture, **kwargs)
     batch = training_batch(config)
     one = runtime.objective(runtime, batch, step=0, total_steps=1).chunk_size
     if not one:
@@ -61,7 +62,7 @@ def resolved_defaults(cfg, draft):
     requirements = resolved.registration.training
     chunk = resolved.execution.chunk_size
     if chunk is None:
-        chunk, per_row = protocol_chunk(draft.architecture)
+        chunk, per_row = protocol_chunk(draft.architecture, resolved.name)
         chunk *= cfg.training.batch_size if per_row else 1
     # What Liger's SwiGLU replaces: dense FFNs and gated shared experts.
     activations = set()
@@ -107,7 +108,7 @@ def resolved_defaults(cfg, draft):
 class RecipeExecutionDefaultsTest(unittest.TestCase):
     def test_every_recipe_is_recorded(self):
         recipes = sorted(
-            str(path.relative_to(RECIPES)) for path in RECIPES.rglob("*.yaml")
+            path.relative_to(RECIPES).as_posix() for path in RECIPES.rglob("*.yaml")
         )
         self.assertEqual(recipes, sorted(EXPECTED))
 

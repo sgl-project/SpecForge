@@ -1,7 +1,5 @@
 """One-way EAGLE-4 serving export for Eagle3DraftModel configurations."""
 
-from dataclasses import asdict
-
 import torch
 
 from specforge.config.draft.attention import GQASpec
@@ -122,7 +120,8 @@ def eagle4_serving_config(config):
     if spec.retrieval_head is not None:
         result["efficient_lm_head_config"] = {
             "type": "low_rank",
-            **asdict(spec.retrieval_head),
+            "rank": spec.retrieval_head.rank,
+            "num_candidates": spec.retrieval_head.num_candidates,
         }
     return result
 
@@ -145,23 +144,16 @@ def eagle4_serving_weights(config, state):
         result[key] = value
     head = config.spec_config.retrieval_head
     if head is not None:
-        weight = result["lm_head.weight"]
-        if not torch.isfinite(weight).all():
-            raise ValueError("cannot SVD-export a non-finite head")
-        svd_device = (
-            weight.device
-            if weight.is_cuda
-            else ("cuda" if torch.cuda.is_available() else "cpu")
+        from specforge.modeling.draft.models.eagle3 import (
+            RETRIEVAL_FACTOR_KEYS,
+            compute_retrieval_svd,
         )
-        u, singular, vh = torch.linalg.svd(
-            weight.to(device=svd_device, dtype=torch.float32), full_matrices=False
-        )
-        result["efficient_lm_head.weight"] = (
-            (u[:, : head.rank] * singular[: head.rank])
-            .to(device=weight.device, dtype=weight.dtype)
-            .contiguous()
-        )
-        result["efficient_lm_head_down_proj.weight"] = (
-            vh[: head.rank].to(device=weight.device, dtype=weight.dtype).contiguous()
-        )
+
+        if head.learned:
+            if not RETRIEVAL_FACTOR_KEYS <= result.keys():
+                raise ValueError("learned retrieval_head export requires both factors")
+            return result
+        up, down = compute_retrieval_svd(result["lm_head.weight"], head.rank)
+        result["efficient_lm_head.weight"] = up
+        result["efficient_lm_head_down_proj.weight"] = down
     return result

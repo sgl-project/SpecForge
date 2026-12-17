@@ -32,7 +32,19 @@ from tests.test_modeling.test_canonical_eagle3 import install_mapping
 
 
 def build_runtime(architecture, *, dtype=None, **selection):
-    config = next(c for c in configurations() if c.architecture == architecture)
+    if selection.get("name") == "eagle4_candidates":
+        from tests.test_modeling.test_canonical_eagle4 import eagle4_style_config
+
+        config = eagle4_style_config()
+        config = replace(
+            config,
+            spec_config=replace(
+                config.spec_config,
+                retrieval_head=replace(config.spec_config.retrieval_head, learned=True),
+            ),
+        )
+    else:
+        config = next(c for c in configurations() if c.architecture == architecture)
     torch.manual_seed(0)
     model = build_draft_model(config, **({"dtype": dtype} if dtype else {}))
     if hasattr(model, "vocabulary"):
