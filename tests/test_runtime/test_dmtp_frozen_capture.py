@@ -3,6 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import save_file
@@ -17,7 +18,11 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "plugins/sglang-spec-capture")
 )
-from specforge_sglang_capture.mtp_capture import FrozenMTPCapture, _FrozenMTPModel
+from specforge_sglang_capture.mtp_capture import (
+    FrozenMTPCapture,
+    _checkpoint_path,
+    _FrozenMTPModel,
+)
 
 
 def config():
@@ -94,6 +99,48 @@ class FrozenMTPCaptureTest(unittest.TestCase):
             )
         for key, value in restored.model.state_dict().items():
             torch.testing.assert_close(value, model.state_dict()[key])
+
+    def test_hf_checkpoint_uses_custom_download_dir(self):
+        with TemporaryDirectory() as directory:
+            with patch(
+                "huggingface_hub.snapshot_download", return_value=directory
+            ) as download:
+                self.assertEqual(
+                    _checkpoint_path("org/target", "test-revision", "/custom/hf-cache"),
+                    Path(directory),
+                )
+            download.assert_called_once_with(
+                "org/target",
+                revision="test-revision",
+                cache_dir="/custom/hf-cache",
+                allow_patterns=["*.safetensors", "*.safetensors.index.json"],
+            )
+
+    def test_quantized_mtp_checkpoint_is_rejected(self):
+        model = _FrozenMTPModel(config())
+        original = {
+            key: value.detach().clone() for key, value in model.state_dict().items()
+        }
+        for with_scale in (False, True):
+            with self.subTest(with_scale=with_scale):
+                weights = dict(original)
+                weights["model.embed_tokens.weight"] = weights.pop(
+                    "embed_tokens.weight"
+                )
+                if with_scale:
+                    weights["mtp.fc.weight_scale"] = torch.ones(1)
+                else:
+                    weights["mtp.fc.weight"] = weights["mtp.fc.weight"].to(torch.int8)
+                with TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    native_config = config().to_dict()
+                    native_config["model_type"] = "qwen3_5_text"
+                    (root / "config.json").write_text(json.dumps(native_config))
+                    save_file(weights, str(root / "model.safetensors"))
+                    with self.assertRaisesRegex(ValueError, "quantized weights"):
+                        FrozenMTPCapture.from_pretrained(
+                            root, device="cpu", dtype=torch.float32
+                        )
 
     def test_non_mtp_checkpoint_fails_during_config_validation(self):
         with TemporaryDirectory() as directory:

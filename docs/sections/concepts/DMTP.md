@@ -217,28 +217,45 @@ pageable host receive buffers over TCP. Keep the control and consumer-state
 directories on local POSIX storage.
 
 For an Ascend SGLang build without `--enable-return-mtp-hidden-states`, put
-`plugins/sglang-spec-capture` on the server's `PYTHONPATH`. Then replace that
-flag in the launch above with:
+`plugins/sglang-spec-capture` on the server's `PYTHONPATH` and set:
 
 ```bash
 export SPECFORGE_FROZEN_MTP_CAPTURE=1
 export MC_FORCE_TCP=1
 ```
 
-Add `--device npu --dtype bfloat16 --attention-backend ascend
---mamba-ssm-dtype bfloat16 --disable-cuda-graph` to the server command, then run
-`specforge train` with that configuration. The fallback reads the local path or
-HF repo ID passed to `--model-path`; native MTP output takes priority when
-available.
+The validated single-rank 910B3 setup uses Qwen3.5-4B. With the common Mooncake
+environment above, this is the corresponding fallback server command:
 
-The validated single-rank 910B3 setup uses Qwen3.5-4B. The fallback loads an
-unsharded embedding and one MTP layer on the writer rank after SGLang has sized
-its static memory pool. For 27B or multi-rank TP, lower `--mem-fraction-static`
-as needed and validate the per-rank memory headroom before running training.
-The frozen fallback supports text-only, dense Qwen3.5/3.6 checkpoints with one
-native MTP layer and default RoPE; it requires unchunked prefill and disabled
-RadixCache. BF16 GDN state is needed on 910B3; validate numerical parity before
-changing it.
+```bash
+python -m sglang.launch_server \
+  --model-path /path/to/Qwen3.5-4B \
+  --device npu --dtype bfloat16 --tp-size 1 \
+  --attention-backend ascend --mamba-ssm-dtype bfloat16 \
+  --skip-tokenizer-init --disable-cuda-graph \
+  --speculative-algorithm DFLASH \
+  --enable-return-aux-hidden-states \
+  --return-aux-hidden-state-layer-ids 1 8 15 22 29 \
+  --return-hidden-states-mode full \
+  --disable-radix-cache --chunked-prefill-size -1 \
+  --mem-fraction-static 0.3 --max-total-tokens 2048 \
+  --context-length 1024 --max-running-requests 1 \
+  --host 127.0.0.1 --port 30000
+```
+
+Run `specforge train` with the matching 4B DMTP configuration. For an external
+SGLang capture server, set `--context-length` to at least `data.max_length + 7`;
+the example above supports `data.max_length` up to 1017. The fallback reads the
+local path or HF repo ID passed to `--model-path` and honors SGLang's
+`--download-dir`; native MTP output takes priority when available.
+
+The fallback loads an unsharded embedding and one MTP layer on the writer rank
+after SGLang has sized its static memory pool. For 27B or multi-rank TP, lower
+`--mem-fraction-static` as needed and validate the per-rank memory headroom
+before running training. The frozen fallback supports text-only, unquantized,
+dense Qwen3.5/3.6 checkpoints with one native MTP layer and default RoPE; it
+requires unchunked prefill and disabled RadixCache. BF16 GDN state is needed on
+910B3; validate numerical parity before changing it.
 
 ### Offline preparation and training
 

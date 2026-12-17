@@ -16,7 +16,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 
 class _TensorStore:
     def __init__(self, path):
-        self.metadata = set()
+        self.metadata = {}
         self.files = {}
         root = Path(path)
         weight_map = None
@@ -55,10 +55,25 @@ class _TensorStore:
                 for key in handle.keys():
                     if key in self.metadata:
                         raise ValueError(f"duplicate checkpoint tensor: {key}")
-                    self.metadata.add(key)
+                    self.metadata[key] = handle.get_slice(key).get_dtype()
                     self.files[key] = file
-        if weight_map is not None and self.metadata != weight_map.keys():
+        if weight_map is not None and self.metadata.keys() != weight_map.keys():
             raise ValueError("checkpoint index and shard contents differ")
+
+    def validate_unquantized(self, keys):
+        for key in keys:
+            if key not in self.metadata:
+                raise ValueError(f"checkpoint is missing required MTP tensor: {key}")
+            scales = tuple(
+                key + suffix
+                for suffix in ("_scale", "_scale_inv")
+                if key + suffix in self.metadata
+            )
+            if self.metadata[key] not in {"F64", "F32", "F16", "BF16"} or scales:
+                raise ValueError(
+                    "frozen MTP capture does not support quantized weights or "
+                    f"dequantization: {key} ({self.metadata[key]})"
+                )
 
     def read(self, key):
         if key not in self.files:
@@ -67,7 +82,7 @@ class _TensorStore:
             return handle.get_tensor(key)
 
 
-def _checkpoint_path(path, revision):
+def _checkpoint_path(path, revision, download_dir):
     root = Path(path).expanduser()
     if root.exists():
         return root
@@ -77,6 +92,7 @@ def _checkpoint_path(path, revision):
         snapshot_download(
             path,
             revision=revision,
+            cache_dir=download_dir,
             allow_patterns=["*.safetensors", "*.safetensors.index.json"],
         )
     )
@@ -123,9 +139,9 @@ class FrozenMTPCapture:
         self.model = model.eval().requires_grad_(False)
 
     @classmethod
-    def from_pretrained(cls, path, *, device, dtype, revision=None):
+    def from_pretrained(cls, path, *, device, dtype, revision=None, download_dir=None):
         native = AutoConfig.from_pretrained(
-            path, revision=revision, trust_remote_code=False
+            path, revision=revision, cache_dir=download_dir, trust_remote_code=False
         )
         text = getattr(native, "text_config", native)
         if text.model_type != "qwen3_5_text" or getattr(text, "num_experts", 0):
@@ -145,7 +161,7 @@ class FrozenMTPCapture:
         text._attn_implementation = "sdpa"
         with torch.device("meta"):
             model = _FrozenMTPModel(text)
-        store = _TensorStore(_checkpoint_path(path, revision))
+        store = _TensorStore(_checkpoint_path(path, revision, download_dir))
         embedding_key = next(
             (
                 key
@@ -160,6 +176,7 @@ class FrozenMTPCapture:
         if embedding_key is None:
             raise KeyError(f"no shared target embedding found in {path}")
         wanted = set(model.state_dict()) - {"embed_tokens.weight"}
+        store.validate_unquantized(wanted | {embedding_key})
         weights = {key: store.read(key) for key in wanted | {embedding_key}}
         weights["embed_tokens.weight"] = weights.pop(embedding_key)
         model.load_state_dict(weights, strict=True, assign=True)

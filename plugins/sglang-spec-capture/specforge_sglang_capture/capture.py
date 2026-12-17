@@ -819,6 +819,7 @@ def install(scheduler) -> CaptureRuntime:
             device=model_runner.device,
             dtype=model_runner.dtype,
             revision=getattr(model_config, "revision", None),
+            download_dir=getattr(model_runner.load_config, "download_dir", None),
         )
     model_runner.forward_observer = runtime.observer
     scheduler.output_streamer.spec_capture_results = runtime.results

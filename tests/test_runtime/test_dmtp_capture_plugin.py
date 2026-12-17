@@ -82,6 +82,7 @@ class _InstallRunner:
         self.model_config = SimpleNamespace(
             model_path="org/target", revision="test-revision"
         )
+        self.load_config = SimpleNamespace(download_dir="/custom/hf-cache")
         self.device = "cpu"
         self.dtype = torch.float32
 
@@ -297,6 +298,7 @@ class DMTPCapturePluginTest(unittest.TestCase):
                             device="cpu",
                             dtype=torch.float32,
                             revision="test-revision",
+                            download_dir="/custom/hf-cache",
                         )
                         self.assertIsNotNone(rt.mtp_capture)
                     else:
