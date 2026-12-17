@@ -46,11 +46,17 @@ def strip_reasoning(output: str, prompt: str = "") -> str:
     rejected choice as the answer.  Text after the last ``</think>`` is the
     answer; a reply whose reasoning never closed (``<think>`` in the reply or
     left open at the end of ``prompt``) has no answer and maps to ``""``.
+
+    Some exports (e.g. the Qwen4 chat template) pre-open ``<think>`` in the
+    prompt but the model then answers directly without emitting the opening
+    tag or the closing tag.  Such a reply carries the answer verbatim and must
+    be kept, not discarded; only a reply that actually contains ``<think>``
+    (reasoning began, never closed) has no answer.
     """
     close = output.rfind(_THINK_CLOSE)
     if close >= 0:
         return output[close + len(_THINK_CLOSE) :].lstrip()
-    if _THINK_OPEN in output or prompt.rfind(_THINK_OPEN) > prompt.rfind(_THINK_CLOSE):
+    if _THINK_OPEN in output:
         return ""
     return output
 

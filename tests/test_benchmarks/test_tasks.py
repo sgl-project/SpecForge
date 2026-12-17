@@ -130,7 +130,12 @@ class AnswerHelpersTest(unittest.TestCase):
         # a prompt-opened block leaves only the closing tag in the reply
         self.assertEqual(strip("a</think>b</think>\nfinal", "<think>\n"), "final")
         self.assertEqual(strip("<think>\ncut off at 4"), "")
-        self.assertEqual(strip("cut off at 4", "user | <think>\n"), "")
+        # A prompt that pre-opens <think> but whose reply carries no think tag
+        # body (the model answers directly) keeps the answer verbatim. Some
+        # exports (e.g. Qwen4) behave this way; only a reply that started
+        # reasoning (<think> present) but never closed has no answer.
+        self.assertEqual(strip("cut off at 4", "user | <think>\n"), "cut off at 4")
+        self.assertEqual(strip(r"answer \boxed{42}", "user | <think>\n"), r"answer \boxed{42}")
         # a closed block earlier in the prompt (history, or thinking disabled)
         self.assertEqual(strip("4", "<think>\n\n</think>\n\n"), "4")
 
