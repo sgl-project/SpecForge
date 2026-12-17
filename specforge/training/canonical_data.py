@@ -290,7 +290,7 @@ def build_reader(hidden_states_path, *, strategy, keys, **kwargs):
         optional_features=(
             ("lengths", "attention_mask", "position_ids")
             if strategy == "eagle3"
-            else ("lengths",)
+            else ("lengths", "attention_mask")
         ),
         target_repr="hidden_state" if "target_last_hidden_states" in keys else None,
         **kwargs,
