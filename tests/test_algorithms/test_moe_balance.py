@@ -381,60 +381,63 @@ class MoEBalanceTest(unittest.TestCase):
                     any("chunking is disabled" in str(w.message) for w in caught)
                 )
                 aux_num, aux_den = result.ratios["moe_balance"]
-                expected_den = (
-                    torch.ones(())
-                    if config.architecture == "DSparkDraftModel"
-                    else result.denominator.detach()
-                )
-                torch.testing.assert_close(aux_den, expected_den)
+                torch.testing.assert_close(aux_den, result.denominator.detach())
                 aux_val = aux_num / aux_den
                 self.assertGreater(aux_val.item(), 0.0)
                 torch.testing.assert_close(
                     result.loss, base_result.loss + coef * aux_val
                 )
+                self.assertEqual(result.terms, ())
                 self.assertIn(EXPERT_COUNTS, result.statistics)
+                # Direct execute_batch callers get the exact same folded result,
+                # and global_microbatch still appends aux terms when requested.
+                torch.manual_seed(3)
+                prepared = balanced.objective(balanced, batch)
+                direct = execute_batch(
+                    prepared, None, balanced.weighting, training=True
+                )
+                torch.testing.assert_close(direct.loss, result.loss)
+                self.assertEqual(direct.terms, ())
+                torch.testing.assert_close(direct.ratios["moe_balance"][0], aux_num)
                 if config.architecture == "DSparkDraftModel":
-                    self.assertEqual(len(result.terms), 3)
+                    micro = execute_batch(
+                        replace(prepared, reduction="global_microbatch"),
+                        None,
+                        balanced.weighting,
+                        training=True,
+                    )
+                    self.assertEqual(len(micro.terms), 3)
+                    torch.testing.assert_close(micro.loss, result.loss)
                     torch.testing.assert_close(
-                        sum(c * n / d for c, n, d in result.terms),
-                        result.loss,
+                        sum(c * n / d for c, n, d in micro.terms),
+                        micro.loss,
                         rtol=0,
                         atol=0,
                     )
-                    # Direct execute_batch callers get the exact same folded result.
-                    torch.manual_seed(3)
-                    prepared = balanced.objective(balanced, batch)
-                    direct = execute_batch(
-                        prepared, None, balanced.weighting, training=True
-                    )
-                    torch.testing.assert_close(direct.loss, result.loss)
-                    self.assertEqual(len(direct.terms), 3)
-                    torch.testing.assert_close(direct.ratios["moe_balance"][0], aux_num)
-                else:
-                    # D-PACE chain weighting still composes cleanly with aux losses.
-                    dpace_plain = build_objective_model(
-                        model,
-                        options={"num_anchors": 2},
-                        target_head=head,
-                        weighting={"kind": "dpace"},
-                    )
-                    dpace_bal = build_objective_model(
-                        model,
-                        options={"num_anchors": 2},
-                        target_head=head,
-                        weighting={"kind": "dpace"},
-                        loss={"terms": {"moe_balance": {"coefficient": coef}}},
-                    )
-                    torch.manual_seed(3)
-                    dp_base = dpace_plain(batch, step=0, total_steps=4)
-                    torch.manual_seed(3)
-                    dp_res = dpace_bal(batch, step=0, total_steps=4)
-                    dp_num, dp_den = dp_res.ratios["moe_balance"]
-                    torch.testing.assert_close(dp_den, dp_res.denominator.detach())
-                    torch.testing.assert_close(
-                        dp_res.loss,
-                        dp_base.loss + coef * (dp_num / dp_den),
-                    )
+                # D-PACE chain weighting composes cleanly with aux losses on both.
+                dpace_plain = build_objective_model(
+                    model,
+                    options={"num_anchors": 2},
+                    target_head=head,
+                    weighting={"kind": "dpace"},
+                )
+                dpace_bal = build_objective_model(
+                    model,
+                    options={"num_anchors": 2},
+                    target_head=head,
+                    weighting={"kind": "dpace"},
+                    loss={"terms": {"moe_balance": {"coefficient": coef}}},
+                )
+                torch.manual_seed(3)
+                dp_base = dpace_plain(batch, step=0, total_steps=4)
+                torch.manual_seed(3)
+                dp_res = dpace_bal(batch, step=0, total_steps=4)
+                dp_num, dp_den = dp_res.ratios["moe_balance"]
+                torch.testing.assert_close(dp_den, dp_res.denominator.detach())
+                torch.testing.assert_close(
+                    dp_res.loss,
+                    dp_base.loss + coef * (dp_num / dp_den),
+                )
                 # Eval keeps aux loss & ratio without emitting after-step statistics.
                 balanced.eval()
                 plain.eval()

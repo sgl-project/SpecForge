@@ -27,7 +27,6 @@ from .dflash import COMMON_MODULES
         attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
         capture_method="dspark",
         dataloader_workers=8,
-        reduction="microbatch",
     ),
     requires=("teacher_logits",),
     architectures=("DSparkDraftModel",),
@@ -147,7 +146,6 @@ class DSparkObjective:
             (predictions,),
             aux_losses=aux_losses,
             statistics=statistics,
-            reduction="global_microbatch",
             diagnostics=prediction_diagnostics(
                 runtime,
                 predictions,

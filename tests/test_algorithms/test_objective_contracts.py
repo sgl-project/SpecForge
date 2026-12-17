@@ -709,39 +709,162 @@ class ObjectiveContractTest(unittest.TestCase):
         self.assertEqual(dflash.replay_arguments({}), {})
         self.assertEqual(dflash.replay_arguments({}, prepass=True), {})
 
-    def test_dspark_returns_a_per_microbatch_mean(self):
-        """Microbatches are averaged as means, like main, not pooled by token."""
+    def test_dspark_exports_window_loss_terms_without_microstep_collectives(self):
+        """DSpark pools token denominators once per optimizer window, like DFlash."""
         config, runtime = build_runtime("DSparkDraftModel")
         batch = training_batch(config)
-        torch.manual_seed(3)
-        result = runtime(batch, step=0, total_steps=1)
-        self.assertEqual(result.denominator.item(), 1)
-        torch.testing.assert_close(result.loss, result.numerator)
-        # A training call also hands every term to the runner, which pools
-        # each denominator over the ranks; on one rank that is this loss.
-        self.assertEqual(runtime.registration.training.reduction, "microbatch")
-        self.assertEqual(len(result.terms), 2)
-        self.assertTrue(all(not d.requires_grad for _, _, d in result.terms))
+        with patch(
+            "torch.distributed.all_reduce",
+            side_effect=AssertionError("micro-step forward must not all_reduce"),
+        ):
+            torch.manual_seed(3)
+            result = runtime(batch, step=0, total_steps=1)
+        self.assertEqual(runtime.registration.training.reduction, "window")
+        self.assertEqual(result.terms, ())
+        self.assertGreater(result.denominator.item(), 1)
+        self.assertFalse(result.denominator.requires_grad)
         torch.testing.assert_close(
-            sum(c * n / d for c, n, d in result.terms), result.loss, rtol=0, atol=0
+            result.numerator / result.denominator, result.loss, rtol=0, atol=0
         )
+
+        # A rank with zero supervised tokens in one micro-step stays finite;
+        # only the reduced optimizer-window denominator must be positive.
+        empty_raw = {
+            k: v
+            for k, v in batch.items()
+            if k not in ("anchors", "anchor_keep", "anchor_capacity")
+        }
+        empty_raw["loss_mask"] = torch.zeros_like(batch["loss_mask"])
+        empty_batch = {
+            **empty_raw,
+            **runtime.host_inputs(empty_raw, sample_ids=["s0"], epoch=0),
+        }
+        runtime.zero_grad(set_to_none=True)
+        empty_result = runtime(empty_batch, step=0, total_steps=1)
+        self.assertEqual(empty_result.denominator.item(), 0)
+        self.assertEqual(empty_result.numerator.item(), 0)
+        self.assertEqual(empty_result.loss.item(), 0)
+        empty_result.numerator.backward()
+        self.assertTrue(
+            all(
+                torch.isfinite(param.grad).all()
+                for param in runtime.draft_model.parameters()
+                if param.grad is not None
+            )
+        )
+
         # A protocol whose batches contradict its declaration is refused where
         # both are in hand, in evaluation as well.
         registration = runtime.registration
         runtime.registration = replace(
-            registration, training=replace(registration.training, reduction="window")
+            registration,
+            training=replace(registration.training, reduction="microbatch"),
         )
         for mode in (runtime.train, runtime.eval):
             mode()
             with self.assertRaisesRegex(
-                ValueError, "declares the 'window' reduction and returned a 'global_"
+                ValueError,
+                "declares the 'microbatch' reduction and returned a 'tokens'",
             ):
                 runtime(batch, step=0, total_steps=1)
         runtime.registration = registration
-        # Outside training every term is normalized on its own rank.
         runtime.eval()
         torch.manual_seed(3)
         with torch.no_grad():
             evaluated = runtime(batch, step=0, total_steps=1)
         self.assertEqual(evaluated.terms, ())
-        self.assertEqual(evaluated.denominator.item(), 1)
+        self.assertEqual(evaluated.denominator.item(), result.denominator.item())
+
+    def test_dspark_runner_normalizes_by_optimizer_window_token_count(self):
+        import copy
+
+        from specforge.runtime.contracts import TrainBatch
+        from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
+        from specforge.training.contracts import EPOCH_METADATA_KEY, StepContext
+        from specforge.training.program import program_spec
+        from specforge.training.runner import DataParallelRunner
+
+        config, trained = build_runtime(
+            "DSparkDraftModel", dtype=torch.float64, options={"num_anchors": 4}
+        )
+        trained.anchor_sampling = "host"
+        reference = copy.deepcopy(trained)
+        backend = FSDPTrainingBackend(
+            ParallelConfig(),
+            optimizer_factory=lambda module: torch.optim.SGD(
+                [p for p in module.parameters() if p.requires_grad], lr=1.0
+            ),
+        )
+        backend.prepare_model(trained, wrap=False)
+        runner = DataParallelRunner(trained, backend, program_spec(trained))
+
+        dense_tensors = {
+            k: (v.double() if v.is_floating_point() else v.clone())
+            for k, v in training_batch(config).items()
+            if k not in ("anchors", "anchor_keep")
+        }
+        sparse_tensors = {k: v.clone() for k, v in dense_tensors.items()}
+        sparse_tensors["loss_mask"][:, 4:] = 0
+
+        ctx = StepContext(global_step=0, total_steps=10, accumulation_steps=2)
+        initial_weights = {
+            name: param.detach().clone()
+            for name, param in trained.draft_model.named_parameters()
+            if param.requires_grad
+        }
+        with (
+            patch("torch.distributed.is_available", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_world_size", return_value=1),
+            patch("torch.distributed.all_reduce") as mocked_reduce,
+        ):
+            self.assertIsNone(
+                runner.forward_backward(
+                    TrainBatch(
+                        ["s0"],
+                        "dspark",
+                        dense_tensors,
+                        metadata={EPOCH_METADATA_KEY: 0},
+                    ),
+                    ctx,
+                    is_boundary=False,
+                )
+            )
+            self.assertEqual(mocked_reduce.call_count, 0)
+            pending = runner.forward_backward(
+                TrainBatch(
+                    ["s1"],
+                    "dspark",
+                    sparse_tensors,
+                    metadata={EPOCH_METADATA_KEY: 0},
+                ),
+                ctx,
+                is_boundary=True,
+            )
+            self.assertIsNotNone(pending)
+            runner.apply_step(pending)
+
+        numerators, denominators = [], []
+        for index, raw in enumerate((dense_tensors, sparse_tensors)):
+            prepared = {
+                **raw,
+                **reference.host_inputs(raw, sample_ids=[f"s{index}"], epoch=0),
+            }
+            out = reference(
+                prepared, step=0, total_steps=10, collect_detailed_metrics=True
+            )
+            numerators.append(out.numerator)
+            denominators.append(out.denominator)
+        self.assertNotEqual(denominators[0].item(), denominators[1].item())
+        (sum(numerators) / sum(denominators)).backward()
+
+        for name, ref_param in reference.draft_model.named_parameters():
+            if not ref_param.requires_grad:
+                continue
+            actual_grad = (
+                initial_weights[name]
+                - dict(trained.draft_model.named_parameters())[name].detach()
+            )
+            torch.testing.assert_close(
+                actual_grad, ref_param.grad, rtol=1e-6, atol=1e-7, msg=name
+            )

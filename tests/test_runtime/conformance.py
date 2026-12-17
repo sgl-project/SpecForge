@@ -57,7 +57,6 @@ from tests.test_runtime.trajectories import Case, differences
 # The architecture whose objective makes each declaration.
 DECLARATIONS = {
     "reduction: window": "DFlashDraftModel",
-    "reduction: microbatch": "DSparkDraftModel",
     "statistic: replay": "DSpineDraftModel",
     "evaluation diagnostics": "Eagle3DraftModel",
 }
