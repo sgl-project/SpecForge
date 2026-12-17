@@ -332,6 +332,49 @@ class BlockDiagnosticsTest(unittest.TestCase):
                     self.assertEqual(count.shape, nonempty_sums[name].shape)
                     self.assertEqual(count.sum().item(), 0.0, name)
 
+    def test_dspark_reuses_vocabulary_distance(self):
+        class VocabularySubtractions(TorchDispatchMode):
+            count = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func is torch.ops.aten.sub.Tensor and args[0].shape == logits.shape:
+                    self.count += 1
+                return func(*args, **(kwargs or {}))
+
+        for units in (0, 3):
+            for confidence in (False, True):
+                with self.subTest(units=units, confidence=confidence):
+                    # Uniform draft vs. one-hot teacher gives L1 = 7/4 and acceptance = 1/8.
+                    logits = torch.zeros(units, 2, 8)
+                    teacher = torch.full_like(logits, -torch.inf)
+                    teacher[..., 0] = 0
+                    labels = torch.zeros(units, 2, dtype=torch.long)
+                    weights = torch.ones(units, 2)
+                    outputs = {"logits": logits}
+                    if confidence:
+                        outputs["confidence_scores"] = torch.zeros_like(weights)
+                    with VocabularySubtractions() as trace:
+                        ratios, ids = dspark_measure(
+                            outputs, labels, weights, teacher, weights
+                        )
+
+                    count = 2 * units
+                    expected = {
+                        "l1_loss": (count * 1.75, count),
+                        "tau_probabilistic": (units * (1 + 1 / 8 + 1 / 64), units),
+                    }
+                    if confidence:
+                        expected["confidence_abs_error"] = (count * 0.375, count)
+                    self.assertEqual("confidence_loss" in ratios, confidence)
+                    for key, pair in expected.items():
+                        torch.testing.assert_close(
+                            torch.stack(ratios[key]), torch.tensor(pair), atol=0, rtol=0
+                        )
+                    torch.testing.assert_close(
+                        ids["dspark/hard_label"], labels, atol=0, rtol=0
+                    )
+                    self.assertEqual(trace.count, 1)
+
     def test_zero_unit_prediction_diagnostics(self):
         for architecture, weighting, prefix, plan, measure_fn, slots in (
             (

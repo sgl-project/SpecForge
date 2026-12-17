@@ -37,8 +37,8 @@ def measure(
     }
     if teacher is not None:
         target = teacher[..., pred_slice, :].float().softmax(-1)
-        acceptance = (1 - (probabilities - target).abs().sum(-1) / 2).clamp(0, 1)
         distance = (probabilities - target).abs().sum(-1)
+        acceptance = (1 - distance / 2).clamp(0, 1)
         ratios["l1_loss"] = ((distance * weights).sum(), weights.sum())
         confidence = outputs.get("confidence_scores")
         if confidence is not None:
