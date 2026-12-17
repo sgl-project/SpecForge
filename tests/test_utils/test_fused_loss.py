@@ -20,7 +20,7 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import DEFAULT, MagicMock, call, patch
 
 import torch
 
@@ -93,27 +93,56 @@ def _assert_fused_matches_eager(
 
 class TestFusedLoss(unittest.TestCase):
     def test_launch_loss_grid(self):
-        class RecordingKernel:
-            def __getitem__(self, grid):
-                def launch(x, *, ROW_START):
-                    launches.append((grid[0], ROW_START))
-
-                return launch
-
         for device, rows, expected in (
             ("npu", 0, []),
             ("npu", 65535, [(65535, 0)]),
             ("npu", 65536, [(65535, 0), (1, 65535)]),
             ("npu", 65537, [(65535, 0), (2, 65535)]),
+            ("cuda", 0, []),
             ("cuda", 65536, [(65536, 0)]),
         ):
             with self.subTest(device=device, rows=rows):
-                launches = []
                 logits = SimpleNamespace(
                     shape=(rows, 64), device=SimpleNamespace(type=device)
                 )
-                fused_loss._launch_loss(RecordingKernel(), logits)
-                self.assertEqual(launches, expected)
+                buffer = object()
+                kernel = MagicMock()
+                fused_loss._launch_loss(kernel, logits, buffer)
+                self.assertEqual(
+                    kernel.__getitem__.call_args_list,
+                    [call((size,)) for size, _ in expected],
+                )
+                self.assertEqual(
+                    kernel.__getitem__.return_value.call_args_list,
+                    [call(logits, buffer, ROW_START=start) for _, start in expected],
+                )
+
+    def test_empty_fused_loss_forward_and_backward(self):
+        for name, op in (
+            ("kl_div", fused_loss._OP_KL),
+            ("soft_ce", fused_loss._OP_SOFT_CE),
+        ):
+            with (
+                self.subTest(op=name),
+                patch.multiple(
+                    fused_loss,
+                    loss_forward_kernel=DEFAULT,
+                    loss_backward_kernel=DEFAULT,
+                ) as kernels,
+            ):
+                logits = torch.empty(1, 0, 64, requires_grad=True)
+                targets = torch.empty_like(logits, requires_grad=True)
+                loss = fused_loss._FusedLoss.apply(
+                    logits, targets, getattr(op, "value", op)
+                )
+
+                self.assertEqual(loss.shape, (1, 0))
+                self.assertEqual(loss.dtype, torch.float32)
+                loss.sum().backward()
+                self.assertEqual(logits.grad.shape, logits.shape)
+                self.assertIsNone(targets.grad)
+                self.assertEqual(kernels["loss_forward_kernel"].mock_calls, [])
+                self.assertEqual(kernels["loss_backward_kernel"].mock_calls, [])
 
     @requires_fused
     def test_fused_loss_across_grid_boundary(self):
