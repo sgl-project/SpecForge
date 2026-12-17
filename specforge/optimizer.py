@@ -6,6 +6,7 @@ import logging
 import math
 from dataclasses import dataclass
 from typing import (
+    AbstractSet,
     Any,
     Callable,
     Dict,
@@ -187,20 +188,58 @@ def _fsdp1_param_ndims(module: nn.Module) -> Dict[int, int]:
 
 _PARAM_WRAPPER_SEGMENTS = frozenset({"_fsdp_wrapped_module", "_orig_mod", "module"})
 
-_NO_DECAY_EXACT_LEAVES = frozenset({"base_kernel", "bias"})
+_NO_DECAY_EXACT_LEAVES = frozenset({"base_kernel", "bias", "mask_hidden"})
 
-_NO_DECAY_EXACT_SEGMENTS = frozenset({"embed_tokens", "lm_head"})
+_NO_DECAY_EXACT_OWNERS = frozenset({"embed_tokens", "markov_w1"})
 
-_NO_DECAY_SEGMENT_SUFFIXES = (
+_NO_DECAY_LEAF_SUFFIXES = (
     "codebook",
     "codebooks",
     "embedding",
     "embeddings",
 )
 
+_NO_DECAY_OWNER_SUFFIXES = (
+    *_NO_DECAY_LEAF_SUFFIXES,
+    "lm_head",
+)
+
+_NO_DECAY_MODULE_TYPES: Tuple[type[nn.Module], ...] = tuple(
+    cls
+    for cls in (
+        nn.Embedding,
+        nn.EmbeddingBag,
+        nn.LayerNorm,
+        nn.GroupNorm,
+        nn.modules.batchnorm._NormBase,
+        getattr(nn, "RMSNorm", None),
+    )
+    if cls is not None
+)
+
+
+def _module_no_decay_param_ids(module: nn.Module) -> frozenset[int]:
+    """Collect parameter ids owned directly by embedding or norm modules."""
+    return frozenset(
+        id(param)
+        for submodule in module.modules()
+        if isinstance(submodule, _NO_DECAY_MODULE_TYPES)
+        for param in submodule.parameters(recurse=False)
+    )
+
+
+def _matches_suffix(segment: str, suffixes: Sequence[str]) -> bool:
+    return any(
+        segment == suffix or segment.endswith(f"_{suffix}") for suffix in suffixes
+    )
+
+
+def _is_norm_segment(segment: str) -> bool:
+    return segment.rstrip("0123456789").endswith("norm")
+
 
 def _is_no_decay_norm_or_embedding(name: str, ndim: int) -> bool:
-    """Return True for <2-D tensors, biases, norms, token tables, and conv base kernels."""
+    """Return True for <2-D tensors, biases, norms, token tables, conv base kernels, and broadcast masks."""
     if ndim < 2:
         return True
     parts = [
@@ -210,17 +249,20 @@ def _is_no_decay_norm_or_embedding(name: str, ndim: int) -> bool:
     ]
     if not parts:
         return False
-    if parts[-1] in _NO_DECAY_EXACT_LEAVES:
+    leaf = parts[-1]
+    if (
+        leaf in _NO_DECAY_EXACT_LEAVES
+        or _matches_suffix(leaf, _NO_DECAY_LEAF_SUFFIXES)
+        or _is_norm_segment(leaf)
+    ):
         return True
-    for part in parts:
-        if part in _NO_DECAY_EXACT_SEGMENTS:
-            return True
-        if any(
-            part == suffix or part.endswith(f"_{suffix}")
-            for suffix in _NO_DECAY_SEGMENT_SUFFIXES
+    if len(parts) >= 2:
+        owner = parts[-2]
+        if (
+            owner in _NO_DECAY_EXACT_OWNERS
+            or _matches_suffix(owner, _NO_DECAY_OWNER_SUFFIXES)
+            or _is_norm_segment(owner)
         ):
-            return True
-        if part.rstrip("0123456789").endswith("norm"):
             return True
     return False
 
@@ -231,6 +273,7 @@ def _partition_weight_decay_groups(
     *,
     param_ndims: Optional[Mapping[int, int]] = None,
     no_decay_fn: Callable[[str, int], bool],
+    no_decay_param_ids: Optional[AbstractSet[int]] = None,
 ) -> List[Dict[str, Any]]:
     decay, no_decay = [], []
     for name, param in named_params:
@@ -239,7 +282,9 @@ def _partition_weight_decay_groups(
             if param_ndims is not None
             else param.ndim
         )
-        if no_decay_fn(name, ndim):
+        if (
+            no_decay_param_ids is not None and id(param) in no_decay_param_ids
+        ) or no_decay_fn(name, ndim):
             no_decay.append(param)
         else:
             decay.append(param)
@@ -271,15 +316,18 @@ def _no_decay_norms_and_embeddings_param_groups(
     spec: OptimizerSpec,
     *,
     param_ndims: Optional[Mapping[int, int]] = None,
+    no_decay_param_ids: Optional[AbstractSet[int]] = None,
 ) -> List[Dict[str, Any]]:
     """Apply ``weight_decay`` to dense >=2-D weights, excluding norms, biases,
-    token embeddings/codebooks/output heads, and depthwise ``base_kernel`` tensors.
+    token embeddings/codebooks/output heads, depthwise ``base_kernel``, and
+    broadcast ``mask_hidden`` tensors.
     """
     return _partition_weight_decay_groups(
         named_params,
         spec,
         param_ndims=param_ndims,
         no_decay_fn=_is_no_decay_norm_or_embedding,
+        no_decay_param_ids=no_decay_param_ids,
     )
 
 
@@ -315,17 +363,13 @@ def registered_param_group_policies() -> Tuple[str, ...]:
     return tuple(sorted(_PARAM_GROUP_POLICIES))
 
 
-def build_param_groups(
-    named_params: Iterable[Tuple[str, nn.Parameter]],
+def _build_param_groups(
+    named_params: nn.Module | Iterable[Tuple[str, nn.Parameter]],
     spec: OptimizerSpec,
     *,
     param_ndims: Optional[Mapping[int, int]] = None,
+    no_decay_param_ids: Optional[AbstractSet[int]] = None,
 ) -> List[Dict[str, Any]]:
-    """Group trainable ``(name, parameter)`` pairs using ``spec.param_group_policy``.
-
-    ``param_ndims`` maps ``id(param)`` to the parameter's pre-sharding rank
-    when a wrapper such as FSDP1 has flattened shards to 1-D.
-    """
     policy_name = _effective_param_group_policy(spec.kind, spec.param_group_policy)
     policy = _PARAM_GROUP_POLICIES.get(policy_name)
     if policy is None:
@@ -333,10 +377,41 @@ def build_param_groups(
             f"unsupported param_group_policy={spec.param_group_policy!r}; "
             f"expected one of {sorted(_PARAM_GROUP_POLICIES)}"
         )
-    trainable = [(name, p) for name, p in named_params if p.requires_grad]
+    if isinstance(named_params, nn.Module):
+        if (
+            no_decay_param_ids is None
+            and policy is _no_decay_norms_and_embeddings_param_groups
+        ):
+            no_decay_param_ids = _module_no_decay_param_ids(named_params)
+        items = named_params.named_parameters()
+    else:
+        items = named_params
+    trainable = [(name, p) for name, p in items if p.requires_grad]
     if not trainable:
         raise ValueError("the optimizer's target has no trainable parameter")
+    if policy is _no_decay_norms_and_embeddings_param_groups:
+        return policy(
+            trainable,
+            spec,
+            param_ndims=param_ndims,
+            no_decay_param_ids=no_decay_param_ids,
+        )
     return policy(trainable, spec, param_ndims=param_ndims)
+
+
+def build_param_groups(
+    named_params: nn.Module | Iterable[Tuple[str, nn.Parameter]],
+    spec: OptimizerSpec,
+    *,
+    param_ndims: Optional[Mapping[int, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Group trainable parameters from a module or ``(name, parameter)`` iterable
+    using ``spec.param_group_policy``.
+
+    ``param_ndims`` maps ``id(param)`` to the parameter's pre-sharding rank
+    when a wrapper such as FSDP1 has flattened shards to 1-D.
+    """
+    return _build_param_groups(named_params, spec, param_ndims=param_ndims)
 
 
 # ---------------------------------------------------------------------------
@@ -553,6 +628,23 @@ def validate_optimizer_resume_metadata(
             )
 
 
+def _build_optimizer(
+    target: nn.Module | Iterable[Tuple[str, nn.Parameter]],
+    spec: OptimizerSpec,
+    *,
+    param_ndims: Optional[Mapping[int, int]] = None,
+    no_decay_param_ids: Optional[AbstractSet[int]] = None,
+) -> torch.optim.Optimizer:
+    validate_optimizer_spec(spec)
+    param_groups = _build_param_groups(
+        target,
+        spec,
+        param_ndims=param_ndims,
+        no_decay_param_ids=no_decay_param_ids,
+    )
+    return _OPTIMIZERS[spec.kind].builder(param_groups, spec)
+
+
 def build_optimizer(
     target: nn.Module | Iterable[Tuple[str, nn.Parameter]],
     spec: OptimizerSpec,
@@ -560,12 +652,7 @@ def build_optimizer(
     param_ndims: Optional[Mapping[int, int]] = None,
 ) -> torch.optim.Optimizer:
     """Build an optimizer from the shared registry over ``target``."""
-    validate_optimizer_spec(spec)
-    named_params = (
-        target.named_parameters() if isinstance(target, nn.Module) else target
-    )
-    param_groups = build_param_groups(named_params, spec, param_ndims=param_ndims)
-    return _OPTIMIZERS[spec.kind].builder(param_groups, spec)
+    return _build_optimizer(target, spec, param_ndims=param_ndims)
 
 
 # ---------------------------------------------------------------------------
@@ -663,8 +750,23 @@ class BF16Optimizer:
             if self.fp32_params and all(mp.is_cuda for mp in self.fp32_params)
             else None
         )
-        self.optimizer = build_optimizer(
-            named_masters, opt_spec, param_ndims=master_ndims
+        master_no_decay_ids = None
+        if (
+            _effective_param_group_policy(opt_spec.kind, opt_spec.param_group_policy)
+            == "no_decay_norms_and_embeddings"
+        ):
+            model_no_decay_ids = _module_no_decay_param_ids(model)
+            if model_no_decay_ids:
+                master_no_decay_ids = frozenset(
+                    id(mp)
+                    for p, mp in zip(self.model_params, self.fp32_params)
+                    if id(p) in model_no_decay_ids
+                )
+        self.optimizer = _build_optimizer(
+            named_masters,
+            opt_spec,
+            param_ndims=master_ndims,
+            no_decay_param_ids=master_no_decay_ids,
         )
         self.last_grad_norm = None
         self._grad_norm_process_group = None
