@@ -1,5 +1,7 @@
 """Public draft loading: files and weight plans, never training state."""
 
+import logging
+
 import torch
 
 from specforge.checkpoint import apply_weight_plan, make_weight_plan
@@ -18,6 +20,70 @@ from specforge.config.draft import DraftConfig
 from specforge.config.draft.codec.target import validate_target
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.models.vocabulary import DraftVocabulary
+
+logger = logging.getLogger(__name__)
+
+_MASK_TOKEN_MIN_REFERENCE_RATIO = 1e-2
+
+
+def _warn_if_mask_token_weight_is_dead(
+    embedding_weight: torch.Tensor,
+    mask_token_id: int,
+    *,
+    target_bound: bool = False,
+    sample_size: int = 1024,
+) -> bool:
+    """Warn when a mask token row is near-zero relative to sampled live rows."""
+    with torch.no_grad():
+        weight = embedding_weight.detach()
+        mask_norm = weight[mask_token_id].float().norm()
+        num_rows = weight.shape[0]
+        indices = (
+            torch.arange(num_rows, device=weight.device)
+            if num_rows <= sample_size
+            else torch.linspace(
+                0,
+                num_rows - 1,
+                steps=sample_size,
+                device=weight.device,
+            ).long()
+        )
+        reference_norm = weight[indices].float().norm(dim=1).median()
+        mask_norm_value, reference_norm_value = (
+            torch.stack((mask_norm, reference_norm)).cpu().tolist()
+        )
+
+    if not (0 < reference_norm_value < float("inf")):
+        return False
+    ratio = mask_norm_value / reference_norm_value
+    if ratio < _MASK_TOKEN_MIN_REFERENCE_RATIO:
+        remedy = (
+            "Configure a live token id from the target vocabulary."
+            if target_bound
+            else "Use a live token id or initialize the row."
+        )
+        logger.warning(
+            "mask_token_id=%d has embedding norm %.6g, only %.4g%% of the "
+            "sampled median %.6g. This row may be untrained. %s",
+            mask_token_id,
+            mask_norm_value,
+            ratio * 100,
+            reference_norm_value,
+            remedy,
+        )
+        return True
+    return False
+
+
+def _check_mask_token_embedding(model, config: DraftConfig) -> None:
+    mask_token_id = config.spec_config.mask_token
+    if mask_token_id is None:
+        return
+    _warn_if_mask_token_weight_is_dead(
+        model.embed_tokens.weight,
+        mask_token_id,
+        target_bound="embed_tokens" in config.target_bindings,
+    )
 
 
 def _target_config(source, cache_dir):
@@ -151,6 +217,7 @@ def load_draft(
             setattr(model.config, key, value)
     apply_weight_plan(model, plan)
     _validate_vocabulary(model, plan)
+    _check_mask_token_embedding(model, checkpoint.config)
     return model.eval()
 
 
@@ -232,6 +299,7 @@ def initialize_draft(
     apply_weight_plan(model, plan)
     _validate_vocabulary(model, plan)
     model.finalize_initialization(loaded_keys=frozenset(dict(plan.weights)))
+    _check_mask_token_embedding(model, draft)
     return model
 
 

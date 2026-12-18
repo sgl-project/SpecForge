@@ -46,6 +46,10 @@ class DSpineSpec(ArchitectureSpec):
     def protocol(self) -> AnchoredBlockSpec:
         return self.block
 
+    @property
+    def mask_token(self) -> int:
+        return self.target_features.mask_token_id
+
 
 def validate_dspine(config: DraftConfig) -> None:
     validate_target_context(config)
