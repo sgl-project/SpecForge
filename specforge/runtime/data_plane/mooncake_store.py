@@ -64,7 +64,7 @@ import threading
 import time
 import uuid
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -855,7 +855,14 @@ class MooncakeFeatureStore(FeatureStore):
         )
         slot, pooled = pool.acquire(max(nbytes, 1), device)
         try:
-            rc = self._store.get_into(key, slot.storage.data_ptr(), nbytes)
+            # Prefetch threads can default to GPU 0. Open CUDA IPC mappings
+            # on the GPU that owns the receive slot.
+            with (
+                torch.cuda.device(slot.storage.device)
+                if slot.storage.is_cuda
+                else nullcontext()
+            ):
+                rc = self._store.get_into(key, slot.storage.data_ptr(), nbytes)
         except Exception:
             pool.release(slot, pooled, quarantine=True)
             raise

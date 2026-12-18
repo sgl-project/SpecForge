@@ -22,10 +22,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 from specforge.config import SGLANG_CAPTURE_CONTEXT_HEADROOM, Config, ModelConfig
 from specforge.config.schema import (
+    ARENA_PROTOCOLS,
+    MOONCAKE_PROTOCOLS,
     SGLANG_PASSTHROUGH_FIELDS,
     SGLANG_SECRET_FLAGS,
     resolve_dispatch_watermarks,
     sglang_field_flag,
+    validate_arena_transport_env,
     validate_receive_buffers,
 )
 from specforge.runtime.data_plane.mooncake_rdma import (
@@ -409,19 +412,37 @@ def _disaggregated_env(
 
     if deployment.backend == "mooncake":
         protocol = values.get("MOONCAKE_PROTOCOL", "tcp")
-        validate_receive_buffers(deployment.receive_buffers, protocol)
-        if protocol == "nvlink" and cfg.runtime.resident_high_watermark_bytes is None:
+        if protocol not in MOONCAKE_PROTOCOLS:
             raise ValueError(
-                "MOONCAKE_PROTOCOL=nvlink keeps objects in capture-server HBM; set "
+                f"unsupported MOONCAKE_PROTOCOL {protocol!r}; "
+                f"expected one of {MOONCAKE_PROTOCOLS}"
+            )
+        validate_receive_buffers(deployment.receive_buffers, protocol)
+        if protocol == "nvlink_intra" and (
+            cfg.mode != "online" or cfg.deployment.trainer.nnodes != 1
+        ):
+            raise ValueError(
+                "MOONCAKE_PROTOCOL=nvlink_intra requires online capture and "
+                "training on the same node (deployment.trainer.nnodes=1)"
+            )
+        if (
+            protocol in ARENA_PROTOCOLS
+            and cfg.runtime.resident_high_watermark_bytes is None
+        ):
+            raise ValueError(
+                f"MOONCAKE_PROTOCOL={protocol} keeps objects in capture-server HBM; set "
                 "runtime.resident_high_watermark_bytes at or below the servers' "
                 "summed SGLANG_SPEC_CAPTURE_ARENA_BYTES"
             )
         values.update(_mooncake_transport_env(protocol))
-        # Arena objects stay on the capture servers, so there are no store
-        # endpoints; currently only online NVLink capture uses the arena.
+        if protocol in ARENA_PROTOCOLS:
+            validate_arena_transport_env(
+                protocol, {**base_env, **values}, error_cls=ValueError
+            )
+        # Arena objects stay on the capture servers, with no store endpoints.
         required = (
             ()
-            if protocol == "nvlink"
+            if protocol in ARENA_PROTOCOLS
             else ("MOONCAKE_METADATA_SERVER", "MOONCAKE_MASTER_SERVER_ADDR")
         )
         missing = [
@@ -481,7 +502,7 @@ def _managed_mooncake_transport(
         protocol = "tcp"
     else:
         protocol = "rdma"
-    if protocol == "nvlink":
+    if protocol in ARENA_PROTOCOLS:
         validate_receive_buffers(deployment.receive_buffers, protocol)
         return protocol, None, None
     if protocol == "rdma":
@@ -525,14 +546,15 @@ def _managed_local_environment(
         f"http://127.0.0.1:{server.port}" for server in managed.capture_servers
     ]
     values = {
-        "MOONCAKE_METADATA_SERVER": (
-            f"http://127.0.0.1:{mooncake.metadata_port}/metadata"
-        ),
-        "MOONCAKE_MASTER_SERVER_ADDR": f"127.0.0.1:{mooncake.rpc_port}",
         "MOONCAKE_LOCAL_HOSTNAME": mooncake.local_hostname,
         "MOONCAKE_PROTOCOL": protocol,
         "DISAGG_SERVER_URLS": ",".join(server_urls),
     }
+    if protocol not in ARENA_PROTOCOLS:
+        values["MOONCAKE_METADATA_SERVER"] = (
+            f"http://127.0.0.1:{mooncake.metadata_port}/metadata"
+        )
+        values["MOONCAKE_MASTER_SERVER_ADDR"] = f"127.0.0.1:{mooncake.rpc_port}"
     # Under rdma the list is always resolved; Mooncake treats an empty one as
     # auto-discovery with a silent TCP fallback.
     if rdma_devices:
@@ -571,6 +593,8 @@ def _managed_rdma_memlock_bytes(
 
 def _mooncake_transport_env(protocol: str) -> dict[str, str]:
     # Mooncake picks NVLink over present RDMA NICs only when this is set.
+    if protocol == "nvlink_intra":
+        return {"MC_INTRANODE_NVLINK": "1"}
     if protocol == "nvlink":
         return {"MC_FORCE_MNNVL": "1"}
     if (
@@ -714,35 +738,47 @@ def _managed_local_services(
         else None
     )
 
-    mooncake_service = ServiceSpec(
-        command=CommandSpec(
-            "mooncake",
-            (
-                "mooncake_master",
-                "--enable_http_metadata_server=true",
-                "--http_metadata_server_host=127.0.0.1",
-                f"--rpc_port={mooncake.rpc_port}",
-                f"--http_metadata_server_port={mooncake.metadata_port}",
-                f"--metrics_port={mooncake.metrics_port}",
-                *(
-                    (f"--default_kv_lease_ttl={mooncake.default_kv_lease_ttl_ms}",)
-                    if mooncake.default_kv_lease_ttl_ms is not None
-                    else ()
+    uses_store = shared_env["MOONCAKE_PROTOCOL"] not in ARENA_PROTOCOLS
+    mooncake_services: tuple[ServiceSpec, ...] = ()
+    if uses_store:
+        mooncake_services = (
+            ServiceSpec(
+                command=CommandSpec(
+                    "mooncake",
+                    (
+                        "mooncake_master",
+                        "--enable_http_metadata_server=true",
+                        "--http_metadata_server_host=127.0.0.1",
+                        f"--rpc_port={mooncake.rpc_port}",
+                        f"--http_metadata_server_port={mooncake.metadata_port}",
+                        f"--metrics_port={mooncake.metrics_port}",
+                        *(
+                            (
+                                f"--default_kv_lease_ttl={mooncake.default_kv_lease_ttl_ms}",
+                            )
+                            if mooncake.default_kv_lease_ttl_ms is not None
+                            else ()
+                        ),
+                    ),
+                    {
+                        device_visibility_env: _hidden_devices_env_value(
+                            device_visibility_env
+                        )
+                    },
                 ),
+                readiness=ReadinessSpec(
+                    "mooncake",
+                    shared_env["MOONCAKE_METADATA_SERVER"]
+                    + "?key=specforge-health-check",
+                    mooncake.startup_timeout_s,
+                    tcp_host="127.0.0.1",
+                    tcp_port=mooncake.rpc_port,
+                    probe_timeout_s=mooncake.probe_timeout_s,
+                ),
+                log_path=str(log_dir / "mooncake.log"),
+                phase=0,
             ),
-            {device_visibility_env: _hidden_devices_env_value(device_visibility_env)},
-        ),
-        readiness=ReadinessSpec(
-            "mooncake",
-            shared_env["MOONCAKE_METADATA_SERVER"] + "?key=specforge-health-check",
-            mooncake.startup_timeout_s,
-            tcp_host="127.0.0.1",
-            tcp_port=mooncake.rpc_port,
-            probe_timeout_s=mooncake.probe_timeout_s,
-        ),
-        log_path=str(log_dir / "mooncake.log"),
-        phase=0,
-    )
+        )
 
     capture_services = []
     for index, server in enumerate(managed.capture_servers):
@@ -855,7 +891,7 @@ def _managed_local_services(
                 phase=1,
             )
         )
-    return (mooncake_service, *capture_services)
+    return (*mooncake_services, *capture_services)
 
 
 def _trainer_preflight_checks(
@@ -1262,9 +1298,15 @@ def build_launch_plan(
             ),
             managed_root=deployment.control_dir,
             managed_ports=(
-                managed_local.mooncake.rpc_port,
-                managed_local.mooncake.metadata_port,
-                managed_local.mooncake.metrics_port,
+                *(
+                    (
+                        managed_local.mooncake.rpc_port,
+                        managed_local.mooncake.metadata_port,
+                        managed_local.mooncake.metrics_port,
+                    )
+                    if managed_environment["MOONCAKE_PROTOCOL"] not in ARENA_PROTOCOLS
+                    else ()
+                ),
                 *[server.port for server in managed_local.capture_servers],
             ),
             server_capture=server_capture,
@@ -1431,7 +1473,17 @@ print(json.dumps(missing))
 """
     try:
         result = subprocess.run(
-            [command.argv[0], "-c", probe, "mooncake.store", *modules],
+            [
+                command.argv[0],
+                "-c",
+                probe,
+                (
+                    "mooncake.engine"
+                    if command.env.get("MOONCAKE_PROTOCOL") in ARENA_PROTOCOLS
+                    else "mooncake.store"
+                ),
+                *modules,
+            ],
             env=env,
             capture_output=True,
             text=True,
@@ -1538,6 +1590,25 @@ def _managed_rdma_preflight(plan: LaunchPlan) -> None:
         )
 
 
+def _managed_nvlink_preflight(plan: LaunchPlan) -> None:
+    """Refuse an NVLink stack whose environment overrides the arena transport."""
+    for command in (*(service.command for service in plan.services), *plan.commands):
+        protocol = command.env.get("MOONCAKE_PROTOCOL")
+        if protocol not in ARENA_PROTOCOLS:
+            continue
+        child_env = {
+            name: value
+            for name, value in {**os.environ, **command.env}.items()
+            if value is not None
+        }
+        validate_arena_transport_env(
+            protocol,
+            child_env,
+            error_cls=RuntimeError,
+            where=f"the {command.label} environment",
+        )
+
+
 def _managed_preflight(plan: LaunchPlan) -> None:
     if plan.managed_root is None:
         raise ValueError("managed supervisor plan is missing managed_root")
@@ -1545,14 +1616,20 @@ def _managed_preflight(plan: LaunchPlan) -> None:
         raise ValueError(
             f"managed_local requires a fresh control_dir: {plan.managed_root}"
         )
-    if shutil.which("mooncake_master") is None:
+    uses_store = any(service.command.label == "mooncake" for service in plan.services)
+    if uses_store and shutil.which("mooncake_master") is None:
         raise RuntimeError("managed_local requires mooncake_master on PATH")
+    required_mooncake_module = "mooncake.store" if uses_store else "mooncake.engine"
     try:
-        mooncake_available = importlib.util.find_spec("mooncake.store") is not None
+        mooncake_available = (
+            importlib.util.find_spec(required_mooncake_module) is not None
+        )
     except ModuleNotFoundError:
         mooncake_available = False
     if not mooncake_available:
-        raise RuntimeError("managed_local requires the mooncake Python package")
+        raise RuntimeError(
+            f"managed_local requires the mooncake Python package ({required_mooncake_module})"
+        )
     if plan.server_capture_error is not None:
         raise RuntimeError(plan.server_capture_error)
     # Planning already probed these interpreters when it resolved auto.
@@ -1573,6 +1650,7 @@ def _managed_preflight(plan: LaunchPlan) -> None:
                 f"missing {missing}"
             )
     _managed_rdma_preflight(plan)
+    _managed_nvlink_preflight(plan)
 
     for port in plan.managed_ports:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:

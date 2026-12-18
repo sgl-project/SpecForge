@@ -31,6 +31,7 @@ from specforge.launch_plan import (
     ReadinessSpec,
     ServiceSpec,
     _http_ready,
+    _managed_nvlink_preflight,
     _managed_preflight,
     _managed_rdma_preflight,
     _spawn_command,
@@ -104,7 +105,14 @@ def _build_managed(raw, **kwargs):
 
 def _mooncake_clients(plan):
     """Every owned command that opens a Mooncake transfer client."""
-    return (*(service.command for service in plan.services[1:]), *plan.commands)
+    return (
+        *(
+            service.command
+            for service in plan.services
+            if service.command.label != "mooncake"
+        ),
+        *plan.commands,
+    )
 
 
 def _config(*, mode="local_colocated", nproc=1, nnodes=1):
@@ -391,7 +399,7 @@ class LaunchPlanTest(unittest.TestCase):
         raw["deployment"]["disaggregated"]["managed_local"]["mooncake"].update(
             protocol="rdma", arena_bytes=8192
         )
-        with self.assertRaisesRegex(ValidationError, "applies only to it"):
+        with self.assertRaisesRegex(ValidationError, "applies only to them"):
             Config.model_validate(raw)
 
     def test_external_nvlink_needs_a_watermark_but_no_store_endpoints(self):
@@ -410,6 +418,79 @@ class LaunchPlanTest(unittest.TestCase):
         for command in plan.commands:
             self.assertEqual(command.env["MOONCAKE_PROTOCOL"], "nvlink")
             self.assertEqual(command.env["MC_FORCE_MNNVL"], "1")
+
+    def test_managed_intra_node_nvlink_selects_cuda_ipc(self):
+        raw = _managed_raw(protocol="nvlink_intra", arena_bytes=8192)
+        raw["deployment"]["disaggregated"]["receive_buffers"] = "cuda"
+        raw["runtime"]["resident_high_watermark_bytes"] = 8192
+        plan = _build_managed(raw)
+        self.assertEqual([s.command.label for s in plan.services], ["capture-server-0"])
+        self.assertEqual(plan.managed_ports, (30000,))
+        for command in _mooncake_clients(plan):
+            self.assertEqual(command.env["MOONCAKE_PROTOCOL"], "nvlink_intra")
+            self.assertEqual(command.env["MC_INTRANODE_NVLINK"], "1")
+            self.assertNotIn("MC_FORCE_MNNVL", command.env)
+            self.assertNotIn("MOONCAKE_MASTER_SERVER_ADDR", command.env)
+            self.assertNotIn("MOONCAKE_METADATA_SERVER", command.env)
+        self.assertEqual(
+            plan.services[0].command.env["SGLANG_SPEC_CAPTURE_ARENA_BYTES"], "8192"
+        )
+
+    def test_external_intra_node_nvlink_requires_single_node_online_training(self):
+        for nnodes in (1, 2):
+            with self.subTest(nnodes=nnodes):
+                raw = _config(mode="disaggregated", nnodes=nnodes).model_dump()
+                raw["deployment"]["disaggregated"].update(
+                    receive_buffers="cuda", mooncake_protocol="nvlink_intra"
+                )
+                raw["runtime"]["resident_high_watermark_bytes"] = 8192
+                cfg = Config.model_validate(raw)
+                if nnodes == 2:
+                    with self.assertRaisesRegex(ValueError, "same node"):
+                        build_launch_plan(
+                            cfg,
+                            config_path="run.yaml",
+                            requested_role="producer",
+                            env={},
+                        )
+                    continue
+                plan = build_launch_plan(cfg, config_path="run.yaml", env={})
+                for command in plan.commands:
+                    self.assertEqual(command.env["MC_INTRANODE_NVLINK"], "1")
+                    self.assertNotIn("MOONCAKE_MASTER_SERVER_ADDR", command.env)
+                for bad_env in (
+                    {"MC_FORCE_TCP": "0"},
+                    {"MC_FORCE_MNNVL": "1"},
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError, "MOONCAKE_PROTOCOL=nvlink_intra"
+                    ):
+                        build_launch_plan(cfg, config_path="run.yaml", env=bad_env)
+                with self.assertRaisesRegex(
+                    ValueError, "unsupported MOONCAKE_PROTOCOL"
+                ):
+                    build_launch_plan(
+                        cfg,
+                        config_path="run.yaml",
+                        env={"MOONCAKE_PROTOCOL": "nvlink-intra"},
+                    )
+
+    def test_managed_nvlink_preflight_rejects_conflicting_transport_flags(self):
+        for protocol, conflict in (
+            ("nvlink", "MC_INTRANODE_NVLINK"),
+            ("nvlink_intra", "MC_FORCE_MNNVL"),
+        ):
+            raw = _managed_raw(protocol=protocol, arena_bytes=8192)
+            raw["deployment"]["disaggregated"]["receive_buffers"] = "cuda"
+            raw["runtime"]["resident_high_watermark_bytes"] = 8192
+            plan = _build_managed(raw)
+            with self.subTest(protocol=protocol):
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    _managed_nvlink_preflight(plan)
+                for bad_var in ("MC_FORCE_TCP", conflict):
+                    with mock.patch.dict(os.environ, {bad_var: "0"}, clear=True):
+                        with self.assertRaisesRegex(RuntimeError, bad_var):
+                            _managed_nvlink_preflight(plan)
 
     def test_managed_protocol_defaults_to_rdma_on_resolved_devices(self):
         calls = []

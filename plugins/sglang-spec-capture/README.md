@@ -196,10 +196,10 @@ for a complete launch recipe.
 
 - Publication on NPU uses host staging in auto mode. Only TCP has been
   validated; RDMA host publication is available but unvalidated. An explicit
-  `SGLANG_SPEC_CAPTURE_GPU_PUT=1` or `MOONCAKE_PROTOCOL=nvlink` is rejected at
-  install time on a non-CUDA runner instead of failing inside the first
-  capture. Explicit `GPU_PUT=1` on CUDA-type devices (ROCm included) keeps its
-  previous behavior.
+  `SGLANG_SPEC_CAPTURE_GPU_PUT=1` or `MOONCAKE_PROTOCOL=nvlink` / `nvlink_intra`
+  is rejected at install time on a non-CUDA runner instead of failing inside the
+  first capture. Explicit `GPU_PUT=1` on CUDA-type devices (ROCm included) keeps
+  its previous behavior.
 - With `mooncake-transfer-engine-npu`, set `MC_FORCE_TCP=1` together with
   `MOONCAKE_PROTOCOL=tcp` when starting external capture servers by hand
   (`specforge train` sets it automatically for managed-local and trainer roles
@@ -218,34 +218,49 @@ for a complete launch recipe.
 - Validated on 8x 910B3 with Qwen3.5-4B + DFlash at TP1/TP2; EAGLE3/DSPARK
   routes are not yet gated on NPU.
 
-## Multi-node NVLink
+## NVLink Arena (`nvlink` and `nvlink_intra`)
 
-On GB200/GB300 NVL72 systems, `MOONCAKE_PROTOCOL=nvlink` moves captures from
-GPU to GPU without the Mooncake store. Mooncake's NVLink transport only exports
-fabric memory, and the store cannot place objects there. So the sink copies
-captures into one arena that the TransferEngine allocates on the writer GPU,
+`MOONCAKE_PROTOCOL=nvlink` (multi-node MNNVL on GB200/GB300 NVL72) and
+`MOONCAKE_PROTOCOL=nvlink_intra` (single-node intra-host NVLink via CUDA IPC)
+move captures from GPU to GPU without the Mooncake store. The sink copies
+captures into one arena that the TransferEngine allocates on the writer GPU
+(fabric memory for `nvlink`, or CUDA IPC-managed memory for `nvlink_intra`),
 on the first capture. Its size comes from the required
 `SGLANG_SPEC_CAPTURE_ARENA_BYTES`, which the scheduler checks at
 startup. Reserve that much HBM below `--mem-fraction-static`.
 
-Before submitting capture, the client discovers `spec_capture_control` in
-`/server_info`'s `internal_states`. The plugin's writer scheduler exposes a TCP
-listener without allocating the GPU arena; the first capture reuses that
-listener. This lets clients clean up objects even if the first response is lost.
+Each sample result adds `"arena": {"session", "control"}` and gives every
+feature its `"address"` in that arena. Clients read objects directly over NVLink
+from `session` and free them by writing JSON key lists, one per line, to the
+`control` TCP endpoint (`SGLANG_SPEC_CAPTURE_CONTROL_PORT`, ephemeral by
+default). `/server_info` publishes `spec_capture_control` before any GPU
+memory is allocated, so clients can still clean up after an abandoned capture.
 
-Each result also carries `arena: {session, control}`, and every feature gains
-an `address`. Objects keep the store keys and stay until a client frees them:
-the client writes a JSON list of keys, one line per list, to the `control`
-TCP endpoint. Frees are one-way. The writer thread reads them before it
-allocates, so no extra thread competes with the scheduler for the GIL. If a
+Only the writer thread touches the arena; it reads pending frees before
+allocating, so cleanup does not compete with the scheduler for the GIL. When a
 batch does not fit, all its objects share one 30 s allocation deadline. On
 timeout, the writer finishes queued copies and releases objects placed by that
 batch before reporting failure.
 
-NVLink always publishes device tensors, so `SGLANG_SPEC_CAPTURE_GPU_PUT=0` is
-rejected. You need a Mooncake build with `USE_MNNVL` (the aarch64 CUDA
-wheels), an IMEX channel in the container, and `MC_FORCE_MNNVL=1` on hosts
-with RDMA NICs. Without it, Mooncake installs its RDMA transport instead.
+Both NVLink transports publish device tensors only, so
+`SGLANG_SPEC_CAPTURE_GPU_PUT=0` and `MC_FORCE_TCP` are rejected, and trainers
+must set `deployment.disaggregated.receive_buffers=cuda` and
+`runtime.resident_high_watermark_bytes`. Note that `receive_buffers=cuda` keeps
+a per-rank device receive pool bounded by
+`deployment.disaggregated.receive_pool_bytes` (default `8 GiB` per trainer GPU)
+in addition to each capture server's `SGLANG_SPEC_CAPTURE_ARENA_BYTES`.
+
+- `MOONCAKE_PROTOCOL=nvlink` requires a Mooncake build with `USE_MNNVL` (the
+  aarch64 CUDA wheels), an IMEX channel in the container, `MC_FORCE_MNNVL=1` on
+  hosts with RDMA NICs (otherwise Mooncake installs its RDMA transport), and
+  `MC_INTRANODE_NVLINK` unset.
+- `MOONCAKE_PROTOCOL=nvlink_intra` requires single-node online capture and
+  training (`deployment.trainer.nnodes=1`), a Mooncake build with
+  `USE_INTRA_NVLINK`, `MC_INTRANODE_NVLINK=1`, and `MC_FORCE_MNNVL` unset. When
+  external capture servers and trainers run in separate containers on the same
+  host, they must share a PID namespace (e.g. `docker run --pid=host` or
+  Kubernetes `shareProcessNamespace: true`) because CUDA IPC handles embed the
+  exporter's PID.
 
 ## Environment
 
@@ -256,6 +271,6 @@ with RDMA NICs. Without it, Mooncake installs its RDMA transport instead.
 | `SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES` | Scheduler batches the writer may hold (default 2). |
 | `SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES` | Device-memory byte budget for hidden-state prefix reuse (`0` or unset disables radix-cache hooks completely). |
 | `SGLANG_SPEC_CAPTURE_TIMING=1` | Log per-batch publish timings. |
-| `SGLANG_SPEC_CAPTURE_ARENA_BYTES` | Arena size in bytes. Required with `MOONCAKE_PROTOCOL=nvlink`. |
+| `SGLANG_SPEC_CAPTURE_ARENA_BYTES` | Arena size in bytes. Required with `MOONCAKE_PROTOCOL=nvlink` or `nvlink_intra`. |
 | `SGLANG_SPEC_CAPTURE_CONTROL_PORT` | Port of the NVLink free endpoint (default: ephemeral). |
 | `MOONCAKE_*` | Mooncake client settings. |

@@ -228,8 +228,18 @@ class ConfigSchemaTest(unittest.TestCase):
         payload["deployment"]["disaggregated"]["mooncake_protocol"] = "rdma"
         cfg = Config.model_validate(payload)
         self.assertEqual(cfg.deployment.disaggregated.receive_buffers, "cuda")
-        # a worker role config learns the transport from MOONCAKE_PROTOCOL only;
-        # the store factory re-checks it, so no typed protocol is accepted here
+        for valid_proto in ("nvlink", "nvlink_intra"):
+            payload["deployment"]["disaggregated"]["mooncake_protocol"] = valid_proto
+            self.assertEqual(
+                Config.model_validate(
+                    payload
+                ).deployment.disaggregated.mooncake_protocol,
+                valid_proto,
+            )
+        payload["deployment"]["disaggregated"]["mooncake_protocol"] = "nvlink-intra"
+        with self.assertRaises(ValidationError):
+            Config.model_validate(payload)
+        # Omitting mooncake_protocol leaves it None for MOONCAKE_PROTOCOL env resolution.
         payload["deployment"]["disaggregated"].pop("mooncake_protocol")
         Config.model_validate(payload)
         payload["deployment"]["disaggregated"]["receive_buffers"] = "pinned"

@@ -169,6 +169,7 @@ class SpecCaptureSinkTest(unittest.TestCase):
         )
         mooncake = types.ModuleType("mooncake.engine")
         mooncake.TransferEngine = lambda: engine
+        mooncake.SUPPORT_MNNVL = True
         env = {
             "MOONCAKE_PROTOCOL": "nvlink",
             "MOONCAKE_LOCAL_HOSTNAME": "127.0.0.1",

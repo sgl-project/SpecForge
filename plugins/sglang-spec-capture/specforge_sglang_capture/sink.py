@@ -18,16 +18,17 @@ CUDA capture publishes device tensors on RDMA by default;
 ``SGLANG_SPEC_CAPTURE_GPU_PUT=0`` selects host publication and ``1`` requires
 device publication (and RDMA).
 
-``MOONCAKE_PROTOCOL=nvlink`` (multi-node NVLink) keeps objects in an
+``MOONCAKE_PROTOCOL=nvlink`` or ``nvlink_intra`` keeps objects in an
 :class:`NvlinkArena` on the writer GPU instead of the store. Each result then
 also carries ``"arena": {"session", "control"}`` and every feature its
-``"address"``; the trainer reads objects over MNNVL and frees them by writing
+``"address"``; the trainer reads over MNNVL or CUDA IPC and frees objects by writing
 JSON key lists to the ``control`` TCP endpoint.
 """
 
 from __future__ import annotations
 
 import bisect
+import importlib
 import json
 import logging
 import os
@@ -70,23 +71,48 @@ Sample = Tuple[
     Optional[torch.Tensor],
 ]
 
-NVLINK = "nvlink"
+NVLINK_PROTOCOLS = ("nvlink", "nvlink_intra")
 #: HBM the writer GPU reserves for NVLink capture objects (required for nvlink).
 ARENA_BYTES_ENV = "SGLANG_SPEC_CAPTURE_ARENA_BYTES"
 
 
 def nvlink_enabled() -> bool:
-    return os.environ.get("MOONCAKE_PROTOCOL", "tcp") == NVLINK
+    return os.environ.get("MOONCAKE_PROTOCOL") in NVLINK_PROTOCOLS
 
 
 def arena_bytes() -> int:
     capacity = os.environ.get(ARENA_BYTES_ENV)
     if not capacity:
         raise ValueError(
-            f"MOONCAKE_PROTOCOL=nvlink needs {ARENA_BYTES_ENV}, the HBM the "
+            f"NVLink capture needs {ARENA_BYTES_ENV}, the HBM the "
             "writer GPU reserves for capture objects"
         )
     return int(capacity)
+
+
+def _validate_nvlink_env(protocol: str) -> None:
+    if "MC_FORCE_TCP" in os.environ:
+        raise ValueError(
+            f"MOONCAKE_PROTOCOL={protocol} requires MC_FORCE_TCP to be unset"
+        )
+    intra_val = os.environ.get("MC_INTRANODE_NVLINK")
+    mnnvl_val = os.environ.get("MC_FORCE_MNNVL")
+    if protocol == "nvlink_intra":
+        if intra_val in (None, "", "0") or mnnvl_val is not None:
+            raise ValueError(
+                "MOONCAKE_PROTOCOL=nvlink_intra requires MC_INTRANODE_NVLINK=1 "
+                "and requires MC_FORCE_MNNVL to be unset"
+            )
+    elif protocol == "nvlink":
+        if intra_val is not None:
+            raise ValueError(
+                "MOONCAKE_PROTOCOL=nvlink conflicts with MC_INTRANODE_NVLINK"
+            )
+        if mnnvl_val in ("", "0"):
+            raise ValueError(
+                "MOONCAKE_PROTOCOL=nvlink rejects falsy MC_FORCE_MNNVL; "
+                "set MC_FORCE_MNNVL=1 or unset it"
+            )
 
 
 def gpu_put_enabled(device: Optional[torch.device] = None) -> bool:
@@ -108,15 +134,16 @@ def gpu_put_enabled(device: Optional[torch.device] = None) -> bool:
         # model device was taken into account.
         return torch.version.cuda is not None and torch.cuda.is_available()
 
-    if protocol == NVLINK:
+    if protocol in NVLINK_PROTOCOLS:
+        _validate_nvlink_env(protocol)
         # NVLink moves device memory only; captures never stage on the host.
         if configured == "0":
             raise ValueError(
-                "SGLANG_SPEC_CAPTURE_GPU_PUT=0 conflicts with MOONCAKE_PROTOCOL=nvlink"
+                f"SGLANG_SPEC_CAPTURE_GPU_PUT=0 conflicts with MOONCAKE_PROTOCOL={protocol}"
             )
         if device_type is not None and device_type != "cuda":
             raise ValueError(
-                "MOONCAKE_PROTOCOL=nvlink publishes CUDA fabric memory; the "
+                f"MOONCAKE_PROTOCOL={protocol} publishes CUDA device memory; the "
                 f"capture server's model device is {device_type!r}. Use host "
                 "publication (MOONCAKE_PROTOCOL=tcp/rdma, without "
                 "SGLANG_SPEC_CAPTURE_GPU_PUT=1) on this platform."
@@ -157,11 +184,9 @@ class _CudaBytes:
 
 
 class NvlinkArena:
-    """Capture objects kept in fabric memory on the writer GPU, read over MNNVL.
+    """Capture objects in writer GPU memory, read over fabric or CUDA IPC.
 
-    Mooncake's NVLink transport can only export memory allocated with a fabric
-    handle, and the Mooncake store cannot place objects there. The arena is one
-    ``SGLANG_SPEC_CAPTURE_ARENA_BYTES``-byte allocation from the
+    The arena is one ``SGLANG_SPEC_CAPTURE_ARENA_BYTES``-byte allocation from
     TransferEngine. Objects keep the store's keys and, like hard-pinned store
     objects, live until a client frees them by writing a JSON list of keys, one
     per line, to the ``control`` TCP endpoint. Only the writer thread touches
@@ -177,11 +202,22 @@ class NvlinkArena:
         self, device: torch.device, *, listener: Optional[socket.socket] = None
     ) -> None:
         self.capacity = arena_bytes()
-        from mooncake.engine import TransferEngine
+        mooncake_engine = importlib.import_module("mooncake.engine")
 
+        protocol = os.environ.get("MOONCAKE_PROTOCOL", "nvlink")
+        _validate_nvlink_env(protocol)
+        supported, build_flag = (
+            (mooncake_engine.SUPPORT_INTRA_NVLINK, "USE_INTRA_NVLINK")
+            if protocol == "nvlink_intra"
+            else (mooncake_engine.SUPPORT_MNNVL, "USE_MNNVL")
+        )
+        if not supported:
+            raise RuntimeError(
+                f"MOONCAKE_PROTOCOL={protocol} needs a Mooncake build with {build_flag}"
+            )
         host = os.environ.get("MOONCAKE_LOCAL_HOSTNAME", "localhost")
-        self._engine = TransferEngine()
-        rc = self._engine.initialize(host, "P2PHANDSHAKE", NVLINK, "")
+        self._engine = mooncake_engine.TransferEngine()
+        rc = self._engine.initialize(host, "P2PHANDSHAKE", protocol, "")
         if int(rc) != 0:
             raise RuntimeError(f"spec-capture NVLink transfer engine failed ({rc})")
         with torch.cuda.device(device):

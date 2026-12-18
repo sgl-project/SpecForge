@@ -92,6 +92,7 @@ def _engine_module(backing):
     )
     module = types.ModuleType("mooncake.engine")
     module.TransferEngine = lambda: engine
+    module.SUPPORT_MNNVL = True
     return module
 
 
@@ -236,11 +237,84 @@ class SpecCaptureSinkTest(unittest.TestCase):
             self.sink._executor.submit(lambda: None).result(timeout=10)
 
     def test_nvlink_always_publishes_device_memory(self):
-        with mock.patch.dict(os.environ, {"MOONCAKE_PROTOCOL": "nvlink"}, clear=True):
-            self.assertTrue(sink.gpu_put_enabled())
-            with mock.patch.dict(os.environ, {"SGLANG_SPEC_CAPTURE_GPU_PUT": "0"}):
-                with self.assertRaisesRegex(ValueError, "conflicts"):
+        for protocol, base_env, bad_env in (
+            ("nvlink", {"MOONCAKE_PROTOCOL": "nvlink"}, {"MC_INTRANODE_NVLINK": "1"}),
+            (
+                "nvlink_intra",
+                {"MOONCAKE_PROTOCOL": "nvlink_intra", "MC_INTRANODE_NVLINK": "1"},
+                {"MC_FORCE_MNNVL": "1"},
+            ),
+        ):
+            with (
+                self.subTest(protocol=protocol),
+                mock.patch.dict(os.environ, base_env, clear=True),
+            ):
+                self.assertTrue(sink.gpu_put_enabled())
+                with mock.patch.dict(os.environ, {"MC_FORCE_TCP": "0"}):
+                    with self.assertRaisesRegex(ValueError, "MC_FORCE_TCP"):
+                        sink.gpu_put_enabled()
+                with mock.patch.dict(os.environ, bad_env):
+                    with self.assertRaisesRegex(ValueError, "MC_"):
+                        sink.gpu_put_enabled()
+                with mock.patch.dict(os.environ, {"SGLANG_SPEC_CAPTURE_GPU_PUT": "0"}):
+                    with self.assertRaisesRegex(ValueError, "conflicts"):
+                        sink.gpu_put_enabled()
+        for falsy in ({}, {"MC_INTRANODE_NVLINK": ""}, {"MC_INTRANODE_NVLINK": "0"}):
+            with mock.patch.dict(
+                os.environ, {"MOONCAKE_PROTOCOL": "nvlink_intra", **falsy}, clear=True
+            ):
+                with self.assertRaisesRegex(ValueError, "MC_INTRANODE_NVLINK=1"):
                     sink.gpu_put_enabled()
+        for falsy in ("", "0"):
+            with mock.patch.dict(
+                os.environ,
+                {"MOONCAKE_PROTOCOL": "nvlink", "MC_FORCE_MNNVL": falsy},
+                clear=True,
+            ):
+                with self.assertRaisesRegex(ValueError, "MC_FORCE_MNNVL"):
+                    sink.gpu_put_enabled()
+
+    def test_intra_node_arena_uses_mooncake_managed_cuda_ipc_allocation(self):
+        env = {
+            "MOONCAKE_PROTOCOL": "nvlink_intra",
+            "MC_INTRANODE_NVLINK": "1",
+            "MOONCAKE_LOCAL_HOSTNAME": "127.0.0.1",
+            ARENA_BYTES: "8192",
+        }
+        engine = mock.Mock()
+        engine.initialize.return_value = 0
+        engine.allocate_managed_buffer.return_value = 4096
+        engine.get_rpc_port.return_value = 15459
+        module = types.SimpleNamespace(
+            TransferEngine=lambda: engine, SUPPORT_INTRA_NVLINK=True
+        )
+        device = torch.device("cuda", 2)
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.dict(sys.modules, {"mooncake.engine": module}),
+            mock.patch.object(
+                torch.cuda, "device", return_value=nullcontext()
+            ) as guard,
+            mock.patch.object(torch.cuda, "Stream"),
+            mock.patch.object(torch, "as_tensor"),
+        ):
+            self.sink.control_endpoint()
+            arena = self.sink._arena(device)
+        engine.initialize.assert_called_once_with(
+            "127.0.0.1", "P2PHANDSHAKE", "nvlink_intra", ""
+        )
+        guard.assert_called_once_with(device)
+        engine.allocate_managed_buffer.assert_called_once_with(8192)
+        self.assertEqual(arena.session, "127.0.0.1:15459")
+        unsupported = types.SimpleNamespace(
+            TransferEngine=lambda: engine, SUPPORT_INTRA_NVLINK=False
+        )
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.dict(sys.modules, {"mooncake.engine": unsupported}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "USE_INTRA_NVLINK"):
+                sink.NvlinkArena(device)
 
     def test_store_protocols_publish_through_the_store(self):
         aux = torch.arange(6, dtype=torch.float32).reshape(3, 2)
@@ -730,14 +804,18 @@ class AscendHostPublicationTest(unittest.TestCase):
             self.assertTrue(sink.gpu_put_enabled(torch.device("cuda", 0)))
             with self.assertRaisesRegex(ValueError, "SGLANG_SPEC_CAPTURE_GPU_PUT"):
                 sink.gpu_put_enabled(npu)
-        with mock.patch.dict(
-            os.environ,
-            {"MOONCAKE_PROTOCOL": "nvlink", ARENA_BYTES: "4096"},
-            clear=True,
+        for protocol, extra_env in (
+            ("nvlink", {}),
+            ("nvlink_intra", {"MC_INTRANODE_NVLINK": "1"}),
         ):
-            self.assertTrue(sink.gpu_put_enabled(torch.device("cuda", 0)))
-            with self.assertRaisesRegex(ValueError, "nvlink"):
-                sink.gpu_put_enabled(npu)
+            with mock.patch.dict(
+                os.environ,
+                {"MOONCAKE_PROTOCOL": protocol, ARENA_BYTES: "4096", **extra_env},
+                clear=True,
+            ):
+                self.assertTrue(sink.gpu_put_enabled(torch.device("cuda", 0)))
+                with self.assertRaisesRegex(ValueError, protocol):
+                    sink.gpu_put_enabled(npu)
 
     def test_rocm_behavior_is_unchanged(self):
         # ROCm reports device.type "cuda" with torch.version.cuda = None.

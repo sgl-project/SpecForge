@@ -33,8 +33,9 @@ The client boundary is [server_capture.py](adapters/server_capture.py).
 Every attempt uses a fresh `extra_key` so radix-cache hits cannot omit tokens.
 Publication runs on a background thread, bounded by
 `SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES`. `SGLANG_SPEC_CAPTURE_GPU_PUT`
-controls host/device publication over TCP/RDMA. With `MOONCAKE_PROTOCOL=nvlink`,
-the plugin uses a fabric-memory arena sized by `SGLANG_SPEC_CAPTURE_ARENA_BYTES`;
+controls host/device publication over TCP/RDMA. With `MOONCAKE_PROTOCOL=nvlink` or `nvlink_intra`,
+the plugin uses a GPU-memory arena (fabric memory for MNNVL or CUDA IPC for
+single-node NVLink) sized by `SGLANG_SPEC_CAPTURE_ARENA_BYTES`;
 clients discover the cleanup endpoint before the first write. See the plugin
 guide for transport setup and lifecycle details.
 
