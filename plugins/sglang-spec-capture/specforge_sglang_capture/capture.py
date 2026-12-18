@@ -880,6 +880,23 @@ class CaptureRuntime:
         expected.close()
 
 
+def _model_device(model_runner) -> Optional[torch.device]:
+    """The model runner's actual device, or ``None`` when it does not say."""
+    raw = getattr(model_runner, "device", None)
+    if raw is None:
+        return None
+    device = torch.device(raw) if isinstance(raw, str) else raw
+    if device.index is not None:
+        return device
+    # Some runners keep the device type and the logical card apart (the NPU
+    # fork: device="npu", gpu_id=1). Fill the index from the runner so the
+    # sink worker binds the right card instead of defaulting to index 0.
+    gpu_id = getattr(model_runner, "gpu_id", None)
+    if isinstance(gpu_id, int) and not isinstance(gpu_id, bool) and gpu_id >= 0:
+        return torch.device(device.type, gpu_id)
+    return device
+
+
 def _configure_prefix_cache(tree, model_runner, features, budget, is_writer):
     if not budget:
         return None, 0
@@ -954,6 +971,11 @@ def install(scheduler) -> CaptureRuntime:
             "prefill captures all hidden-state rows"
         )
     chunked_prefill_size = get_schedule().chunked_prefill_size
+    # Resolve publication against the model's actual device at startup: an
+    # unsupported combination (GPU_PUT=1 or nvlink on non-CUDA) fails here,
+    # not inside the first capture's sink thread or after an arena_bytes error.
+    device = _model_device(model_runner)
+    gpu_put = gpu_put_enabled(device)
     nvlink = nvlink_enabled()
     if nvlink:
         # The sink allocates the arena on the first capture; reject a missing
@@ -980,9 +1002,11 @@ def install(scheduler) -> CaptureRuntime:
         sink=SpecCaptureSink(
             features.return_aux_hidden_state_layer_ids,
             aux_hidden_source=aux_hidden_source,
+            device=device,
+            gpu_put=gpu_put,
         ),
         is_writer=is_writer,
-        gpu_put=gpu_put_enabled(),
+        gpu_put=gpu_put,
         max_pending_batches=int(os.environ.get(MAX_PENDING_BATCHES_ENV, "2")),
         defer_response=scheduler.defer_response,
         prefix_cache=prefix_cache,

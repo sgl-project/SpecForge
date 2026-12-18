@@ -522,6 +522,7 @@ class LaunchPlanTest(unittest.TestCase):
         for command in _mooncake_clients(plan):
             self.assertEqual(command.env["MOONCAKE_PROTOCOL"], "tcp")
             self.assertEqual(command.env["MOONCAKE_RDMA_DEVICES"], "mlx5_0")
+            self.assertNotIn("MC_FORCE_TCP", command.env)
             self.assertNotIn("SGLANG_SPEC_CAPTURE_GPU_PUT", command.env)
         self.assertIsNone(plan.managed_rdma_memlock_bytes)
         self.assertIsNone(json.loads(plan.render())["managed_rdma_memlock_bytes"])
@@ -537,9 +538,16 @@ class LaunchPlanTest(unittest.TestCase):
             )
         for command in _mooncake_clients(plan):
             self.assertEqual(command.env["MOONCAKE_PROTOCOL"], "tcp")
+            self.assertEqual(command.env["MC_FORCE_TCP"], "1")
             self.assertNotIn("MOONCAKE_RDMA_DEVICES", command.env)
             self.assertNotIn("SGLANG_SPEC_CAPTURE_GPU_PUT", command.env)
         self.assertIsNone(plan.managed_rdma_memlock_bytes)
+
+        with ascend:
+            rdma_plan = _build_managed(_managed_raw(protocol="rdma"))
+        for command in _mooncake_clients(rdma_plan):
+            self.assertEqual(command.env["MOONCAKE_PROTOCOL"], "rdma")
+            self.assertNotIn("MC_FORCE_TCP", command.env)
 
         gpu_put = _managed_raw()
         managed = gpu_put["deployment"]["disaggregated"]["managed_local"]

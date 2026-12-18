@@ -159,6 +159,8 @@ MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 \
 MOONCAKE_METADATA_SERVER=http://127.0.0.1:35880/metadata \
 MOONCAKE_MASTER_SERVER_ADDR=127.0.0.1:35551 \
 MOONCAKE_PROTOCOL=tcp \
+MC_FORCE_TCP=1 \
+SGLANG_MAMBA_SSM_DTYPE=bfloat16 \
 MOONCAKE_GLOBAL_SEGMENT_SIZE=$((32<<30)) \
 SPECFORGE_SPEC_CAPTURE=1 \
 python -m sglang.launch_server \
@@ -168,6 +170,7 @@ python -m sglang.launch_server \
   --tp-size 1 \
   --mem-fraction-static 0.8 \
   --attention-backend ascend \
+  --chunked-prefill-size -1 \
   --enable-return-aux-hidden-states --return-hidden-states-mode full --speculative-algorithm DFLASH \
   --return-aux-hidden-state-layer-ids 1 8 15 22 29 \
   --host 127.0.0.1 --port 30000 &
@@ -181,6 +184,7 @@ On the remaining NPUs:
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=1,2,3,4,5,6,7,8 \
+MC_FORCE_TCP=1 \
 specforge train -c examples/configs/online/disaggregated/external/qwen3.5-4b-dflash-npu.yaml
 ```
 
@@ -211,7 +215,7 @@ from the EAGLE3.1 preset:
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0,1 SPECFORGE_SPEC_CAPTURE=1 \
-MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 MOONCAKE_PROTOCOL=tcp \
+MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 MOONCAKE_PROTOCOL=tcp MC_FORCE_TCP=1 \
 MOONCAKE_METADATA_SERVER=http://127.0.0.1:35880/metadata \
 MOONCAKE_MASTER_SERVER_ADDR=127.0.0.1:35551 \
 MOONCAKE_GLOBAL_SEGMENT_SIZE=1073741824 SGLANG_SPEC_CAPTURE_GPU_PUT=0 \
@@ -318,7 +322,8 @@ specforge train -c examples/configs/online/disaggregated/managed-local/qwen3.5-4
 
 The checked-in layout parks the capture server on device 0 and runs a 14-rank
 trainer on devices 2-15 (8-card hosts: trainer on devices 1-7 with
-`deployment.trainer.nproc_per_node=7`).
+`deployment.trainer.nproc_per_node=7`). On Ascend TCP, `managed_local` injects
+`MC_FORCE_TCP=1` into every capture server and trainer role automatically.
 
 ### Scaling capture throughput
 
@@ -327,6 +332,10 @@ trainer's data wait then dominates step time. To give capture more cards,
 override the layout inline — e.g. a 6:10 split with six TP=1 capture servers:
 
 ```bash
+# Inline capture_servers overrides replace the YAML list entry (including its
+# env block), so export SGLANG_MAMBA_SSM_DTYPE in the shell.
+export SGLANG_MAMBA_SSM_DTYPE=bfloat16
+
 specforge train -c examples/configs/online/disaggregated/managed-local/qwen3.5-4b-dflash-npu.yaml \
   'deployment.trainer.nproc_per_node=10' \
   'deployment.disaggregated.managed_local.trainer_cuda_visible_devices=["6","7","8","9","10","11","12","13","14","15"]' \

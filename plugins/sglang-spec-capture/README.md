@@ -187,6 +187,37 @@ and multimodal or custom-input captures use the full-prefill path. Chunked
 prefill and native MTP hidden capture use the existing capture path without
 prefix reuse. Lease retries also use full prefill.
 
+## Ascend NPU notes
+
+The plugin follows the model runner's actual device instead of CUDA-only
+detection; see the
+[Ascend NPU tutorial](https://github.com/sgl-project/SpecForge/blob/main/docs/sections/basic_usage/Ascend/ascend_npu.md#3-online-training-external-capture-server)
+for a complete launch recipe.
+
+- Publication on NPU uses host staging in auto mode. Only TCP has been
+  validated; RDMA host publication is available but unvalidated. An explicit
+  `SGLANG_SPEC_CAPTURE_GPU_PUT=1` or `MOONCAKE_PROTOCOL=nvlink` is rejected at
+  install time on a non-CUDA runner instead of failing inside the first
+  capture. Explicit `GPU_PUT=1` on CUDA-type devices (ROCm included) keeps its
+  previous behavior.
+- With `mooncake-transfer-engine-npu`, set `MC_FORCE_TCP=1` together with
+  `MOONCAKE_PROTOCOL=tcp` when starting external capture servers by hand
+  (`specforge train` sets it automatically for managed-local and trainer roles
+  on Ascend TCP). Protocol selection alone can still initialize the Ascend
+  transport and attempt host-buffer registration.
+- The Ascend CPU-segment mount (`setup(0, 0)` +
+  `allocate_and_mount_segment(size, protocol, "cpu")`) is built into the sink;
+  no source patch is needed.
+- The sink writer thread binds its NPU device context before Mooncake
+  `setup()`. The device comes from the model runner; when its device string
+  has no index (e.g. `device="npu"` with a separate `gpu_id`), the logical
+  card is filled from `gpu_id`, never defaulted to card 0.
+- On 910B3, GDN hybrid models need `SGLANG_MAMBA_SSM_DTYPE=bfloat16`. Keep the
+  Ascend toolkit paths on `PYTHONPATH` (prepend, never overwrite) when graph
+  paths import the CANN `acl` module.
+- Validated on 8x 910B3 with Qwen3.5-4B + DFlash at TP1/TP2; EAGLE3/DSPARK
+  routes are not yet gated on NPU.
+
 ## Multi-node NVLink
 
 On GB200/GB300 NVL72 systems, `MOONCAKE_PROTOCOL=nvlink` moves captures from
