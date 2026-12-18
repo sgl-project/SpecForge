@@ -151,13 +151,20 @@ class DPAckController(DataFlowController):
     * ``is_authority=False`` (other ranks): participates in the gather (the
       collective needs every rank) and records nothing; give it a throwaway
       in-memory store.
+    * ``cleanup_local=True`` (one rank per DP/SP group): owns shared-store
+      object deletion via ``abort()`` and deferred removal retries.
+    * ``cleanup_local=False`` (other SP peers): skips shared-store deletion and
+      retires only process-local consumer tracking via ``retire_local()``.
 
     Every rank owns a separate feature-store client and may have materialized
-    only its own DP shard.  Once rank 0 commits the union and broadcasts success,
-    each rank deletes only its local ``sample_ids`` through its own store.  A
-    second all-rank error collective completes before any caller may advance its
-    inbox acknowledgement; the distributor then mirrors those
-    optimizer-boundary counts onto the source counter.
+    only its own DP shard (or a sequence-parallel replica of that shard).  Once
+    rank 0 commits the union and broadcasts success, ranks with
+    ``cleanup_local=True`` delete their local ``sample_ids`` through their own
+    store, while non-cleanup sequence-parallel peers retire only their
+    process-local consumer tracking via ``retire_local``.  A second all-rank
+    error collective completes before any caller may advance its inbox
+    acknowledgement, and the distributor then mirrors those optimizer-boundary
+    counts onto the source counter.
 
     ``process_group`` (default: the default group) carries the gather and both
     error collectives unless explicit ``gather``/``sync_*`` callables are given.
@@ -178,6 +185,7 @@ class DPAckController(DataFlowController):
         sync_cleanup_error: Optional[Callable[[Optional[str]], Optional[str]]] = None,
         feature_store=None,
         process_group: Optional[Any] = None,
+        cleanup_local: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(run_id, **kwargs)
@@ -191,6 +199,7 @@ class DPAckController(DataFlowController):
             _gather_cleanup_errors, group=process_group
         )
         self.feature_store = feature_store
+        self.cleanup_local = cleanup_local
         self._cleanup_boundary = 0
         self._cleanup_pending: OrderedDict[str, int] = OrderedDict()
 
@@ -224,64 +233,76 @@ class DPAckController(DataFlowController):
 
         cleanup_error = None
         if optimizer_durable and self.feature_store is not None:
-            self._cleanup_boundary += 1
-            boundary = self._cleanup_boundary
             failures = []
-            for sample_id in local_ids:
+            if self.cleanup_local:
+                self._cleanup_boundary += 1
+                boundary = self._cleanup_boundary
+                for sample_id in local_ids:
+                    try:
+                        self.feature_store.abort(
+                            sample_id, reason="optimizer-boundary-durable-ack"
+                        )
+                    except BaseException as exc:
+                        failures.append(f"{sample_id}: {type(exc).__name__}: {exc}")
+                    self._cleanup_pending.setdefault(sample_id, boundary)
+
+                eligible_ids = [
+                    sample_id
+                    for sample_id, first_boundary in self._cleanup_pending.items()
+                    if boundary - first_boundary >= self._CLEANUP_LAG_BOUNDARIES
+                ]
                 try:
-                    self.feature_store.abort(
-                        sample_id, reason="optimizer-boundary-durable-ack"
+                    from specforge.runtime.data_plane.feature_store import (
+                        drain_feature_store_sample_removals,
+                        retry_feature_store_sample_removals,
                     )
-                except BaseException as exc:
-                    failures.append(f"{sample_id}: {type(exc).__name__}: {exc}")
-                self._cleanup_pending.setdefault(sample_id, boundary)
 
-            eligible_ids = [
-                sample_id
-                for sample_id, first_boundary in self._cleanup_pending.items()
-                if boundary - first_boundary >= self._CLEANUP_LAG_BOUNDARIES
-            ]
-            try:
-                from specforge.runtime.data_plane.feature_store import (
-                    drain_feature_store_sample_removals,
-                    retry_feature_store_sample_removals,
-                )
-
-                # Give short Mooncake read leases one optimizer window to
-                # expire, then make one selective, no-sleep batched attempt.
-                # A store-wide retry could delete prefetched refs that still
-                # need crash replay.
-                report = retry_feature_store_sample_removals(
-                    self.feature_store, eligible_ids
-                )
-                remaining_ids = set(report.get("remaining_ids", ()))
-                for sample_id in eligible_ids:
-                    if sample_id not in remaining_ids:
-                        self._cleanup_pending.pop(sample_id, None)
-            except BaseException as exc:
-                failures.append(
-                    "optimizer-boundary selective retry: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-
-            overdue_ids = [
-                sample_id
-                for sample_id, first_boundary in self._cleanup_pending.items()
-                if boundary - first_boundary >= self._CLEANUP_ESCALATION_BOUNDARIES
-            ]
-            if overdue_ids:
-                try:
-                    # Sustained failure is exceptional.  Use the existing
-                    # bounded strong drain only for the old durable ids, never
-                    # for this boundary's fresh or merely-prefetched samples.
-                    drain_feature_store_sample_removals(self.feature_store, overdue_ids)
-                    for sample_id in overdue_ids:
-                        self._cleanup_pending.pop(sample_id, None)
+                    # Give short Mooncake read leases one optimizer window to
+                    # expire, then make one selective, no-sleep batched attempt.
+                    # A store-wide retry could delete prefetched refs that still
+                    # need crash replay.
+                    report = retry_feature_store_sample_removals(
+                        self.feature_store, eligible_ids
+                    )
+                    remaining_ids = set(report.get("remaining_ids", ()))
+                    for sample_id in eligible_ids:
+                        if sample_id not in remaining_ids:
+                            self._cleanup_pending.pop(sample_id, None)
                 except BaseException as exc:
                     failures.append(
-                        "optimizer-boundary selective drain: "
+                        "optimizer-boundary selective retry: "
                         f"{type(exc).__name__}: {exc}"
                     )
+
+                overdue_ids = [
+                    sample_id
+                    for sample_id, first_boundary in self._cleanup_pending.items()
+                    if boundary - first_boundary >= self._CLEANUP_ESCALATION_BOUNDARIES
+                ]
+                if overdue_ids:
+                    try:
+                        # Sustained failure is exceptional.  Use the existing
+                        # bounded strong drain only for the old durable ids,
+                        # never for this boundary's fresh or merely-prefetched
+                        # samples.
+                        drain_feature_store_sample_removals(
+                            self.feature_store, overdue_ids
+                        )
+                        for sample_id in overdue_ids:
+                            self._cleanup_pending.pop(sample_id, None)
+                    except BaseException as exc:
+                        failures.append(
+                            "optimizer-boundary selective drain: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+            else:
+                for sample_id in local_ids:
+                    try:
+                        self.feature_store.retire_local(
+                            sample_id, reason="optimizer-boundary-durable-ack"
+                        )
+                    except BaseException as exc:
+                        failures.append(f"{sample_id}: {type(exc).__name__}: {exc}")
             if failures:
                 cleanup_error = ", ".join(failures)
         cleanup_error = self._sync_cleanup_error(cleanup_error)

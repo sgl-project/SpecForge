@@ -34,7 +34,7 @@ import json
 import os
 import socket
 import threading
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, Iterable, List, Set, Tuple
 
 from specforge.runtime.data_plane.mooncake_store import MOONCAKE_OBJECT_NOT_FOUND
 
@@ -110,6 +110,13 @@ class ArenaObjectClient:
                         int(addresses[name]),
                         info["control"],
                     )
+
+    def forget_ref_objects(self, keys: Iterable[str]) -> None:
+        """Drop local read locations without freeing server-owned arena memory."""
+        with self._lock:
+            for key in keys:
+                self._objects.pop(key, None)
+                self._object_controls.pop(key, None)
 
     # -- the Mooncake store API subset MooncakeFeatureStore uses ---------------
     def is_exist(self, key: str) -> int:

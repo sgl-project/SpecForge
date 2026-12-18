@@ -1264,6 +1264,15 @@ class MooncakeFeatureStore(FeatureStore):
                             self._free_bookkeeping_locked(sid)
                         if read_key in self._partial_put_pending:
                             self._try_partial_put_free_locked(read_key)
+                        elif (
+                            read_key in self._freed and sid not in self._release_pending
+                        ):
+                            self._forget_keys_locked(
+                                self._tkey(sid, gen, name)
+                                for name in sample_ref.feature_keys
+                            )
+                            if self._generation.get(sid) == gen:
+                                self._free_bookkeeping_locked(sid)
                     except Exception:
                         logger.exception(
                             "Deferred Mooncake free after read exit failed for %s",
@@ -1420,6 +1429,30 @@ class MooncakeFeatureStore(FeatureStore):
         with self._lock:
             self._check_open_locked()
             self._abort_locked(sample_id, reason=reason)
+
+    def _forget_keys_locked(self, keys) -> None:
+        from specforge.runtime.data_plane.mooncake_arena import ArenaObjectClient
+
+        if isinstance(self._store, ArenaObjectClient):
+            self._store.forget_ref_objects(keys)
+
+    def _forget_located_locked(self, sample_id: str, gen: int) -> None:
+        names = self._sample_names.get(sample_id, ())
+        if names:
+            self._forget_keys_locked(self._tkey(sample_id, gen, name) for name in names)
+
+    def retire_local(self, sample_id: str, *, reason: str = "retired") -> None:
+        with self._lock:
+            self._check_open_locked()
+            gen = self._generation.get(sample_id)
+            if gen is not None:
+                self._freed.add((sample_id, gen))
+                if self._inflight_reads.get((sample_id, gen), 0) == 0:
+                    self._forget_located_locked(sample_id, gen)
+                    self._free_bookkeeping_locked(sample_id)
+            for sid, inflight_gen in self._inflight_reads:
+                if sid == sample_id:
+                    self._freed.add((sid, inflight_gen))
 
     def drain_sample_removals(
         self,
