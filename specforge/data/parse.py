@@ -403,6 +403,7 @@ class GeneralParser(Parser):
         return {"role": "system", "content": message["content"]}
 
     def set_assistant_pattern(self, chat_template: ChatTemplate):
+        self._select_plain_think_turns: Optional[bool] = None
         if chat_template.assistant_pattern_type == "longcat":
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
@@ -436,18 +437,48 @@ class GeneralParser(Parser):
                 + re.escape(self._end_of_turn_token())
                 + r"|<\|(?:assistant|system|observation)\|>|$)"
             )
-        else:
+        elif chat_template.assistant_pattern_type == "think_prefix":
+            header = self.assistant_message_separator or ""
+            if header.endswith("<think></think>"):
+                role_header = header[: -len("<think></think>")]
+                self._select_plain_think_turns = True
+            elif header.endswith("<think>"):
+                role_header = header[: -len("<think>")]
+                self._select_plain_think_turns = False
+            else:
+                raise ValueError(
+                    "assistant_pattern_type='think_prefix' requires "
+                    "assistant_header ending with '<think>' or '<think></think>'"
+                )
+            plain = re.escape(role_header) + r"<think>\s*</think>"
+            thinking = re.escape(role_header) + r"<think>"
+            end = re.escape(self._end_of_turn_token())
+            # Match empty/whitespace think blocks first so they stay in the prompt.
+            self.assistant_pattern = rf"(?:{plain}|{thinking})([\s\S]*?(?:{end}|$))"
+        elif chat_template.assistant_pattern_type == "general":
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
                 + r"([\s\S]*?(?:"
                 + re.escape(self._end_of_turn_token())
                 + "|$))"
             )
+        else:
+            raise ValueError(
+                f"Unsupported assistant_pattern_type: "
+                f"{chat_template.assistant_pattern_type!r}"
+            )
 
     def _select_matches(self, matches, conversation, train_only_last_turn):
-        del conversation
         if train_only_last_turn and matches:
-            return [matches[-1]]
+            matches = [matches[-1]]
+        if self._select_plain_think_turns is not None:
+            want_plain = self._select_plain_think_turns
+            return [
+                m
+                for m in matches
+                if conversation[m.start() : m.start(1)].endswith("</think>")
+                == want_plain
+            ]
         return matches
 
     def _end_of_turn_token(self) -> str:
@@ -488,6 +519,8 @@ class GeneralParser(Parser):
         prefix = (
             "Tokenizer has no chat_template and fallback rendering does not support"
         )
+        if self.chat_template.assistant_pattern_type == "think_prefix":
+            raise ValueError(f"{prefix} assistant_pattern_type='think_prefix'.")
         if tool:
             raise ValueError(f"{prefix} tools.")
         for msg, raw_msg in zip(messages, raw_messages):
@@ -726,6 +759,17 @@ class ThinkingParser(GeneralParser):
             "name",
             "tool_call_id",
         }
+
+    def _sanitize_message(self, message: dict) -> dict:
+        cleaned = super()._sanitize_message(message)
+        reasoning = cleaned.get("reasoning_content")
+        if reasoning is None or (
+            self._select_plain_think_turns is not None
+            and isinstance(reasoning, str)
+            and not reasoning.strip()
+        ):
+            cleaned.pop("reasoning_content", None)
+        return cleaned
 
     def apply_chat_template(self, messages, tool, **kwargs) -> str:
         """Apply chat template to all messages, handling reasoning_content and tool_calls."""

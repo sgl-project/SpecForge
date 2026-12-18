@@ -546,3 +546,34 @@ TEMPLATE_REGISTRY.register(
         ],
     ),
 )
+
+# IQuest-Q1 generation prefixes also mark where supervision begins. In plain
+# mode the empty think block is part of the prompt.
+IQUEST_Q1_THINKING_HEADER = "<|iquest_assistant|><think>"
+IQUEST_Q1_PLAIN_HEADER = IQUEST_Q1_THINKING_HEADER + "</think>"
+
+TEMPLATE_REGISTRY.register(
+    name="iquest-q1",
+    template=ChatTemplate(
+        assistant_header=IQUEST_Q1_PLAIN_HEADER,
+        user_header="<|iquest_user|>",
+        system_prompt=None,
+        end_of_turn_token="<|iquest_end|>",
+        parser_type="thinking",
+        assistant_pattern_type="think_prefix",
+        enable_thinking=False,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
+    name="iquest-q1-thinking",
+    template=ChatTemplate(
+        assistant_header=IQUEST_Q1_THINKING_HEADER,
+        user_header="<|iquest_user|>",
+        system_prompt=None,
+        end_of_turn_token="<|iquest_end|>",
+        parser_type="thinking",
+        assistant_pattern_type="think_prefix",
+        enable_thinking=True,
+    ),
+)
