@@ -134,6 +134,50 @@ class FrozenMTPCaptureTest(unittest.TestCase):
                 store.read("unused.weight")
                 self.assertEqual(open_shard.call_count, 2)
 
+    def test_indexed_checkpoint_batches_reads_and_rejects_missing_shard_tensor(self):
+        model = _FrozenMTPModel(config())
+        weights = {
+            key: value.detach().clone() for key, value in model.state_dict().items()
+        }
+        weights["model.embed_tokens.weight"] = weights.pop("embed_tokens.weight")
+        shards = {}
+        weight_map = {}
+        for index, key in enumerate(sorted(weights)):
+            filename = f"model-{index % 2 + 1:05d}-of-00002.safetensors"
+            shards.setdefault(filename, {})[key] = weights[key]
+            weight_map[key] = filename
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            native_config = config().to_dict()
+            native_config["model_type"] = "qwen3_5_text"
+            (root / "config.json").write_text(json.dumps(native_config))
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+            for filename, shard in shards.items():
+                save_file(shard, str(root / filename))
+            with patch(
+                "specforge_sglang_capture.mtp_capture.safe_open", wraps=safe_open
+            ) as open_shard:
+                FrozenMTPCapture.from_pretrained(
+                    root, device="cpu", dtype=torch.float32
+                )
+                # 2 shards opened once for dtype validation + once for batched tensor read.
+                self.assertEqual(open_shard.call_count, 4)
+
+            broken_map = dict(
+                weight_map, **{"mtp.missing.weight": "model-00001-of-00002.safetensors"}
+            )
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": broken_map})
+            )
+            broken_store = _TensorStore(root)
+            with self.assertRaisesRegex(ValueError, "missing indexed tensor"):
+                broken_store.validate_unquantized({"mtp.missing.weight"})
+            broken_store_read = _TensorStore(root)
+            with self.assertRaisesRegex(ValueError, "missing indexed tensor"):
+                broken_store_read.read_many(["mtp.missing.weight"])
+
     def test_hf_checkpoint_uses_custom_download_dir(self):
         with TemporaryDirectory() as directory:
             with patch(
@@ -206,6 +250,83 @@ class FrozenMTPCaptureTest(unittest.TestCase):
                 cache_dir=str(download_dir),
                 allow_patterns=["*.safetensors", "*.safetensors.index.json"],
             )
+            torch.testing.assert_close(
+                restored.model.embed_tokens.weight, model.embed_tokens.weight
+            )
+
+    def test_unified_download_dir_cache_works_offline_with_empty_default_home(self):
+        model = _FrozenMTPModel(config())
+        weights = {
+            key: value.detach().clone() for key, value in model.state_dict().items()
+        }
+        weights["model.embed_tokens.weight"] = weights.pop("embed_tokens.weight")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            empty_home = root / "empty-home"
+            (empty_home / "hub").mkdir(parents=True)
+            download_dir = root / "custom-cache"
+            snapshot_dir = (
+                download_dir / "models--org--target" / "snapshots" / "custom-snapshot"
+            )
+            snapshot_dir.mkdir(parents=True)
+            (snapshot_dir.parent.parent / "refs").mkdir()
+            (snapshot_dir.parent.parent / "refs" / "main").write_text("custom-snapshot")
+            native_config = config().to_dict()
+            native_config["model_type"] = "qwen3_5_text"
+            (snapshot_dir / "config.json").write_text(json.dumps(native_config))
+            save_file(weights, str(snapshot_dir / "model.safetensors"))
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "HF_HOME": str(empty_home),
+                        "HF_HUB_OFFLINE": "1",
+                        "TRANSFORMERS_OFFLINE": "1",
+                    },
+                ),
+                patch("transformers.utils.hub.is_offline_mode", return_value=True),
+                patch(
+                    "huggingface_hub.constants.HF_HUB_CACHE",
+                    str(empty_home / "hub"),
+                ),
+                patch(
+                    "huggingface_hub.snapshot_download",
+                    return_value=str(snapshot_dir),
+                ) as download,
+            ):
+                restored = FrozenMTPCapture.from_pretrained(
+                    "org/target",
+                    device="cpu",
+                    dtype=torch.float32,
+                    download_dir=str(download_dir),
+                )
+            download.assert_called_once_with(
+                "org/target",
+                revision=None,
+                cache_dir=str(download_dir),
+                allow_patterns=["*.safetensors", "*.safetensors.index.json"],
+            )
+            torch.testing.assert_close(
+                restored.model.embed_tokens.weight, model.embed_tokens.weight
+            )
+
+    def test_from_pretrained_expands_tilde_local_path(self):
+        model = _FrozenMTPModel(config())
+        weights = {
+            key: value.detach().clone() for key, value in model.state_dict().items()
+        }
+        weights["model.embed_tokens.weight"] = weights.pop("embed_tokens.weight")
+        with TemporaryDirectory() as home_dir:
+            ckpt = Path(home_dir) / "local-mtp"
+            ckpt.mkdir()
+            native_config = config().to_dict()
+            native_config["model_type"] = "qwen3_5_text"
+            (ckpt / "config.json").write_text(json.dumps(native_config))
+            save_file(weights, str(ckpt / "model.safetensors"))
+            with patch.dict(os.environ, {"HOME": home_dir}):
+                restored = FrozenMTPCapture.from_pretrained(
+                    "~/local-mtp", device="cpu", dtype=torch.float32
+                )
             torch.testing.assert_close(
                 restored.model.embed_tokens.weight, model.embed_tokens.weight
             )
@@ -371,6 +492,10 @@ class FrozenMTPCaptureTest(unittest.TestCase):
         changed = target.detach().clone()
         changed[3:] += 100
         torch.testing.assert_close(teacher(ids, changed)[:4], full[:4])
+
+        single = teacher(torch.tensor([5]), target[:1])
+        self.assertEqual(single.shape, (1, 16))
+        self.assertEqual(single.abs().sum().item(), 0.0)
 
 
 if __name__ == "__main__":

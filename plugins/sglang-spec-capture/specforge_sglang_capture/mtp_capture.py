@@ -1,5 +1,6 @@
 """Frozen, text-only native Qwen MTP features for the capture plugin."""
 
+import copy
 import json
 from pathlib import Path
 
@@ -19,7 +20,6 @@ class _TensorStore:
         self.metadata = {}
         self.files = {}
         root = Path(path)
-        weight_map = None
         if root.is_file():
             files = [root]
         else:
@@ -58,13 +58,21 @@ class _TensorStore:
                         raise ValueError(f"duplicate checkpoint tensor: {key}")
                     self.metadata[key] = handle.get_slice(key).get_dtype()
                     self.files[key] = file
-        if weight_map is not None and self.metadata.keys() != weight_map.keys():
-            raise ValueError("checkpoint index and shard contents differ")
+
+    def _load_shard_dtypes(self, shard):
+        with safe_open(shard, framework="pt", device="cpu") as handle:
+            shard_keys = set(handle.keys())
+            for key, file in self.files.items():
+                if file == shard:
+                    if key not in shard_keys:
+                        raise ValueError(
+                            f"checkpoint shard {shard.name} is missing indexed tensor: {key}"
+                        )
+                    self.metadata[key] = handle.get_slice(key).get_dtype()
 
     def _dtype(self, key):
         if self.metadata[key] is None:
-            with safe_open(self.files[key], framework="pt", device="cpu") as handle:
-                self.metadata[key] = handle.get_slice(key).get_dtype()
+            self._load_shard_dtypes(self.files[key])
         return self.metadata[key]
 
     def validate_unquantized(self, keys):
@@ -82,26 +90,77 @@ class _TensorStore:
                     f"dequantization: {key} ({self._dtype(key)})"
                 )
 
+    def read_many(self, keys):
+        by_shard = {}
+        for key in keys:
+            if key not in self.files:
+                raise ValueError(f"checkpoint is missing required MTP tensor: {key}")
+            by_shard.setdefault(self.files[key], []).append(key)
+        tensors = {}
+        for shard, shard_keys in by_shard.items():
+            with safe_open(shard, framework="pt", device="cpu") as handle:
+                available = set(handle.keys())
+                for key in shard_keys:
+                    if key not in available:
+                        raise ValueError(
+                            f"checkpoint shard {shard.name} is missing indexed tensor: {key}"
+                        )
+                    tensors[key] = handle.get_tensor(key)
+        return tensors
+
     def read(self, key):
-        if key not in self.files:
-            raise ValueError(f"checkpoint is missing required MTP tensor: {key}")
-        with safe_open(self.files[key], framework="pt", device="cpu") as handle:
-            return handle.get_tensor(key)
+        return self.read_many((key,))[key]
+
+
+def _local_checkpoint_path(path):
+    root = Path(path).expanduser()
+    return root if root.exists() else None
 
 
 def _checkpoint_path(path, revision, download_dir):
-    root = Path(path).expanduser()
-    if root.exists():
-        return root
+    local = _local_checkpoint_path(path)
+    if local is not None:
+        return local
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
-            path,
+            str(path),
             revision=revision,
             cache_dir=download_dir,
             allow_patterns=["*.safetensors", "*.safetensors.index.json"],
         )
+    )
+
+
+def _load_config(path, *, revision, download_dir):
+    local = _local_checkpoint_path(path)
+    if local is not None:
+        return AutoConfig.from_pretrained(local, trust_remote_code=False)
+    cache_dir = download_dir
+    if download_dir is not None:
+        from huggingface_hub import try_to_load_from_cache
+
+        repo_id = str(path)
+        in_download_dir = isinstance(
+            try_to_load_from_cache(
+                repo_id,
+                "config.json",
+                cache_dir=download_dir,
+                revision=revision,
+            ),
+            str,
+        )
+        if not in_download_dir and isinstance(
+            try_to_load_from_cache(repo_id, "config.json", revision=revision),
+            str,
+        ):
+            cache_dir = None
+    return AutoConfig.from_pretrained(
+        path,
+        revision=revision,
+        cache_dir=cache_dir,
+        trust_remote_code=False,
     )
 
 
@@ -139,6 +198,31 @@ class _FrozenMTPModel(nn.Module):
         ).last_hidden_state
 
 
+def _build_qwen3_5_text_mtp(text):
+    if getattr(text, "num_experts", 0):
+        raise ValueError(
+            "mtp_hidden_states capture currently supports dense Qwen3.5/3.6 text MTP"
+        )
+    if getattr(text, "mtp_num_hidden_layers", None) != 1:
+        raise ValueError("mtp_hidden_states capture requires a single native MTP layer")
+    if getattr(text, "mtp_use_dedicated_embeddings", False):
+        raise ValueError("dedicated MTP embeddings are not supported")
+    if text.rope_parameters.get("rope_type", "default") != "default":
+        raise ValueError("mtp_hidden_states capture requires default native RoPE")
+    mtp_config = copy.deepcopy(text)
+    mtp_config.num_hidden_layers = 1
+    mtp_config.layer_types = ["full_attention"]
+    mtp_config._attn_implementation = "sdpa"
+    with torch.device("meta"):
+        model = _FrozenMTPModel(mtp_config)
+    return model, lambda device: Qwen3_5TextRotaryEmbedding(mtp_config, device=device)
+
+
+_MTP_MODEL_BUILDERS = {
+    "qwen3_5_text": _build_qwen3_5_text_mtp,
+}
+
+
 class FrozenMTPCapture:
     """Row a consumes token a and target state a-1; row zero is padding."""
 
@@ -147,27 +231,14 @@ class FrozenMTPCapture:
 
     @classmethod
     def from_pretrained(cls, path, *, device, dtype, revision=None, download_dir=None):
-        native = AutoConfig.from_pretrained(
-            path, revision=revision, trust_remote_code=False
-        )
+        native = _load_config(path, revision=revision, download_dir=download_dir)
         text = getattr(native, "text_config", native)
-        if text.model_type != "qwen3_5_text" or getattr(text, "num_experts", 0):
+        builder = _MTP_MODEL_BUILDERS.get(text.model_type)
+        if builder is None:
             raise ValueError(
                 "mtp_hidden_states capture currently supports dense Qwen3.5/3.6 text MTP"
             )
-        if getattr(text, "mtp_num_hidden_layers", None) != 1:
-            raise ValueError(
-                "mtp_hidden_states capture requires a single native MTP layer"
-            )
-        if getattr(text, "mtp_use_dedicated_embeddings", False):
-            raise ValueError("dedicated MTP embeddings are not supported")
-        if text.rope_parameters.get("rope_type", "default") != "default":
-            raise ValueError("mtp_hidden_states capture requires default native RoPE")
-        text.num_hidden_layers = 1
-        text.layer_types = ["full_attention"]
-        text._attn_implementation = "sdpa"
-        with torch.device("meta"):
-            model = _FrozenMTPModel(text)
+        model, build_rotary_emb = builder(text)
         store = _TensorStore(_checkpoint_path(path, revision, download_dir))
         embedding_key = next(
             (
@@ -183,13 +254,14 @@ class FrozenMTPCapture:
         if embedding_key is None:
             raise KeyError(f"no shared target embedding found in {path}")
         wanted = set(model.state_dict()) - {"embed_tokens.weight"}
-        store.validate_unquantized(wanted | {embedding_key})
-        weights = {key: store.read(key) for key in wanted | {embedding_key}}
+        required = wanted | {embedding_key}
+        store.validate_unquantized(required)
+        weights = store.read_many(required)
         weights["embed_tokens.weight"] = weights.pop(embedding_key)
         model.load_state_dict(weights, strict=True, assign=True)
         model.mtp.rotary_emb = None
         model.to(device=device, dtype=dtype)
-        model.mtp.rotary_emb = Qwen3_5TextRotaryEmbedding(text, device=device)
+        model.mtp.rotary_emb = build_rotary_emb(device)
         return cls(model)
 
     @torch.no_grad()

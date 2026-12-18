@@ -337,6 +337,26 @@ class DMTPCapturePluginTest(unittest.TestCase):
                         _install_scheduler(disable_radix_cache=False)
                     )
 
+    def test_install_prefers_native_mtp_over_frozen_env(self):
+        from specforge_sglang_capture import capture as plugin_capture
+
+        with (
+            patch.dict(os.environ, {"SPECFORGE_FROZEN_MTP_CAPTURE": "1"}),
+            patch(
+                "specforge_sglang_capture.mtp_capture.FrozenMTPCapture.from_pretrained"
+            ) as load,
+            patch.dict(
+                sys.modules,
+                _fake_sglang_modules(0, mtp_enabled=True, chunked_prefill_size=8192),
+            ),
+        ):
+            sched = _install_scheduler()
+            rt = plugin_capture.install(sched)
+            self.addCleanup(rt.sink._executor.shutdown)
+            self.assertTrue(rt.mtp_hidden_enabled)
+            self.assertIsNone(rt.mtp_capture)
+            load.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

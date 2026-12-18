@@ -192,6 +192,11 @@ def _missing_artifacts(spec: Dict[str, Any], available: Dict[str, bool]) -> List
     return [artifact for artifact in features if not available.get(artifact, False)]
 
 
+def _requests_artifact(spec: Dict[str, Any], artifact: str) -> bool:
+    features = spec.get("features") or {}
+    return artifact in features
+
+
 class CaptureObserver:
     """ForwardObserver selecting capture requests' rows of each prefill."""
 
@@ -213,6 +218,7 @@ class CaptureObserver:
         last_hidden = logits_output.last_hidden_states
         mtp_hidden = getattr(logits_output, "mtp_hidden_states", None)
         frozen_mtp = self.runtime.mtp_capture
+        use_frozen_mtp = mtp_hidden is None and frozen_mtp is not None
         reqs = {req.rid: req for req in batch.reqs}
         batch_error = None
         if logits_output.hidden_states_token_indices is not None:
@@ -233,6 +239,7 @@ class CaptureObserver:
         checked = []
         for item in items:
             if item.error is None:
+                wants_mtp = _requests_artifact(item.spec, ARTIFACT_MTP_HIDDEN)
                 if batch_error is not None:
                     item = dataclasses.replace(item, error=batch_error)
                 elif missing := _missing_artifacts(item.spec, available):
@@ -247,9 +254,8 @@ class CaptureObserver:
                         ),
                     )
                 elif (
-                    mtp_hidden is None
-                    and frozen_mtp is not None
-                    and ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
+                    use_frozen_mtp
+                    and wants_mtp
                     and (item.prefix_len != 0 or item.length != item.prompt_len)
                 ):
                     item = dataclasses.replace(
@@ -257,27 +263,22 @@ class CaptureObserver:
                         error="frozen MTP capture requires one complete, uncached prefill",
                     )
                 elif (
-                    mtp_hidden is None
-                    and frozen_mtp is not None
-                    and ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
+                    use_frozen_mtp
+                    and wants_mtp
                     and reqs[item.rid].multimodal_inputs is not None
                 ):
                     item = dataclasses.replace(
                         item, error="frozen MTP capture supports text-only requests"
                     )
             checked.append(item)
-        has_mtp_request = any(
-            item.error is None
-            and ARTIFACT_MTP_HIDDEN in (item.spec.get("features") or {})
+        mtp_items = [
+            item
             for item in checked
-        )
-        if has_mtp_request and mtp_hidden is None and frozen_mtp is not None:
+            if item.error is None and _requests_artifact(item.spec, ARTIFACT_MTP_HIDDEN)
+        ]
+        if mtp_items and use_frozen_mtp:
             mtp_hidden = torch.zeros_like(last_hidden)
-            for item in checked:
-                if item.error is not None or ARTIFACT_MTP_HIDDEN not in (
-                    item.spec.get("features") or {}
-                ):
-                    continue
+            for item in mtp_items:
                 req = reqs[item.rid]
                 ids = torch.tensor(
                     req.origin_input_ids, device=last_hidden.device, dtype=torch.long
@@ -289,7 +290,7 @@ class CaptureObserver:
             checked,
             aux,
             last_hidden,
-            mtp_hidden if has_mtp_request else None,
+            mtp_hidden if mtp_items else None,
             copy=can_run_graph,
         )
 
@@ -819,7 +820,7 @@ def install(scheduler) -> CaptureRuntime:
             device=model_runner.device,
             dtype=model_runner.dtype,
             revision=model_config.revision,
-            download_dir=getattr(model_runner.load_config, "download_dir", None),
+            download_dir=model_runner.load_config.download_dir,
         )
     model_runner.forward_observer = runtime.observer
     scheduler.output_streamer.spec_capture_results = runtime.results
