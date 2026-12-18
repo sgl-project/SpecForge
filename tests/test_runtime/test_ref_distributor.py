@@ -1336,8 +1336,17 @@ class TestSequenceParallelDispatch(unittest.TestCase):
         self.assertEqual(self.producer.in_flight_remote(), 1)
         self.assertEqual(self.producer.consumed_state_remote(), (1, 128))
 
-        # Rank 3 completes group 1 -> all logical refs and bytes are settled.
+        # A transient source.mark_consumed error must not drop in-memory deltas.
         StreamingRefChannel(dist.inbox_path(self.inbox_dir, 3)).mark_consumed(1)
+        with mock.patch.object(
+            self.source, "mark_consumed", side_effect=OSError("disk busy")
+        ):
+            with self.assertRaises(OSError):
+                dist.pump()
+        self.assertEqual(self.producer.in_flight_remote(), 1)
+        self.assertEqual(self.producer.consumed_state_remote(), (1, 128))
+
+        # Retrying pump() after the transient error settles group 1 cleanly.
         _pump_until_quiet(dist)
         self.assertEqual(self.producer.in_flight_remote(), 0)
         self.assertEqual(self.producer.consumed_state_remote(), (2, 384))

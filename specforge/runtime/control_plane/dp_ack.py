@@ -151,6 +151,10 @@ class DPAckController(DataFlowController):
     * ``is_authority=False`` (other ranks): participates in the gather (the
       collective needs every rank) and records nothing; give it a throwaway
       in-memory store.
+    * ``cleanup_local=True`` (one rank per DP/SP group): owns shared-store
+      object deletion via ``abort()`` and deferred removal retries.
+    * ``cleanup_local=False`` (other SP peers): skips shared-store deletion and
+      retires only process-local consumer tracking via ``retire_local()``.
 
     Every rank owns a separate feature-store client and may have materialized
     only its own DP shard (or a sequence-parallel replica of that shard).  Once

@@ -227,6 +227,7 @@ class RefDistributor:
                 raise RuntimeError("inbox acknowledgement exceeds dispatched refs")
         count = 0
         num_bytes = 0
+        group_deltas = []
         for start in range(0, self.world_size, self.sp_size):
             group = self._inboxes[start : start + self.sp_size]
             group_delta = min(deltas[inbox] for inbox in group)
@@ -234,15 +235,17 @@ class RefDistributor:
                 continue
             count += group_delta
             # Every SP peer was dispatched the same refs, so charge one peer's
-            # bytes and advance all peers together.
+            # bytes and advance all peers together once source update succeeds.
             num_bytes += sum(islice(self._pending_bytes[group[0]], group_delta))
+            group_deltas.append((group, group_delta))
+        if not count:
+            return False
+        self.source.mark_consumed(count, num_bytes=num_bytes)
+        for group, group_delta in group_deltas:
             for inbox in group:
                 for _ in range(group_delta):
                     self._pending_bytes[inbox].popleft()
                 self._inbox_consumed[inbox] += group_delta
-        if not count:
-            return False
-        self.source.mark_consumed(count, num_bytes=num_bytes)
         return True
 
     def _spread_batches(self, batches: List[List[SampleRef]]) -> List[List[SampleRef]]:
