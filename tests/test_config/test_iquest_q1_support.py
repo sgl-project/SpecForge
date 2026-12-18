@@ -1,11 +1,13 @@
 """IQuest-Q1 target config compatibility, draft presets, and SGLang export."""
 
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import yaml
 
 from specforge.checkpoint.formats.sglang import convert_config
+from specforge.checkpoint.formats.sglang.converters import serving_weights
 from specforge.config.draft.codec import encode_config, parse_draft
 from specforge.config.draft.codec.target import resolve_target_logits, validate_target
 from specforge.config.draft.logits import NoLogitTransformSpec
@@ -39,9 +41,43 @@ IQUEST_Q1_TARGET_CONFIG = {
     "fuse_sink_attention": True,
     "moe_router_dtype": "fp32",
     "enable_lm_head_fp32": True,
+    "embed_scale": 1.0,
+    "attn_out_scale": 1.0,
+    "ffn_out_scale": 0.53881590608,
     "logit_scale": 1.0,
     "tie_word_embeddings": False,
 }
+
+
+def _shrink_preset(config, *, vocab_size: int = 512, draft_vocab_size: int = 512):
+    """Scale preset widths down for fast CPU weight materialization and export checks."""
+    return replace(
+        config,
+        hidden_size=64,
+        vocab_size=vocab_size,
+        draft_vocab_size=draft_vocab_size,
+        max_position_embeddings=1024,
+        attention_configs={
+            name: replace(
+                node,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+            )
+            for name, node in config.attention_configs.items()
+        },
+        mlp_configs={
+            name: replace(node, intermediate_size=128)
+            for name, node in config.mlp_configs.items()
+        },
+        spec_config=replace(
+            config.spec_config,
+            target_features=replace(
+                config.spec_config.target_features,
+                hidden_size=64,
+            ),
+        ),
+    )
 
 
 class IQuestQ1SupportTest(unittest.TestCase):
@@ -64,12 +100,22 @@ class IQuestQ1SupportTest(unittest.TestCase):
         self.assertEqual(model.config.draft.vocab_size, 160000)
 
         exported = convert_config(config)
+        self.assertEqual(exported["architectures"], ["DFlash2DraftModel"])
         self.assertEqual(exported["hidden_size"], 3072)
         self.assertEqual(exported["vocab_size"], 160000)
         self.assertEqual(exported["dflash_config"]["mask_token_id"], 511)
         self.assertEqual(
             exported["dflash_config"]["target_layer_ids"], [1, 22, 43, 64, 85]
         )
+
+        # Keep vocab_size=512 so mask_token_id=511 stays valid during weight export.
+        small = _shrink_preset(config, vocab_size=512, draft_vocab_size=512)
+        small_model = build_draft_model(small)
+        weights = serving_weights(small, small_model.state_dict())
+        self.assertIn("fc.weight", weights)
+        self.assertIn("norm.weight", weights)
+        self.assertIn("layers.0.self_attn.q_proj.weight", weights)
+        self.assertIn("layers.4.mlp.down_proj.weight", weights)
 
     def test_eagle3_preset_validates_builds_and_exports_for_sglang(self):
         raw = yaml.safe_load((PRESETS / "iquest-q1-eagle3.yaml").read_text())
@@ -86,12 +132,23 @@ class IQuestQ1SupportTest(unittest.TestCase):
         self.assertEqual(model.config.draft.draft_vocab_size, 32000)
 
         exported = convert_config(config)
+        self.assertEqual(exported["architectures"], ["LlamaForCausalLMEagle3"])
         self.assertEqual(exported["hidden_size"], 3072)
         self.assertEqual(exported["vocab_size"], 160000)
         self.assertEqual(exported["draft_vocab_size"], 32000)
         self.assertEqual(
             exported["eagle_config"]["eagle_aux_hidden_state_layer_ids"], [1, 43, 84]
         )
+
+        small = _shrink_preset(config, vocab_size=512, draft_vocab_size=128)
+        small_model = build_draft_model(small)
+        weights = serving_weights(small, small_model.state_dict())
+        self.assertIn("fc.weight", weights)
+        self.assertIn("norm.weight", weights)
+        self.assertIn("layers.0.self_attn.q_proj.weight", weights)
+        self.assertIn("lm_head.weight", weights)
+        self.assertIn("d2t", weights)
+        self.assertIn("t2d", weights)
 
 
 if __name__ == "__main__":

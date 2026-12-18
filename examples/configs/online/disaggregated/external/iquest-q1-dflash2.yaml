@@ -2,8 +2,17 @@
 # externally managed SGLang capture servers (TP=8 on H200 with FA3 for
 # learned attention sinks) and a DP=8 DFlash2 trainer node.
 #
+# Upstream status:
+# - Online hidden-state capture requires auxiliary capture hooks on
+#   IQuestQ1ForCausalLM (https://github.com/sgl-project/sglang/pull/56477)
+#   paired with plugins/sglang-spec-capture.
+# - Upstream SGLang currently gates IQuestQ1ForCausalLM speculative serving
+#   to its native IQuestQ1MTP checkpoint only; serving exported external
+#   DFlash2 drafts in SGLang requires separate upstream serving support.
+#
 # Launch each external capture server with plugins/sglang-spec-capture,
-# SPECFORGE_SPEC_CAPTURE=1, --trust-remote-code, --attention-backend fa3,
+# SPECFORGE_SPEC_CAPTURE=1, --tp-size 8, --dtype bfloat16,
+# --attention-backend fa3, --mem-fraction-static 0.85, --context-length 8199,
 # --speculative-algorithm DFLASH --enable-return-aux-hidden-states
 # --return-aux-hidden-state-layer-ids 1 22 43 64 85 --return-hidden-states-mode full.
 # Size MOONCAKE_GLOBAL_SEGMENT_SIZE across capture servers for the in-flight
@@ -12,14 +21,9 @@
 model:
   target_model_path: IQuestLab/IQuest-Q1
   target_backend: sglang
-  trust_remote_code: true
   embedding_key: model.embed_tokens.weight
   lm_head_key: lm_head.weight
   torch_dtype: bfloat16
-  sglang_attention_backend: fa3
-  sglang_mem_fraction_static: 0.85
-  sglang_disable_radix_cache: true
-  sglang_context_length: 8199
 
 draft: specforge/config/draft/presets/iquest-q1-dflash2.yaml
 

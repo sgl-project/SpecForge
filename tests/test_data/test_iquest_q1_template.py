@@ -1,13 +1,105 @@
 """IQuest-Q1 chat template registration and loss-mask contract."""
 
 import unittest
+from pathlib import Path
 
-from transformers import AutoTokenizer
+from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
+from specforge.data.parse import GeneralParser
 from specforge.data.preprocessing import preprocess_conversations
-from specforge.data.template import TEMPLATE_REGISTRY
+from specforge.data.template import TEMPLATE_REGISTRY, ChatTemplate
 
-MODEL_PATH = "IQuestLab/IQuest-Q1"
+# Pinned verbatim copy of IQuestLab/IQuest-Q1's chat_template.jinja so tests
+# exercise Transformers' real Jinja + fast-tokenizer pipeline offline.
+_CHAT_TEMPLATE = (
+    Path(__file__).parent / "fixtures" / "iquest_q1_chat_template.jinja"
+).read_text(encoding="utf-8")
+
+# Exact 0..39 added-token table from IQuestLab/IQuest-Q1/tokenizer_config.json;
+# IDs 40..511 are '<|reserved_14|>'..'<|reserved_485|>' (special=True).
+_BASE_ADDED_TOKENS = (
+    ("<|iquest_end|>", True),
+    ("<|im_start|>", True),
+    ("<|im_end|>", True),
+    ("<|object_ref_start|>", True),
+    ("<|object_ref_end|>", True),
+    ("<|box_start|>", True),
+    ("<|box_end|>", True),
+    ("<|quad_start|>", True),
+    ("<|quad_end|>", True),
+    ("<|vision_start|>", True),
+    ("<|vision_end|>", True),
+    ("<|vision_pad|>", True),
+    ("<|image_pad|>", True),
+    ("<|video_pad|>", True),
+    ("<tool_call>", False),
+    ("</tool_call>", False),
+    ("<|fim_prefix|>", True),
+    ("<|fim_middle|>", False),
+    ("<|fim_suffix|>", False),
+    ("<|fim_pad|>", False),
+    ("<|repo_name|>", False),
+    ("<|file_sep|>", False),
+    ("<tool_response>", False),
+    ("</tool_response>", False),
+    ("<think>", False),
+    ("</think>", False),
+    ("<|iquest_system|>", True),
+    ("<|iquest_user|>", True),
+    ("<|iquest_assistant|>", True),
+    ("<|iquest_tool|>", True),
+    ("<|endoftext|>", True),
+    ("<tools>", False),
+    ("</tools>", False),
+    ("<arg_key>", False),
+    ("</arg_key>", False),
+    ("<arg_value>", False),
+    ("</arg_value>", False),
+    ("<iquest_tool_call>", False),
+    ("</iquest_tool_call>", False),
+    ("<|iquest_developer|>", True),
+)
+
+
+def _build_iquest_q1_tokenizer() -> PreTrainedTokenizerFast:
+    """Build an offline byte-level BPE tokenizer matching IQuest-Q1's token IDs 0..511."""
+    added_specs = list(_BASE_ADDED_TOKENS) + [
+        (f"<|reserved_{idx - 26}|>", True) for idx in range(40, 512)
+    ]
+    vocab = {content: idx for idx, (content, _) in enumerate(added_specs)}
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    for offset, ch in enumerate(alphabet, start=len(vocab)):
+        vocab[ch] = offset
+
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    backend.add_tokens(
+        [
+            AddedToken(
+                content,
+                special=is_special,
+                lstrip=False,
+                rstrip=False,
+                normalized=False,
+                single_word=False,
+            )
+            for content, is_special in added_specs
+        ]
+    )
+
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token=None,
+        eos_token="<|iquest_end|>",
+        pad_token="<|iquest_end|>",
+        unk_token=None,
+        mask_token=None,
+        clean_up_tokenization_spaces=False,
+    )
+    tokenizer.chat_template = _CHAT_TEMPLATE
+    return tokenizer
 
 
 def _loss_spans(tokenizer, input_ids, loss_mask):
@@ -33,6 +125,7 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertIsNone(t.system_prompt)
         self.assertEqual(t.end_of_turn_token, "<|iquest_end|>")
         self.assertEqual(t.parser_type, "thinking")
+        self.assertEqual(t.assistant_pattern_type, "general")
         self.assertFalse(t.enable_thinking)
 
     def test_thinking_header_stops_at_opening_think_tag(self):
@@ -43,24 +136,42 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertIsNone(t.system_prompt)
         self.assertEqual(t.end_of_turn_token, "<|iquest_end|>")
         self.assertEqual(t.parser_type, "thinking")
+        self.assertEqual(t.assistant_pattern_type, "nonempty_think")
         self.assertTrue(t.enable_thinking)
+
+    def test_unknown_assistant_pattern_type_is_rejected(self):
+        bad = ChatTemplate(
+            assistant_header="<|iquest_assistant|><think>",
+            user_header="<|iquest_user|>",
+            end_of_turn_token="<|iquest_end|>",
+            assistant_pattern_type="invalid_pattern",
+        )
+        with self.assertRaisesRegex(ValueError, "Unsupported assistant_pattern_type"):
+            GeneralParser(_build_iquest_q1_tokenizer(), bad)
 
 
 class TestIQuestQ1LossMask(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+        cls.tokenizer = _build_iquest_q1_tokenizer()
 
     def _spans(
-        self, template_name, conversation, tools=None, train_only_last_turn=False
+        self,
+        template_name,
+        conversation,
+        tools=None,
+        train_only_last_turn=False,
+        **kwargs,
     ):
+        extra = {key: [value] for key, value in kwargs.items()}
         results = preprocess_conversations(
             tokenizer=self.tokenizer,
             conversations=[conversation],
             chat_template=TEMPLATE_REGISTRY.get(template_name),
-            max_length=1024,
+            max_length=2048,
             train_only_last_turn=train_only_last_turn,
             tools=[tools] if tools is not None else None,
+            **extra,
         )
         return _loss_spans(
             self.tokenizer,
@@ -137,6 +248,76 @@ class TestIQuestQ1LossMask(unittest.TestCase):
             self._spans("iquest-q1-thinking", conversation),
             ["add two and two</think>It is 4.<|iquest_end|>"],
         )
+
+    def test_thinking_multi_turn_supervises_all_active_turns_by_default(self):
+        conversation = [
+            {"role": "user", "content": "What is 2+2?"},
+            {
+                "role": "assistant",
+                "reasoning_content": "add two and two",
+                "content": "It is 4.",
+            },
+            {"role": "user", "content": "And 3+3?"},
+            {
+                "role": "assistant",
+                "reasoning_content": "add three and three",
+                "content": "That is 6.",
+            },
+        ]
+        self.assertEqual(
+            self._spans("iquest-q1-thinking", conversation),
+            [
+                "add two and two</think>It is 4.<|iquest_end|>",
+                "add three and three</think>That is 6.<|iquest_end|>",
+            ],
+        )
+
+    def test_thinking_clear_thinking_skips_cleared_history_turns(self):
+        # When clear_thinking=True strips reasoning from earlier assistant turns,
+        # the template renders '<|iquest_assistant|><think></think>It is 4.<|iquest_end|>'.
+        # That history turn must stay context-only rather than supervising '</think>'.
+        conversation = [
+            {"role": "user", "content": "What is 2+2?"},
+            {
+                "role": "assistant",
+                "reasoning_content": "add two and two",
+                "content": "It is 4.",
+            },
+            {"role": "user", "content": "And 3+3?"},
+            {
+                "role": "assistant",
+                "reasoning_content": "add three and three",
+                "content": "That is 6.",
+            },
+        ]
+        self.assertEqual(
+            self._spans("iquest-q1-thinking", conversation, clear_thinking=True),
+            ["add three and three</think>That is 6.<|iquest_end|>"],
+        )
+
+    def test_thinking_template_on_non_thinking_data_masks_turn(self):
+        conversation = [
+            {"role": "user", "content": "What is 2+2?"},
+            {"role": "assistant", "content": "It is 4."},
+        ]
+        self.assertEqual(self._spans("iquest-q1-thinking", conversation), [])
+
+    def test_null_reasoning_content_preserves_inline_think_parsing(self):
+        # OpenAI-compatible dumps often emit "reasoning_content": null alongside
+        # inline '<think>...</think>' content when reasoning parsing was disabled.
+        conversation = [
+            {"role": "user", "content": "What is 2+2?"},
+            {
+                "role": "assistant",
+                "reasoning_content": None,
+                "content": "<think>add two and two</think>It is 4.",
+            },
+        ]
+        self.assertEqual(
+            self._spans("iquest-q1-thinking", conversation),
+            ["add two and two</think>It is 4.<|iquest_end|>"],
+        )
+        self.assertEqual(self._spans("iquest-q1", conversation), [])
 
     def test_tool_calling_masks_system_user_and_tool_turns(self):
         tools = [

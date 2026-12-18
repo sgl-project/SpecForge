@@ -258,12 +258,26 @@ class GeneralParser(Parser):
                 + re.escape(self._end_of_turn_token())
                 + r"|<\|(?:assistant|system|observation)\|>|$)"
             )
-        else:
+        elif chat_template.assistant_pattern_type == "nonempty_think":
+            # Skip turns whose '<think></think>' block is empty (non-thinking rows
+            # or earlier turns cleared with clear_thinking=True).
+            self.assistant_pattern = (
+                re.escape(self.assistant_message_separator)
+                + r"(?!</think>)([\s\S]*?(?:"
+                + re.escape(self._end_of_turn_token())
+                + "|$))"
+            )
+        elif chat_template.assistant_pattern_type == "general":
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
                 + r"([\s\S]*?(?:"
                 + re.escape(self._end_of_turn_token())
                 + "|$))"
+            )
+        else:
+            raise ValueError(
+                f"Unsupported assistant_pattern_type: "
+                f"{chat_template.assistant_pattern_type!r}"
             )
 
     def _select_matches(self, matches, conversation, train_only_last_turn):
@@ -548,6 +562,12 @@ class ThinkingParser(GeneralParser):
             "name",
             "tool_call_id",
         }
+
+    def _sanitize_message(self, message: dict) -> dict:
+        cleaned = super()._sanitize_message(message)
+        if cleaned.get("reasoning_content") is None:
+            cleaned.pop("reasoning_content", None)
+        return cleaned
 
     def apply_chat_template(self, messages, tool, **kwargs) -> str:
         """Apply chat template to all messages, handling reasoning_content and tool_calls."""

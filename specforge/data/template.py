@@ -567,7 +567,8 @@ TEMPLATE_REGISTRY.register(
 
 # Thinking variant: the generation prompt stops right after '<think>', so the
 # supervised span covers reasoning, '</think>', content / tool calls, and
-# '<|iquest_end|>'.
+# '<|iquest_end|>'. Empty '<think></think>' turns (non-thinking rows or
+# earlier turns cleared with clear_thinking=True) stay outside the loss mask.
 TEMPLATE_REGISTRY.register(
     name="iquest-q1-thinking",
     template=ChatTemplate(
@@ -576,6 +577,7 @@ TEMPLATE_REGISTRY.register(
         system_prompt=None,
         end_of_turn_token="<|iquest_end|>",
         parser_type="thinking",
+        assistant_pattern_type="nonempty_think",
         enable_thinking=True,
     ),
 )
