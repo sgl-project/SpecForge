@@ -341,6 +341,80 @@ class LaunchPlanTest(unittest.TestCase):
                     ):
                         build_launch_plan(cfg, config_path="run.yaml", env=env)
 
+    def test_launch_plan_validates_exported_receive_buffers_and_sp_protocol(
+        self,
+    ):
+        # Ambient DISAGG_RECEIVE_BUFFERS must not mask configured receive_buffers=cuda
+        # because _disaggregated_env exports deployment.receive_buffers authoritatively.
+        cuda_raw = _config(mode="disaggregated").model_dump()
+        cuda_raw["deployment"]["disaggregated"].update(
+            {"receive_buffers": "cuda", "mooncake_protocol": "rdma"}
+        )
+        cuda_cfg = Config.model_validate(cuda_raw)
+        ambient_tcp_env = {
+            "MOONCAKE_METADATA_SERVER": "http://metadata:8080",
+            "MOONCAKE_MASTER_SERVER_ADDR": "master:50051",
+            "MOONCAKE_PROTOCOL": "tcp",
+            "DISAGG_RECEIVE_BUFFERS": "pinned",
+        }
+        with self.assertRaisesRegex(ValueError, "effective MOONCAKE_PROTOCOL"):
+            build_launch_plan(cuda_cfg, config_path="run.yaml", env=ambient_tcp_env)
+
+        ambient_rdma_env = {
+            **ambient_tcp_env,
+            "MOONCAKE_PROTOCOL": "rdma",
+        }
+        cuda_plan = build_launch_plan(
+            cuda_cfg, config_path="run.yaml", env=ambient_rdma_env
+        )
+        for command in cuda_plan.commands:
+            self.assertEqual(command.env["DISAGG_RECEIVE_BUFFERS"], "cuda")
+
+        raw = _config(mode="disaggregated").model_dump()
+        raw["draft"] = "specforge/config/draft/presets/qwen3-8b-dspark.yaml"
+        raw["training"].update(
+            {
+                "batch_size": 1,
+                "attention_backend": "usp",
+                "sp_ulysses_size": 2,
+                "sp_ring_size": 1,
+            }
+        )
+        raw["deployment"]["trainer"]["nproc_per_node"] = 2
+        raw["deployment"]["disaggregated"].update(
+            {"receive_buffers": "pinned", "mooncake_protocol": None}
+        )
+        cfg = Config.model_validate(raw)
+        for arena_proto in ("nvlink", "nvlink_intra"):
+            nvlink_env = {
+                "MOONCAKE_METADATA_SERVER": "http://metadata:8080",
+                "MOONCAKE_MASTER_SERVER_ADDR": "master:50051",
+                "MOONCAKE_PROTOCOL": arena_proto,
+            }
+            with self.assertRaisesRegex(
+                ValueError, f"MOONCAKE_PROTOCOL={arena_proto}.*receive_buffers=cuda"
+            ):
+                build_launch_plan(cfg, config_path="run.yaml", env=nvlink_env)
+
+        bad_producer = raw.copy()
+        bad_producer["training"] = {
+            **raw["training"],
+            "role": "producer",
+            "max_steps": 10,
+            "sp_ulysses_size": 4,
+        }
+        bad_producer["deployment"] = {
+            **raw["deployment"],
+            "trainer": {"nnodes": 1, "nproc_per_node": 2},
+        }
+        bad_cfg = Config.model_validate(bad_producer)
+        valid_env = {
+            "MOONCAKE_METADATA_SERVER": "http://metadata:8080",
+            "MOONCAKE_MASTER_SERVER_ADDR": "master:50051",
+        }
+        with self.assertRaisesRegex(ValueError, "divisible by draft sequence parallel"):
+            build_launch_plan(bad_cfg, config_path="run.yaml", env=valid_env)
+
     def test_managed_cuda_protocol_is_authoritative(self):
         raw = _managed_config("/shared/attempt-cuda").model_dump()
         deployment = raw["deployment"]["disaggregated"]

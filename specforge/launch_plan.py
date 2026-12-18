@@ -417,7 +417,10 @@ def _disaggregated_env(
                 f"unsupported MOONCAKE_PROTOCOL {protocol!r}; "
                 f"expected one of {MOONCAKE_PROTOCOLS}"
             )
-        validate_receive_buffers(deployment.receive_buffers, protocol)
+        sp_size = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+        validate_receive_buffers(
+            values["DISAGG_RECEIVE_BUFFERS"], protocol, sp_size=sp_size
+        )
         if protocol == "nvlink_intra" and (
             cfg.mode != "online" or cfg.deployment.trainer.nnodes != 1
         ):
@@ -502,10 +505,12 @@ def _managed_mooncake_transport(
         protocol = "tcp"
     else:
         protocol = "rdma"
+    sp_size = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
     if protocol in ARENA_PROTOCOLS:
-        validate_receive_buffers(deployment.receive_buffers, protocol)
+        validate_receive_buffers(deployment.receive_buffers, protocol, sp_size=sp_size)
         return protocol, None, None
     if protocol == "rdma":
+        validate_receive_buffers(deployment.receive_buffers, protocol, sp_size=sp_size)
         try:
             devices = rdma_device_resolver(
                 mooncake.rdma_devices,
@@ -1196,12 +1201,14 @@ def build_launch_plan(
     )
     if distributed:
         assert role != "both"
-        if role == "producer" and int(base_env["WORLD_SIZE"]) > 1:
-            raise ValueError(
-                "producer must be a direct single process, not a multi-rank "
-                "torchrun worker"
-            )
-        if role != "producer":
+        if role == "producer":
+            if int(base_env["WORLD_SIZE"]) > 1:
+                raise ValueError(
+                    "producer must be a direct single process, not a multi-rank "
+                    "torchrun worker"
+                )
+            cfg.validate_world_size(topology.nnodes * topology.nproc_per_node)
+        else:
             actual_world_size = int(base_env["WORLD_SIZE"])
             expected_world_size = topology.nnodes * topology.nproc_per_node
             if actual_world_size != expected_world_size:
@@ -1224,6 +1231,7 @@ def build_launch_plan(
         ("--module", "specforge.cli") if use_module_entry else worker_prefix
     )
     if role == "producer":
+        cfg.validate_world_size(topology.nnodes * topology.nproc_per_node)
         return LaunchPlan("worker", role, worker_env=producer_env)
     if role in ("all", "consumer"):
         command = _trainer_command(

@@ -293,6 +293,141 @@ class TestTrainingRunLifecycle(unittest.TestCase):
                             run.run()
                 store.close.assert_called_once_with()
 
+    def test_online_usp_consumer_scales_accumulation_and_wires_sample_transform(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from specforge.application import resolve_run
+
+        resolved = resolve_run(
+            Config.model_validate(
+                {
+                    "draft": "specforge/config/draft/presets/qwen3-8b-dspark.yaml",
+                    "model": {"target_model_path": "target"},
+                    "data": {"train_data_path": "prompts.jsonl", "max_length": 64},
+                    "training": {
+                        "role": "consumer",
+                        "max_steps": 3,
+                        "batch_size": 1,
+                        "accumulation_steps": 2,
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 4,
+                        "sp_ring_size": 1,
+                    },
+                    "deployment": {
+                        "mode": "disaggregated",
+                        "trainer": {"nnodes": 1, "nproc_per_node": 4},
+                        "disaggregated": {
+                            "control_dir": "/tmp/online-usp/control",
+                            "backend": "mooncake",
+                            "server_urls": ["http://127.0.0.1:30000"],
+                        },
+                    },
+                }
+            )
+        )
+        topology = Topology(
+            rank=2,
+            world_size=4,
+            local_rank=2,
+            tp_size=1,
+            sp_ulysses_size=4,
+            sp_ring_size=1,
+        )
+        store = mock.Mock()
+        bundle = SimpleNamespace(model=object(), target_head=None, strategy_kwargs={})
+        fake_trainer = _FakeTrainer(fit_step=3)
+        with (
+            mock.patch.dict(
+                os.environ, {"DISAGG_REF_CHANNEL": "/tmp/online-usp/refs.jsonl"}
+            ),
+            mock.patch(
+                "specforge.training.disaggregated._mooncake_store", return_value=store
+            ),
+            mock.patch(
+                "specforge.launch.build_disagg_online_consumer",
+                return_value=fake_trainer,
+            ) as consumer_builder,
+        ):
+            run = _build_online(
+                resolved.config,
+                algorithm=resolved.algorithm,
+                topology=topology,
+                build_model_bundle=lambda _cfg: bundle,
+                prepare_prompts=mock.Mock(),
+                optimizer_factory=mock.Mock(),
+                training_runtime=lambda _cfg: reference_runtime(),
+                logger=None,
+            )
+            self.assertEqual(run.run(), 3)
+        store.close.assert_called_once_with()
+        consumer_kw = consumer_builder.call_args.kwargs
+        self.assertEqual(consumer_kw["accumulation_steps"], 8)
+        self.assertTrue(callable(consumer_kw["per_sample_transform"]))
+
+        from specforge.training.disaggregated import _mooncake_store
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"MOONCAKE_PROTOCOL": "rdma", "DISAGG_RECEIVE_BUFFERS": "cuda"},
+            ),
+            self.assertRaisesRegex(
+                ValueError, "receive_buffers=cuda.*sequence parallelism"
+            ),
+        ):
+            _mooncake_store(resolved.config, retain_on_release=True)
+
+        with TemporaryDirectory() as tmpdir:
+            channel_path = os.path.join(tmpdir, "refs.jsonl")
+            bad_producer = resolve_run(
+                Config.model_validate(
+                    {
+                        "draft": "specforge/config/draft/presets/qwen3-8b-dspark.yaml",
+                        "model": {"target_model_path": "target"},
+                        "data": {"train_data_path": "prompts.jsonl", "max_length": 64},
+                        "training": {
+                            "role": "producer",
+                            "max_steps": 4,
+                            "batch_size": 1,
+                            "attention_backend": "usp",
+                            "sp_ulysses_size": 4,
+                            "sp_ring_size": 1,
+                        },
+                        "deployment": {
+                            "mode": "disaggregated",
+                            "trainer": {"nnodes": 1, "nproc_per_node": 1},
+                            "disaggregated": {
+                                "control_dir": tmpdir,
+                                "backend": "mooncake",
+                                "server_urls": ["http://127.0.0.1:30000"],
+                            },
+                        },
+                    }
+                )
+            )
+            with (
+                mock.patch.dict(os.environ, {"DISAGG_REF_CHANNEL": channel_path}),
+                mock.patch(
+                    "specforge.training.disaggregated._mooncake_store"
+                ) as store_fn,
+                self.assertRaisesRegex(
+                    ValueError, "divisible by draft sequence parallel"
+                ),
+            ):
+                _build_online(
+                    bad_producer.config,
+                    algorithm=bad_producer.algorithm,
+                    topology=None,
+                    build_model_bundle=mock.Mock(),
+                    prepare_prompts=mock.Mock(),
+                    optimizer_factory=mock.Mock(),
+                    training_runtime=lambda _cfg: reference_runtime(),
+                    logger=None,
+                )
+            store_fn.assert_not_called()
+            self.assertFalse(os.path.exists(channel_path + ".producer_claim"))
+
     def test_training_run_delegates_to_the_one_trainer_entry(self):
         trainer = _FakeTrainer(fit_step=3)
         self.assertEqual(TrainingRun(trainer=trainer).run(), 3)

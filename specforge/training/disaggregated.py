@@ -174,7 +174,10 @@ def _mooncake_store(cfg: Config, *, retain_on_release: bool = False):
             f"unsupported MOONCAKE_PROTOCOL {protocol!r}; "
             f"expected one of {MOONCAKE_PROTOCOLS}"
         )
-    validate_receive_buffers(receive_kwargs["receive_buffers"], protocol)
+    sp_size = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+    validate_receive_buffers(
+        receive_kwargs["receive_buffers"], protocol, sp_size=sp_size
+    )
     if protocol in ARENA_PROTOCOLS:
         from specforge.runtime.data_plane.mooncake_arena import ArenaObjectClient
 
@@ -290,18 +293,38 @@ def _online_prompt_seed(cfg: Config) -> int:
     return cfg.training.seed if configured is None else configured
 
 
+def _effective_accumulation_steps(cfg: Config) -> int:
+    """Scale user accumulation units by SP group size so one unit is one full sequence."""
+    accumulation_steps = cfg.training.accumulation_steps
+    if cfg.training.attention_backend == "usp":
+        accumulation_steps *= cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+    return accumulation_steps
+
+
+def _online_dp_and_accumulation(cfg: Config) -> tuple[int, int]:
+    """Return logical (dp_size, accumulation_steps) shared by producer and consumer."""
+    trainer = cfg.deployment.trainer
+    world_size = trainer.nnodes * trainer.nproc_per_node
+    sp_size = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+    if world_size % sp_size != 0:
+        raise ValueError(
+            f"trainer world_size={world_size} must be divisible by draft "
+            f"sequence parallel size {sp_size} (sp_ulysses_size * sp_ring_size)"
+        )
+    return world_size // sp_size, _effective_accumulation_steps(cfg)
+
+
 def _online_schedule_payload(cfg: Config, *, num_prompts: int) -> dict:
     """Describe the exact finite online schedule prepared by the producer."""
     from specforge.training.schedule import resolve_online_total_steps
 
-    trainer = cfg.deployment.trainer
-    dp_size = trainer.nnodes * trainer.nproc_per_node
+    dp_size, accumulation_steps = _online_dp_and_accumulation(cfg)
     total_steps = resolve_online_total_steps(
         num_prompts=num_prompts,
         prompt_epochs=cfg.training.num_epochs,
         dp_size=dp_size,
         batch_size=cfg.training.batch_size,
-        accumulation_steps=cfg.training.accumulation_steps,
+        accumulation_steps=accumulation_steps,
     )
     return {
         "version": 1,
@@ -311,7 +334,7 @@ def _online_schedule_payload(cfg: Config, *, num_prompts: int) -> dict:
         "prompt_seed": _online_prompt_seed(cfg),
         "dp_size": dp_size,
         "batch_size": cfg.training.batch_size,
-        "accumulation_steps": cfg.training.accumulation_steps,
+        "accumulation_steps": accumulation_steps,
     }
 
 
@@ -331,14 +354,14 @@ def _read_online_total_steps(cfg: Config, channel_path: str) -> int:
             f"invalid online schedule record {schedule_path}: {exc}"
         ) from exc
 
-    trainer = cfg.deployment.trainer
+    dp_size, accumulation_steps = _online_dp_and_accumulation(cfg)
     expected = {
         "version": 1,
         "prompt_epochs": cfg.training.num_epochs,
         "prompt_seed": _online_prompt_seed(cfg),
-        "dp_size": trainer.nnodes * trainer.nproc_per_node,
+        "dp_size": dp_size,
         "batch_size": cfg.training.batch_size,
-        "accumulation_steps": cfg.training.accumulation_steps,
+        "accumulation_steps": accumulation_steps,
     }
     mismatches = {
         key: (payload.get(key), value)
@@ -577,9 +600,7 @@ def _build_offline(
     from specforge.runtime.data_plane.disagg_ingest import read_ref_manifest
 
     bundle = build_model_bundle(cfg)
-    accumulation_steps = cfg.training.accumulation_steps
-    if cfg.training.attention_backend == "usp":
-        accumulation_steps *= cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+    accumulation_steps = _effective_accumulation_steps(cfg)
     store = _offline_store(cfg, retain_on_release=True)
     try:
         trainer = build_disagg_offline_runtime(
@@ -673,6 +694,8 @@ def _build_online(
     streaming = algorithm.providers.server_streaming_for(modality)
     channel_path = _env("DISAGG_REF_CHANNEL")
     if cfg.training.role == "producer":
+        trainer_cfg = cfg.deployment.trainer
+        cfg.validate_world_size(trainer_cfg.nnodes * trainer_cfg.nproc_per_node)
         _claim_fresh_control_path(
             channel_path, _ONLINE_CONTROL_SUFFIXES, claim_token=claim_token
         )
@@ -955,6 +978,9 @@ def _build_online(
         if total_steps is None and cfg.training.max_steps is None:
             total_steps = _read_online_total_steps(cfg, channel_path)
         bundle = build_model_bundle(cfg)
+        accumulation_steps = _effective_accumulation_steps(cfg)
+        streaming = algorithm.providers.server_streaming_for(modality)
+        per_sample_transform = streaming.create_sample_transform(cfg, topology)
         trainer = build_disagg_online_consumer(
             algorithm=algorithm,
             modality=modality,
@@ -967,7 +993,7 @@ def _build_online(
             run_id=cfg.run_id,
             output_dir=cfg.output_dir,
             batch_size=cfg.training.batch_size,
-            accumulation_steps=cfg.training.accumulation_steps,
+            accumulation_steps=accumulation_steps,
             max_steps=cfg.training.max_steps,
             total_steps=total_steps,
             save_interval=cfg.training.save_interval,
@@ -985,6 +1011,7 @@ def _build_online(
             dataloader_num_workers=_dataloader_num_workers(cfg, algorithm),
             profiling_options=_profiling_options(cfg),
             async_ack=_consumer_async_ack(cfg),
+            per_sample_transform=per_sample_transform,
             consumer_dispatch=cfg.runtime.consumer_dispatch,
             dispatch_num_anchors=cfg.training.objective_options.get("num_anchors", 512),
         )

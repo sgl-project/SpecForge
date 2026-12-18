@@ -817,8 +817,42 @@ class ConfigSchemaTest(unittest.TestCase):
         online_usp["training"].update(
             {"attention_backend": "usp", "sp_ulysses_size": 2}
         )
-        with self.assertRaisesRegex(ValidationError, "offline features"):
-            Config.model_validate(online_usp)
+        online = Config.model_validate(online_usp)
+        online.validate_world_size(2)
+
+        online_cuda_buf = {
+            **online_usp,
+            "deployment": {
+                "mode": "disaggregated",
+                "disaggregated": {
+                    **online_usp["deployment"]["disaggregated"],
+                    "mooncake_protocol": "rdma",
+                    "receive_buffers": "cuda",
+                },
+            },
+        }
+        with self.assertRaisesRegex(
+            ValidationError, "receive_buffers=cuda.*sequence parallelism"
+        ):
+            Config.model_validate(online_cuda_buf)
+
+        for arena_proto in ("nvlink", "nvlink_intra"):
+            online_nvlink = {
+                **online_usp,
+                "runtime": {"resident_high_watermark_bytes": 1 << 30},
+                "deployment": {
+                    "mode": "disaggregated",
+                    "disaggregated": {
+                        **online_usp["deployment"]["disaggregated"],
+                        "mooncake_protocol": arena_proto,
+                        "receive_buffers": "cuda",
+                    },
+                },
+            }
+            with self.assertRaisesRegex(
+                ValidationError, "receive_buffers=cuda.*sequence parallelism"
+            ):
+                Config.model_validate(online_nvlink)
         with self.assertRaisesRegex(ValidationError, "attention_backend=usp"):
             Config.model_validate(
                 {

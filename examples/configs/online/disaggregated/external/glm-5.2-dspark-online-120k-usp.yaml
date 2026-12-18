@@ -1,0 +1,63 @@
+model:
+  target_model_path: zai-org/GLM-5.2-FP8
+  target_backend: sglang
+  trust_remote_code: true
+draft: specforge/config/draft/presets/glm-5.2-dspark.yaml
+data:
+  train_data_path: ./cache/dataset/glm52_dspark_train.jsonl
+  max_length: 120000
+  chat_template: glm-5.2
+  cache_dir: cache
+  build_dataset_num_proc: 8
+  # Bound per-rank host prefetch buffers for ~8.85 GB 120K feature captures.
+  dataloader_num_workers: 2
+training:
+  loss:
+    execution:
+      chunk_size: 128
+  weighting:
+    kind: exponential
+    gamma: 4.0
+  num_epochs: 10
+  # With sp_ulysses_size=8, runtime scales accumulation_steps to 1 * 8 = 8
+  # micro-batches per optimizer step (global batch = 8 full 120K sequences).
+  batch_size: 1
+  accumulation_steps: 1
+  learning_rate: 0.0006
+  warmup_ratio: 0.04
+  max_grad_norm: 1.0
+  attention_backend: usp
+  sp_ulysses_size: 8
+  sp_ring_size: 1
+  objective_options:
+    num_anchors: 512
+  save_interval: 16
+  dist_timeout: 30
+  seed: 42
+run_id: glm-5.2-dspark-online-120k-usp
+output_dir: outputs/glm-5.2-dspark-online-120k-usp
+runtime:
+  # Keep two 8-sample optimizer quanta in flight so SGLang capture overlaps with training.
+  in_flight_high_watermark: 16
+  in_flight_low_watermark: 8
+  resident_high_watermark_bytes: 171798691840
+  resident_low_watermark_bytes: 103079215104
+  feature_store_max_resident_bytes: 206158430208
+deployment:
+  mode: disaggregated
+  trainer:
+    nnodes: 1
+    nproc_per_node: 8
+  disaggregated:
+    control_dir: outputs/glm-5.2-dspark-online-120k-usp/control
+    consumer_state_dir: outputs/glm-5.2-dspark-online-120k-usp/consumer-state
+    backend: mooncake
+    server_urls: [http://127.0.0.1:30000]
+    mooncake_metadata_server: http://127.0.0.1:35880/metadata
+    mooncake_master_server_addr: 127.0.0.1:35551
+    # All 8 SP peers read each 120K capture before rank-local sharding, so prefer RDMA.
+    mooncake_protocol: rdma
+    client_buffer_size: 1073741824
+    # Sized for two concurrent full-length 120K hidden_states reads (~6.87 GiB each
+    # across dataloader_num_workers=2).
+    receive_pool_bytes: 17179869184

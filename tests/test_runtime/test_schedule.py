@@ -163,6 +163,9 @@ class TestResolveTotalSteps(unittest.TestCase):
                 prompt_seed=None,
                 batch_size=2,
                 accumulation_steps=4,
+                attention_backend="flex_attention",
+                sp_ulysses_size=1,
+                sp_ring_size=1,
             ),
             deployment=SimpleNamespace(
                 trainer=SimpleNamespace(nnodes=2, nproc_per_node=2)
@@ -192,6 +195,9 @@ class TestResolveTotalSteps(unittest.TestCase):
                 prompt_seed=5,
                 batch_size=2,
                 accumulation_steps=4,
+                attention_backend="flex_attention",
+                sp_ulysses_size=1,
+                sp_ring_size=1,
             ),
             deployment=SimpleNamespace(
                 trainer=SimpleNamespace(nnodes=2, nproc_per_node=2)
@@ -210,6 +216,41 @@ class TestResolveTotalSteps(unittest.TestCase):
             self.assertEqual(_read_online_total_steps(cfg, channel_path), 9)
 
             cfg.training.prompt_seed = 6
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                _read_online_total_steps(cfg, channel_path)
+
+    def test_online_schedule_sidecar_records_logical_dp_and_scaled_accumulation_for_usp(
+        self,
+    ):
+        cfg = SimpleNamespace(
+            training=SimpleNamespace(
+                num_epochs=2,
+                seed=42,
+                prompt_seed=7,
+                batch_size=1,
+                accumulation_steps=1,
+                attention_backend="usp",
+                sp_ulysses_size=8,
+                sp_ring_size=1,
+            ),
+            deployment=SimpleNamespace(
+                trainer=SimpleNamespace(nnodes=1, nproc_per_node=8)
+            ),
+        )
+        payload = _online_schedule_payload(cfg, num_prompts=20)
+        self.assertEqual(payload["dp_size"], 1)
+        self.assertEqual(payload["accumulation_steps"], 8)
+        self.assertEqual(payload["total_steps"], 5)
+
+        with tempfile.TemporaryDirectory() as directory:
+            channel_path = f"{directory}/refs.jsonl"
+            _write_control(
+                channel_path + _ONLINE_SCHEDULE_SUFFIX,
+                json.dumps(payload),
+            )
+            self.assertEqual(_read_online_total_steps(cfg, channel_path), 5)
+
+            cfg.training.sp_ulysses_size = 4
             with self.assertRaisesRegex(ValueError, "does not match"):
                 _read_online_total_steps(cfg, channel_path)
 

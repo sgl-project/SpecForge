@@ -188,6 +188,35 @@ class DomainTrainerWiringTest(unittest.TestCase):
                 _, captured, _, _ = self._build({"refs": list(range(6))}, store=store)
         self.assertEqual(captured["loader_kw"]["device"], torch.device("cuda", 2))
 
+    def test_pinned_receive_keeps_loader_on_cpu_under_sequence_parallelism(self):
+        import torch
+
+        from specforge.distributed import Topology
+        from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
+        from tests.test_runtime.test_mooncake_store import _FakeMooncakeStore
+
+        store = MooncakeFeatureStore(
+            store=_FakeMooncakeStore(), receive_buffers="pinned"
+        )
+        sp_topology = Topology(
+            rank=1,
+            world_size=2,
+            local_rank=1,
+            tp_size=1,
+            sp_ulysses_size=2,
+            sp_ring_size=1,
+        )
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.dict("os.environ", {"LOCAL_RANK": "1"}),
+        ):
+            _, captured, _, _ = self._build(
+                {"refs": list(range(6))},
+                store=store,
+                topology=sp_topology,
+            )
+        self.assertEqual(captured["loader_kw"]["device"], "cpu")
+
     def test_pinned_receive_keeps_loader_on_explicit_cpu_device(self):
         import torch
 

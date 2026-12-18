@@ -242,8 +242,7 @@ def _validate_sglang_extra_args(
             )
         if flag in _SGLANG_UNSUPPORTED_FLAGS:
             raise ValueError(
-                f"{field_name} must not set {flag}; "
-                f"{_SGLANG_UNSUPPORTED_FLAGS[flag]}"
+                f"{field_name} must not set {flag}; {_SGLANG_UNSUPPORTED_FLAGS[flag]}"
             )
         for other in spellings:
             # Compare both directions: a global abbreviation can precede a
@@ -655,10 +654,14 @@ def validate_arena_transport_env(
         )
 
 
-def validate_receive_buffers(receive_buffers: str, protocol: str) -> None:
+def validate_receive_buffers(
+    receive_buffers: str, protocol: str, *, sp_size: int = 1
+) -> None:
     """Device receive buffers need a transport that writes device memory.
 
-    NVLink reads only into device memory, so it also requires them.
+    NVLink reads only into device memory, so it also requires them. Sequence
+    parallelism shards unsharded Mooncake captures on the host before H2D
+    placement, so device receive buffers cannot be used when ``sp_size > 1``.
     """
     if receive_buffers == "cuda" and protocol not in ("rdma", *ARENA_PROTOCOLS):
         raise ValueError(
@@ -669,6 +672,12 @@ def validate_receive_buffers(receive_buffers: str, protocol: str) -> None:
         raise ValueError(
             f"MOONCAKE_PROTOCOL={protocol} reads into device memory; set "
             "deployment.disaggregated.receive_buffers=cuda"
+        )
+    if receive_buffers == "cuda" and sp_size > 1:
+        raise ValueError(
+            "deployment.disaggregated.receive_buffers=cuda reads unsharded "
+            "features directly into GPU memory and cannot be combined with "
+            "sequence parallelism (sp_size > 1); use 'pinned' or 'pageable'"
         )
 
 
@@ -1550,11 +1559,24 @@ class Config(StrictConfigModel):
                     field_name=f"managed_local.capture_servers[{index}].extra_args",
                     reserved=reserved,
                 )
+        sp_size = self.training.sp_ulysses_size * self.training.sp_ring_size
+        if (
+            self.deployment.disaggregated is not None
+            and self.deployment.disaggregated.backend == "mooncake"
+            and sp_size > 1
+        ):
+            disagg = self.deployment.disaggregated
+            effective_protocol = (
+                disagg.managed_local.mooncake.protocol
+                if disagg.managed_local is not None
+                and disagg.managed_local.mooncake.protocol is not None
+                else (disagg.mooncake_protocol or "tcp")
+            )
+            validate_receive_buffers(
+                disagg.receive_buffers, effective_protocol, sp_size=sp_size
+            )
         if self.training.role == "producer" and self.resume_path is not None:
             raise ValueError("training.resume_from is valid only for a trainer role")
-        if self.training.attention_backend == "usp":
-            if mode != "offline":
-                raise ValueError("USP attention currently requires offline features")
         if mode == "offline" and self.training.tp_size != 1:
             raise ValueError(
                 "offline feature consumers do not implement trainer tensor "
@@ -1564,16 +1586,12 @@ class Config(StrictConfigModel):
         if (
             mode == "online"
             and deployment == "disaggregated"
-            and (
-                self.training.tp_size != 1
-                or self.training.sp_ulysses_size != 1
-                or self.training.sp_ring_size != 1
-            )
+            and self.training.tp_size != 1
         ):
             raise ValueError(
-                "the disaggregated online consumer uses every trainer rank for "
-                "data parallelism; configure target TP on the external server and "
-                "keep training.tp_size/sp sizes at 1"
+                "the disaggregated online consumer does not implement trainer "
+                "tensor parallelism; configure target TP on the external server "
+                "and keep training.tp_size=1"
             )
         return self
 

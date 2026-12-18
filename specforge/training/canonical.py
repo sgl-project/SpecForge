@@ -85,6 +85,49 @@ def _objective_settings(cfg):
     )
 
 
+def _validate_draft_attention_backend(draft, training) -> None:
+    from specforge.config.draft.attention import GQASpec
+
+    backend = training.attention_backend
+    if draft.architecture == "Eagle3DraftModel" and backend in ("fa", "usp"):
+        for attention in draft.attention_configs.values():
+            if not isinstance(attention, GQASpec):
+                raise ValueError("cached Flash/USP requires GQA/MHA")
+            if (
+                not attention.is_causal
+                or attention.sliding_window is not None
+                or attention.attention_dropout != 0
+            ):
+                raise ValueError(
+                    "cached Flash/USP requires causal full attention without dropout"
+                )
+
+    ulysses_size = training.sp_ulysses_size
+    if ulysses_size <= 1:
+        return
+    for name, attention in draft.attention_configs.items():
+        if attention.num_attention_heads % ulysses_size:
+            raise ValueError(
+                f"attention_configs.{name}: "
+                f"num_attention_heads={attention.num_attention_heads} "
+                f"must be divisible by sp_ulysses_size={ulysses_size}"
+            )
+        if draft.architecture != "Eagle3DraftModel" and isinstance(attention, GQASpec):
+            kv_heads = attention.num_key_value_heads
+            if kv_heads >= ulysses_size and kv_heads % ulysses_size:
+                raise ValueError(
+                    f"attention_configs.{name}: num_key_value_heads={kv_heads} "
+                    f"must be divisible by sp_ulysses_size={ulysses_size} "
+                    "(or divide sp_ulysses_size for KV head repeat)"
+                )
+            if kv_heads < ulysses_size and ulysses_size % kv_heads:
+                raise ValueError(
+                    f"attention_configs.{name}: sp_ulysses_size={ulysses_size} "
+                    f"must be divisible by num_key_value_heads={kv_heads} "
+                    "for GQA KV head repeat"
+                )
+
+
 def resolve_run(cfg, *, target_config=None):
     """Reuse deployment/data ports while resolving structure and loss separately."""
     from specforge.algorithms.common.providers import (
@@ -226,6 +269,7 @@ def resolve_run(cfg, *, target_config=None):
             f"(training.sp_ring_size={cfg.training.sp_ring_size}); "
             "set training.sp_ring_size=1 to use Ulysses SP"
         )
+    _validate_draft_attention_backend(draft, cfg.training)
     refuse_chain_weighting_over_sequence_shards(resolved.weighting, sp_size=sp_size)
     # Retain the established strategy name for data/rendezvous identifiers.
     options = asdict(resolved.objective)
@@ -281,6 +325,11 @@ def resolve_run(cfg, *, target_config=None):
             mtp_hidden_feature=mtp_hidden,
         )
     )
+    overlap = (
+        0
+        if requirements.samples_anchors
+        else getattr(resolved.objective, "ttt_length", 1)
+    )
     offline = OfflineDataProvider(
         modality="text",
         normalizer_id=normalizer,
@@ -289,11 +338,7 @@ def resolve_run(cfg, *, target_config=None):
             canonical_data.build_normalizer,
             keys=keys,
             loss_mask_filter=loss_mask_filter,
-            overlap=(
-                0
-                if requirements.samples_anchors
-                else getattr(resolved.objective, "ttt_length", 1)
-            ),
+            overlap=overlap,
             require_right_padding=(
                 family == "eagle3"
                 and cfg.training.attention_backend
@@ -321,6 +366,12 @@ def resolve_run(cfg, *, target_config=None):
                 target_representation=target_repr,
                 layout=server_layout,
                 build_collator=partial(canonical_data.build_collator, keys=keys),
+                build_sample_transform=partial(
+                    canonical_data.build_streaming_transform,
+                    keys=keys,
+                    loss_mask_filter=loss_mask_filter,
+                    overlap=overlap,
+                ),
                 select_layout=None,
             ),
         )
