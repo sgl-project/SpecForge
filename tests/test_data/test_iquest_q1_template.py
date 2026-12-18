@@ -140,15 +140,17 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertTrue(t.enable_thinking)
 
     def test_think_prefix_requires_think_tag_header_and_chat_template(self):
-        bad_header = ChatTemplate(
-            assistant_header="<|iquest_assistant|>",
-            user_header="<|iquest_user|>",
-            end_of_turn_token="<|iquest_end|>",
-            parser_type="thinking",
-            assistant_pattern_type="think_prefix",
-        )
-        with self.assertRaisesRegex(ValueError, "think_prefix"):
-            GeneralParser(_build_iquest_q1_tokenizer(), bad_header)
+        for header in ("<|iquest_assistant|>", "<think>", "<think></think>"):
+            with self.subTest(header=header):
+                bad_header = ChatTemplate(
+                    assistant_header=header,
+                    user_header="<|iquest_user|>",
+                    end_of_turn_token="<|iquest_end|>",
+                    parser_type="thinking",
+                    assistant_pattern_type="think_prefix",
+                )
+                with self.assertRaisesRegex(ValueError, "think_prefix"):
+                    GeneralParser(_build_iquest_q1_tokenizer(), bad_header)
 
         tok_without_template = _build_iquest_q1_tokenizer()
         tok_without_template.chat_template = None
