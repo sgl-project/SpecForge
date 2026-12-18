@@ -2,12 +2,14 @@
 
 import copy
 import json
+import math
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 
 import torch
+import yaml
 from safetensors.torch import save_file
 
 from scripts.convert_dmtp_checkpoint import (
@@ -16,17 +18,22 @@ from scripts.convert_dmtp_checkpoint import (
 )
 from scripts.convert_dmtp_checkpoint import main as cli_main
 from specforge.checkpoint import save_draft
+from specforge.checkpoint.formats.sglang.converters import serving_weights
 from specforge.checkpoint.formats.sglang.dmtp import (
     canonical_state_to_dmtp,
     dmtp_config_to_draft_config,
+    dmtp_state_to_canonical,
     draft_config_to_dmtp_config,
     pack_gated_q_proj,
     unpack_gated_q_proj,
 )
+from specforge.checkpoint.resolve import target_configuration
 from specforge.config.draft.architecture import MTPConditioningSpec
+from specforge.config.draft.codec import parse_draft
+from specforge.config.draft.codec.target import resolve_target_logits, validate_target
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.layer import LayerSpec
-from specforge.config.draft.logits import MuPLogitTransformSpec
+from specforge.config.draft.logits import MuPLogitTransformSpec, NoLogitTransformSpec
 from specforge.config.draft.norm import RMSNormSpec
 from specforge.config.draft.residual import GatedHCResidualSpec, StandardResidualSpec
 from specforge.config.draft.rope import LinearRoPESpec, MultiAxisRoPESpec
@@ -505,6 +512,72 @@ class SGLangDMTPConverterTest(unittest.TestCase):
             cli_main(["export", "--input", str(imp_dir), "--output", str(cli_dmtp)])
             cli_main(["import", "--input", str(cli_dmtp), "--output", str(cli_re)])
             self.assertEqual(read_draft(cli_re).config, cfg)
+
+    def test_published_qwen4_dflash2_config_imports_as_preset(self):
+        # config.json of RadixArk/Qwen4-35B-A3B-Dflash2 at cb9d9b2: a SpecForge
+        # SGLang artifact (converter_version 1), not an sglang-dmtp export
+        root = Path(__file__).resolve().parents[2]
+        published = json.loads(
+            (
+                root / "tests/fixtures/serving_configs/qwen4-35b-a3b-dflash2.json"
+            ).read_text()
+        )
+        raw_preset = yaml.safe_load(
+            (
+                root / "specforge/config/draft/presets/qwen4-35b-a3b-dflash2.yaml"
+            ).read_text()
+        )
+        preset = parse_draft(raw_preset, target_config=None)
+        self.assertEqual(dmtp_config_to_draft_config(published), preset)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target_dir = Path(tmp)
+            (target_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["Qwen4MoeForConditionalGeneration"],
+                        "model_type": "qwen4_moe",
+                        "tie_word_embeddings": False,
+                        "text_config": {
+                            "model_type": "qwen4_moe_text",
+                            "hidden_size": 2048,
+                            "vocab_size": 248320,
+                            "num_hidden_layers": 40,
+                            "tie_word_embeddings": False,
+                        },
+                    }
+                )
+            )
+            target = target_configuration(target_dir)
+
+        self.assertEqual(resolve_target_logits(target), NoLogitTransformSpec())
+        self.assertEqual(parse_draft(raw_preset, target_config=target), preset)
+        validate_target(preset, target)
+
+        model = build_draft_model(
+            preset, backend="sdpa", device="meta", dtype=torch.bfloat16
+        )
+        bound = {f"{b}.weight" for b in preset.target_bindings}
+        owned = {k: v for k, v in model.state_dict().items() if k not in bound}
+        owned_shapes = {k: tuple(v.shape) for k, v in owned.items()}
+        # Exact draft-owned tensor & parameter counts of RadixArk/Qwen4-35B-A3B-Dflash2 @ cb9d9b2.
+        self.assertEqual(len(owned_shapes), 81)
+        self.assertEqual(sum(math.prod(s) for s in owned_shapes.values()), 395_158_784)
+
+        serving_shapes = {
+            k: tuple(v.shape) for k, v in serving_weights(preset, owned).items()
+        }
+        dmtp_state = canonical_state_to_dmtp(owned, preset)
+        self.assertEqual(
+            {k: tuple(v.shape) for k, v in dmtp_state.items()}, serving_shapes
+        )
+        self.assertEqual(
+            {
+                k: tuple(v.shape)
+                for k, v in dmtp_state_to_canonical(dmtp_state, preset).items()
+            },
+            owned_shapes,
+        )
 
 
 if __name__ == "__main__":

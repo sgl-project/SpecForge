@@ -6,6 +6,12 @@ model:
   torch_dtype: bfloat16
 
 draft: specforge/config/draft/presets/qwen4-35b-a3b-dmtp.yaml
+# To warm-start from a canonical DFlash2 checkpoint with matching DMTP backbone geometry
+# (not the 6144-MLP qwen4-35b-a3b-dflash2 preset), add top-level initialization:
+# initialization:
+#   weights_from:
+#     checkpoint: /path/to/canonical-qwen4-dflash2
+#     allow_new: [mtp_fusion]
 
 data:
   hidden_states_path: ./cache/hidden_states/qwen4-35b-a3b-dmtp
@@ -30,10 +36,6 @@ training:
   log_interval: 10
   dist_timeout: 30
   seed: 42
-  # To warm-start from a pretrained DFlash2 checkpoint, set:
-  # warm_start:
-  #   from: /path/to/qwen4-35b-a3b-dflash2
-  #   allow_new: [mtp_fusion]
 
 run_id: qwen4-35b-a3b-dmtp-offline
 output_dir: ./outputs/qwen4-35b-a3b-dmtp-offline
