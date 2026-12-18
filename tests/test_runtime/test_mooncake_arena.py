@@ -372,6 +372,50 @@ class ArenaObjectClientTest(unittest.TestCase):
         self.assertEqual(self.client._objects, {})
         self.assertEqual(self.client._object_controls, {})
 
+    def test_retire_local_clears_follower_routing_without_freeing_server_arena(self):
+        (ref,) = self._refs(6)
+        leader_client = ArenaObjectClient(local_hostname="127.0.0.1")
+        follower_client = ArenaObjectClient(local_hostname="127.0.0.1")
+        self.addCleanup(self._close_client, leader_client)
+        self.addCleanup(self._close_client, follower_client)
+        leader_store = MooncakeFeatureStore(
+            store=leader_client, store_id="run0", retain_on_release=True
+        )
+        follower_store = MooncakeFeatureStore(
+            store=follower_client, store_id="run0", retain_on_release=True
+        )
+
+        for store in (leader_store, follower_store):
+            out, handle = store.get(ref)
+            for name, expected in self.server.expected[ref.sample_id].items():
+                self.assertTrue(torch.equal(out[name], expected), name)
+            store.release(handle)
+
+        self.assertTrue(follower_client._objects)
+        self.assertTrue(follower_client._object_controls)
+        self.assertEqual(follower_store.health()["resident_samples"], 1)
+
+        follower_store.retire_local(
+            ref.sample_id, reason="optimizer-boundary-durable-ack"
+        )
+        self.assertEqual(follower_store.health()["resident_samples"], 0)
+        self.assertEqual(follower_client._objects, {})
+        self.assertEqual(follower_client._object_controls, {})
+        self.assertEqual(self.arena.freed, [])
+        self.assertTrue(self.arena.objects)
+
+        with self.assertRaises(KeyError):
+            follower_store.get(ref)
+        self.assertEqual(follower_client._objects, {})
+        self.assertEqual(follower_client._object_controls, {})
+
+        leader_store.abort(ref.sample_id, reason="optimizer-boundary-durable-ack")
+        for name in ref.feature_specs:
+            self.assertTrue(self.arena.wait_freed(f"run0/{ref.sample_id}/g1/{name}"))
+        self.assertEqual(self.arena.objects, {})
+        self.assertEqual(leader_client._objects, {})
+        self.assertEqual(leader_client._object_controls, {})
+
 
 class ArenaStoreFactoryTest(unittest.TestCase):
     def _cfg(self, receive_buffers):

@@ -1157,9 +1157,135 @@ class TestDPAckController(unittest.TestCase):
     def test_gather_id_union_without_dist_is_identity(self):
         self.assertEqual(gather_id_union(["a", "b"]), ["a", "b"])
 
+    def test_non_cleanup_peer_retires_local_state_without_remote_abort(self):
+        gathered_calls = []
+        sync_cleanup_calls = []
+        retired = []
 
-if __name__ == "__main__":
-    unittest.main()
+        class PeerStore:
+            def abort(self, sample_id, *, reason):
+                raise AssertionError("non-cleanup SP peer must not abort shared store")
+
+            def retry_sample_removals(self, sample_ids):
+                raise AssertionError("non-cleanup SP peer must not retry removals")
+
+            def drain_sample_removals(self, sample_ids, **kwargs):
+                raise AssertionError("non-cleanup SP peer must not drain removals")
+
+            def retire_local(self, sample_id, *, reason):
+                retired.append((sample_id, reason))
+
+        def gather(ids):
+            gathered_calls.append(list(ids))
+            return ids
+
+        def sync_cleanup(error):
+            sync_cleanup_calls.append(error)
+            return error
+
+        controller = DPAckController(
+            "run0",
+            is_authority=False,
+            cleanup_local=False,
+            feature_store=PeerStore(),
+            gather=gather,
+            sync_cleanup_error=sync_cleanup,
+        )
+        controller.ack_train_refs(
+            "t1", ["s0", "s0", "s1"], global_step=2, optimizer_durable=True
+        )
+        self.assertEqual(gathered_calls, [["s0", "s1"]])
+        self.assertEqual(
+            retired,
+            [
+                ("s0", "optimizer-boundary-durable-ack"),
+                ("s1", "optimizer-boundary-durable-ack"),
+            ],
+        )
+        self.assertEqual(sync_cleanup_calls, [None])
+
+    def test_non_cleanup_peer_propagates_retire_local_failure(self):
+        class FailingPeerStore:
+            def retire_local(self, sample_id, *, reason):
+                raise RuntimeError(f"closed on {sample_id}")
+
+        controller = DPAckController(
+            "run0",
+            is_authority=False,
+            cleanup_local=False,
+            feature_store=FailingPeerStore(),
+        )
+        with self.assertRaisesRegex(RuntimeError, "s0: RuntimeError: closed on s0"):
+            controller.ack_train_refs(
+                "t1", ["s0"], global_step=1, optimizer_durable=True
+            )
+
+    def test_sp_group_mooncake_consumers_retire_follower_metadata_once(self):
+        import torch
+
+        from specforge.runtime.control_plane.metadata_store import InMemoryMetadataStore
+        from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
+        from tests.test_runtime.test_mooncake_store import _FakeMooncakeStore
+
+        backend = _FakeMooncakeStore()
+        producer_store = MooncakeFeatureStore(store=backend, store_id="run0")
+        leader_store = MooncakeFeatureStore(
+            store=backend, store_id="run0", retain_on_release=True
+        )
+        follower_store = MooncakeFeatureStore(
+            store=backend, store_id="run0", retain_on_release=True
+        )
+
+        ref_v1 = producer_store.put(
+            {"hidden_state": torch.ones(4, 8)},
+            sample_id="s0",
+            metadata={"run_id": "run0", "num_tokens": 4},
+        )
+        for consumer in (leader_store, follower_store):
+            tensors, handle = consumer.get(ref_v1)
+            self.assertEqual(tuple(tensors["hidden_state"].shape), (4, 8))
+            consumer.release(handle)
+            self.assertEqual(consumer.health()["resident_samples"], 1)
+
+        leader_ack = DPAckController(
+            "run0",
+            is_authority=True,
+            cleanup_local=True,
+            feature_store=leader_store,
+            metadata_store=SQLiteMetadataStore(os.path.join(self.dir, "sp_ack.db")),
+        )
+        follower_ack = DPAckController(
+            "run0",
+            is_authority=False,
+            cleanup_local=False,
+            feature_store=follower_store,
+            metadata_store=InMemoryMetadataStore(),
+        )
+        leader_ack.commit_samples("w0", [ref_v1])
+        leader_ack.ack_train_refs("t0", ["s0"], global_step=1, optimizer_durable=True)
+        follower_ack.ack_train_refs("t1", ["s0"], global_step=1, optimizer_durable=True)
+
+        self.assertEqual(backend.remove_calls, 1)
+        self.assertEqual(leader_store.health()["resident_samples"], 0)
+        self.assertEqual(follower_store.health()["resident_samples"], 0)
+        with self.assertRaises(KeyError):
+            follower_store.get(ref_v1)
+
+        # Re-publishing the same sample_id under a newer generation must resolve
+        # cleanly on both SP leader and follower without stale generation errors.
+        ref_v2 = producer_store.put(
+            {"hidden_state": torch.full((4, 8), 2.0)},
+            sample_id="s0",
+            metadata={"run_id": "run0", "num_tokens": 4},
+        )
+        for consumer in (leader_store, follower_store):
+            tensors, handle = consumer.get(ref_v2)
+            self.assertTrue(
+                torch.equal(tensors["hidden_state"], torch.full((4, 8), 2.0))
+            )
+            consumer.release(handle)
+
+        leader_ack.store.close()
 
 
 class TestSequenceParallelDispatch(unittest.TestCase):
@@ -1171,7 +1297,7 @@ class TestSequenceParallelDispatch(unittest.TestCase):
         self.source = StreamingRefChannel(self.src_path)
         self.feature_store = _AbortStore()
 
-    def test_sp_peers_receive_the_same_ref_and_count_once(self):
+    def test_sp_peers_receive_the_same_ref_and_advance_on_slowest_peer(self):
         dist = RefDistributor(
             self.source,
             DataFlowController("run0"),
@@ -1184,15 +1310,97 @@ class TestSequenceParallelDispatch(unittest.TestCase):
             block_size=16,
             sp_size=2,
         )
-        self.producer.publish_batch([_ref("0"), _ref("1")])
+        ref0 = replace(_ref("0"), estimated_bytes=128)
+        ref1 = replace(_ref("1"), estimated_bytes=256)
+        self.producer.publish_batch([ref0, ref1])
         _pump_until_quiet(dist)
 
+        self.assertEqual(dist.stats["dispatched"], 2)
         self.assertEqual(_inbox_ids(self.inbox_dir, 0), ["0"])
         self.assertEqual(_inbox_ids(self.inbox_dir, 1), ["0"])
         self.assertEqual(_inbox_ids(self.inbox_dir, 2), ["1"])
         self.assertEqual(_inbox_ids(self.inbox_dir, 3), ["1"])
+        self.assertEqual(self.producer.in_flight_remote(), 2)
+        self.assertEqual(self.producer.consumed_state_remote(), (0, 0))
 
-        for rank in range(4):
-            StreamingRefChannel(dist.inbox_path(self.inbox_dir, rank)).mark_consumed(1)
+        # Group 0 has rank 0 done and rank 1 lagging -> source must not advance.
+        StreamingRefChannel(dist.inbox_path(self.inbox_dir, 0)).mark_consumed(1)
+        _pump_until_quiet(dist)
+        self.assertEqual(self.producer.in_flight_remote(), 2)
+        self.assertEqual(self.producer.consumed_state_remote(), (0, 0))
+
+        # Rank 1 completes group 0 while rank 2 starts group 1 -> charge group 0 once.
+        StreamingRefChannel(dist.inbox_path(self.inbox_dir, 1)).mark_consumed(1)
+        StreamingRefChannel(dist.inbox_path(self.inbox_dir, 2)).mark_consumed(1)
+        _pump_until_quiet(dist)
+        self.assertEqual(self.producer.in_flight_remote(), 1)
+        self.assertEqual(self.producer.consumed_state_remote(), (1, 128))
+
+        # Rank 3 completes group 1 -> all logical refs and bytes are settled.
+        StreamingRefChannel(dist.inbox_path(self.inbox_dir, 3)).mark_consumed(1)
         _pump_until_quiet(dist)
         self.assertEqual(self.producer.in_flight_remote(), 0)
+        self.assertEqual(self.producer.consumed_state_remote(), (2, 384))
+
+    def test_sp_replication_across_balanced_dispatch_policies(self):
+        policies = (
+            "cost_balanced",
+            "two_window_bucketed",
+            "two_window_joint_balanced",
+        )
+        for policy in policies:
+            with self.subTest(policy=policy):
+                work = tempfile.mkdtemp(prefix=f"refdist_{policy}_")
+                src_path = os.path.join(work, "refs.jsonl")
+                inbox_dir = os.path.join(work, "inboxes")
+                producer = StreamingRefChannel(src_path)
+                source = StreamingRefChannel(src_path)
+                dist = RefDistributor(
+                    source,
+                    DataFlowController("run0"),
+                    inbox_dir,
+                    2,
+                    feature_store=_AbortStore(),
+                    refs_per_rank_step=2,
+                    refs_per_rank_batch=1,
+                    dispatch_policy=policy,
+                    num_anchors=512,
+                    block_size=16,
+                    sp_size=3,
+                )
+                refs = [
+                    replace(
+                        _ref(str(index)),
+                        num_tokens=64 * (index + 1),
+                        estimated_bytes=100 * (index + 1),
+                        metadata={"valid_anchor_count": 16 * (index + 1)},
+                    )
+                    for index in range(8)
+                ]
+                producer.publish_batch(refs)
+                _pump_until_quiet(dist)
+
+                self.assertEqual(dist.stats["dispatched"], 8)
+                group0 = [_inbox_ids(inbox_dir, rank) for rank in range(0, 3)]
+                group1 = [_inbox_ids(inbox_dir, rank) for rank in range(3, 6)]
+                self.assertEqual(group0[0], group0[1])
+                self.assertEqual(group0[0], group0[2])
+                self.assertEqual(group1[0], group1[1])
+                self.assertEqual(group1[0], group1[2])
+                self.assertEqual(len(group0[0]), 4)
+                self.assertEqual(len(group1[0]), 4)
+                self.assertEqual(
+                    sorted(group0[0] + group1[0]), [str(i) for i in range(8)]
+                )
+
+                for rank in range(6):
+                    StreamingRefChannel(dist.inbox_path(inbox_dir, rank)).mark_consumed(
+                        4
+                    )
+                _pump_until_quiet(dist)
+                self.assertEqual(producer.in_flight_remote(), 0)
+                self.assertEqual(producer.consumed_state_remote(), (8, 3600))
+
+
+if __name__ == "__main__":
+    unittest.main()

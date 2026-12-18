@@ -144,6 +144,16 @@ class FeatureStore(abc.ABC):
     @abc.abstractmethod
     def abort(self, sample_id: str, *, reason: str) -> None: ...
 
+    def retire_local(self, sample_id: str, *, reason: str) -> None:
+        """Retire process-local consumer tracking without deleting shared data.
+
+        When sequence-parallel peers consume the same sample, only one peer
+        calls :meth:`abort` to delete the shared storage object.  Other peers
+        call :meth:`retire_local` at the durable acknowledgement boundary so
+        backends that cache per-sample consumer metadata on :meth:`get` drop
+        their local tracking and record the logical free.
+        """
+
     def estimate_bytes(self, specs: Dict[str, FeatureSpec]) -> int:
         total = 0
         for spec in specs.values():

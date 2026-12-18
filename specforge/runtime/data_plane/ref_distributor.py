@@ -30,8 +30,9 @@ full-window capture latency, not a single round.
 
 The consumed counter on the source channel (the producer's backpressure signal)
 mirrors optimizer-durable work: each rank acknowledges its OWN inbox only after
-the gathered SQLite ack/marker succeeds, and the distributor forwards the sum
-of the inbox sidecars and their actual ref bytes to the source counter. The
+the gathered SQLite ack/marker succeeds, and the distributor forwards one
+logical-DP count and byte total per SP group once every peer in that group has
+acknowledged. The
 consumer publishes the global dispatch quantum before capture begins, and the
 producer rejects a watermark
 smaller than that dispatch group. Dispatch itself does not count as consumption.
@@ -208,8 +209,8 @@ class RefDistributor:
         }
 
     @staticmethod
-    def inbox_path(inbox_dir: str, dp_rank: int) -> str:
-        return os.path.join(inbox_dir, f"inbox-rank{dp_rank}.jsonl")
+    def inbox_path(inbox_dir: str, rank: int) -> str:
+        return os.path.join(inbox_dir, f"inbox-rank{rank}.jsonl")
 
     def _publish(self, inbox: StreamingRefChannel, refs: List[SampleRef]) -> None:
         inbox.publish_batch(refs)
