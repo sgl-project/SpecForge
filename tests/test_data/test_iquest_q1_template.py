@@ -124,7 +124,8 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertEqual(t.user_header, "<|iquest_user|>")
         self.assertIsNone(t.system_prompt)
         self.assertEqual(t.end_of_turn_token, "<|iquest_end|>")
-        self.assertEqual(t.parser_type, "iquest-q1")
+        self.assertEqual(t.parser_type, "thinking")
+        self.assertEqual(t.assistant_pattern_type, "think_prefix")
         self.assertFalse(t.enable_thinking)
 
     def test_thinking_header_stops_at_opening_think_tag(self):
@@ -134,8 +135,37 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertEqual(t.user_header, "<|iquest_user|>")
         self.assertIsNone(t.system_prompt)
         self.assertEqual(t.end_of_turn_token, "<|iquest_end|>")
-        self.assertEqual(t.parser_type, "iquest-q1")
+        self.assertEqual(t.parser_type, "thinking")
+        self.assertEqual(t.assistant_pattern_type, "think_prefix")
         self.assertTrue(t.enable_thinking)
+
+    def test_think_prefix_requires_think_tag_header_and_chat_template(self):
+        bad_header = ChatTemplate(
+            assistant_header="<|iquest_assistant|>",
+            user_header="<|iquest_user|>",
+            end_of_turn_token="<|iquest_end|>",
+            parser_type="thinking",
+            assistant_pattern_type="think_prefix",
+        )
+        with self.assertRaisesRegex(ValueError, "think_prefix"):
+            GeneralParser(_build_iquest_q1_tokenizer(), bad_header)
+
+        tok_without_template = _build_iquest_q1_tokenizer()
+        tok_without_template.chat_template = None
+        for name in ("iquest-q1", "iquest-q1-thinking"):
+            with self.subTest(template=name):
+                with self.assertRaisesRegex(ValueError, "think_prefix"):
+                    preprocess_conversations(
+                        tokenizer=tok_without_template,
+                        conversations=[
+                            [
+                                {"role": "user", "content": "Hi"},
+                                {"role": "assistant", "content": "Hello"},
+                            ]
+                        ],
+                        chat_template=TEMPLATE_REGISTRY.get(name),
+                        max_length=256,
+                    )
 
     def test_unknown_assistant_pattern_type_is_rejected(self):
         bad = ChatTemplate(
@@ -320,12 +350,43 @@ class TestIQuestQ1LossMask(unittest.TestCase):
                 self.assertEqual(self._spans("iquest-q1", conversation), [])
 
     def test_blank_reasoning_without_inline_think_is_answer_only(self):
-        conversation = [
-            {"role": "user", "content": "What is 2+2?"},
+        for assistant_msg in (
             {"role": "assistant", "reasoning_content": "  ", "content": "4"},
-        ]
-        self.assertEqual(self._spans("iquest-q1-thinking", conversation), [])
-        self.assertEqual(self._spans("iquest-q1", conversation), ["4<|iquest_end|>"])
+            {"role": "assistant", "content": "<think> \n </think>4"},
+        ):
+            with self.subTest(assistant_msg=assistant_msg):
+                conversation = [
+                    {"role": "user", "content": "What is 2+2?"},
+                    assistant_msg,
+                ]
+                self.assertEqual(self._spans("iquest-q1-thinking", conversation), [])
+                self.assertEqual(
+                    self._spans("iquest-q1", conversation), ["4<|iquest_end|>"]
+                )
+
+        preformatted = (
+            "<|iquest_user|>What is 2+2?<|iquest_end|>"
+            "<|iquest_assistant|><think>\n</think>4<|iquest_end|>"
+        )
+        for name, expected in (
+            ("iquest-q1", ["4<|iquest_end|>"]),
+            ("iquest-q1-thinking", []),
+        ):
+            res = preprocess_conversations(
+                tokenizer=self.tokenizer,
+                conversations=[preformatted],
+                chat_template=TEMPLATE_REGISTRY.get(name),
+                max_length=256,
+                is_preformatted=True,
+            )
+            self.assertEqual(
+                _loss_spans(
+                    self.tokenizer,
+                    res["input_ids"][0].squeeze(),
+                    res["loss_mask"][0].squeeze(),
+                ),
+                expected,
+            )
 
     def test_tool_calling_masks_system_user_and_tool_turns(self):
         tools = [

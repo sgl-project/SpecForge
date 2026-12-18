@@ -39,7 +39,6 @@ from .parse import (
     GeneralParser,
     GLMParser,
     HarmonyParser,
-    IQuestQ1Parser,
     MuseParser,
     Qwen4Parser,
     ThinkingParser,
@@ -53,7 +52,6 @@ Conversation = List[Dict[str, str]]
 _PARSER_CLASSES = {
     "general": GeneralParser,
     "thinking": ThinkingParser,
-    "iquest-q1": IQuestQ1Parser,
     "deepseek-v4": DeepSeekV4Parser,
     "glm": GLMParser,
     "openai-harmony": HarmonyParser,

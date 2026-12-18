@@ -11,7 +11,7 @@ import torch
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
 
 from .encoders.deepseek_v4 import encode_messages as encode_deepseek_v4_messages
-from .template import IQUEST_Q1_PLAIN_HEADER, IQUEST_Q1_THINKING_HEADER, ChatTemplate
+from .template import ChatTemplate
 
 Conversation = List[Dict[str, Any]]
 
@@ -20,7 +20,6 @@ __all__ = [
     "GeneralParser",
     "GLMParser",
     "HarmonyParser",
-    "IQuestQ1Parser",
     "MuseParser",
     "Qwen4Parser",
     "ThinkingParser",
@@ -226,6 +225,7 @@ class GeneralParser(Parser):
         return {"role": "system", "content": message["content"]}
 
     def set_assistant_pattern(self, chat_template: ChatTemplate):
+        self._select_plain_think_turns: Optional[bool] = None
         if chat_template.assistant_pattern_type == "longcat":
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
@@ -259,6 +259,24 @@ class GeneralParser(Parser):
                 + re.escape(self._end_of_turn_token())
                 + r"|<\|(?:assistant|system|observation)\|>|$)"
             )
+        elif chat_template.assistant_pattern_type == "think_prefix":
+            header = self.assistant_message_separator or ""
+            if header.endswith("<think></think>"):
+                role_header = header[: -len("<think></think>")]
+                self._select_plain_think_turns = True
+            elif header.endswith("<think>"):
+                role_header = header[: -len("<think>")]
+                self._select_plain_think_turns = False
+            else:
+                raise ValueError(
+                    "assistant_pattern_type='think_prefix' requires "
+                    "assistant_header ending with '<think>' or '<think></think>'"
+                )
+            plain = re.escape(role_header) + r"<think>\s*</think>"
+            thinking = re.escape(role_header) + r"<think>"
+            end = re.escape(self._end_of_turn_token())
+            # Match empty/whitespace think blocks first so they stay in the prompt.
+            self.assistant_pattern = rf"(?:{plain}|{thinking})([\s\S]*?(?:{end}|$))"
         elif chat_template.assistant_pattern_type == "general":
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
@@ -273,9 +291,16 @@ class GeneralParser(Parser):
             )
 
     def _select_matches(self, matches, conversation, train_only_last_turn):
-        del conversation
         if train_only_last_turn and matches:
-            return [matches[-1]]
+            matches = [matches[-1]]
+        if self._select_plain_think_turns is not None:
+            want_plain = self._select_plain_think_turns
+            return [
+                m
+                for m in matches
+                if conversation[m.start() : m.start(1)].endswith("</think>")
+                == want_plain
+            ]
         return matches
 
     def _end_of_turn_token(self) -> str:
@@ -316,6 +341,8 @@ class GeneralParser(Parser):
         prefix = (
             "Tokenizer has no chat_template and fallback rendering does not support"
         )
+        if self.chat_template.assistant_pattern_type == "think_prefix":
+            raise ValueError(f"{prefix} assistant_pattern_type='think_prefix'.")
         if tool:
             raise ValueError(f"{prefix} tools.")
         for msg, raw_msg in zip(messages, raw_messages):
@@ -557,7 +584,12 @@ class ThinkingParser(GeneralParser):
 
     def _sanitize_message(self, message: dict) -> dict:
         cleaned = super()._sanitize_message(message)
-        if cleaned.get("reasoning_content") is None:
+        reasoning = cleaned.get("reasoning_content")
+        if reasoning is None or (
+            self._select_plain_think_turns is not None
+            and isinstance(reasoning, str)
+            and not reasoning.strip()
+        ):
             cleaned.pop("reasoning_content", None)
         return cleaned
 
@@ -590,31 +622,6 @@ class ThinkingParser(GeneralParser):
         return super().parse(
             conversation, max_length, preformatted, train_only_last_turn, tool, **kwargs
         )
-
-
-class IQuestQ1Parser(ThinkingParser):
-    """Handle IQuest-Q1's two generation prefixes within mixed conversations."""
-
-    def _sanitize_message(self, message: dict) -> dict:
-        cleaned = super()._sanitize_message(message)
-        # The Jinja template only extracts inline reasoning if the field is absent.
-        reasoning = cleaned.get("reasoning_content")
-        if isinstance(reasoning, str) and not reasoning.strip():
-            del cleaned["reasoning_content"]
-        return cleaned
-
-    def set_assistant_pattern(self, chat_template: ChatTemplate):
-        # Match the longer prefix first so an empty think block stays in the prompt.
-        plain = re.escape(IQUEST_Q1_PLAIN_HEADER)
-        thinking = re.escape(IQUEST_Q1_THINKING_HEADER)
-        end = re.escape(self._end_of_turn_token())
-        self.assistant_pattern = rf"(?:{plain}|{thinking})([\s\S]*?(?:{end}|$))"
-
-    def _select_matches(self, matches, conversation, train_only_last_turn):
-        # Select the final turn before filtering by mode to avoid training on history.
-        turns = super()._select_matches(matches, conversation, train_only_last_turn)
-        header = self.assistant_message_separator
-        return [m for m in turns if conversation[m.start() : m.start(1)] == header]
 
 
 class DeepSeekV4Parser(ThinkingParser):
