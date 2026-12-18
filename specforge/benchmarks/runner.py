@@ -54,8 +54,10 @@ class SampleOutcome:
     final_output: str
     requests: List[RequestStats] = field(default_factory=list)
     failed: bool = False
-    #: Prompt that produced ``final_output``; tells whether it opened reasoning.
+    #: Prompt that produced ``final_output`` on ``/generate``; tells whether it opened reasoning.
     final_prompt: str = ""
+    #: True when the chat endpoint already split reasoning out of ``final_output``.
+    reasoning_separated: bool = False
 
     @property
     def output_tokens(self) -> int:
@@ -85,6 +87,7 @@ class TaskRunner:
     concurrency: int
     warmup: bool = True
     progress: bool = True
+    enable_thinking: bool = False
 
     def run(self) -> TaskMetrics:
         samples = self.task.samples()
@@ -160,19 +163,27 @@ class TaskRunner:
             )
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
+            # A live conversation sends each reply back as the next turn's history.
+            # The chat endpoint returns it in the fields the chat template renders,
+            # keeping reasoning separate from the answer.
+            live_conversation = len(sample.turns) > 1
             for turn in sample.turns:
                 if stop_event is not None and stop_event.is_set():
                     return outcome
                 messages.append({"role": "user", "content": turn})
-                prompt = self.renderer.render(messages)
-                generation = self.client.generate(
-                    prompt,
-                    self.sampling_params,
-                    image_path=sample.image,
-                )
-                messages.append({"role": "assistant", "content": generation.text})
+                if live_conversation:
+                    generation = self.client.chat(
+                        messages, self.sampling_params, self.enable_thinking
+                    )
+                else:
+                    outcome.final_prompt = self.renderer.render(messages)
+                    generation = self.client.generate(
+                        outcome.final_prompt,
+                        self.sampling_params,
+                    )
+                messages.append(generation.assistant_message())
                 outcome.final_output = generation.text
-                outcome.final_prompt = prompt
+                outcome.reasoning_separated = generation.reasoning is not None
                 outcome.requests.append(
                     RequestStats(
                         completion_tokens=generation.completion_tokens,
@@ -229,7 +240,11 @@ class TaskRunner:
         if self.task.scored:
             verdicts = [
                 self.task.score(
-                    strip_reasoning(outcome.final_output, outcome.final_prompt),
+                    (
+                        outcome.final_output
+                        if outcome.reasoning_separated
+                        else strip_reasoning(outcome.final_output, outcome.final_prompt)
+                    ),
                     sample.label,
                 )
                 for sample, outcome in zip(samples, outcomes)
@@ -318,6 +333,7 @@ def run_tasks(
                 concurrency=concurrency,
                 warmup=config.warmup,
                 progress=progress,
+                enable_thinking=config.enable_thinking,
             ).run()
         client.flush_cache()
         report.runs.append(

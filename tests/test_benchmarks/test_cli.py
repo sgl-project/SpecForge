@@ -38,7 +38,10 @@ class BenchmarkCliTest(unittest.TestCase):
                     "--base-url",
                     "http://localhost:1",
                     "--trust-remote-code",
+                    "--reasoning-parser",
+                    "qwen3",
                     "sampling.temperature=0.5",
+                    "server.launch=true",
                 ]
             )
         self.assertEqual(status, 0)
@@ -50,6 +53,7 @@ class BenchmarkCliTest(unittest.TestCase):
         self.assertEqual(config.server.base_url, "http://localhost:1")
         self.assertTrue(config.trust_remote_code)
         self.assertFalse(config.enable_thinking)
+        self.assertEqual(config.server.reasoning_parser, "qwen3")
         self.assertEqual(config.sampling.temperature, 0.5)
 
     def test_invalid_config_is_a_usage_error(self):
