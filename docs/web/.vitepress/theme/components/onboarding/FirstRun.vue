@@ -77,6 +77,10 @@ async function copy(text: string) {
         <summary>Different setup?</summary>
         <p>Use high-memory GPUs such as H200, B200 or GB300. The check reports free memory.
           Model loading and training can still run out of memory.</p>
+        <p>Already using Slurm with Pyxis? Allocate one node and use the ARM64 image on GB300.
+          Download the script into a persistent folder mounted at <code>/demo</code>. Inside the image,
+          run <code>bash /demo/specforge-first-run.sh check --inside</code>. For the next steps, replace
+          <code>check</code> with <code>train</code> and then <code>compare</code>. Keep the same mount for each step.</p>
         <p>For another model, hardware or dataset, use the <a :href="advanced">Advanced Cookbook</a>.
           For inference only, <a :href="withBase('/specbundle.html')">find a pretrained draft</a>.</p>
       </details>
@@ -103,7 +107,8 @@ async function copy(text: string) {
             <a :href="download" download="specforge-first-run.sh">Download .sh</a>
           </div>
           <p class="cost">Allow about 17 GB for the compressed image, 8 MB for data and another 16.4 GB for model weights
-            in step 2. Leave extra space for unpacking, caches and checkpoints. Mooncake uses a 32 GiB host memory pool.</p>
+            in step 2. On four GB300 GPUs the checkpoint used about 14 GiB and the export used 2 GiB.
+            Leave extra space for unpacking and caches. Mooncake uses a 32 GiB host memory pool.</p>
         </template>
         <template v-else>
           <p v-if="step === 1">Keep all GPUs free and leave the terminal open. The script checks again, downloads Qwen,
@@ -115,12 +120,23 @@ async function copy(text: string) {
             <button @click="copy('bash specforge-first-run.sh ' + steps[step].action)">Copy</button>
           </div>
           <p v-if="step === 1">Check the logs every 10 steps. Loss should be a finite number. Stop if you see NaN or Inf.</p>
+          <details v-if="step === 1">
+            <summary>Nothing after the download bar?</summary>
+            <p>The first launch can be quiet for several minutes while SGLang loads weights and tunes GPU kernels.
+              In a second terminal on the host, open the <code>specforge-demo/run-…</code> folder printed after
+              <code>This attempt uses</code>. Once the capture server starts, follow its log here.</p>
+            <div class="command"><code>tail -f control/logs/capture-server-0.log</code>
+              <button @click="copy('tail -f control/logs/capture-server-0.log')">Copy</button>
+            </div>
+            <p>Shard loading and tuning messages show progress. Ctrl+C in this second terminal stops following the log.
+              Leave the training terminal open.</p>
+          </details>
         </template>
         <span role="status">{{ status }}</span>
         <div class="result">
           <strong>Look for <code>{{ steps[step].marker }}</code></strong>
           <p v-if="step === 0">GPU 0 runs Qwen. GPUs 1–3 or 1–7 train the draft. The script checks 2,000 sample rows and
-            skips repeated answers. Training starts in step 2.</p>
+            skips answers with long repeated passages at the end. Training starts in step 2.</p>
           <p v-else-if="step === 1">Your draft stays on the host in <code>specforge-demo/latest/draft/</code> after Docker exits.
             You can stop here or try it in step 3.</p>
           <p v-else>Both rows should have 8 completions and 0 failures. Divide draft tokens per second by baseline tokens per second.
@@ -161,7 +177,7 @@ async function copy(text: string) {
 
 <style scoped>
 .first-run {
-  --accent: var(--vp-c-brand-1);
+  --accent: #086bb0;
   --muted: var(--vp-c-text-2);
   --rule: var(--vp-c-divider);
   max-width: 1140px;
@@ -169,6 +185,7 @@ async function copy(text: string) {
   padding: 46px 32px 80px;
   line-height: 1.6;
 }
+:global(.dark .first-run) { --accent: var(--vp-c-brand-1); }
 header, .guide { display: grid; align-items: center; gap: 42px; grid-template-columns: 1.25fr 1fr; }
 h1, h2 { font-weight: 700; color: var(--vp-c-text-1); letter-spacing: -.035em; line-height: 1.15; }
 h1 { font-size: clamp(34px, 4vw, 52px); margin: 12px 0; }
@@ -205,14 +222,14 @@ nav { display: flex; flex-direction: column; gap: 6px; margin-bottom: 22px; }
 nav button { display: flex; text-align: left; gap: 12px; align-items: center; padding: 12px 16px; border-radius: 10px; }
 nav button:hover { background: var(--vp-c-default-soft); }
 nav span { display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid var(--rule); border-radius: 50%; font-weight: 600; }
-nav [aria-current] span, .primary { background: var(--vp-button-brand-bg); color: var(--vp-button-brand-text); border-color: transparent; }
+nav [aria-current] span, .primary { background: #086bb0; color: white; border-color: transparent; }
 nav small { display: block; font-weight: 400; color: var(--muted); }
 aside a { margin-left: 16px; }
 article { padding: 24px 28px; border: 1px solid var(--rule); border-radius: 14px; overflow-wrap: anywhere; }
 code { font-size: .9em; }
 .actions, footer { gap: 20px; flex-wrap: wrap; margin: 18px 0 12px; }
 .primary { font-weight: 600; font-size: 14px; padding: 10px 18px; border-radius: 8px; }
-.primary:hover { background: var(--vp-button-brand-hover-bg); }
+.primary:hover { background: #07568e; }
 .command, pre { background: var(--vp-c-bg-soft); padding: 14px 16px; border-radius: 9px; margin: 16px 0; }
 .command { gap: 10px; justify-content: space-between; }
 .cost, [role="status"] { font-size: 14px; }
