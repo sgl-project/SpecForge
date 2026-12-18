@@ -17,84 +17,73 @@ from specforge.checkpoint.resolve import (
 from specforge.checkpoint.target import TargetWeights
 from specforge.checkpoint.tensors import TensorStore
 from specforge.config.draft import DraftConfig
-from specforge.config.draft.architecture import PEagleSpec
-from specforge.config.draft.architecture.features import TargetFeatureSpec
 from specforge.config.draft.codec.target import validate_target
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.models.vocabulary import DraftVocabulary
-
 
 logger = logging.getLogger(__name__)
 
 _MASK_TOKEN_MIN_REFERENCE_RATIO = 1e-2
 
 
-def _mask_token_id(config: DraftConfig) -> int | None:
-    """Return the mask token id for specs that define one."""
-    spec = config.spec_config
-    target_features = getattr(spec, "target_features", None)
-    if isinstance(target_features, TargetFeatureSpec):
-        return target_features.mask_token_id
-    if isinstance(spec, PEagleSpec):
-        return spec.mask_token_id
-    return None
-
-
 def _warn_if_mask_token_weight_is_dead(
     embedding_weight: torch.Tensor,
     mask_token_id: int,
     *,
+    target_bound: bool = False,
     sample_size: int = 1024,
 ) -> bool:
     """Warn when a mask token row is near-zero relative to sampled live rows."""
-    if embedding_weight.device.type == "meta":
-        return False
-
     with torch.no_grad():
         weight = embedding_weight.detach()
         mask_norm = weight[mask_token_id].float().norm()
         num_rows = weight.shape[0]
-        sample_rows = min(num_rows, max(sample_size, 1))
         indices = (
-            torch.linspace(
+            torch.arange(num_rows, device=weight.device)
+            if num_rows <= sample_size
+            else torch.linspace(
                 0,
                 num_rows - 1,
-                steps=sample_rows,
+                steps=sample_size,
                 device=weight.device,
-            )
-            .long()
-            .unique()
+            ).long()
         )
         reference_norm = weight[indices].float().norm(dim=1).median()
+        mask_norm_value, reference_norm_value = (
+            torch.stack((mask_norm, reference_norm)).cpu().tolist()
+        )
 
-    if reference_norm <= 0 or not torch.isfinite(reference_norm):
+    if not (0 < reference_norm_value < float("inf")):
         return False
-    ratio = float(mask_norm / reference_norm)
+    ratio = mask_norm_value / reference_norm_value
     if ratio < _MASK_TOKEN_MIN_REFERENCE_RATIO:
+        remedy = (
+            "Configure a live token id from the target vocabulary."
+            if target_bound
+            else "Use a live token id or initialize the row."
+        )
         logger.warning(
             "mask_token_id=%d has embedding norm %.6g, only %.4g%% of the "
-            "sampled median %.6g. This row may be untrained; use a live "
-            "token id or initialize the row.",
+            "sampled median %.6g. This row may be untrained. %s",
             mask_token_id,
-            float(mask_norm),
+            mask_norm_value,
             ratio * 100,
-            float(reference_norm),
+            reference_norm_value,
+            remedy,
         )
         return True
     return False
 
 
 def _check_mask_token_embedding(model, config: DraftConfig) -> None:
-    mask_token_id = _mask_token_id(config)
+    mask_token_id = config.spec_config.mask_token
     if mask_token_id is None:
         return
-    embedding = getattr(model, "embed_tokens", None)
-    weight = getattr(embedding, "weight", None)
-    if weight is None:
-        return
-    if getattr(embedding, "_bound", True) is False:
-        return
-    _warn_if_mask_token_weight_is_dead(weight, mask_token_id)
+    _warn_if_mask_token_weight_is_dead(
+        model.embed_tokens.weight,
+        mask_token_id,
+        target_bound="embed_tokens" in config.target_bindings,
+    )
 
 
 def _target_config(source, cache_dir):

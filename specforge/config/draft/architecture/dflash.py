@@ -40,3 +40,7 @@ class DFlashSpec(ArchitectureSpec):
     @property
     def protocol(self) -> BlockProtocol:
         return resolve_mtp_protocol(self.block, self.mtp)
+
+    @property
+    def mask_token(self) -> int:
+        return self.target_features.mask_token_id

@@ -20,6 +20,11 @@ class ArchitectureSpec(ABC):
         """Return active native-MTP T1 conditioning, or None when disabled."""
         return None
 
+    @property
+    def mask_token(self) -> int | None:
+        """Return the mask token id consumed by forward, or None when unused."""
+        return None
+
     def attention_input_width(self, hidden_size: int, layer_index: int) -> int:
         """Width consumed by attention at this layer, after architecture fusion."""
         return hidden_size
