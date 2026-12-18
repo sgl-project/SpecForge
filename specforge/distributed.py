@@ -28,11 +28,11 @@ class Topology:
     tp_size: int = 1
     sp_ulysses_size: int = 1
     sp_ring_size: int = 1
-    tp_rank: int = 0
-    dp_rank: int = 0
-    draft_dp_rank: int = 0
+    tp_rank: int | None = None
+    dp_rank: int | None = None
+    draft_dp_rank: int | None = None
     #: Rank in the draft sequence-parallel group.
-    sp_rank: int = 0
+    sp_rank: int | None = None
     device_type: str = "cpu"
     world_group: Any = field(default=None, compare=False, repr=False)
     tp_group: Any = field(default=None, compare=False, repr=False)
@@ -61,6 +61,26 @@ class Topology:
                 f"a world of {self.world_size} is not divided by tp_size "
                 f"{self.tp_size} x sp_size {self.sp_size}"
             )
+        tp_rank = self.rank % self.tp_size if self.tp_rank is None else self.tp_rank
+        dp_rank = self.rank // self.tp_size if self.dp_rank is None else self.dp_rank
+        draft_dp_rank = (
+            self.rank // self.sp_size
+            if self.draft_dp_rank is None
+            else self.draft_dp_rank
+        )
+        sp_rank = self.rank % self.sp_size if self.sp_rank is None else self.sp_rank
+        for name, value, limit in (
+            ("tp_rank", tp_rank, self.tp_size),
+            ("dp_rank", dp_rank, self.dp_size),
+            ("draft_dp_rank", draft_dp_rank, self.draft_dp_size),
+            ("sp_rank", sp_rank, self.sp_size),
+        ):
+            if not 0 <= value < limit:
+                raise ValueError(f"{name} {value} is not a rank of group size {limit}")
+        object.__setattr__(self, "tp_rank", tp_rank)
+        object.__setattr__(self, "dp_rank", dp_rank)
+        object.__setattr__(self, "draft_dp_rank", draft_dp_rank)
+        object.__setattr__(self, "sp_rank", sp_rank)
 
     @property
     def sp_size(self) -> int:

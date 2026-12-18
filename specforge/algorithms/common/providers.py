@@ -440,6 +440,10 @@ class ServerStreamingProvider:
     can leave it unset; the current runtime does not support VLM registration
     or media requests.
 
+    ``build_sample_transform(config, topology)`` optionally constructs a
+    rank-local per-sample transform (such as sequence-parallel sharding)
+    applied after fetching each captured sample and before collation.
+
     ``select_layout(config)`` optionally narrows ``layout`` for one run, for
     example to stop requesting a diagnostics-only artifact.  It may only drop
     features; :func:`resolve_server_capture_layout` applies it and re-checks
@@ -452,6 +456,7 @@ class ServerStreamingProvider:
     layout: ServerCaptureLayout
     build_collator: Factory
     build_input_adapter: Factory | None = None
+    build_sample_transform: Factory | None = None
     select_layout: Factory | None = None
 
     def __post_init__(self) -> None:
@@ -470,6 +475,10 @@ class ServerStreamingProvider:
             self.build_input_adapter
         ):
             raise TypeError("build_input_adapter must be callable or None")
+        if self.build_sample_transform is not None and not callable(
+            self.build_sample_transform
+        ):
+            raise TypeError("build_sample_transform must be callable or None")
         if self.select_layout is not None and not callable(self.select_layout):
             raise TypeError("select_layout must be callable or None")
 
@@ -493,6 +502,18 @@ class ServerStreamingProvider:
                 f"missing callable methods: {missing}"
             )
         return adapter
+
+    def create_sample_transform(self, config: Any, topology: Any):
+        """Construct an optional rank-local transform for captured samples."""
+
+        if self.build_sample_transform is None:
+            return None
+        transform = self.build_sample_transform(config, topology)
+        if transform is not None and not callable(transform):
+            raise TypeError(
+                "build_sample_transform must return a callable transform or None"
+            )
+        return transform
 
 
 @dataclass(frozen=True)

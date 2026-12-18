@@ -13,8 +13,8 @@ from __future__ import annotations
 import logging
 import math
 import os
-from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional, Tuple
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional
 
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.runtime.contracts import SampleRef, consumer_dispatch_quantum
@@ -438,20 +438,49 @@ def _checkpoint_global_step(resume_from: str) -> int:
     return int(state.get("global_step", 0) or 0)
 
 
-def _dp_consumer_layout(topology: Topology) -> Tuple[int, int]:
-    """The online consumer's (dp_rank, dp_size): its world rank and size.
+@dataclass(frozen=True)
+class _OnlineConsumerLayout:
+    rank: int
+    world_size: int
+    dp_rank: int
+    dp_size: int
+    sp_rank: int
+    sp_size: int
 
-    The DP online consumer shards DATA across ranks (one inbox each), so its DP
-    width is the whole trainer world.
+
+def _dp_consumer_layout(topology: Topology) -> _OnlineConsumerLayout:
+    """Validate and project ``topology`` onto the streaming consumer layout.
+
+    ``RefDistributor`` replicates each logical draft-DP batch ``d`` across
+    contiguous physical inbox ranks ``[d * sp_size, (d + 1) * sp_size)``, so
+    ``topology`` must use that contiguous ``(draft_dp, sp)`` rank ordering.
     """
-    if topology.world_size > 1 and (topology.tp_size != 1 or topology.sp_size != 1):
+
+    if topology.tp_size != 1:
         raise NotImplementedError(
-            "the online disaggregated consumer assigns one inbox to every "
-            "trainer rank; nested target TP or draft SP is not supported "
-            f"(tp={topology.tp_size}, sp_ulysses={topology.sp_ulysses_size}, "
-            f"sp_ring={topology.sp_ring_size})"
+            "the online disaggregated consumer does not implement trainer "
+            f"tensor parallelism (tp={topology.tp_size})"
         )
-    return topology.rank, topology.world_size
+    sp_size = topology.sp_size
+    expected_dp_rank, expected_sp_rank = divmod(topology.rank, sp_size)
+    if (topology.draft_dp_rank, topology.sp_rank) != (
+        expected_dp_rank,
+        expected_sp_rank,
+    ):
+        raise ValueError(
+            "online consumer requires contiguous (draft_dp, sp) rank ordering: "
+            f"rank={topology.rank} with sp_size={sp_size} expects "
+            f"(draft_dp_rank={expected_dp_rank}, sp_rank={expected_sp_rank}), "
+            f"got ({topology.draft_dp_rank}, {topology.sp_rank})"
+        )
+    return _OnlineConsumerLayout(
+        rank=topology.rank,
+        world_size=topology.world_size,
+        dp_rank=topology.draft_dp_rank,
+        dp_size=topology.draft_dp_size,
+        sp_rank=topology.sp_rank,
+        sp_size=sp_size,
+    )
 
 
 def _normalize_prompt_epochs(prompt_epochs: int) -> int:
@@ -1675,6 +1704,7 @@ def build_disagg_online_consumer(
     eval_interval: int = 0,
     eval_data_factory=None,
     collate_fn=None,
+    per_sample_transform=None,
     idle_timeout_s: Optional[float] = None,
     metadata_store: Optional[MetadataStore] = None,
     metadata_db_path: Optional[str] = None,
@@ -1695,11 +1725,16 @@ def build_disagg_online_consumer(
 ):
     """Consumer (trainer) side of an ONLINE disaggregated run.
 
-    Rank 0 always runs the :class:`RefDistributor`, including for ``dp_size=1``.
-    It is the only reader of ``channel`` and the only writer to the
-    ``metadata_store``/``metadata_db_path`` ledger, then dispatches refs into one
-    inbox per rank. Every rank consumes the same inbox-based path and durable
-    acknowledgements gather to rank 0 through :class:`DPAckController`.
+    Physical rank 0 always runs the :class:`RefDistributor`, including when
+    logical ``dp_size=1``.  It is the only reader of ``channel`` and the only
+    writer to the ``metadata_store``/``metadata_db_path`` ledger, then
+    dispatches ``dp_size = world_size // sp_size`` logical shards across one
+    inbox per physical rank (replicating each logical shard across its
+    ``sp_size`` sequence-parallel peers).  When ``sp_size > 1``, callers must
+    supply a rank-local ``per_sample_transform`` to shard each replicated
+    sample before collation.  Within each SP group, ``sp_rank == 0`` deletes
+    shared feature-store objects after durable acknowledgement while other SP
+    peers retire only their process-local consumer tracking.
 
     ``resume_from`` is consumer-only. Rank 0 reconciles the retained SQLite
     ledger, skips optimizer-durable refs, requeues the unacked tail, and requires
@@ -1728,7 +1763,14 @@ def build_disagg_online_consumer(
     world = topology.world_size
     preflight_exc = None
     try:
-        dp_rank, dp_size = _dp_consumer_layout(topology)
+        layout = _dp_consumer_layout(topology)
+        if per_sample_transform is not None and not callable(per_sample_transform):
+            raise TypeError("per_sample_transform must be callable or None")
+        if layout.sp_size > 1 and per_sample_transform is None:
+            raise ValueError(
+                "online sequence-parallel consumer (sp_size > 1) requires a "
+                "callable per_sample_transform to shard replicated samples"
+            )
         if metadata_store is None and metadata_db_path is None:
             raise ValueError(
                 "online consumer needs a metadata_store/metadata_db_path "
@@ -1780,7 +1822,7 @@ def build_disagg_online_consumer(
     store = None
     owns_metadata_store = False
     setup_exc = None
-    if dp_rank == 0:
+    if layout.rank == 0:
         try:
             store = _resolve_metadata_store(metadata_store, metadata_db_path)
             owns_metadata_store = metadata_store is None and store is not None
@@ -1792,6 +1834,7 @@ def build_disagg_online_consumer(
                 metadata_store=store,
                 feature_store=feature_store,
                 process_group=ack_group,
+                cleanup_local=True,
             )
             skip_ids = None
             requeued_ids = None
@@ -1843,10 +1886,11 @@ def build_disagg_online_consumer(
                 channel,
                 controller,
                 inbox_dir,
-                dp_size,
+                layout.dp_size,
                 feature_store=feature_store,
                 refs_per_rank_step=batch_size * accumulation_steps,
                 refs_per_rank_batch=batch_size,
+                sp_size=layout.sp_size,
                 dispatch_policy=consumer_dispatch,
                 num_anchors=dispatch_num_anchors,
                 block_size=_resolve_dispatch_block_size(draft_model),
@@ -1860,7 +1904,7 @@ def build_disagg_online_consumer(
 
                 inbox_server = InboxHTTPServer(
                     inbox_dir,
-                    dp_size,
+                    layout.world_size,
                     inbox_server_url,
                     bind_host=os.environ.get(
                         "DISAGG_INBOX_SERVER_BIND_HOST", "0.0.0.0"
@@ -1868,7 +1912,8 @@ def build_disagg_online_consumer(
                 ).start()
             channel.publish_consumer_quantum(
                 consumer_dispatch_quantum(
-                    consumer_dispatch, dp_size * batch_size * accumulation_steps
+                    consumer_dispatch,
+                    layout.dp_size * batch_size * accumulation_steps,
                 ),
                 allow_existing=resume_from is not None,
             )
@@ -1881,7 +1926,7 @@ def build_disagg_online_consumer(
         dist.broadcast_object_list(payload, src=0)
         setup_error = payload[0]
     if setup_error is not None:
-        if dp_rank == 0 and inbox_server is not None:
+        if layout.rank == 0 and inbox_server is not None:
             inbox_server.stop()
         if owns_metadata_store:
             store.close()
@@ -1889,13 +1934,14 @@ def build_disagg_online_consumer(
             raise setup_exc
         raise RuntimeError(f"online consumer rank-0 setup failed: {setup_error}")
 
-    if dp_rank != 0:
+    if layout.rank != 0:
         controller = DPAckController(
             run_id,
             is_authority=False,
             metadata_store=InMemoryMetadataStore(),
             feature_store=feature_store,
             process_group=ack_group,
+            cleanup_local=layout.sp_rank == 0,
         )
 
     # The successful rank-0 setup broadcast guarantees inbox recreation and the
@@ -1904,12 +1950,12 @@ def build_disagg_online_consumer(
     # non-authority ranks; rank 0 remains local so the durable authority never
     # depends on its own network service.
     inbox_server_url = os.environ.get("DISAGG_INBOX_SERVER_URL")
-    if inbox_server_url and dp_rank != 0:
+    if inbox_server_url and layout.rank != 0:
         from specforge.runtime.data_plane.http_inbox import RemoteInboxChannel
 
-        inbox = RemoteInboxChannel(inbox_server_url, dp_rank)
+        inbox = RemoteInboxChannel(inbox_server_url, layout.rank)
     else:
-        inbox = InboxChannel(RefDistributor.inbox_path(inbox_dir, dp_rank))
+        inbox = InboxChannel(RefDistributor.inbox_path(inbox_dir, layout.rank))
     queue = StreamingRefQueue(inbox, idle_timeout_s=idle_timeout_s)
 
     drain_state = {"attempted": False}
@@ -1942,7 +1988,7 @@ def build_disagg_online_consumer(
                 "online consumer could not drain rank-local feature removals: "
                 f"{cleanup_error}"
             )
-        if dp_rank == 0:
+        if layout.rank == 0:
             channel.mark_consumer_done()
 
     def mark_consumer_failed(exc: BaseException) -> None:
@@ -2040,7 +2086,7 @@ def build_disagg_online_consumer(
             log_interval=log_interval,
             collate_fn=_streaming_collate(algorithm, modality, collate_fn),
             strategy_kwargs=strategy_kwargs,
-            per_sample_transform=None,
+            per_sample_transform=per_sample_transform,
             max_checkpoints=max_checkpoints,
             topology=topology,
             fsdp_sharding=fsdp_sharding,
