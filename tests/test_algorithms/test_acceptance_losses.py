@@ -16,10 +16,12 @@ from specforge.algorithms.objectives.execution import (
     _ordered_chain_weighting,
     chain_statistics,
     chain_weights,
+    evaluate_predictions,
     execute_batch,
     project_predictions,
 )
 from specforge.algorithms.objectives.execution_options import LossExecution
+from specforge.algorithms.objectives.implementations.linear_ce import _linear_kernel
 from specforge.algorithms.objectives.implementations.registry import ExecutionSelection
 from specforge.algorithms.objectives.losses import (
     LossContext,
@@ -34,7 +36,7 @@ from specforge.algorithms.objectives.predictions import (
     Predictions,
     Teacher,
 )
-from specforge.algorithms.objectives.projection import Projection
+from specforge.algorithms.objectives.projection import LinearProjection, Projection
 from specforge.losses.position_weights import DPACE_LOSS_TYPES, dpace_weights
 from tests.test_algorithms.test_objective_contracts import build_runtime
 from tests.test_algorithms.test_objectives import training_batch
@@ -846,7 +848,6 @@ class OrderedChainWeightTest(unittest.TestCase):
                         [p],
                         TokenLoss("ce"),
                         PositionWeighting("dpace"),
-                        LossExecution(fused=False),
                     )
                 )
 
@@ -929,6 +930,219 @@ class OrderedChainWeightTest(unittest.TestCase):
         )
         self.assert_generic_weights(PredictionBatch((p,)))
 
+    def test_deferred_weights_reject_premature_access_and_dependent_terms(self):
+        base, _ = make_prediction()
+        two_terms = LossPlan((LossTerm(), LossTerm("aux", loss=TokenLoss("bce"))))
+
+        def read_weights_early(calc):
+            _ = calc.weights
+
+        def add_dependent_early(calc):
+            calc.add(1, torch.zeros_like(calc.labels, dtype=torch.float32))
+            calc.run((0,))
+
+        def run_second_term_early(calc):
+            calc.run((1,))
+
+        for name, plan, callback, pattern in (
+            ("weights property", base.plan, read_weights_early, "unavailable before"),
+            (
+                "add dependent term",
+                two_terms,
+                add_dependent_early,
+                "raw-CE token term before",
+            ),
+            (
+                "run non-zero term",
+                two_terms,
+                run_second_term_early,
+                "raw-CE token term first",
+            ),
+        ):
+            with self.subTest(case=name):
+                p = replace(base, plan=plan, compute=callback)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    execute_batch(
+                        PredictionBatch((p,)),
+                        TokenLoss("ce"),
+                        PositionWeighting("dpace"),
+                        training=True,
+                        execution=LossExecution(chunk_size=3, fused=False),
+                    )
+
+    def test_unchunked_fallback_preserves_checkpoint_warning_and_prediction_index(self):
+        base, _ = make_prediction()
+        for options in ({"chunk_safe": False}, {"recompute_safe": False}):
+            with self.subTest(options=options):
+                p = replace(
+                    base,
+                    projection=Projection(base.projection.project, **options),
+                    prediction_index=5,
+                )
+                selection = ExecutionSelection()
+                with warnings.catch_warnings(record=True) as notices:
+                    warnings.simplefilter("always", RuntimeWarning)
+                    execute_batch(
+                        PredictionBatch((p,)),
+                        TokenLoss("ce"),
+                        PositionWeighting("dpace"),
+                        training=True,
+                        execution=LossExecution(
+                            chunk_size=3, checkpoint=True, fused=None
+                        ),
+                        selection=selection,
+                    )
+                messages = [str(notice.message) for notice in notices]
+                self.assertTrue(
+                    any("D-PACE loss chunking is disabled" in m for m in messages)
+                )
+                self.assertTrue(
+                    any(
+                        "checkpointing is disabled for unchunked D-PACE" in m
+                        for m in messages
+                    )
+                )
+                self.assertIn("5:0", selection.names)
+
+        # Direct evaluate_predictions(chain_weighting=...) derives its sequence
+        # denominator from chain_weighting without an external denominator tensor.
+        ordered = _ordered_chain_weighting(
+            [base], TokenLoss("ce"), PositionWeighting("dpace", alpha=0.3)
+        )
+        self.assertIsInstance(ordered, OrderedChainWeighting)
+        direct = evaluate_predictions(
+            base,
+            TokenLoss("ce"),
+            PositionWeighting("dpace", alpha=0.3),
+            execution=LossExecution(fused=False),
+            chain_weighting=ordered,
+        )
+        self.assertEqual(direct.terms[0].denominator.item(), 2.0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_linear_ce_executes_ordered_chain_without_materializing_logits(self):
+        import torch.nn.functional as F
+
+        class _FakeLigerLinearCE(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, weight, target, bias, *_unused):
+                logits = F.linear(x, weight, bias)
+                ce = F.cross_entropy(logits.float(), target, reduction="none")
+                ctx.save_for_backward(x, weight, bias, target)
+                return ce, None, None, logits.argmax(-1)
+
+            @staticmethod
+            def backward(ctx, grad_ce, *_unused):
+                x, weight, bias, target = ctx.saved_tensors
+                with torch.enable_grad():
+                    x_d = x.detach().requires_grad_(x.requires_grad)
+                    w_d = weight.detach().requires_grad_(weight.requires_grad)
+                    b_d = (
+                        None
+                        if bias is None
+                        else bias.detach().requires_grad_(bias.requires_grad)
+                    )
+                    ce = F.cross_entropy(
+                        F.linear(x_d, w_d, b_d).float(), target, reduction="none"
+                    )
+                    grads = torch.autograd.grad(
+                        (ce * grad_ce).sum(),
+                        [t for t in (x_d, w_d, b_d) if t is not None],
+                    )
+                gx, gw = grads[0], grads[1]
+                gb = grads[2] if b_d is not None else None
+                return (gx, gw, None, gb) + (None,) * 11
+
+        torch.manual_seed(23)
+        units, slots, width, vocab = 6, 4, 8, 16
+        hidden = torch.randn(
+            units, slots, width, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        head = nn.Linear(width, vocab, device="cuda", dtype=torch.bfloat16)
+        labels = torch.randint(vocab, (units, slots), device="cuda")
+        mask = torch.tensor(
+            [
+                [0, 1, 1, 1],
+                [0, 0, 0, 0],
+                [1, 1, 0, 1],
+                [0, 1, 1, 0],
+                [0, 0, 0, 0],
+                [1, 1, 1, 1],
+            ],
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        sequence = torch.tensor([0, 0, 0, 1, 1, 1], device="cuda", dtype=torch.long)
+        project_calls = Mock(side_effect=lambda h: {"logits": head(h)})
+        base = Predictions(
+            hidden=hidden,
+            projection=LinearProjection(project_calls, head),
+            mask=mask,
+            positions=torch.arange(slots, device="cuda").expand(units, slots),
+            chain_ids=torch.arange(units, device="cuda")[:, None].expand(units, slots),
+            sequence_ids=sequence[:, None].expand(units, slots),
+            labels=labels,
+            ordered_unit_chains=OrderedUnitChains(2),
+        )
+        params = {"hidden": hidden, "head.weight": head.weight, "head.bias": head.bias}
+        weighting = PositionWeighting("dpace", alpha=0.3)
+
+        kernel = _linear_kernel() or _FakeLigerLinearCE
+        with patch(
+            "specforge.algorithms.objectives.implementations.linear_ce._linear_kernel",
+            return_value=kernel,
+        ):
+            for chunk_size, checkpoint in ((0, False), (2, False), (2, True)):
+                with self.subTest(chunk_size=chunk_size, checkpoint=checkpoint):
+                    project_calls.reset_mock()
+                    generic_sel = ExecutionSelection()
+                    generic = run_prediction(
+                        base,
+                        params,
+                        weighting,
+                        fast=False,
+                        chunk_size=chunk_size,
+                        checkpoint=checkpoint,
+                        fused=True,
+                    )
+                    generic_proj = project_calls.call_count
+
+                    project_calls.reset_mock()
+                    fast_sel = ExecutionSelection()
+                    for param in params.values():
+                        param.grad = None
+                    result = execute_batch(
+                        PredictionBatch((base,)),
+                        TokenLoss("ce"),
+                        weighting,
+                        training=True,
+                        execution=LossExecution(
+                            chunk_size=chunk_size, checkpoint=checkpoint, fused=True
+                        ),
+                        selection=fast_sel,
+                    )
+                    self.assertEqual(fast_sel.names, {"0:0": "linear_ce"})
+                    self.assertEqual(project_calls.call_count, 0)
+                    self.assertGreater(generic_proj, 0)
+                    fast_out = {
+                        "loss": result.loss.detach().clone(),
+                        "denominator": result.denominator.detach().clone(),
+                        "ratios": {
+                            k: tuple(v.detach().clone() for v in pair)
+                            for k, pair in result.ratios.items()
+                        },
+                    }
+                    result.loss.backward()
+                    fast_out["grads"] = {
+                        k: v.grad.detach().clone() for k, v in params.items()
+                    }
+                    self.assertEqual(project_calls.call_count, 0)
+                    for key in ("rng", "cuda_rng", "backward_rng", "backward_cuda_rng"):
+                        generic.pop(key, None)
+                    assert_realization_close(
+                        self, fast_out, generic, rtol=0.025, atol=3e-4
+                    )
+
 
 class NativeBlockRuntimeTest(unittest.TestCase):
     @staticmethod
@@ -992,47 +1206,60 @@ class NativeBlockRuntimeTest(unittest.TestCase):
             values["backward_cuda_rng"] = torch.cuda.get_rng_state().clone()
         return values
 
-    def _assert_native_pair(self, outputs, *, bf16, main_fast, chunked, detailed):
+    def _assert_native_pair(
+        self,
+        outputs,
+        *,
+        bf16,
+        chunked,
+        detailed,
+        unchunked_linear_fusion=False,
+        tolerance=None,
+    ):
         generic, fast = outputs
-        self.assertEqual(generic["kernels"], fast["kernels"])
-        tolerance = dict(rtol=0.025, atol=3e-4) if bf16 else dict(rtol=6e-4, atol=1e-5)
+        if unchunked_linear_fusion:
+            # Generic chunk_size=0 pre-materializes logits so linear_ce falls back
+            # to token_ce; ordered-chain avoids pre-materialization and fuses directly.
+            self.assertEqual(generic["kernels"].get("0:0"), "token_ce")
+            self.assertEqual(fast["kernels"].get("0:0"), "linear_ce")
+        else:
+            self.assertEqual(generic["kernels"], fast["kernels"])
+        if tolerance is None:
+            if unchunked_linear_fusion and bf16:
+                # Cross-kernel BF16 comparison: token_ce + cuBLAS vs Liger linear_ce.
+                tolerance = dict(rtol=0.025, atol=1e-2)
+            elif bf16:
+                tolerance = dict(rtol=0.025, atol=3e-4)
+            else:
+                tolerance = dict(rtol=6e-4, atol=1e-5)
         assert_realization_close(self, generic, fast, **tolerance)
 
         # Generic D-PACE always calls chain_weights once in main loss execution;
         # detailed diagnostics deliberately add their own independent call.
         diagnostic_calls = 1 if detailed else 0
         self.assertEqual(generic["chain_weight_calls"], 1 + diagnostic_calls)
-        self.assertEqual(
-            fast["chain_weight_calls"],
-            (0 if main_fast else 1) + diagnostic_calls,
-        )
-        if not main_fast:
-            # Explicit DFlash fused=True is the conservative generic fallback.
-            self.assertEqual(
-                generic["forward_projections"], fast["forward_projections"]
-            )
-            self.assertEqual(generic["total_projections"], fast["total_projections"])
-        elif chunked:
+        self.assertEqual(fast["chain_weight_calls"], diagnostic_calls)
+        if chunked or unchunked_linear_fusion:
             self.assertGreater(generic["forward_projections"], 0)
             self.assertLess(fast["forward_projections"], generic["forward_projections"])
         if detailed:
             # Logging still has its generic chain-weight projection/prepass; do not
             # describe a detailed step as projection-free or zero-prepass.
             self.assertGreater(fast["forward_projections"], 0)
-            self.assertEqual(fast["chain_weight_calls"], 2 if not main_fast else 1)
+            self.assertEqual(fast["chain_weight_calls"], 1)
 
     def _check_native(self, device, dtype, *, detailed=False):
         bf16 = dtype == torch.bfloat16
         runtime_dtype = torch.bfloat16 if bf16 else None
+        has_liger = _linear_kernel() is not None
         cases = (
-            ("DFlashDraftModel", None),
-            ("DSparkDraftModel", None),
-            (
-                "DSparkDraftModel",
-                {"terms": {"token": {"kind": "ce"}}},
-            ),
+            ("DFlashDraftModel", None, "ce"),
+            ("DFlash2DraftModel", None, "ce"),
+            ("DFlash2DraftModel", {"terms": {"token": {"kind": "ce_l1"}}}, "ce_l1"),
+            ("DSparkDraftModel", None, "ce_l1"),
+            ("DSparkDraftModel", {"terms": {"token": {"kind": "ce"}}}, "ce"),
         )
-        for architecture, loss in cases:
+        for architecture, loss, token_loss in cases:
             config, runtime = build_runtime(
                 architecture,
                 dtype=runtime_dtype,
@@ -1048,11 +1275,7 @@ class NativeBlockRuntimeTest(unittest.TestCase):
                 for fused in (False, None, True) if device == "cuda" else (False,):
                     with self.subTest(
                         architecture=architecture,
-                        token_loss=(
-                            "ce_l1"
-                            if loss is None and architecture == "DSparkDraftModel"
-                            else "ce"
-                        ),
+                        token_loss=token_loss,
                         device=device,
                         dtype=dtype,
                         chunk_size=chunk_size,
@@ -1065,6 +1288,21 @@ class NativeBlockRuntimeTest(unittest.TestCase):
                             checkpoint=checkpoint,
                             fused=fused,
                         )
+                        if (
+                            architecture == "DFlashDraftModel"
+                            and fused is True
+                            and not has_liger
+                        ):
+                            with self.assertRaisesRegex(
+                                ValueError, "fused linear CE requires Liger"
+                            ):
+                                self._run(runtime, batch, True, detailed=detailed)
+                            if chunk_size > 0:
+                                with self.assertRaisesRegex(
+                                    ValueError, "fused linear CE requires Liger"
+                                ):
+                                    self._run(runtime, batch, False, detailed=detailed)
+                            continue
                         outputs = [
                             self._run(runtime, batch, fast, detailed=detailed)
                             for fast in (False, True)
@@ -1072,11 +1310,13 @@ class NativeBlockRuntimeTest(unittest.TestCase):
                         self._assert_native_pair(
                             outputs,
                             bf16=bf16,
-                            main_fast=not (
-                                architecture == "DFlashDraftModel" and fused is True
-                            ),
                             chunked=chunk_size > 0,
                             detailed=detailed,
+                            unchunked_linear_fusion=(
+                                architecture == "DFlashDraftModel"
+                                and fused is True
+                                and chunk_size == 0
+                            ),
                         )
                         if (
                             architecture == "DSparkDraftModel"
@@ -1093,13 +1333,135 @@ class NativeBlockRuntimeTest(unittest.TestCase):
                                     )
                                 )
 
-    def test_dflash_and_dspark_cpu_match_generic(self):
+    def test_dflash_dflash2_and_dspark_cpu_match_generic(self):
         self._check_native("cpu", torch.float32)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_dflash_and_dspark_cuda_bf16_match_generic(self):
+    def test_dflash_dflash2_and_dspark_cuda_bf16_match_generic(self):
         self._check_native("cuda", torch.bfloat16)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_dflash_and_dspark_cuda_bf16_detailed_metrics_match_generic(self):
+    def test_dflash_dflash2_and_dspark_cuda_bf16_detailed_metrics_match_generic(self):
         self._check_native("cuda", torch.bfloat16, detailed=True)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
+        "FP8 quantized frozen head requires CUDA sm>=8.9",
+    )
+    def test_quantized_frozen_head_fp8_executes_ordered_chain_on_dflash_and_dflash2(
+        self,
+    ):
+        from specforge.algorithms.objectives import build_objective_model
+        from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
+        from specforge.modeling import build_draft_model
+
+        try:
+            for architecture in ("DFlashDraftModel", "DFlash2DraftModel"):
+                base_cfg, _ = build_runtime(architecture, dtype=torch.bfloat16)
+                spec = (
+                    replace(
+                        base_cfg.spec_config,
+                        output_multiplier=1.0,
+                        final_logit_softcapping=None,
+                    )
+                    if architecture == "DFlash2DraftModel"
+                    else base_cfg.spec_config
+                )
+                cfg = replace(
+                    base_cfg,
+                    vocab_size=128,
+                    draft_vocab_size=128,
+                    spec_config=spec,
+                )
+                torch.manual_seed(31)
+                model = build_draft_model(cfg, device="cuda", dtype=torch.bfloat16)
+                for name in cfg.target_bindings:
+                    model.get_submodule(name).load_target_weight(
+                        torch.randn(
+                            cfg.vocab_size,
+                            cfg.hidden_size,
+                            device="cuda",
+                            dtype=torch.bfloat16,
+                        )
+                    )
+                model.lm_head.weight.requires_grad_(False)
+                batch = {
+                    k: (
+                        v.to(device="cuda", dtype=torch.bfloat16)
+                        if v.is_floating_point()
+                        else v.to("cuda")
+                    )
+                    for k, v in training_batch(cfg).items()
+                }
+                runtime = build_objective_model(
+                    model,
+                    options={"num_anchors": 3},
+                    weighting={"kind": "dpace", "alpha": 0.3},
+                    loss={
+                        "terms": {"token": {"kind": "ce"}},
+                        "execution": {"frozen_head_precision": "fp8"},
+                    },
+                    frozen_modules=[model.lm_head],
+                )
+
+                for chunk_size, checkpoint in ((1, True), (2, False)):
+                    with self.subTest(
+                        architecture=architecture,
+                        chunk_size=chunk_size,
+                        checkpoint=checkpoint,
+                    ):
+                        runtime.execution = LossExecution(
+                            chunk_size=chunk_size,
+                            checkpoint=checkpoint,
+                            frozen_head_precision="fp8",
+                        )
+                        generic, fast = [
+                            self._run(runtime, batch, is_fast, detailed=False)
+                            for is_fast in (False, True)
+                        ]
+                        self.assertEqual(
+                            fast["kernels"].get("0:0"), "quantized_frozen_head_ce"
+                        )
+                        self.assertEqual(fast["forward_projections"], 0)
+                        self.assertEqual(fast["total_projections"], 0)
+                        # Generic chain_statistics prepass projects in BF16 while
+                        # fast derives weights directly from FP8 CE, so compare within
+                        # FP8 quantization tolerance.
+                        for key in (
+                            "rng",
+                            "cuda_rng",
+                            "forward_rng",
+                            "backward_rng",
+                            "backward_cuda_rng",
+                        ):
+                            generic.pop(key, None)
+                            fast.pop(key, None)
+                        self._assert_native_pair(
+                            (generic, fast),
+                            bf16=True,
+                            chunked=True,
+                            detailed=False,
+                            tolerance=dict(rtol=5e-2, atol=5e-2),
+                        )
+
+                # Unchunked ordered-chain skips pre-materialization, so FP8 works
+                # even at chunk_size=0 where generic unchunked chain weighting fails.
+                with self.subTest(architecture=architecture, chunk_size=0):
+                    runtime.execution = LossExecution(
+                        chunk_size=0,
+                        checkpoint=False,
+                        frozen_head_precision="fp8",
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "cannot run after logits are already materialized"
+                    ):
+                        self._run(runtime, batch, False, detailed=False)
+                    fast_unchunked = self._run(runtime, batch, True, detailed=False)
+                    self.assertEqual(
+                        fast_unchunked["kernels"].get("0:0"),
+                        "quantized_frozen_head_ce",
+                    )
+                    self.assertEqual(fast_unchunked["forward_projections"], 0)
+                    self.assertEqual(fast_unchunked["chain_weight_calls"], 0)
+        finally:
+            _WEIGHT_CACHE.clear()

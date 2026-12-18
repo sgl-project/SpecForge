@@ -13,7 +13,6 @@ from .computation import LossComputation
 from .execution_options import LossExecution
 from .implementations.registry import ExecutionRequest, ExecutionSelection, TermInputs
 from .losses import LossContext, PositionWeighting
-from .projection import LinearProjection
 from .reductions import PlanResult, combine_results
 
 
@@ -178,6 +177,8 @@ def evaluate_predictions(
         RuntimeError: A selected kernel fails; errors are not silently retried.
     """
     p = predictions
+    if denominator is None and chain_weighting is not None:
+        denominator = chain_weighting.denominator
     selection = selection or ExecutionSelection()
     projected = projected or prepare_supervision(
         p, loss, weighting if weights is None else PositionWeighting(), execution
@@ -340,6 +341,11 @@ class OrderedChainWeighting:
     credit: Callable[..., torch.Tensor]
     scale: torch.Tensor
 
+    @property
+    def denominator(self) -> torch.Tensor:
+        """Valid-sequence denominator contribution of the selected units."""
+        return self.scale.sum()
+
     def select(self, units):
         """Select whole units while retaining the whole-set normalization scale."""
         return replace(self, scale=self.scale[units])
@@ -438,13 +444,14 @@ def chain_weights(predictions, projected, weighting):
     return list(zip(weights.split(sizes), denominator.split(sizes)))
 
 
-def _ordered_chain_weighting(predictions, loss, weighting, execution):
+def _ordered_chain_weighting(predictions, loss, weighting):
     """Build a whole-set normalization plan for eligible unit-contained D-PACE.
 
     The declaration supplies a host-side sequence count, so this plan needs no
     device-to-host maximum, unique, sorting, or dense chain-table construction.
-    Any chain spanning units, D-PAL, vocabulary mapping, non-shared reduction,
-    or token loss without a raw-CE contract keeps the generic implementation.
+    Any chain spanning units, non-D-PACE weighting, vocabulary mapping,
+    non-shared reduction, or token loss without a raw-CE contract keeps the
+    generic implementation.
     """
     if len(predictions) != 1 or weighting.kind not in DPACE_LOSS_TYPES:
         return None
@@ -454,23 +461,11 @@ def _ordered_chain_weighting(predictions, loss, weighting, execution):
     if (
         layout is None
         or not p.plan.shared_reduction
-        # Re-check term-local contracts explicitly: applying one CE-derived
-        # tensor to shared terms must never replace an intentional override.
-        or any(
-            term.weighting is not None
-            or term.mask is not None
-            or term.denominator is not None
-            or term.reduction != "positions"
-            for term in p.plan.terms
-        )
         or p.plan.joint_groups
         or p.plan.terms[0].output != "logits"
         or selected[0].kind not in ("ce", "ce_l1")
         or p.vocab_mask is not None
         or p.draft_to_target is not None
-        # Do not silently replace an explicitly requested projection-fused CE
-        # with token CE: its current result contract has no per-position raw CE.
-        or (execution.fused is True and isinstance(p.projection, LinearProjection))
     ):
         return None
 
@@ -481,18 +476,13 @@ def _ordered_chain_weighting(predictions, loss, weighting, execution):
         counts = supervision.new_zeros(layout.sequence_count).scatter_add(
             0, sequence, valid.float()
         )
+        # One contribution per valid chain: chunk sums of scale reconstruct the
+        # number of sequences with at least one valid chain.
         scale = valid.float() / counts[sequence].clamp_min(1)
-        # One contribution per valid chain. Chunk sums reconstruct the number of
-        # sequences with at least one valid chain, including zero-anchor sequences.
-        denominator = torch.zeros_like(supervision)
-        denominator[:, 0] = scale
-    return (
-        OrderedChainWeighting(
-            weighting.alpha,
-            weighting.chain_spec.credit,
-            scale.detach()[:, None],
-        ),
-        denominator.detach(),
+    return OrderedChainWeighting(
+        weighting.alpha,
+        weighting.chain_spec.credit,
+        scale.detach()[:, None],
     )
 
 
@@ -608,6 +598,7 @@ def evaluate_chunks(
             "supervised_count"
             in selected.context_statistics(
                 fixed_denominator=denominator is None
+                and chain_weighting is None
                 and (
                     term.denominator is not None or predictions.denominator is not None
                 )
@@ -671,7 +662,7 @@ def evaluate_chunks(
             result = evaluate_predictions(item, loss, weighting, **kwargs)
         results.append(result)
     result = combine_results(results)
-    if denominator is None:
+    if denominator is None and chain_weighting is None:
         for index, term in enumerate(predictions.plan.terms):
             fixed = (
                 term.denominator
@@ -799,9 +790,15 @@ def execute_batch(
                     stacklevel=2,
                 )
             chunk_size = 0
-        ordered = _ordered_chain_weighting(predictions, loss, weighting, execution)
+        if not chunk_size and requested_split and execution.checkpoint:
+            warnings.warn(
+                f"Loss checkpointing is disabled for unchunked {method}: "
+                "chain weighting uses materialized predictions.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        ordered = _ordered_chain_weighting(predictions, loss, weighting)
         if ordered is not None:
-            chain_weighting, denominator = ordered
             results = [
                 evaluate_chunks(
                     p,
@@ -810,20 +807,14 @@ def execute_batch(
                     chunk_size,
                     execution=execution,
                     selection=selection,
-                    prediction_index=index,
-                    denominator=denominator,
-                    chain_weighting=chain_weighting,
+                    prediction_index=(
+                        index if p.prediction_index is None else p.prediction_index
+                    ),
+                    chain_weighting=ordered,
                 )
                 for index, p in enumerate(predictions)
             ]
         elif not chunk_size:
-            if requested_split and execution.checkpoint:
-                warnings.warn(
-                    f"Loss checkpointing is disabled for unchunked {method}: "
-                    "chain weighting uses materialized predictions.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
             projected = [
                 project_predictions(p, loss, weighting, execution) for p in predictions
             ]

@@ -40,8 +40,15 @@ class LossComputation:
     def labels(self):
         return self.request.labels
 
+    def _weights_pending(self) -> bool:
+        return self.chain_weighting is not None and self.chain_weights is None
+
     @property
     def weights(self):
+        if self._weights_pending():
+            raise ValueError(
+                "Ordered-chain weights are unavailable before the raw-CE token term runs"
+            )
         return self.request.terms[0].weights
 
     def outputs(self):
@@ -82,9 +89,7 @@ class LossComputation:
         for indices in groups:
             if any(i in self.numerators for i in indices):
                 raise ValueError("Loss terms must execute exactly once")
-            defer_weights = (
-                self.chain_weighting is not None and self.chain_weights is None
-            )
+            defer_weights = self._weights_pending()
             if defer_weights and indices != (0,):
                 raise ValueError(
                     "Ordered-chain execution requires the raw-CE token term first"
@@ -153,6 +158,10 @@ class LossComputation:
         """
         if index in self.numerators:
             raise ValueError("Loss terms must execute exactly once")
+        if self._weights_pending():
+            raise ValueError(
+                "Ordered-chain execution requires the raw-CE token term before dependent terms"
+            )
         terms = list(self.request.terms)
         terms[index] = replace(terms[index], loss=TokenLoss("value"))
         request = replace(self.request, terms=tuple(terms), tensors={index: values})
