@@ -170,19 +170,21 @@ class ServingBoundariesTest(unittest.TestCase):
             )
 
     def test_recipe_causality_tokens_and_auxiliary_layers(self):
-        root = Path(__file__).resolve().parents[2] / "tests/fixtures/serving_configs"
+        root = Path(__file__).resolve().parents[2]
         for name in (
             "minimax-m3-dspark",
             "qwen3.6-27b-dflash",
             "qwen3-8b-domino",
             "qwen3-235B-A22B-eagle3",
         ):
-            payload = json.loads((root / (name + ".json")).read_text())
+            payload = json.loads(
+                (root / "tests/fixtures/serving_configs" / (name + ".json")).read_text()
+            )
             with self.subTest(recipe=name):
                 config = parse_draft(
                     yaml.safe_load(
                         (
-                            Path("specforge/config/draft/presets") / (name + ".yaml")
+                            root / "specforge/config/draft/presets" / (name + ".yaml")
                         ).read_text()
                     ),
                     target_config=None,
@@ -231,7 +233,11 @@ class ServingBoundariesTest(unittest.TestCase):
 
     def test_production_dflash2_fields_match_legacy_recipes(self):
         root = Path(__file__).resolve().parents[2]
-        for name in ("qwen3.8-27b-dflash2", "qwen3.6-27b-dflash2"):
+        for name in (
+            "qwen3.8-27b-dflash2",
+            "qwen3.6-27b-dflash2",
+            "qwen4-35b-a3b-dflash2",
+        ):
             with self.subTest(recipe=name):
                 payload = json.loads(
                     (
@@ -241,7 +247,7 @@ class ServingBoundariesTest(unittest.TestCase):
                 config = parse_draft(
                     yaml.safe_load(
                         (
-                            Path("specforge/config/draft/presets") / (name + ".yaml")
+                            root / "specforge/config/draft/presets" / (name + ".yaml")
                         ).read_text()
                     ),
                     target_config=None,
