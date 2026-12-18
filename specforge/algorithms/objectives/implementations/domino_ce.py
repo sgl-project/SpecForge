@@ -24,6 +24,8 @@ def _domino_suffix_support(request, group):
         for i in group
     ):
         return "joint CE requires shared supervision weights"
+    if request.unreduced:
+        return "requires per-position results"
     reason = projection_ce_support(request, group)
     if reason is not None:
         return reason

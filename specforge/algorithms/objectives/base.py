@@ -351,19 +351,31 @@ class ObjectiveModel(nn.Module):
             self.statistics.statistic: self.statistics.observe(output, keep=keep)
         }
 
-    def block_predictions(self, output, blocks, batch, **options):
+    def block_predictions(
+        self, output, blocks, batch, *, ordered_unit_chains=False, **options
+    ):
         """Build deferred predictions for complete algorithm proposal blocks.
 
         Args:
             output: Draft forward output containing hidden_states.
             blocks: Prepared tokens, labels, masks and teacher positions.
             batch: Captured batch inputs used to gather teacher data.
+            ordered_unit_chains: Certify that each flattened block is one complete
+                chain in slot order, with sequence IDs densely indexing batch rows.
             **options: Projection, loss plan and other prediction overrides.
 
         Returns:
             Predictions preserving the configured number of model slots per block.
         """
         protocol = self.draft_model.config.draft.spec_config.protocol
+        if type(ordered_unit_chains) is not bool:
+            raise TypeError("ordered_unit_chains must be boolean")
+        if ordered_unit_chains:
+            from .predictions import OrderedUnitChains
+
+            options["ordered_unit_chains"] = OrderedUnitChains(
+                batch["input_ids"].shape[0]
+            )
         slots = protocol.num_model_slots
         slot_ids = torch.arange(slots, device=blocks.labels.device)
         # compared, not indexed: a host index list is a synchronizing copy

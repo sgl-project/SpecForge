@@ -20,8 +20,6 @@ def projection_ce_support(request, group):
         return "projection is already materialized"
     if request.requested_outputs:
         return "requires a kernel providing the requested extra outputs"
-    if request.unreduced:
-        return "requires per-position results"
     if p.vocab_mask is not None:
         return "vocabulary mapping requires a different projection implementation"
     if any(

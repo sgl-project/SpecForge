@@ -200,6 +200,7 @@ class DFlash2Objective:
             plan=LossPlan((LossTerm(), LossTerm("selector", scale))),
             context_inputs={"predecessors": blocks.predecessors},
             projection=projection,
+            ordered_unit_chains=True,
         )
         chunk_size = block_chunk_size(batch)
         coefficient = runtime.loss_configuration.terms["selector"].coefficient

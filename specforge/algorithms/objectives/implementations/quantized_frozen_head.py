@@ -8,9 +8,10 @@ from torch import nn
 from specforge.losses import fused as fused_loss
 from specforge.losses.quantized_frozen_head import quantized_frozen_head_ce_loss
 
-from ..losses import ce_output_options
+from ..losses import LossOutput, ce_output_options
 from ..projection import LinearProjection
-from .registry import GroupResult, register_implementation
+from .reference import result_group
+from .registry import register_implementation
 
 _NVFP4_MODES = frozenset({"nvfp4_fwd", "nvfp4"})
 
@@ -112,11 +113,7 @@ def quantized_frozen_head_ce(request, group):
         precision=request.frozen_head_precision,
         top_k=top_k or 0,
     )
-    statistics = {}
-    if top_k is not None:
-        statistics[index] = {"topk_ids": topi, "topk_values": topv}
-    return GroupResult(
-        {index: (ce * request.terms[index].weights).sum()},
-        predictions={"logits": predicted},
-        statistics=statistics,
-    )
+    statistics = {"topk_ids": topi, "topk_values": topv} if top_k is not None else {}
+    result = result_group(request, index, LossOutput(ce, statistics))
+    result.predictions["logits"] = predicted
+    return result

@@ -7,9 +7,11 @@ from importlib import metadata
 import torch
 from packaging.requirements import Requirement
 
+from ..losses import LossOutput
 from ..projection import LinearProjection
 from .ce import projection_ce_support
-from .registry import GroupResult, register_implementation
+from .reference import result_group
+from .registry import register_implementation
 
 
 @lru_cache
@@ -122,11 +124,6 @@ def linear_ce(request, group):
         True,
     )
     index = group[0]
-    return GroupResult(
-        {
-            index: (
-                losses.reshape_as(request.labels) * request.terms[index].weights
-            ).sum()
-        },
-        {"logits": predicted.reshape_as(request.labels)},
-    )
+    result = result_group(request, index, LossOutput(losses.reshape_as(request.labels)))
+    result.predictions["logits"] = predicted.reshape_as(request.labels)
+    return result
