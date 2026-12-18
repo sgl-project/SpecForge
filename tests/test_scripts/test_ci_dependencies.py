@@ -374,6 +374,17 @@ class CIDependencyTest(unittest.TestCase):
         self.assertIn("--no-deps", hit_calls[0])
         self.assertIn(".", hit_calls[0])
 
+    def test_cuda_image_installs_ci_sglang_pin(self):
+        dockerfile = (ROOT / "docker/Dockerfile").read_text()
+        lines = dockerfile.splitlines()
+        self.assertIn(f"ARG SGLANG_COMMIT={self.job['env']['SGLANG_COMMIT']}", lines)
+        rust_toolchain = self.steps["Install capture server Rust toolchain"]["with"][
+            "toolchain"
+        ]
+        self.assertIn(f"ARG RUST_TOOLCHAIN={rust_toolchain}", lines)
+        self.assertIn("-e .", dockerfile)
+        self.assertIn("-e ./plugins/sglang-spec-capture", dockerfile)
+
 
 if __name__ == "__main__":
     unittest.main()
