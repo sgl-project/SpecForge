@@ -11,7 +11,7 @@ import torch
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
 
 from .encoders.deepseek_v4 import encode_messages as encode_deepseek_v4_messages
-from .template import ChatTemplate
+from .template import IQUEST_Q1_PLAIN_HEADER, IQUEST_Q1_THINKING_HEADER, ChatTemplate
 
 Conversation = List[Dict[str, Any]]
 
@@ -258,15 +258,6 @@ class GeneralParser(Parser):
                 + r"([\s\S]*?)(?="
                 + re.escape(self._end_of_turn_token())
                 + r"|<\|(?:assistant|system|observation)\|>|$)"
-            )
-        elif chat_template.assistant_pattern_type == "nonempty_think":
-            # Skip turns whose '<think></think>' block is empty (non-thinking rows
-            # or earlier turns cleared with clear_thinking=True).
-            self.assistant_pattern = (
-                re.escape(self.assistant_message_separator)
-                + r"(?!</think>)([\s\S]*?(?:"
-                + re.escape(self._end_of_turn_token())
-                + "|$))"
             )
         elif chat_template.assistant_pattern_type == "general":
             self.assistant_pattern = (
@@ -612,13 +603,18 @@ class IQuestQ1Parser(ThinkingParser):
             del cleaned["reasoning_content"]
         return cleaned
 
+    def set_assistant_pattern(self, chat_template: ChatTemplate):
+        # Match the longer prefix first so an empty think block stays in the prompt.
+        plain = re.escape(IQUEST_Q1_PLAIN_HEADER)
+        thinking = re.escape(IQUEST_Q1_THINKING_HEADER)
+        end = re.escape(self._end_of_turn_token())
+        self.assistant_pattern = rf"(?:{plain}|{thinking})([\s\S]*?(?:{end}|$))"
+
     def _select_matches(self, matches, conversation, train_only_last_turn):
-        # Each mode matches only a subset of assistant turns. A later turn in
-        # the other mode must leave the entire example unsupervised.
-        if train_only_last_turn and matches:
-            if conversation.find("<|iquest_assistant|>", matches[-1].end()) != -1:
-                return []
-        return super()._select_matches(matches, conversation, train_only_last_turn)
+        # Select the final turn before filtering by mode to avoid training on history.
+        turns = super()._select_matches(matches, conversation, train_only_last_turn)
+        header = self.assistant_message_separator
+        return [m for m in turns if conversation[m.start() : m.start(1)] == header]
 
 
 class DeepSeekV4Parser(ThinkingParser):

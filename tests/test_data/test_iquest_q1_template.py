@@ -125,7 +125,6 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertIsNone(t.system_prompt)
         self.assertEqual(t.end_of_turn_token, "<|iquest_end|>")
         self.assertEqual(t.parser_type, "iquest-q1")
-        self.assertEqual(t.assistant_pattern_type, "general")
         self.assertFalse(t.enable_thinking)
 
     def test_thinking_header_stops_at_opening_think_tag(self):
@@ -136,7 +135,6 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertIsNone(t.system_prompt)
         self.assertEqual(t.end_of_turn_token, "<|iquest_end|>")
         self.assertEqual(t.parser_type, "iquest-q1")
-        self.assertEqual(t.assistant_pattern_type, "nonempty_think")
         self.assertTrue(t.enable_thinking)
 
     def test_unknown_assistant_pattern_type_is_rejected(self):
