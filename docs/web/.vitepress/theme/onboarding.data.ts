@@ -18,6 +18,7 @@ import type {
   RecipeDocLink,
   RunConfigEntry,
   RunMode,
+  ServingStatus,
   SpecBundleBenchmarkSummary,
   SpecBundleModelEntry,
 } from './components/onboarding/types'
@@ -265,7 +266,7 @@ export const ALGORITHMS: Record<string, AlgorithmMeta> = {
     serving_label: 'Native Merge-Back Export',
     export_mode: 'native',
     sglang_spec_algo: 'EAGLE',
-    capture_spec_algo: 'EAGLE3',
+    capture_spec_algo: 'DFLASH',
     vllm_offline_capture: false,
     needs_last_hidden: true,
     benchmark_config: 'examples/benchmarks/eagle3_matrix.yaml',
@@ -297,7 +298,7 @@ export const ALGORITHMS: Record<string, AlgorithmMeta> = {
     serving_label: 'Research Only (No Pinned SGLang Converter)',
     export_mode: 'standalone',
     sglang_spec_algo: null,
-    capture_spec_algo: 'DFLASH',
+    capture_spec_algo: 'DSPARK',
     vllm_offline_capture: true,
     needs_last_hidden: false,
     benchmark_config: 'examples/benchmarks/dflash_matrix.yaml',
@@ -693,6 +694,24 @@ function buildCatalog(): OnboardingCatalog {
       )
       .map((r) => ({ title: r.title, url: r.url, path: r.path }))
 
+    const attnVals = Object.values<any>(data.attention_configs || {}).filter(
+      (v) => v && typeof v === 'object',
+    )
+    const firstNumHeads = Number(attnVals[0]?.num_attention_heads || 0)
+    const hiddenSize = Number(data.hidden_size || 0)
+    const hasNonDenseMlp = mlpTypes.some((t) => t !== 'DENSE')
+    const hasContextWindow = specCfg.context_window != null
+    const eagle3HeadMismatch =
+      algo === 'eagle3' &&
+      hiddenSize > 0 &&
+      firstNumHeads > 0 &&
+      hiddenSize % firstNumHeads !== 0
+    const presetServingStatus: ServingStatus =
+      algoInfo.serving_status === 'sglang_verified' &&
+      (hasNonDenseMlp || (algo === 'dspark' && hasContextWindow) || eagle3HeadMismatch)
+        ? 'research_only'
+        : algoInfo.serving_status
+
     presets.push({
       id: stem,
       path: relPath,
@@ -704,7 +723,7 @@ function buildCatalog(): OnboardingCatalog {
       max_length: maxLength,
       algorithm: algo,
       architecture_class: (data.architectures && data.architectures[0]) || 'Unknown',
-      hidden_size: Number(data.hidden_size || 0),
+      hidden_size: hiddenSize,
       target_hidden_size: targetHiddenSize,
       vocab_size: Number(data.vocab_size || 0),
       draft_vocab_size: Number(data.draft_vocab_size || data.vocab_size || 0),
@@ -722,7 +741,7 @@ function buildCatalog(): OnboardingCatalog {
         mlpTypes.includes('MOE') ||
         /(a\d+b|moe|120b|671b|deepseek-v[234]|kimi-k3|16e)/i.test(stem),
       is_vlm: stem.toLowerCase().includes('-vl-'),
-      serving_status: algoInfo.serving_status,
+      serving_status: presetServingStatus,
       available_modes: Array.from(new Set(linkedConfigs.map((c) => c.mode))).sort(),
       available_hardware: Array.from(
         new Set(linkedConfigs.length ? linkedConfigs.map((c) => c.hardware) : ['cuda']),

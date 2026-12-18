@@ -161,27 +161,45 @@ const usingVllmOffline = computed(
 
 const prereqSummary = computed(() => {
   if (usingVllmOffline.value) {
-    return 'Prerequisites: Python >= 3.11, SpecForge, and stock vLLM (no SGLang capture plugin or Mooncake required)'
+    return 'Prerequisites: Docker (lmsysorg/specforge:v0.3.0) or Python >= 3.11 + SpecForge + stock vLLM (no SGLang capture plugin or Mooncake required)'
   }
-  return `Prerequisites: Python >= 3.11, SpecForge, SGLang (${catalog.meta.sglang_pinned_commit.slice(0, 7)}) + capture plugin, and Mooncake`
+  if (preset.value.algorithm === 'dmtp') {
+    return 'Prerequisites: SpecForge + Mooncake + sglang-dmtp / SGLang PR #50270 (--enable-return-mtp-hidden-states); offline .ckpt training works in lmsysorg/specforge:v0.3.0'
+  }
+  return `Prerequisites: Docker lmsysorg/specforge:v0.3.0 (CUDA 13, amd64+arm64) or source install with SGLang (${catalog.meta.sglang_pinned_commit.slice(0, 7)}) + capture plugin + Mooncake`
 })
 
 const prereqCommand = computed(() => {
   if (usingVllmOffline.value) {
-    return `# 1. Install SpecForge (Python >= 3.11; .[data] adds openai client for data regeneration):
+    return `# Option A — Pull the prebuilt CUDA 13 image (amd64 + arm64):
+docker run --rm -it --gpus all --ipc=host \\
+  -v ~/.cache/huggingface:/root/.cache/huggingface \\
+  lmsysorg/specforge:v0.3.0
+
+# Option B — Install SpecForge from source (Python >= 3.11; .[data] adds openai client for data regen):
 git clone https://github.com/sgl-project/SpecForge.git && cd SpecForge
 uv pip install -e ".[data]"
 
-# 2. On your capture host: stock vLLM with extract_hidden_states support (no Mooncake needed).`
+# On your capture host: stock vLLM with extract_hidden_states support (no Mooncake needed).`
   }
-  return `# 1. Install SpecForge (Python >= 3.11; .[data] adds openai client for data regeneration):
+  const dmtpNote =
+    preset.value.algorithm === 'dmtp'
+      ? `\n# Note (DMTP): online/offline SGLang capture requires an SGLang build with --enable-return-mtp-hidden-states\n# (MTPHiddenCapturer, SGLang PR #50270 / sglang-dmtp). Offline .ckpt training works directly in v0.3.0.`
+      : ''
+  return `# Option A (Recommended · NVIDIA CUDA 13, multi-arch amd64 + arm64):
+# Pre-installs pinned SGLang (${catalog.meta.sglang_pinned_commit.slice(0, 10)}), SpecForge, capture plugin, and Mooncake.
+docker run --rm -it --gpus all --ipc=host \\
+  -v ~/.cache/huggingface:/root/.cache/huggingface \\
+  lmsysorg/specforge:v0.3.0
+
+# Option B — Source install (Python >= 3.11; .[data] adds openai client for data regeneration):
 git clone https://github.com/sgl-project/SpecForge.git && cd SpecForge
 uv pip install -e ".[data]"
 
-# 2. In your SGLang capture environment (requires SGLang commit ${catalog.meta.sglang_pinned_commit.slice(0, 10)} / release/v1.0.0;
-#    use --no-deps so SGLang's pinned dependencies stay intact):
+# In your SGLang capture environment (requires SGLang commit ${catalog.meta.sglang_pinned_commit.slice(0, 10)} / release/v1.0.0;
+# use --no-deps so SGLang's pinned dependencies stay intact):
 pip install --no-deps plugins/sglang-spec-capture
-pip install mooncake-transfer-engine`
+pip install mooncake-transfer-engine-cuda13  # or mooncake-transfer-engine for CUDA 12${dmtpNote}`
 })
 
 const adapterResult = computed(() =>
@@ -719,7 +737,7 @@ watch(
     <!-- Status Strip -->
     <div class="ob-meta-strip">
       <div>
-        <template v-if="currentAlgo.serving_status === 'research_only'">
+        <template v-if="preset.serving_status === 'research_only'">
           <span class="ob-dot ob-dot-err" /><span class="ob-err">Research only</span>
         </template>
         <template v-else-if="matchInfo.exact">

@@ -190,6 +190,16 @@ export function computeDiskEstimate(
   }
 }
 
+export function needsEagleVocabMapping(preset: PresetEntry, mode: PickerMode): boolean {
+  return (
+    preset.algorithm === 'eagle3' &&
+    mode !== 'offline_colocated' &&
+    preset.draft_vocab_size > 0 &&
+    preset.vocab_size > 0 &&
+    preset.draft_vocab_size < preset.vocab_size
+  )
+}
+
 export function buildMinimalYaml(
   preset: PresetEntry,
   algo: AlgorithmMeta,
@@ -206,10 +216,12 @@ export function buildMinimalYaml(
     (preset.algorithm === 'eagle3' ? '3.0e-4' : '6.0e-4')
   const maxLen = refCfg?.max_length || preset.max_length || 4096
   const chatTemplate = refCfg?.chat_template || preset.chat_template || 'qwen'
-  const batchSize = refCfg?.batch_size || 2
+  const batchSize = preset.algorithm === 'peagle' ? 1 : refCfg?.batch_size || 2
   const runId = `${preset.id}-${state.mode === 'offline_colocated' ? 'offline' : 'online'}`
   const outDir = `./outputs/${runId}`
   const hiddenDir = `./cache/hidden_states/${preset.id}`
+  const vocabMapPath = `./cache/vocab_mapping/${preset.id}.pt`
+  const needVocabMap = needsEagleVocabMapping(preset, state.mode)
 
   let lossBlock = '  # Fused loss kernels, Liger, and chunked loss are enabled by default.\n'
   if (state.lossChoice === 'dpal') {
@@ -219,10 +231,19 @@ export function buildMinimalYaml(
     lossBlock = '  loss:\n    terms:\n      token:\n        kind: ce\n'
   }
 
+  const smokeDataLine = state.smokeMode ? '  max_prompts: 2000\n' : ''
   const dataBlock =
     state.mode === 'offline_colocated'
       ? `data:\n  hidden_states_path: ${hiddenDir}\n  max_length: ${maxLen}\n  chat_template: ${chatTemplate}\n`
-      : `data:\n  train_data_path: ${dataPath}\n  max_length: ${maxLen}\n  chat_template: ${chatTemplate}\n`
+      : state.dataState === 'pretokenized'
+        ? `data:\n  prompts_path: ${dataPath}\n  max_length: ${maxLen}\n${smokeDataLine}`
+        : `data:\n  train_data_path: ${dataPath}\n  max_length: ${maxLen}\n  chat_template: ${chatTemplate}\n${smokeDataLine}`
+
+  const initBlock =
+    preset.algorithm === 'mtp'
+      ? `\ninitialization:\n  from_target:\n    "":\n      from: mtp\n      rename:\n        layers: backbone.layers\n`
+      : ''
+  const vocabMapLine = needVocabMap ? `\n  vocab_mapping_path: ${vocabMapPath}` : ''
 
   const proto = state.hardware === 'b300' || (state.hardware === 'h200' && state.gpus >= 8) ? 'rdma' : 'tcp'
   let depBlock = ''
@@ -280,11 +301,11 @@ run_id: ${runId}
 output_dir: ${outDir}
 
 draft: ${preset.path}
-
+${initBlock}
 model:
   target_model_path: ${target}
   target_backend: sglang
-  torch_dtype: bfloat16
+  torch_dtype: bfloat16${vocabMapLine}
 
 ${dataBlock}
 training:
@@ -314,10 +335,16 @@ export function buildCommands(
   const refCfg = matchInfo.config
   const maxLen = refCfg?.max_length || preset.max_length || 4096
   const chatTemplate = refCfg?.chat_template || preset.chat_template || 'qwen'
-  const layersStr = preset.target_layer_ids.length ? preset.target_layer_ids.join(' ') : '1 9 17 25 33'
+  const layersStr = preset.target_layer_ids.length
+    ? preset.target_layer_ids.join(' ')
+    : preset.algorithm === 'mtp'
+      ? '0'
+      : '1 9 17 25 33'
   const vllmLayersStr = preset.target_layer_ids.length
     ? preset.target_layer_ids.map((k) => k + 1).join(', ')
     : '2, 10, 18, 26, 34'
+  const vocabMapPath = `./cache/vocab_mapping/${preset.id}.pt`
+  const needVocabMap = needsEagleVocabMapping(preset, state.mode)
 
   const usingRepoCfg = Boolean(matchInfo.exact && refCfg)
   const runId = usingRepoCfg && refCfg
@@ -386,8 +413,14 @@ print('avg_len:', round(sum(len(r['input_ids']) for r in rows)/len(rows), 1), \\
   // Step 1
   const overrides: string[] = []
   if (target !== refCfg?.target_model_path) overrides.push(`  model.target_model_path=${target}`)
+  if (needVocabMap) overrides.push(`  model.vocab_mapping_path=${vocabMapPath}`)
   if (state.mode !== 'offline_colocated') {
-    overrides.push(`  data.train_data_path=${dataPath}`)
+    if (state.dataState === 'pretokenized') {
+      overrides.push(`  data.train_data_path="" data.prompts_path=${dataPath}`)
+    } else {
+      overrides.push(`  data.train_data_path=${dataPath}`)
+    }
+    if (state.smokeMode) overrides.push('  data.max_prompts=2000')
   } else {
     overrides.push(`  data.hidden_states_path=${hiddenDir}`)
     if (refCfg && refCfg.trainer_gpus !== state.gpus) {
@@ -398,37 +431,76 @@ print('avg_len:', round(sum(len(r['input_ids']) for r in rows)/len(rows), 1), \\
   if (state.smokeMode) overrides.push('  training.max_steps=50 training.save_interval=50')
   if (state.lossChoice === 'dpal') {
     overrides.push(
-      '  training.weighting.kind=dpal training.weighting.alpha=0.3 training.loss.terms.token.kind=renyi_half',
+      `  'training.weighting={kind: dpal, alpha: 0.3}' 'training.loss={terms: {token: {kind: renyi_half}}}'`,
     )
   } else if (state.lossChoice === 'ce') {
-    overrides.push('  training.loss.terms.token.kind=ce')
+    overrides.push(`  'training.loss={terms: {token: {kind: ce}}}'`)
   }
   if (state.lrOverride.trim()) overrides.push(`  training.learning_rate=${state.lrOverride.trim()}`)
 
   const configArg = usingRepoCfg && refCfg ? refCfg.path : './run_config.yaml'
   const overrideSuffix = usingRepoCfg && refCfg && overrides.length ? ` \\\n${overrides.join(' \\\n')}` : ''
   const smokeNote = state.smokeMode
-    ? 'Running in <strong>50-step Smoke Test</strong> mode — verify loss drops cleanly and checkpoint exports before switching to <strong>Full Training</strong>.'
+    ? 'Running in <strong>50-step Smoke Test</strong> mode (with <code>data.max_prompts=2000</code> so startup tokenization finishes in seconds) — verify loss drops cleanly and checkpoint exports before switching to <strong>Full Training</strong>.'
     : "Running in <strong>Full Training</strong> mode (uses the recipe's full epoch/step schedule)."
 
   const trainBlocks: TrainCommandBlock[] = []
+  if (needVocabMap) {
+    trainBlocks.push({
+      title: '1a. Build Shared EAGLE3 Vocabulary Mapping',
+      tag: `${preset.draft_vocab_size} / ${preset.vocab_size} tokens`,
+      note: `Disaggregated EAGLE3 runs with reduced <code>draft_vocab_size</code> require an explicit <code>model.vocab_mapping_path</code> shared across producer and trainer ranks.`,
+      cmd: `mkdir -p ./cache/vocab_mapping
+python3 - <<'PY'
+import json, torch
+from collections import Counter
+from transformers import AutoTokenizer
+from specforge.data.preprocessing import process_token_dict_to_mappings
+
+tok = AutoTokenizer.from_pretrained("${target}", trust_remote_code=True)
+counts = Counter()
+with open("${dataPath}") as f:
+    for i, line in enumerate(f):
+        ${state.smokeMode ? 'if i >= 2000: break\n        ' : ''}row = json.loads(line)
+        if "input_ids" in row:
+            counts.update(row["input_ids"])
+        else:
+            for turn in row.get("conversations", []):
+                counts.update(tok.encode(turn.get("content", ""), add_special_tokens=False))
+d2t, t2d = process_token_dict_to_mappings(counts, ${preset.draft_vocab_size}, ${preset.vocab_size})
+torch.save({"d2t": d2t, "t2d": t2d}, "${vocabMapPath}")
+print("Saved vocab mapping:", d2t.shape, t2d.shape)
+PY`,
+      lang: 'bash · vocab mapping',
+    })
+  }
+  const isDmtp = preset.algorithm === 'dmtp'
+  const dmtpFlagLine = isDmtp ? ' \\\n  --enable-return-mtp-hidden-states' : ''
+  const dmtpCaptureWarn = isDmtp
+    ? ' <span class="ob-warn">DMTP capture requirement:</span> requires an SGLang build with <code>--enable-return-mtp-hidden-states</code> (<code>MTPHiddenCapturer</code>, e.g. SGLang PR #50270 / <code>sglang-dmtp</code>; not yet in pinned <code>c19e9c7d</code> / <code>lmsysorg/specforge:v0.3.0</code>).'
+    : ''
   if (state.mode === 'online_managed_local') {
     trainBlocks.push({
-      title: '1. Launch Online Training (Single Node)',
+      title: needVocabMap ? '1b. Launch Online Training (Single Node)' : '1. Launch Online Training (Single Node)',
       tag: `0 TB disk · ${split.label}`,
       note:
-        usingRepoCfg && refCfg
+        (usingRepoCfg && refCfg
           ? `Reuses <code>${refCfg.path}</code> directly. One command automatically starts Mooncake (feature transfer), SGLang target capture server(s), and the multi-GPU trainer. ${smokeNote}`
-          : `Save the minimal config from the <strong>YAML Config</strong> tab to <code>./run_config.yaml</code>, then run one command to launch Mooncake, capture servers, and trainer. ${smokeNote}`,
+          : `Save the minimal config from the <strong>YAML Config</strong> tab to <code>./run_config.yaml</code>, then run one command to launch Mooncake, capture servers, and trainer. ${smokeNote}`) +
+        dmtpCaptureWarn,
       cmd: `# Optional: pass --plan first to inspect the GPU/process layout without launching\nspecforge train -c ${configArg}${overrideSuffix}`,
       lang: 'bash',
     })
   } else if (state.mode === 'online_external') {
     const proto = state.hardware === 'b300' || state.hardware === 'h200' ? 'rdma' : 'tcp'
     trainBlocks.push({
-      title: '1a. Start Mooncake Master & SGLang Capture Server(s)',
+      title: needVocabMap
+        ? '1b. Start Mooncake Master & SGLang Capture Server(s)'
+        : '1a. Start Mooncake Master & SGLang Capture Server(s)',
       tag: 'Capture host(s)',
-      note: 'Run <code>mooncake_master</code> once (on the capture head node), then launch one or more SGLang target capture servers and list their URLs in <code>deployment.disaggregated.server_urls</code>. <code>MOONCAKE_PROTOCOL=rdma</code> enables GPUDirect RDMA / NVLink transfer on CUDA.',
+      note:
+        'Run <code>mooncake_master</code> once (on the capture head node), then launch one or more SGLang target capture servers and list their URLs in <code>deployment.disaggregated.server_urls</code>. <code>MOONCAKE_PROTOCOL=rdma</code> enables GPUDirect RDMA / NVLink transfer on CUDA.' +
+        dmtpCaptureWarn,
       cmd: `# Terminal 1 — Start Mooncake master + HTTP metadata service (once per cluster):
 mooncake_master \\
   --enable_http_metadata_server=true \\
@@ -448,11 +520,12 @@ SPECFORGE_SPEC_CAPTURE=1 python3 -m sglang.launch_server \\
   --speculative-algorithm ${algo.capture_spec_algo} \\
   --enable-return-aux-hidden-states \\
   --return-aux-hidden-state-layer-ids ${layersStr} \\
-  --return-hidden-states-mode full --chunked-prefill-size -1`,
+  --return-hidden-states-mode full --chunked-prefill-size -1 \\
+  --disable-radix-cache${dmtpFlagLine}`,
       lang: 'bash · capture host',
     })
     trainBlocks.push({
-      title: '1b. Launch SpecForge Trainer',
+      title: needVocabMap ? '1c. Launch SpecForge Trainer' : '1b. Launch SpecForge Trainer',
       tag: 'Trainer host(s)',
       note: `Run with <code>--plan</code> first to verify topology. ${smokeNote}`,
       cmd: `specforge train -c ${configArg}${overrideSuffix}`,
@@ -488,7 +561,8 @@ python3 -m sglang.launch_server \\
   --speculative-algorithm ${algo.capture_spec_algo} \\
   --enable-return-aux-hidden-states \\
   --return-aux-hidden-state-layer-ids ${layersStr} \\
-  --return-hidden-states-mode full --chunked-prefill-size -1`
+  --return-hidden-states-mode full --chunked-prefill-size -1 \\
+  --disable-radix-cache${dmtpFlagLine}`
 
     const prepCmd = `# Terminal B — Extract offline .ckpt files (atomic rename; safe to rerun to resume):
 python3 scripts/prepare_hidden_states.py${useVllm ? ' --capture-backend vllm' : ''} \\
@@ -502,7 +576,9 @@ python3 scripts/prepare_hidden_states.py${useVllm ? ' --capture-backend vllm' : 
     trainBlocks.push({
       title: '1a. Capture Hidden States to Disk',
       tag: 'Stage 1 of 2',
-      note: `Writes reusable <code>.ckpt</code> files to <code>${hiddenDir}</code>${state.smokeMode ? ' (capped at <code>--num-samples 1000</code> in Smoke Test mode)' : ''}. Stop the target server once extraction finishes — you can reuse this cache across hyperparameter sweeps.`,
+      note:
+        `Writes reusable <code>.ckpt</code> files to <code>${hiddenDir}</code>${state.smokeMode ? ' (capped at <code>--num-samples 1000</code> in Smoke Test mode)' : ''}. Stop the target server once extraction finishes — you can reuse this cache across hyperparameter sweeps.` +
+        dmtpCaptureWarn,
       cmd: `${captureCmd}\n\n${prepCmd}`,
       lang: useVllm ? 'bash · vllm offline capture' : 'bash · sglang offline capture',
       canToggleVllm: canVllm,
@@ -521,7 +597,11 @@ python3 scripts/prepare_hidden_states.py${useVllm ? ' --capture-backend vllm' : 
 
   // Step 2: Export
   let exportBlock
-  if (algo.export_mode === 'sglang') {
+  const presetRejectedBySglang =
+    algo.export_mode === 'sglang' &&
+    preset.serving_status === 'research_only' &&
+    preset.algorithm !== 'eagle4'
+  if (algo.export_mode === 'sglang' && !presetRejectedBySglang) {
     const expWarn =
       algo.serving_status === 'research_only'
         ? '<span class="ob-warn">Experimental serving format:</span> requires an EAGLE4-enabled SGLang build. '
@@ -539,11 +619,20 @@ python3 scripts/prepare_hidden_states.py${useVllm ? ' --capture-backend vllm' : 
       note: `Merges trained <code>mtp.*</code> tensors from <code>${escapeHtml(ckptDir)}</code> into a new target directory while leaving your original target weights untouched.`,
       cmd: `specforge export --export-mode native \\\n  --checkpoint ${ckptDir} \\\n  --target-model ${target} \\\n  --output-dir ${servingDir}`,
     }
+  } else if (preset.algorithm === 'dmtp') {
+    exportBlock = {
+      title: '2. Export DMTP Checkpoint (Standalone & sglang-dmtp)',
+      tag: 'Requires sglang-dmtp branch',
+      note: `<span class="ob-warn">Experimental serving format:</span> pinned upstream SGLang (<code>${catalog.meta.sglang_pinned_commit.slice(0, 10)}</code>) does not yet serve DMTP. Export canonical HF standalone weights or convert to the <code>sglang-dmtp</code> serving layout via <code>scripts/convert_dmtp_checkpoint.py</code>.`,
+      cmd: `# Canonical HF standalone checkpoint:\nspecforge export --checkpoint ${ckptDir} --output-dir ${outDir}/hf-standalone\n\n# Or convert for the sglang-dmtp serving branch:\npython3 scripts/convert_dmtp_checkpoint.py export \\\n  --input ${ckptDir} \\\n  --output ${outDir}/sglang-dmtp \\\n  --target-model ${target}`,
+    }
   } else {
     exportBlock = {
       title: '2. Standalone HF Export (Research Only)',
       tag: 'No pinned SGLang converter',
-      note: `<span class="ob-err">Serving restriction:</span> <code>${algo.label}</code> has no pinned SGLang converter (see <code>docs/draft_export.md</code>). Switch to EAGLE3, DFlash2, or DSpark for production serving.`,
+      note: presetRejectedBySglang
+        ? `<span class="ob-err">Preset serving restriction:</span> <code>${escapeHtml(preset.id)}</code> uses features not yet supported by pinned SGLang's converter (e.g. non-dense draft MLP, DSpark <code>context_window</code>, or EAGLE3 head divisibility). Export canonical standalone HF weights or pick an SGLang-verified preset.`
+        : `<span class="ob-err">Serving restriction:</span> <code>${algo.label}</code> has no pinned SGLang converter (see <code>docs/draft_export.md</code>). Switch to EAGLE3, DFlash2, or DSpark for production serving.`,
       cmd: `specforge export --checkpoint ${ckptDir} --output-dir ${outDir}/hf-standalone`,
     }
   }
@@ -553,7 +642,10 @@ python3 scripts/prepare_hidden_states.py${useVllm ? ' --capture-backend vllm' : 
   let serveMatrixCmd = ''
   let serveManualCmd = ''
   let hasServeToggle = false
-  if (algo.sglang_spec_algo === 'EAGLE3') {
+  if (presetRejectedBySglang) {
+    serveManualCmd = `# ${preset.id} is not yet supported by pinned SGLang's serving converter (export standalone HF weights above or switch to an SGLang-verified preset).`
+    serveMatrixCmd = serveManualCmd
+  } else if (algo.sglang_spec_algo === 'EAGLE3') {
     hasServeToggle = true
     serveMatrixCmd = `# Automatically launches SGLang for baseline (target-only) vs. EAGLE3 configurations and prints tok/s, accept length & accuracy:\nspecforge benchmark --config ${algo.benchmark_config} \\\n  model=${target} draft_model=${servingDir}`
     serveManualCmd = `# Terminal A — Serve target + your trained EAGLE3 draft in SGLang:\npython3 -m sglang.launch_server \\\n  --model-path ${target} \\\n  --speculative-algorithm EAGLE3 \\\n  --speculative-draft-model-path ${servingDir} \\\n  --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \\\n  --port 30000\n\n# Terminal B — Measure throughput & acceptance length against the running server:\nspecforge benchmark --model ${target} \\\n  --base-url http://127.0.0.1:30000 \\\n  --task gsm8k:200 --task mtbench --concurrency 16`
@@ -612,7 +704,7 @@ export function buildAgentPrompt(
     state.dataState === 'prompts_only'
       ? `2. Regenerate on-policy responses with \`scripts/regenerate_train_data.py\` against SGLang serving \`${target}\`.`
       : `2. Prepare or verify \`${dataPath}\` and check non-zero supervised mask ratio on a sample.`,
-    '3. Run `specforge train --plan` then a 50-step smoke test (`training.max_steps=50 training.save_interval=50`) and confirm clean loss decrease without NaNs or OOM.',
+    '3. Run `specforge train --plan` then a 50-step smoke test (`training.max_steps=50 training.save_interval=50` + `data.max_prompts=2000` for online runs) and confirm clean loss decrease without NaNs or OOM.',
     algo.export_mode === 'sglang'
       ? `4. Export \`<output_dir>/<run_id>-latest\` via \`specforge export --converter sglang\` and verify serving + baseline-vs-draft speedup via \`specforge benchmark --config ${algo.benchmark_config}\`.`
       : `4. Export using \`--export-mode ${algo.export_mode}\` and validate artifact loading.`,
@@ -661,6 +753,17 @@ function pickEvenLayers(total: number, count: number): number[] {
   return Array.from({ length: count }, (_, i) => Math.round(start + i * step))
 }
 
+function formatYamlFloat(value: unknown, fallback = '1.0e-6'): string {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  const s = String(n)
+  // PyYAML (YAML 1.1) parses scientific notation without a decimal point (e.g. `1e-7`) as str.
+  if (/[eE]/.test(s) && !s.includes('.')) {
+    return s.replace(/([eE])/, '.0$1')
+  }
+  return s.includes('.') ? s : `${s}.0`
+}
+
 export function generateCustomPresetYaml(
   rawJson: string,
   algo: 'dflash2' | 'eagle3' | 'dflash' | 'dspark',
@@ -693,7 +796,7 @@ export function generateCustomPresetYaml(
   const nKv = Number(cfg.num_key_value_heads || Math.max(1, Math.floor(nHeads / 4)))
   const headDim = Number(cfg.head_dim || Math.floor(h / nHeads) || 128)
   const inter = Number(cfg.intermediate_size || cfg.moe_intermediate_size || Math.round(h * 3))
-  const eps = cfg.rms_norm_eps || cfg.layer_norm_eps || 1e-6
+  const eps = formatYamlFloat(cfg.rms_norm_eps ?? cfg.layer_norm_eps ?? 1e-6)
   const ropeTheta = cfg.rope_theta || cfg.rope_parameters?.rope_theta || 1000000
   const maxPos = Number(cfg.max_position_embeddings || 32768)
   const maskId = Math.max(0, vocab - 1)
