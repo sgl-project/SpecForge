@@ -22,6 +22,7 @@
 
 import json
 import os
+import uuid
 import warnings
 from collections import Counter
 from collections.abc import Sequence
@@ -374,80 +375,10 @@ def build_eagle3_dataset(
 # ==============================
 # Vocab Mapping
 # ==============================
-def generate_vocab_mapping_file(
-    dataset: HFDataset,
-    target_vocab_size: int,
-    draft_vocab_size: int,
-    cache_dir: str = "./cache/vocab_mapping",
-    cache_key: str = "vocab_mapping",
-) -> str:
-    """
-    Generate a vocab mapping file for the dataset.
-
-    Args:
-        dataset: The dataset to process.
-        target_vocab_size: The target vocabulary size.
-        draft_vocab_size: The draft vocabulary size.
-        cache_dir: The directory to use for caching the vocab mapping file.
-        cache_key: The key to use for caching the vocab mapping file.
-
-    Returns:
-        The path to the vocab mapping file.
-    """
-    # prepare cache directory
-    os.makedirs(cache_dir, exist_ok=True)
-    vocab_mapping_path = os.path.join(cache_dir, f"{cache_key}.pt")
-
-    if os.path.exists(vocab_mapping_path):
-        print(f"Loading vocab mapping from the cached file at: {vocab_mapping_path}")
-        return vocab_mapping_path
-
-    # we first count the frequency of effective tokens in the dataset
-    token_dict = Counter()
-    for input_ids, loss_mask in tqdm(
-        zip(dataset["input_ids"], dataset["loss_mask"]),
-        total=len(dataset),
-        desc="Counting tokens for vocab mapping",
-    ):
-        masked_ids = input_ids[loss_mask == 1]
-        unique_ids, counts = masked_ids.unique(return_counts=True)
-        batch_token_dict = dict(zip(unique_ids.tolist(), counts.tolist()))
-        token_dict.update(batch_token_dict)
-
-    # generate the d2t and t2d mapping
-    d2t, t2d = process_token_dict_to_mappings(
-        token_dict,
-        draft_vocab_size,
-        target_vocab_size,
-    )
-
-    vocab_mapping = {
-        "d2t": d2t,
-        "t2d": t2d,
-    }
-    torch.save(vocab_mapping, vocab_mapping_path)
-    print(f"Saved vocab mapping to: {vocab_mapping_path}")
-    return vocab_mapping_path
-
-
-def process_token_dict_to_mappings(
-    token_dict: Counter,
+def _validate_vocab_sizes(
     draft_vocab_size: int,
     target_vocab_size: int,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Process token_dict to create d2t and t2d mappings, with optional caching.
-
-    Args:
-        token_dict: A Counter object mapping token ids to their frequencies.
-        draft_vocab_size: The size of the draft vocabulary.
-        target_vocab_size: The size of the target vocabulary.
-
-    Returns:
-        A tuple containing:
-            - d2t: A tensor mapping draft token ids to target token ids.
-            - t2d: A tensor mapping target token ids to draft token ids.
-    """
+) -> Tuple[int, int]:
     draft_vocab_size = _require_int(
         draft_vocab_size,
         f"draft_vocab_size must be a positive integer, got {draft_vocab_size!r}",
@@ -463,7 +394,58 @@ def process_token_dict_to_mappings(
             f"draft_vocab_size ({draft_vocab_size}) cannot exceed "
             f"target_vocab_size ({target_vocab_size})"
         )
+    return draft_vocab_size, target_vocab_size
 
+
+def resolve_vocab_mapping_cache_path(
+    cache_dir: str,
+    cache_key: str,
+    *,
+    target_vocab_size: int,
+    draft_vocab_size: int,
+) -> Tuple[str, int, int]:
+    """Validate vocabulary sizes once and derive the canonical cache path."""
+    draft_vocab_size, target_vocab_size = _validate_vocab_sizes(
+        draft_vocab_size, target_vocab_size
+    )
+    return (
+        os.path.join(cache_dir, f"{cache_key}.pt"),
+        draft_vocab_size,
+        target_vocab_size,
+    )
+
+
+def save_vocab_mapping_atomic(
+    path: str,
+    d2t: torch.Tensor,
+    t2d: torch.Tensor,
+) -> None:
+    """Persist a vocab mapping atomically and remove temp files on failure."""
+    cache_dir = os.path.dirname(os.path.abspath(path))
+    filename = os.path.basename(path)
+    os.makedirs(cache_dir, exist_ok=True)
+    temporary_path = os.path.join(
+        cache_dir,
+        f".{filename}.{os.getpid()}.{uuid.uuid4().hex}.tmp",
+    )
+    try:
+        torch.save({"d2t": d2t, "t2d": t2d}, temporary_path)
+        os.replace(temporary_path, path)
+    except BaseException:
+        if os.path.exists(temporary_path):
+            try:
+                os.remove(temporary_path)
+            except OSError:
+                pass
+        raise
+
+
+def _build_mappings_from_counts(
+    token_dict: Counter,
+    draft_vocab_size: int,
+    target_vocab_size: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build ``(d2t, t2d)`` from already-validated vocabulary sizes."""
     token_counts: Counter = Counter()
     for token, count in token_dict.items():
         token_id = _require_int(
@@ -507,3 +489,119 @@ def process_token_dict_to_mappings(
     t2d[used] = True
 
     return d2t, t2d
+
+
+def generate_vocab_mapping_file(
+    dataset: HFDataset,
+    target_vocab_size: int,
+    draft_vocab_size: int,
+    cache_dir: str = "./cache/vocab_mapping",
+    cache_key: str = "vocab_mapping",
+) -> str:
+    """
+    Generate a vocab mapping file for the dataset.
+
+    Args:
+        dataset: The dataset to process.
+        target_vocab_size: The target vocabulary size.
+        draft_vocab_size: The draft vocabulary size.
+        cache_dir: The directory to use for caching the vocab mapping file.
+        cache_key: The key to use for caching the vocab mapping file.
+
+    Returns:
+        The path to the vocab mapping file.
+    """
+    vocab_mapping_path, draft_vocab_size, target_vocab_size = (
+        resolve_vocab_mapping_cache_path(
+            cache_dir,
+            cache_key,
+            target_vocab_size=target_vocab_size,
+            draft_vocab_size=draft_vocab_size,
+        )
+    )
+
+    if os.path.exists(vocab_mapping_path):
+        print(f"Loading vocab mapping from the cached file at: {vocab_mapping_path}")
+        return vocab_mapping_path
+
+    # we first count the frequency of effective tokens in the dataset
+    token_dict = Counter()
+    for input_ids, loss_mask in tqdm(
+        zip(dataset["input_ids"], dataset["loss_mask"]),
+        total=len(dataset),
+        desc="Counting tokens for vocab mapping",
+    ):
+        masked_ids = input_ids[loss_mask == 1]
+        unique_ids, counts = masked_ids.unique(return_counts=True)
+        batch_token_dict = dict(zip(unique_ids.tolist(), counts.tolist()))
+        token_dict.update(batch_token_dict)
+
+    d2t, t2d = _build_mappings_from_counts(
+        token_dict,
+        draft_vocab_size,
+        target_vocab_size,
+    )
+
+    save_vocab_mapping_atomic(vocab_mapping_path, d2t, t2d)
+    print(f"Saved vocab mapping to: {vocab_mapping_path}")
+    return vocab_mapping_path
+
+
+def get_or_build_vocab_mapping_from_counts(
+    token_dict: Counter,
+    *,
+    target_vocab_size: int,
+    draft_vocab_size: int,
+    cache_dir: str,
+    cache_key: str,
+    save: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Load a cached vocab mapping or build (and optionally persist) it once."""
+    vocab_mapping_path, draft_vocab_size, target_vocab_size = (
+        resolve_vocab_mapping_cache_path(
+            cache_dir,
+            cache_key,
+            target_vocab_size=target_vocab_size,
+            draft_vocab_size=draft_vocab_size,
+        )
+    )
+    if os.path.exists(vocab_mapping_path):
+        mapping = torch.load(vocab_mapping_path, map_location="cpu", weights_only=True)
+        return mapping["d2t"], mapping["t2d"]
+
+    d2t, t2d = _build_mappings_from_counts(
+        token_dict,
+        draft_vocab_size,
+        target_vocab_size,
+    )
+    if save:
+        save_vocab_mapping_atomic(vocab_mapping_path, d2t, t2d)
+    return d2t, t2d
+
+
+def process_token_dict_to_mappings(
+    token_dict: Counter,
+    draft_vocab_size: int,
+    target_vocab_size: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Process token_dict to create d2t and t2d mappings.
+
+    Args:
+        token_dict: A Counter object mapping token ids to their frequencies.
+        draft_vocab_size: The size of the draft vocabulary.
+        target_vocab_size: The size of the target vocabulary.
+
+    Returns:
+        A tuple containing:
+            - d2t: A tensor mapping draft token ids to target token ids.
+            - t2d: A tensor mapping target token ids to draft token ids.
+    """
+    draft_vocab_size, target_vocab_size = _validate_vocab_sizes(
+        draft_vocab_size, target_vocab_size
+    )
+    return _build_mappings_from_counts(
+        token_dict,
+        draft_vocab_size,
+        target_vocab_size,
+    )

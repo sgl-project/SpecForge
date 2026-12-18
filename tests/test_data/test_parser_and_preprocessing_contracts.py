@@ -27,6 +27,7 @@ from specforge.data.parse import (
 )
 from specforge.data.preprocessing import (
     build_eagle3_dataset,
+    generate_vocab_mapping_file,
     preprocess_conversations,
     process_token_dict_to_mappings,
 )
@@ -535,6 +536,78 @@ class VocabMappingTest(unittest.TestCase):
         self.assertEqual(
             (torch.arange(2, dtype=torch.long) + d2t_ranked).tolist(), [3, 7]
         )
+
+    def test_generate_vocab_mapping_file_validates_up_front_and_writes_atomically(self):
+        class _FailIfReadDataset:
+            def __len__(self):
+                raise AssertionError("cache hit should not iterate dataset")
+
+            def __getitem__(self, _key):
+                raise AssertionError("cache hit should not read dataset")
+
+        dataset = {
+            "input_ids": [torch.tensor([0, 0, 0, 1, 1, 2, 2, 3])],
+            "loss_mask": [torch.tensor([1, 1, 1, 1, 1, 1, 1, 1])],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            cached_path = generate_vocab_mapping_file(
+                dataset,
+                target_vocab_size=8,
+                draft_vocab_size=3,
+                cache_dir=directory,
+                cache_key="shared",
+            )
+            self.assertEqual(Path(cached_path).name, "shared.pt")
+            mapping = torch.load(cached_path, weights_only=True)
+            self.assertEqual(mapping["d2t"].shape, (3,))
+            self.assertEqual(mapping["t2d"].shape, (8,))
+
+            # Cache hit skips dataset iteration.
+            reused_path = generate_vocab_mapping_file(
+                _FailIfReadDataset(),
+                target_vocab_size=8,
+                draft_vocab_size=3,
+                cache_dir=directory,
+                cache_key="shared",
+            )
+            self.assertEqual(reused_path, cached_path)
+
+            # Invalid vocab sizes must reject before returning an existing cache hit.
+            for bad_target, bad_draft in ((4, 8), (8, 0), (0, 0), (8, True)):
+                with self.subTest(target=bad_target, draft=bad_draft):
+                    with self.assertRaises(ValueError):
+                        generate_vocab_mapping_file(
+                            _FailIfReadDataset(),
+                            target_vocab_size=bad_target,
+                            draft_vocab_size=bad_draft,
+                            cache_dir=directory,
+                            cache_key="shared",
+                        )
+
+            # Failed torch.save after writing a partial temp file leaves nothing behind.
+            written_tmp = []
+
+            def partial_save(_obj, path):
+                tmp_file = Path(path)
+                tmp_file.write_bytes(b"partial")
+                written_tmp.append(tmp_file)
+                raise OSError("disk full")
+
+            with patch(
+                "specforge.data.preprocessing.torch.save",
+                side_effect=partial_save,
+            ):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    generate_vocab_mapping_file(
+                        dataset,
+                        target_vocab_size=8,
+                        draft_vocab_size=3,
+                        cache_dir=directory,
+                        cache_key="fail_save",
+                    )
+            self.assertEqual(len(written_tmp), 1)
+            self.assertFalse(written_tmp[0].exists())
+            self.assertEqual(list(Path(directory).glob("*fail_save*")), [])
 
 
 if __name__ == "__main__":
