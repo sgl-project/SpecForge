@@ -449,7 +449,12 @@ class _OnlineConsumerLayout:
 
 
 def _dp_consumer_layout(topology: Topology) -> _OnlineConsumerLayout:
-    """Resolve physical ranks and logical draft-DP/SP groups for streaming."""
+    """Validate and project ``topology`` onto the streaming consumer layout.
+
+    ``RefDistributor`` replicates each logical draft-DP batch ``d`` across
+    contiguous physical inbox ranks ``[d * sp_size, (d + 1) * sp_size)``, so
+    ``topology`` must use that contiguous ``(draft_dp, sp)`` rank ordering.
+    """
 
     if topology.tp_size != 1:
         raise NotImplementedError(
@@ -457,17 +462,23 @@ def _dp_consumer_layout(topology: Topology) -> _OnlineConsumerLayout:
             f"tensor parallelism (tp={topology.tp_size})"
         )
     sp_size = topology.sp_size
-    if topology.world_size % sp_size:
+    expected_dp_rank, expected_sp_rank = divmod(topology.rank, sp_size)
+    if (topology.draft_dp_rank, topology.sp_rank) != (
+        expected_dp_rank,
+        expected_sp_rank,
+    ):
         raise ValueError(
-            f"online consumer world_size={topology.world_size} is not divisible "
-            f"by draft SP size {sp_size}"
+            "online consumer requires contiguous (draft_dp, sp) rank ordering: "
+            f"rank={topology.rank} with sp_size={sp_size} expects "
+            f"(draft_dp_rank={expected_dp_rank}, sp_rank={expected_sp_rank}), "
+            f"got ({topology.draft_dp_rank}, {topology.sp_rank})"
         )
     return _OnlineConsumerLayout(
         rank=topology.rank,
         world_size=topology.world_size,
-        dp_rank=topology.rank // sp_size,
-        dp_size=topology.world_size // sp_size,
-        sp_rank=topology.rank % sp_size,
+        dp_rank=topology.draft_dp_rank,
+        dp_size=topology.draft_dp_size,
+        sp_rank=topology.sp_rank,
         sp_size=sp_size,
     )
 
@@ -1714,11 +1725,16 @@ def build_disagg_online_consumer(
 ):
     """Consumer (trainer) side of an ONLINE disaggregated run.
 
-    Rank 0 always runs the :class:`RefDistributor`, including for ``dp_size=1``.
-    It is the only reader of ``channel`` and the only writer to the
-    ``metadata_store``/``metadata_db_path`` ledger, then dispatches refs into one
-    inbox per rank. Every rank consumes the same inbox-based path and durable
-    acknowledgements gather to rank 0 through :class:`DPAckController`.
+    Physical rank 0 always runs the :class:`RefDistributor`, including when
+    logical ``dp_size=1``.  It is the only reader of ``channel`` and the only
+    writer to the ``metadata_store``/``metadata_db_path`` ledger, then
+    dispatches ``dp_size = world_size // sp_size`` logical shards across one
+    inbox per physical rank (replicating each logical shard across its
+    ``sp_size`` sequence-parallel peers).  When ``sp_size > 1``, callers must
+    supply a rank-local ``per_sample_transform`` to shard each replicated
+    sample before collation.  Within each SP group, ``sp_rank == 0`` deletes
+    shared feature-store objects after durable acknowledgement while other SP
+    peers retire only their process-local consumer tracking.
 
     ``resume_from`` is consumer-only. Rank 0 reconciles the retained SQLite
     ledger, skips optimizer-durable refs, requeues the unacked tail, and requires
@@ -1748,6 +1764,13 @@ def build_disagg_online_consumer(
     preflight_exc = None
     try:
         layout = _dp_consumer_layout(topology)
+        if per_sample_transform is not None and not callable(per_sample_transform):
+            raise TypeError("per_sample_transform must be callable or None")
+        if layout.sp_size > 1 and per_sample_transform is None:
+            raise ValueError(
+                "online sequence-parallel consumer (sp_size > 1) requires a "
+                "callable per_sample_transform to shard replicated samples"
+            )
         if metadata_store is None and metadata_db_path is None:
             raise ValueError(
                 "online consumer needs a metadata_store/metadata_db_path "

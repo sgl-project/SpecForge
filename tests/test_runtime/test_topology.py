@@ -56,6 +56,30 @@ class TopologyTest(unittest.TestCase):
         self.assertEqual(topology.draft_dp_size, 4)
         self.assertEqual(topology.data_parallel_size, 2)
 
+    def test_derived_default_subranks_and_bounds(self):
+        topology = Topology(rank=5, world_size=8, tp_size=2, sp_ulysses_size=2)
+        self.assertEqual(
+            (
+                topology.tp_rank,
+                topology.dp_rank,
+                topology.draft_dp_rank,
+                topology.sp_rank,
+            ),
+            (1, 2, 2, 1),
+        )
+        for invalid, message in (
+            ({"world_size": 4, "sp_ulysses_size": 2, "sp_rank": 2}, "sp_rank 2"),
+            (
+                {"world_size": 4, "sp_ulysses_size": 2, "draft_dp_rank": -1},
+                "draft_dp_rank -1",
+            ),
+            ({"world_size": 4, "tp_size": 2, "tp_rank": 2}, "tp_rank 2"),
+            ({"world_size": 4, "tp_size": 2, "dp_rank": 2}, "dp_rank 2"),
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, message):
+                    Topology(**invalid)
+
     def test_impossible_shapes_are_refused(self):
         for shape, message in (
             ({"world_size": 0}, r"must be positive: \['world_size'\]"),

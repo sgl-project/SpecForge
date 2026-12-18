@@ -167,7 +167,8 @@ class StepRuntimeConfig(Mapping[str, Any]):
         )
         if invalid_option_keys:
             raise ValueError(
-                f"step option keys must be non-empty strings, got {invalid_option_keys}"
+                "step option keys must be non-empty strings, got "
+                f"{invalid_option_keys}"
             )
         resume_contract = dict(self.resume_contract)
         invalid_contract_keys = sorted(
@@ -438,6 +439,10 @@ class ServerStreamingProvider:
     ``build_input_adapter`` is deliberately modality-neutral. Text providers
     can leave it unset; the current runtime does not support VLM registration
     or media requests.
+
+    ``build_sample_transform(config, topology)`` optionally constructs a
+    rank-local per-sample transform (such as sequence-parallel sharding)
+    applied after fetching each captured sample and before collation.
 
     ``select_layout(config)`` optionally narrows ``layout`` for one run, for
     example to stop requesting a diagnostics-only artifact.  It may only drop
