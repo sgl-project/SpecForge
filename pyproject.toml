@@ -48,6 +48,7 @@ include = ["specforge*"]
 data = ["openai"]
 dev = [
     "pre-commit",
+    "pytest",
 ]
 fa = ["flash-attn", "ninja", "packaging"]
 liger = ["liger-kernel>=0.8.3,<0.9"]
