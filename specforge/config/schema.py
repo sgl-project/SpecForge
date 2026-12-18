@@ -156,6 +156,7 @@ _OWNED_SERVER_ENV = {
     "HIP_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "ROCR_VISIBLE_DEVICES": "capture_servers[].cuda_visible_devices",
     "SGLANG_SPEC_CAPTURE_GPU_PUT": "capture_servers[].gpu_put",
+    "SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES": ("capture_servers[].prefix_cache_bytes"),
     "SPECFORGE_SPEC_CAPTURE": "deployment.disaggregated.server_capture",
     "SGLANG_SPEC_CAPTURE_ARENA_BYTES": "mooncake.arena_bytes",
     "FLASHINFER_DISABLE_VERSION_CHECK": "the capture launcher",
@@ -726,6 +727,10 @@ class ManagedLocalCaptureServerConfig(StrictConfigModel):
     #: mooncake.protocol is rdma explicitly, and host publication when the
     #: protocol is left unset (CUDA publication also needs GPUDirect RDMA).
     gpu_put: Optional[bool] = None
+    #: Device-memory byte budget for hidden-state prefix reuse on this capture
+    #: server (exported as ``SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES``). ``None``
+    #: or ``0`` leaves prefix reuse disabled with zero radix-cache hooks.
+    prefix_cache_bytes: Optional[int] = Field(default=None, ge=0, strict=True)
     #: SGLang's generation-based /health waits at least one second internally.
     probe_timeout_s: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     #: SGLang CLI tokens for this server only, appended after
@@ -896,6 +901,8 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
     #: backend: managed_local probes each capture server's interpreter while
     #: planning; the producer reads an external server's ``/server_info``.
     server_capture: Literal["auto", "plugin"] = "auto"
+    #: Estimate radix-prefix reuse from prepared text prompts by default.
+    server_capture_prefix_cache: bool | Literal["auto"] = "auto"
     mooncake_metadata_server: Optional[str] = None
     mooncake_master_server_addr: Optional[str] = None
     mooncake_local_hostname: Optional[str] = None
@@ -977,6 +984,15 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
         if self.managed_local is not None:
             if self.backend != "mooncake":
                 raise ValueError("managed_local requires backend=mooncake")
+            if self.server_capture_prefix_cache is True and any(
+                (server.prefix_cache_bytes or 0) <= 0
+                for server in self.managed_local.capture_servers
+            ):
+                raise ValueError(
+                    "deployment.disaggregated.server_capture_prefix_cache=true "
+                    "with managed_local requires a positive "
+                    "capture_servers[].prefix_cache_bytes on every capture server"
+                )
             if self.store_root:
                 raise ValueError("managed_local does not use store_root")
             if self.server_urls:
@@ -1419,6 +1435,17 @@ class Config(StrictConfigModel):
                 )
             if self.resume_path is not None:
                 raise ValueError("managed_local does not support resume")
+            if (
+                self.deployment.disaggregated.server_capture_prefix_cache is True
+                or any(
+                    (server.prefix_cache_bytes or 0) > 0
+                    for server in managed_local.capture_servers
+                )
+            ) and self.model.sglang_disable_radix_cache:
+                raise ValueError(
+                    "managed_local prefix caching requires "
+                    "model.sglang_disable_radix_cache=false"
+                )
             mooncake = managed_local.mooncake
             if mooncake.protocol == "nvlink":
                 arenas = mooncake.arena_bytes * len(managed_local.capture_servers)

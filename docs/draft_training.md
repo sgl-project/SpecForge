@@ -731,7 +731,7 @@ accumulation and step counts are those of a padded run with the same
 
 | Objective | Varlen attention backends |
 | --- | --- |
-| EAGLE3 | `fa`, `flex_attention`, `flex_flash`; `eager` and `sdpa` as dense reference paths |
+| EAGLE3 / `eagle4_candidates` | `fa`, `flex_attention`, `flex_flash`; `eager` and `sdpa` as dense reference paths |
 | P-EAGLE | `flex_attention`, `flex_flash`; `eager` and `sdpa` as dense reference paths. `batch_size` may exceed 1 |
 
 Other objectives, `attention_backend: usp` and online features are rejected at

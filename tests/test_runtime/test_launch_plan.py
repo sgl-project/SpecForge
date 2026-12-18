@@ -1717,6 +1717,10 @@ class LaunchPlanTest(unittest.TestCase):
                 server(env={"SGLANG_SPEC_CAPTURE_GPU_PUT": "1"}),
                 r"set from capture_servers\[\].gpu_put",
             ),
+            "prefix cache bytes env": (
+                server(env={"SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES": "4096"}),
+                r"set from capture_servers\[\].prefix_cache_bytes",
+            ),
             "plugin enable env": (
                 server(env={"SPECFORGE_SPEC_CAPTURE": "1"}),
                 "set from deployment.disaggregated.server_capture",
@@ -3231,6 +3235,59 @@ raise SystemExit(run_commands(plan))
             run_commands(plan, popen=lambda *_args, **_kwargs: process),
             143,
         )
+
+    def test_managed_capture_prefix_cache_bytes_rendering_and_validation(self):
+        raw_default = _managed_raw()
+        plan_default = _build_managed(raw_default)
+        self.assertNotIn(
+            "SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES",
+            plan_default.services[1].command.env,
+        )
+
+        raw_zero = _managed_raw()
+        raw_zero["deployment"]["disaggregated"]["managed_local"]["capture_servers"][0][
+            "prefix_cache_bytes"
+        ] = 0
+        plan_zero = _build_managed(raw_zero)
+        self.assertEqual(
+            plan_zero.services[1].command.env["SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES"],
+            "0",
+        )
+
+        raw_positive = _managed_raw()
+        raw_positive["model"]["sglang_disable_radix_cache"] = False
+        raw_positive["deployment"]["disaggregated"][
+            "server_capture_prefix_cache"
+        ] = True
+        raw_positive["deployment"]["disaggregated"]["managed_local"]["capture_servers"][
+            0
+        ]["prefix_cache_bytes"] = 1048576
+        plan_positive = _build_managed(raw_positive)
+        self.assertEqual(
+            plan_positive.services[1].command.env[
+                "SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES"
+            ],
+            "1048576",
+        )
+
+        missing_budget = _managed_raw()
+        missing_budget["model"]["sglang_disable_radix_cache"] = False
+        missing_budget["deployment"]["disaggregated"][
+            "server_capture_prefix_cache"
+        ] = True
+        with self.assertRaisesRegex(
+            ValidationError, r"positive capture_servers\[\]\.prefix_cache_bytes"
+        ):
+            Config.model_validate(missing_budget)
+
+        radix_disabled = _managed_raw()
+        radix_disabled["deployment"]["disaggregated"]["managed_local"][
+            "capture_servers"
+        ][0]["prefix_cache_bytes"] = 1048576
+        with self.assertRaisesRegex(
+            ValidationError, r"model\.sglang_disable_radix_cache=false"
+        ):
+            Config.model_validate(radix_disabled)
 
 
 if __name__ == "__main__":

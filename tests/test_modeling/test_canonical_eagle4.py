@@ -28,7 +28,7 @@ def eagle4_style_config(
     norm_output=True,
     post_mlp_norm=False,
     no_rope=False,
-    retrieval_head=RetrievalHeadSpec(rank=4, num_candidates=8),
+    retrieval_head=RetrievalHeadSpec(rank=4, num_candidates=8, learned=False),
 ):
     base = model_config(normalize=True, norm_output=norm_output, target_width=32)
     return replace(

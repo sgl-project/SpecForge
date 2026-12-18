@@ -647,6 +647,10 @@ class VarlenConfigAndPlanningTest(unittest.TestCase):
             frozenset({"eager", "sdpa", "flex_attention", "flex_flash", "fa"}),
         )
         self.assertEqual(
+            registrations["eagle4_candidates"].training.varlen_attention_backends,
+            frozenset({"eager", "sdpa", "flex_attention", "flex_flash", "fa"}),
+        )
+        self.assertEqual(
             registrations["peagle"].training.varlen_attention_backends,
             frozenset({"eager", "sdpa", "flex_attention", "flex_flash"}),
         )
@@ -655,7 +659,7 @@ class VarlenConfigAndPlanningTest(unittest.TestCase):
             for name, registration in registrations.items()
             if registration.training.varlen_attention_backends
         }
-        self.assertEqual(supported, {"eagle3", "peagle"})
+        self.assertEqual(supported, {"eagle3", "eagle4_candidates", "peagle"})
 
         for name, draft, backend, batch_size in (
             ("eagle3", eagle_config(), "fa", 8),

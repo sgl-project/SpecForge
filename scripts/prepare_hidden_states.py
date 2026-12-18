@@ -24,7 +24,6 @@ Optional torchrun workers shard samples on CPU. Model TP belongs to the server.
 
 import argparse
 import gzip
-import hashlib
 import os
 import tempfile
 import uuid
@@ -37,7 +36,6 @@ from typing import Callable, Mapping, Optional
 
 import torch
 import torch.distributed as dist
-from datasets import Dataset
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -45,6 +43,11 @@ from specforge.algorithms.common.providers import OfflineCaptureLayout
 from specforge.application import resolve_offline_capture
 from specforge.config import Config
 from specforge.config.draft.architecture.features import TargetFeatureSpec
+from specforge.data.cache import (
+    data_file_fingerprint,
+    load_cached_conversations_dataset,
+    tokenized_dataset_cache_key,
+)
 from specforge.data.preprocessing import (
     build_eagle3_dataset,
     generate_vocab_mapping_file,
@@ -55,11 +58,7 @@ from specforge.offline_capture import (
     validate_vllm_capture_support,
     vllm_server_args,
 )
-from specforge.utils import (
-    load_tokenizer,
-    print_args_with_dots,
-    safe_conversations_generator,
-)
+from specforge.utils import load_tokenizer, print_args_with_dots
 
 
 @dataclass(frozen=True)
@@ -211,6 +210,34 @@ def _resolve_draft_vocab_size(draft_config: object) -> int:
             f"draft_vocab_size (or vocab_size fallback), got {value!r}"
         )
     return value
+
+
+def _resolve_shared_data_fingerprint(data_path: str) -> str:
+    """Fingerprint data_path once on global rank 0 and broadcast to peers."""
+
+    if not dist.is_initialized():
+        return data_file_fingerprint(data_path)
+
+    result = [None]
+    rank0_error: Optional[BaseException] = None
+    if _rank() == 0:
+        try:
+            result[0] = {"fingerprint": data_file_fingerprint(data_path)}
+        except BaseException as exc:
+            rank0_error = exc
+            result[0] = {"error": f"{type(exc).__name__}: {exc}"}
+
+    dist.broadcast_object_list(result, src=0)
+    if rank0_error is not None:
+        raise rank0_error
+    if result[0] is None or "error" in result[0]:
+        reason = (
+            "rank 0 did not publish a result"
+            if result[0] is None
+            else result[0]["error"]
+        )
+        raise RuntimeError(f"failed to fingerprint data file {data_path!r}: {reason}")
+    return result[0]["fingerprint"]
 
 
 def _generate_shared_vocab_mapping(
@@ -644,31 +671,38 @@ def main():
                 f"vocab_size={target_vocab_size}"
             )
 
-        # Load complete dataset
-        assert os.path.exists(
-            args.data_path
-        ), f"Dataset path {args.data_path} does not exist"
+        # Fingerprint once on rank 0 so every worker uses identical cache keys
+        file_fingerprint = _resolve_shared_data_fingerprint(args.data_path)
 
         with rank_0_priority():
             print_with_rank("Loading/building dataset cache...")
-            dataset = Dataset.from_generator(
-                generator=safe_conversations_generator,
-                gen_kwargs={"file_path": args.data_path},
-                cache_dir=os.path.join(
-                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                    "cache",
-                    "hf_dataset",
-                ),
+            dataset = load_cached_conversations_dataset(
+                args.data_path,
+                cache_dir=os.path.join(args.cache_dir, "hf_dataset"),
+                file_fingerprint=file_fingerprint,
                 num_proc=min(args.build_dataset_num_proc, 32),
             )
-        if args.num_samples is not None and capture_plan.loss_mask_filter is None:
-            dataset = dataset.select(range(min(args.num_samples, len(dataset))))
+        preselected_samples = (
+            args.num_samples
+            if args.num_samples is not None and capture_plan.loss_mask_filter is None
+            else None
+        )
+        if preselected_samples is not None:
+            dataset = dataset.select(range(min(preselected_samples, len(dataset))))
         # Tokenizer and cache key
         tokenizer = load_tokenizer(
             args.target_model_path, trust_remote_code=args.trust_remote_code
         )
-        cache_params_string = f"{args.data_path}-{args.max_length}-{args.chat_template}-{args.target_model_path}-{args.num_samples}-{args.is_preformatted}"
-        cache_key = hashlib.md5(cache_params_string.encode()).hexdigest()
+        cache_key = tokenized_dataset_cache_key(
+            data_path=args.data_path,
+            file_fingerprint=file_fingerprint,
+            target_model_path=args.target_model_path,
+            chat_template=args.chat_template,
+            tokenizer=tokenizer,
+            max_length=args.max_length,
+            is_preformatted=args.is_preformatted,
+            preselected_samples=preselected_samples,
+        )
 
         # Preprocess on complete, un-sharded dataset
         with rank_0_priority():

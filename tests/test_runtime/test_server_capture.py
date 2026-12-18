@@ -302,10 +302,23 @@ def _mk(
     teacher_metrics=True,
     server_capture="plugin",
     server_info_fn=None,
+    prefix_cache=False,
+    prefix_auto_plan=None,
+    prefix_cache_verified=False,
 ):
     backend = backend or _FakeMooncakeStore()
     if server is None:
         server = _StubCaptureServer(backend)
+    if server_info_fn is None and prefix_cache is not False:
+        server_info_fn = lambda _url, _timeout: {
+            "internal_states": [
+                {
+                    "spec_capture_backend": "plugin",
+                    "spec_capture_prefix_page_size": 4,
+                    "spec_capture_prefix_capacity_tokens": 1024,
+                }
+            ]
+        }
     store = MooncakeFeatureStore(store=backend, store_id="run0")
     adapter = SGLangServerCaptureAdapter(
         "http://server:30000",
@@ -317,11 +330,149 @@ def _mk(
         post_fn=server,
         server_capture=server_capture,
         server_info_fn=server_info_fn,
+        prefix_cache=prefix_cache,
+        prefix_auto_plan=prefix_auto_plan,
+        prefix_cache_verified=prefix_cache_verified,
     )
     return backend, server, store, adapter
 
 
 class TestServerCaptureAdapter(unittest.TestCase):
+    def test_prefix_miss_retries_only_missing_request(self):
+        backend = _FakeMooncakeStore()
+        server = _StubCaptureServer(backend)
+        calls = []
+
+        def post(url, json_body, timeout):
+            body = json_body
+            specs = _request_specs(body)
+            calls.append((body["extra_key"], specs))
+            if len(calls) == 1:
+                first = {key: [values[0]] for key, values in body.items()}
+                return server(url, first, timeout) + [
+                    {
+                        "meta_info": {
+                            "spec_capture": [
+                                {
+                                    "sample_id": specs[1]["sample_id"],
+                                    "error": "capture prefix hidden states are unavailable",
+                                    "error_code": "prefix_cache_miss",
+                                }
+                            ]
+                        }
+                    }
+                ]
+            return server(url, body, timeout)
+
+        _, _, _, adapter = _mk(
+            algorithm="dflash", server=post, backend=backend, prefix_cache=True
+        )
+        refs = adapter.produce_refs(
+            [_task(0, 5), _task(1, 6)], capture=_dflash_contract()
+        )
+        self.assertTrue(all(isinstance(ref, SampleRef) for ref in refs))
+        self.assertEqual(len(calls), 2)
+        (initial_keys, initial_specs), (retry_keys, retry_specs) = calls
+        self.assertEqual(initial_keys[0], initial_keys[1])
+        self.assertNotEqual(initial_keys[1], retry_keys[0])
+        self.assertEqual(retry_specs, [dict(initial_specs[1], reuse_prefix=False)])
+
+    def test_prefix_cache_true_fails_fast_when_layout_or_server_is_incompatible(self):
+        custom_adapter = SimpleNamespace(
+            build_request_inputs=lambda tasks: {
+                "input_ids": [t.payload["input_ids"] for t in tasks]
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "request_input_adapter"):
+            _mk(
+                algorithm="dflash",
+                request_input_adapter=custom_adapter,
+                prefix_cache=True,
+            )
+        store = MooncakeFeatureStore(store=_FakeMooncakeStore(), store_id="run0")
+        mtp_schema = ServerCaptureSchema(
+            aux_feature="hidden_states",
+            last_hidden_feature="target_last_hidden_states",
+            passthrough=(
+                ("input_ids", "input_ids", ()),
+                ("loss_mask", "loss_mask", ()),
+            ),
+            mtp_hidden_feature="mtp_hidden_states",
+        )
+        with self.assertRaisesRegex(ValueError, "mtp_hidden"):
+            SGLangServerCaptureAdapter(
+                "http://server:30000",
+                store,
+                run_id="run0",
+                algorithm="dflash",
+                schema=mtp_schema,
+                prefix_cache=True,
+            )
+        _, _, _, unconfigured = _mk(
+            algorithm="dflash",
+            prefix_cache=True,
+            server_info_fn=lambda _url, _timeout: {
+                "internal_states": [{"spec_capture_backend": "plugin"}]
+            },
+        )
+        with self.assertRaisesRegex(RuntimeError, "does not advertise prefix-cache"):
+            unconfigured.produce_refs([_task(0, 5)], capture=_dflash_contract())
+
+    def test_prefix_cache_auto_resolves_lazily_on_first_request_and_retries(self):
+        from specforge.inference.prefix_cache import PrefixCacheAutoPlan
+
+        backend = _FakeMooncakeStore()
+        server = _StubCaptureServer(backend)
+        posted = []
+
+        def recording_post(url, json_body, timeout):
+            posted.append(json_body)
+            return server(url, json_body, timeout)
+
+        info_calls = 0
+
+        def flaky_server_info(_url, _timeout):
+            nonlocal info_calls
+            info_calls += 1
+            if info_calls == 1:
+                raise OSError("server still booting")
+            return {
+                "internal_states": [
+                    {
+                        "spec_capture_backend": "plugin",
+                        "spec_capture_prefix_page_size": 4,
+                        "spec_capture_prefix_capacity_tokens": 1024,
+                    }
+                ]
+            }
+
+        plan = PrefixCacheAutoPlan(
+            sampled_token_ids=tuple((1, 2, 3, 4, 10 + i) for i in range(16)),
+            endpoint=0,
+            num_endpoints=1,
+            lease=2,
+        )
+        _, _, _, adapter = _mk(
+            algorithm="dflash",
+            server=recording_post,
+            backend=backend,
+            server_capture="auto",
+            server_info_fn=flaky_server_info,
+            prefix_cache="auto",
+            prefix_auto_plan=plan,
+        )
+        self.assertEqual(info_calls, 0)
+        with self.assertRaisesRegex(RuntimeError, "server still booting"):
+            adapter.produce_refs([_task(0, 5)], capture=_dflash_contract())
+        self.assertEqual(info_calls, 1)
+
+        refs1 = adapter.produce_refs([_task(0, 5)], capture=_dflash_contract())
+        refs2 = adapter.produce_refs([_task(1, 6)], capture=_dflash_contract())
+        self.assertTrue(all(isinstance(ref, SampleRef) for ref in refs1 + refs2))
+        self.assertEqual(info_calls, 2)
+        self.assertEqual(posted[0]["extra_key"], posted[1]["extra_key"])
+        self.assertTrue(_request_specs(posted[0])[0]["reuse_prefix"])
+
     def test_generic_adapter_inputs_merge_with_runtime_owned_request_fields(self):
         backend = _FakeMooncakeStore()
         server = _StubCaptureServer(backend)

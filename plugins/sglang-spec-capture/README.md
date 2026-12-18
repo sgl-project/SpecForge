@@ -151,6 +151,42 @@ The response's `meta_info["spec_capture"]` holds `[result]`, where `result` is
 or `{sample_id, error}`. Objects are stored at
 `{store_id}/{sample_id}/g{gen}/{name}`.
 
+## Prefix reuse
+
+For a fixed text target with unchunked prefill,
+`deployment.disaggregated.server_capture_prefix_cache` defaults to `auto`.
+Set it to `true` to require prefix reuse (failing fast if the capture layout or
+server lacks prefix capacity) or `false` to force full prefill. Give each
+capture server a positive `SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES` budget (or
+`capture_servers[].prefix_cache_bytes` under `managed_local` with
+`model.sglang_disable_radix_cache: false`) and reserve that device memory below
+`--mem-fraction-static`. When `SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES` is unset
+or `0`, the plugin registers zero hooks on `UnifiedRadixCache`. When enabled,
+the budget must hold at least one radix page of aux and last hidden states, and
+the writer allocates hidden buffers only for the artifacts requested by the run
+(`aux` only or `aux` + `last_hidden`). Each producer adapter uses its own radix
+namespace.
+
+`auto` samples up to 512 prepared prompts in deterministic random order. It
+approximates lease assignment across endpoints and estimates reusable full
+pages in a history capped at 64K tokens and the advertised hidden capacity per
+scheduler. It enables endpoints with at least 5% estimated reuse.
+
+The plugin coordinates admission with SGLang's on-device unified radix cache.
+It keeps hidden rows outside the radix tree, indexed by the KV page slots
+published by the cache. When the hidden pool needs space, SGLang's eviction
+policy selects KV pages and the plugin releases the corresponding hidden
+slots. Evicting KV for allocator pressure and resetting the tree also release
+their hidden slots. A capture request uses only the longest prefix available
+in both caches, determined before prefill. The store receives full-length
+tensors, and an unexpected missing hidden prefix still triggers one cold retry.
+
+Servers without a supported on-device unified cache or enough budget use full
+prefill. Host/external KV tiers, recurrent-state caches, pipeline parallelism,
+and multimodal or custom-input captures use the full-prefill path. Chunked
+prefill and native MTP hidden capture use the existing capture path without
+prefix reuse. Lease retries also use full prefill.
+
 ## Multi-node NVLink
 
 On GB200/GB300 NVL72 systems, `MOONCAKE_PROTOCOL=nvlink` moves captures from
@@ -187,6 +223,7 @@ with RDMA NICs. Without it, Mooncake installs its RDMA transport instead.
 | `SPECFORGE_SPEC_CAPTURE=1` | Enable the plugin (otherwise it does nothing). Native `mtp_hidden` capture is controlled by SGLang's `--enable-return-mtp-hidden-states` flag (with `--disable-radix-cache`). |
 | `SGLANG_SPEC_CAPTURE_GPU_PUT` | `1`: publish device tensors (needs RDMA). `0`: publish from pinned host memory. Unset: device on RDMA+CUDA or NVLink, host otherwise. |
 | `SGLANG_SPEC_CAPTURE_MAX_PENDING_BATCHES` | Scheduler batches the writer may hold (default 2). |
+| `SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES` | Device-memory byte budget for hidden-state prefix reuse (`0` or unset disables radix-cache hooks completely). |
 | `SGLANG_SPEC_CAPTURE_TIMING=1` | Log per-batch publish timings. |
 | `SGLANG_SPEC_CAPTURE_ARENA_BYTES` | Arena size in bytes. Required with `MOONCAKE_PROTOCOL=nvlink`. |
 | `SGLANG_SPEC_CAPTURE_CONTROL_PORT` | Port of the NVLink free endpoint (default: ephemeral). |

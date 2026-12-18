@@ -65,7 +65,7 @@ class ProgramSpecTest(unittest.TestCase):
             {name: spec.reduction for name, spec in specs.items()},
             {
                 "DFlashDraftModel": "window",
-                "DSparkDraftModel": "microbatch",
+                "DSparkDraftModel": "window",
                 "DSpineDraftModel": "window",
                 "Eagle3DraftModel": "window",
             },

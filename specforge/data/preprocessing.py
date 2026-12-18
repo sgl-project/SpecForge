@@ -67,6 +67,11 @@ def _resolve_parser_class(chat_template: ChatTemplate):
     return parser_cls
 
 
+def _accepted_dataset_columns(chat_template: ChatTemplate) -> Tuple[str, ...]:
+    """Return accepted extra columns as a sorted tuple for deterministic HF closure hashing."""
+    return tuple(sorted(_resolve_parser_class(chat_template).accepted_dataset_columns))
+
+
 def _require_int(
     value, message: str, *, min_value: int = 0, max_value: Optional[int] = None
 ) -> int:
@@ -218,7 +223,7 @@ def build_eagle3_dataset(
     ), f"Chat template {chat_template} not found in TEMPLATE_REGISTRY, you may need to register it first"
 
     template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template)
-    accepted_columns = _resolve_parser_class(template).accepted_dataset_columns
+    accepted_columns = _accepted_dataset_columns(template)
 
     dataset = dataset.shuffle(seed=shuffle_seed)
     original_cols = dataset.column_names
