@@ -58,7 +58,7 @@ export default defineConfig({
   //   docs/web/index.md                     -> /index.html
   rewrites: {
     'sections/:path(.*)': ':path',
-    'web/:page(index|specbundle|onboarding).md': ':page.md',
+    'web/:page(index|specbundle|onboarding|advanced).md': ':page.md',
   },
 
   head: [
@@ -104,12 +104,12 @@ export default defineConfig({
     siteTitle: 'SpecForge',
 
     nav: [
-      { text: 'Onboarding', link: '/onboarding', activeMatch: '^/onboarding' },
+      { text: 'Onboarding', link: '/onboarding', activeMatch: '^/(onboarding|advanced)(?:[./]|$)' },
       { text: 'Docs', link: '/get_started/about', activeMatch: '^/(get_started|concepts|basic_usage|advanced_features|benchmarks|examples)/' },
       { text: 'Recipes', link: '/recipes/', activeMatch: '^/recipes/' },
       { text: 'SpecBundle', link: '/specbundle', activeMatch: '^/specbundle' },
       {
-        text: `v${version}`,
+        text: `Package v${version}`,
         items: [
           { text: 'Releases', link: `${repo}/releases` },
           { text: 'PyPI', link: 'https://pypi.org/project/specforge/' },
@@ -129,7 +129,8 @@ export default defineConfig({
         {
           text: 'Get Started',
           items: [
-            { text: 'Onboarding Cookbook', link: '/onboarding' },
+            { text: 'Train your first draft', link: '/onboarding' },
+            { text: 'Advanced Cookbook', link: '/advanced' },
             { text: 'About SpecForge', link: '/get_started/about' },
             { text: 'Installation', link: '/get_started/installation' },
           ],

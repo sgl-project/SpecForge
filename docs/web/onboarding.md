@@ -5,9 +5,13 @@ aside: false
 outline: false
 prev: false
 next: false
-title: Onboarding Cookbook
+title: Train your first draft
 titleTemplate: SpecForge
-description: Interactive onboarding recipe builder for training speculative decoding draft models (EAGLE3, DFlash, DFlash2, DSpark) with SpecForge and SGLang.
+description: Check a GPU server, train a DFlash draft for Qwen3-8B in 50 steps, and compare it with the target alone.
 ---
 
-<OnboardingCookbook />
+<script setup>
+import FirstRun from './.vitepress/theme/components/onboarding/FirstRun.vue'
+</script>
+
+<FirstRun />

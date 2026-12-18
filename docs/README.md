@@ -33,9 +33,11 @@ docs/
     ├── .vitepress/config.mts     nav, sidebar, search, edit links, URL rewrites
     ├── .vitepress/theme/         brand CSS and Vue components (gallery, dashboard, recipe cards)
     ├── index.md                  landing page
-    ├── onboarding.md             Onboarding Cookbook: interactive recipe builder (auto-indexed at build time)
+    ├── onboarding.md             First run with Qwen3-8B and DFlash
+    ├── advanced.md               Advanced Cookbook (auto-indexed at build time)
     ├── specbundle.md             SpecBundle page: gallery + performance dashboard
     ├── data -> ../data           symlink so the site can import the JSON above
+    ├── scripts/specforge-first-run.sh  Shared by the setup button and download link
     ├── scripts/update_specbundle.py
     ├── public/                   static assets (logos), served from the site root
     └── package.json
@@ -49,6 +51,7 @@ URL mapping:
 | `docs/recipes/kimi-k3-dspark-disaggregated.md` | `/recipes/kimi-k3-dspark-disaggregated.html` |
 | `docs/web/index.md`                          | `/`                               |
 | `docs/web/onboarding.md`                     | `/onboarding.html`                |
+| `docs/web/advanced.md`                       | `/advanced.html`                  |
 | `docs/web/specbundle.md`                     | `/specbundle.html`                |
 
 Pages under `docs/sections/` lose the `sections/` prefix; everything else
@@ -72,7 +75,8 @@ npm run dev          # http://localhost:5173/SpecForge/
 Build the static site and check it the way CI does:
 
 ```bash
-npm run build        # output in docs/web/.vitepress/dist
+npm run test:onboarding  # Node 22.6+ and Bash, no GPU required
+npm run build            # output in docs/web/.vitepress/dist
 npm run preview      # serve the built site locally
 ```
 

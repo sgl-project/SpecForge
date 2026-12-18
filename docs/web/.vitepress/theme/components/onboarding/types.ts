@@ -1,4 +1,4 @@
-export type ServingStatus = 'sglang_verified' | 'native_merge' | 'research_only'
+export type ServingStatus = 'sglang' | 'native_merge' | 'research_only'
 export type ExportMode = 'sglang' | 'native' | 'standalone'
 export type RunMode =
   | 'online_managed_local'
@@ -83,6 +83,8 @@ export interface RunConfigEntry {
   trainer_gpus: number
   capture_servers_count: number
   capture_gpus: number
+  capture_tp: number
+  rdma_devices: string | null
   mooncake_protocol: string | null
   raw_yaml: string
 }

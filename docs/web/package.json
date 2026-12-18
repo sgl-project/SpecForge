@@ -8,7 +8,8 @@
     "dev": "vitepress dev",
     "build": "vitepress build",
     "preview": "vitepress preview",
-    "update-specbundle": "python3 scripts/update_specbundle.py"
+    "update-specbundle": "python3 scripts/update_specbundle.py",
+    "test:onboarding": "node --experimental-strip-types --test scripts/onboarding.test.mjs"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",

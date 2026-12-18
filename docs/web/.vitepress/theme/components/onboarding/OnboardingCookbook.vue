@@ -5,8 +5,12 @@ import { data as catalog } from '../../onboarding.data'
 import {
   buildAgentPrompt,
   buildCommands,
+  commandParts,
   buildMinimalYaml,
   computeDiskEstimate,
+  defaults,
+  scenarioState,
+  effectiveTargetPath,
   effectiveDataPath,
   findMatchedRunConfig,
   formatSize,
@@ -17,6 +21,7 @@ import {
   SAMPLE_DENSE_CONFIG,
   SAMPLE_MOE_CONFIG,
   type BuilderState,
+  type TrainCommandBlock,
 } from './helpers'
 import type {
   CuratedScenario,
@@ -40,26 +45,7 @@ const ALL_ALGOS = [
   'peagle',
 ]
 
-const state = reactive<BuilderState>({
-  algorithm: 'dflash',
-  showResearch: false,
-  presetId: 'qwen3-8b-dflash',
-  mode: 'online_managed_local',
-  hardware: 'h200',
-  gpus: 8,
-  dataState: 'hf_example',
-  targetPathOverride: '',
-  dataPath: './cache/dataset/train_regen.jsonl',
-  customDataPathEdited: false,
-  lossChoice: 'default',
-  lrOverride: '',
-  samplesIdx: 1,
-  avgLen: 2048,
-  gzip: false,
-  smokeMode: true,
-  offlineCaptureEngine: 'sglang',
-  serveView: 'matrix',
-})
+const state = reactive<BuilderState>({ ...defaults })
 
 const presetFilter = ref('')
 const diskPanelOpen = ref(false)
@@ -108,16 +94,21 @@ const filteredPresets = computed(() => {
 })
 
 const matchInfo = computed(() =>
-  findMatchedRunConfig(preset.value, state.mode, state.hardware, state.gpus),
+  findMatchedRunConfig(preset.value, state.mode, state.hardware, state.gpus, state.preferTcp),
 )
 
-const gpuSplit = computed(() => recommendGpuSplit(preset.value, state.gpus, state.mode))
+const gpuSplit = computed(() => recommendGpuSplit(preset.value, state.gpus, state.mode, matchInfo.value))
 
 const diskEst = computed(() =>
   computeDiskEstimate(preset.value, state.samplesIdx, state.avgLen, state.gzip),
 )
 
 const runbook = computed(() => buildCommands(preset.value, catalog, matchInfo.value, state))
+
+const runSteps = computed<TrainCommandBlock[]>(() => {
+  const { step0, trainBlocks, exportBlock } = runbook.value
+  return [{ ...step0, lang: 'bash' }, ...trainBlocks, { ...exportBlock, lang: 'bash' }]
+})
 
 const minimalYaml = computed(() =>
   buildMinimalYaml(preset.value, currentAlgo.value, matchInfo.value, state),
@@ -159,48 +150,20 @@ const usingVllmOffline = computed(
     state.offlineCaptureEngine === 'vllm',
 )
 
-const prereqSummary = computed(() => {
-  if (usingVllmOffline.value) {
-    return 'Prerequisites: Docker (lmsysorg/specforge:v0.3.0) or Python >= 3.11 + SpecForge + stock vLLM (no SGLang capture plugin or Mooncake required)'
-  }
-  if (preset.value.algorithm === 'dmtp') {
-    return 'Prerequisites: SpecForge + Mooncake + sglang-dmtp / SGLang PR #50270 (--enable-return-mtp-hidden-states); offline .ckpt training works in lmsysorg/specforge:v0.3.0'
-  }
-  return `Prerequisites: Docker lmsysorg/specforge:v0.3.0 (CUDA 13, amd64+arm64) or source install with SGLang (${catalog.meta.sglang_pinned_commit.slice(0, 7)}) + capture plugin + Mooncake`
+const platformLink = computed(() => {
+  const section = state.hardware === 'rocm' ? '#amd-rocm' : state.hardware === 'npu' ? '#ascend-npu' : ''
+  return withBase('/get_started/installation.html' + section)
 })
-
-const prereqCommand = computed(() => {
-  if (usingVllmOffline.value) {
-    return `# Option A — Pull the prebuilt CUDA 13 image (amd64 + arm64):
-docker run --rm -it --gpus all --ipc=host \\
-  -v ~/.cache/huggingface:/root/.cache/huggingface \\
-  lmsysorg/specforge:v0.3.0
-
-# Option B — Install SpecForge from source (Python >= 3.11; .[data] adds openai client for data regen):
-git clone https://github.com/sgl-project/SpecForge.git && cd SpecForge
-uv pip install -e ".[data]"
-
-# On your capture host: stock vLLM with extract_hidden_states support (no Mooncake needed).`
-  }
-  const dmtpNote =
-    preset.value.algorithm === 'dmtp'
-      ? `\n# Note (DMTP): online/offline SGLang capture requires an SGLang build with --enable-return-mtp-hidden-states\n# (MTPHiddenCapturer, SGLang PR #50270 / sglang-dmtp). Offline .ckpt training works directly in v0.3.0.`
-      : ''
-  return `# Option A (Recommended · NVIDIA CUDA 13, multi-arch amd64 + arm64):
-# Pre-installs pinned SGLang (${catalog.meta.sglang_pinned_commit.slice(0, 10)}), SpecForge, capture plugin, and Mooncake.
-docker run --rm -it --gpus all --ipc=host \\
-  -v ~/.cache/huggingface:/root/.cache/huggingface \\
-  lmsysorg/specforge:v0.3.0
-
-# Option B — Source install (Python >= 3.11; .[data] adds openai client for data regeneration):
-git clone https://github.com/sgl-project/SpecForge.git && cd SpecForge
-uv pip install -e ".[data]"
-
-# In your SGLang capture environment (requires SGLang commit ${catalog.meta.sglang_pinned_commit.slice(0, 10)} / release/v1.0.0;
-# use --no-deps so SGLang's pinned dependencies stay intact):
-pip install --no-deps plugins/sglang-spec-capture
-pip install mooncake-transfer-engine-cuda13  # or mooncake-transfer-engine for CUDA 12${dmtpNote}`
-})
+const cudaDocker = computed(() =>
+  ['h200', 'b300'].includes(state.hardware) && !usingVllmOffline.value && preset.value.algorithm !== 'dmtp',
+)
+const prereqCommand = computed(() => `mkdir -p cache outputs benchmark_results hf &&
+docker run --rm -it --name specforge-cookbook --gpus all --ipc=host${state.mode === 'online_external' ? ' --network=host' : ''} \\
+  -v "$PWD/cache:/sgl-workspace/SpecForge/cache" \\
+  -v "$PWD/outputs:/sgl-workspace/SpecForge/outputs" \\
+  -v "$PWD/benchmark_results:/sgl-workspace/SpecForge/benchmark_results" \\
+  -v "$PWD/hf:/root/.cache/huggingface" -e HF_HOME=/root/.cache/huggingface \\
+  -w /sgl-workspace/SpecForge lmsysorg/specforge:v0.3.0 bash`)
 
 const adapterResult = computed(() =>
   generateCustomPresetYaml(adapterInput.value, adapterAlgo.value),
@@ -235,10 +198,38 @@ const presetSpecParts = computed(() => {
   ].filter(Boolean) as string[]
 })
 
+const targetPath = computed(() => effectiveTargetPath(preset.value, state.targetPathOverride, matchInfo.value))
 const effectiveDataPathDisplay = computed(() => effectiveDataPath(preset.value, state))
 
+const selectedVisible = computed(() => filteredPresets.value.some(p => p.id === state.presetId))
+const inputError = computed(() => {
+  if (!selectedVisible.value) return 'Choose a matching preset or clear the search to see commands.'
+  const path = /^(?!-)[a-zA-Z0-9_./+-]+$/
+  if (!path.test(targetPath.value) || !path.test(effectiveDataPathDisplay.value)) {
+    return 'Use paths with letters, digits, dots, slashes, underscores, plus signs or dashes.'
+  }
+  if (state.dataState === 'prompts_only' && (!effectiveDataPathDisplay.value.endsWith('.jsonl') ||
+      effectiveDataPathDisplay.value === './cache/dataset/prompts.jsonl')) {
+    return 'Use a separate .jsonl path for generated answers.'
+  }
+  if (state.lrOverride && (!/^\d*\.?\d+(e[+-]?\d+)?$/i.test(state.lrOverride) ||
+      !(Number(state.lrOverride) > 0) || !Number.isFinite(Number(state.lrOverride)))) {
+    return 'Enter a positive learning rate or clear the field to use the default.'
+  }
+  return ''
+})
+function isActiveScenario(sc: CuratedScenario) {
+  if (sc.preset_id !== preset.value.id) return false
+  const expected = scenarioState(sc, preset.value)
+  return (Object.keys(expected) as (keyof BuilderState)[]).every(key => state[key] === expected[key])
+}
+
+const showTcp = computed(() => state.mode === 'online_managed_local' &&
+  preset.value.configs.some(c => c.mode === state.mode && c.mooncake_protocol === 'rdma' &&
+    c.trainer_gpus + c.capture_gpus === state.gpus) && state.hardware === 'h200')
+
 function modeHasExactConfig(mode: PickerMode): boolean {
-  return findMatchedRunConfig(preset.value, mode, state.hardware, state.gpus).exact
+  return findMatchedRunConfig(preset.value, mode, state.hardware, state.gpus, state.preferTcp).exact
 }
 
 function showToast(msg: string) {
@@ -259,9 +250,9 @@ async function copyText(text: string, label = 'Copied to clipboard') {
     ta.value = text
     document.body.appendChild(ta)
     ta.select()
-    document.execCommand('copy')
+    const copied = document.execCommand('copy')
     ta.remove()
-    showToast(label)
+    showToast(copied ? label : 'Select the command and copy it manually.')
   }
 }
 
@@ -276,15 +267,15 @@ function downloadYaml(filename: string, content: string) {
 }
 
 function selectAlgorithm(algoId: string) {
+  presetFilter.value = ''
   state.algorithm = algoId
   const cands = catalog.presets.filter((p) => p.algorithm === algoId)
   if (cands.length && !cands.some((p) => p.id === state.presetId)) {
     state.presetId = cands[0].id
     state.targetPathOverride = ''
-    state.customDataPathEdited = false
     if (cands[0].available_modes.length) {
       const m = cands[0].available_modes[0]
-      state.mode = m.startsWith('offline') ? 'offline_colocated' : (m as PickerMode)
+      selectMode(m.startsWith('offline') ? 'offline_colocated' : (m as PickerMode))
     }
   }
 }
@@ -297,33 +288,29 @@ function onPresetChange(e: Event) {
   state.algorithm = chosen.algorithm
   if (catalog.algorithms[chosen.algorithm]?.tier !== 'production') state.showResearch = true
   state.targetPathOverride = ''
-  state.customDataPathEdited = false
+  presetFilter.value = ''
 }
 
 function selectMode(mode: PickerMode) {
   state.mode = mode
-  if (mode === 'online_managed_local' && state.gpus > 8) state.gpus = 8
-  if (mode === 'online_external' && state.gpus < 8) state.gpus = 16
+  if (mode !== 'online_external' && state.gpus > 8) state.gpus = 8
+  if (mode === 'offline_colocated' && state.dataState === 'pretokenized') state.dataState = 'ready'
 }
 
 function selectDataState(ds: DataState) {
   state.dataState = ds
-  if (ds === 'hf_example') state.customDataPathEdited = false
+  state.dataPath = defaults.dataPath
 }
 
 function applyScenario(sc: CuratedScenario) {
   const p = catalog.presets.find((x) => x.id === sc.preset_id)
   if (!p) return
-  state.algorithm = p.algorithm
-  state.presetId = p.id
-  state.mode = sc.mode
-  state.dataState = sc.data_state
-  state.customDataPathEdited = false
-  state.gpus = sc.gpus
-  state.avgLen = sc.avg_len
-  const idx = SAMPLE_BUCKETS.indexOf(sc.samples)
-  state.samplesIdx = idx >= 0 ? idx : 1
-  state.targetPathOverride = ''
+  Object.assign(state, scenarioState(sc, p))
+  presetFilter.value = ''
+  diskPanelOpen.value = false
+  activeTab.value = 'runbook'
+  yamlView.value = 'minimal'
+  syncUrlHash()
 }
 
 function loadFromCatalog(p: PresetEntry) {
@@ -331,10 +318,10 @@ function loadFromCatalog(p: PresetEntry) {
   state.algorithm = p.algorithm
   state.presetId = p.id
   state.targetPathOverride = ''
-  state.customDataPathEdited = false
+  presetFilter.value = ''
   if (p.available_modes.length) {
     const m = p.available_modes[0]
-    state.mode = m.startsWith('offline') ? 'offline_colocated' : (m as PickerMode)
+    selectMode(m.startsWith('offline') ? 'offline_colocated' : (m as PickerMode))
   }
   if (typeof document !== 'undefined') {
     document.getElementById('ob-recipe')?.scrollIntoView({ behavior: 'smooth' })
@@ -348,7 +335,6 @@ function onTargetInput(e: Event) {
 
 function onDataPathInput(e: Event) {
   state.dataPath = (e.target as HTMLInputElement).value
-  state.customDataPathEdited = true
 }
 
 function syncUrlHash() {
@@ -359,6 +345,8 @@ function syncUrlHash() {
     params.set('mode', state.mode)
     params.set('gpus', String(state.gpus))
     params.set('data', state.dataState)
+    if (state.offlineCaptureEngine === 'vllm') params.set('engine', 'vllm')
+    if (state.preferTcp) params.set('tcp', '1')
     if (!state.smokeMode) params.set('full', '1')
     if (state.hardware !== 'h200') params.set('hw', state.hardware)
     window.history.replaceState(null, '', `#${params.toString()}`)
@@ -396,6 +384,9 @@ onMounted(() => {
       if (ds && ['hf_example', 'prompts_only', 'ready', 'pretokenized'].includes(ds)) {
         state.dataState = ds
       }
+      selectMode(state.mode)
+      if (params.get('engine') === 'vllm') state.offlineCaptureEngine = 'vllm'
+      state.preferTcp = params.get('tcp') === '1'
       if (params.get('full') === '1') state.smokeMode = false
       const hw = params.get('hw') as HardwareChoice | null
       if (hw && ['h200', 'b300', 'rocm', 'npu'].includes(hw)) state.hardware = hw
@@ -406,7 +397,7 @@ onMounted(() => {
 })
 
 watch(
-  () => [state.presetId, state.mode, state.gpus, state.dataState, state.smokeMode, state.hardware],
+  () => [state.presetId, state.mode, state.gpus, state.dataState, state.smokeMode, state.hardware, state.preferTcp, state.offlineCaptureEngine],
   () => syncUrlHash(),
 )
 </script>
@@ -418,20 +409,21 @@ watch(
       <div class="ob-header-top">
         <div>
           <div class="ob-kicker">
-            SpecForge Cookbook · {{ catalog.meta.stats.presets }} presets ·
-            {{ catalog.meta.stats.run_configs }} verified configs
+            Advanced Cookbook · {{ catalog.meta.stats.presets }} presets ·
+            {{ catalog.meta.stats.run_configs }} checked-in configs
           </div>
-          <h1>Train a Speculative Decoding Draft Model</h1>
+          <h1>Advanced Cookbook</h1>
           <p class="ob-lead">
-            Pick an algorithm, model preset, and storage mode below to get the exact commands to go
-            from training data to SGLang serving and speedup benchmarks.
+            Customize a training recipe and inspect the generated commands.
+            <a :href="withBase('/onboarding.html')">First time? Train your first draft →</a>
           </p>
         </div>
         <div class="ob-header-actions">
-          <button class="ob-btn" type="button" @click="copyShareableLink">Copy link</button>
+          <button class="ob-btn" type="button" :disabled="!!inputError" @click="copyShareableLink">Copy link</button>
           <button
             class="ob-btn ob-btn-accent"
             type="button"
+            :disabled="!!inputError"
             @click="copyText(agentPrompt, 'Agent prompt copied')"
           >
             Copy for Agent
@@ -440,11 +432,9 @@ watch(
       </div>
 
       <div class="ob-how">
-        <strong>How SpecForge works:</strong> Your target model stays frozen. SpecForge runs it on
-        training conversations to capture internal hidden states, trains a small draft model to
-        guess upcoming tokens from those states, and exports a standalone checkpoint that SGLang
-        serves alongside your target model —
-        <strong>identical output quality, faster decoding</strong>.
+        <strong>Start with Smoke Test.</strong> Check the hardware split, data paths and loss before
+        switching to Full Training. A checked-in file records a configuration. Test it on your hardware
+        before drawing conclusions about speed or quality.
       </div>
 
       <div class="ob-quick-bar">
@@ -454,7 +444,7 @@ watch(
           :key="sc.id"
           type="button"
           class="ob-quick-pill"
-          :class="{ active: state.presetId === sc.preset_id && state.mode === sc.mode }"
+          :class="{ active: isActiveScenario(sc) }"
           @click="applyScenario(sc)"
         >
           {{ sc.short_label }}
@@ -514,9 +504,9 @@ watch(
         </div>
         <div class="ob-picker-content">
           <div class="ob-model-controls">
-            <select :value="state.presetId" aria-label="Target model preset" @change="onPresetChange">
-              <option v-if="!filteredPresets.length" disabled value="">
-                No matching preset — use Custom Model Adapter below
+            <select :value="selectedVisible ? state.presetId : ''" aria-label="Target model preset" @change="onPresetChange">
+              <option v-if="!selectedVisible" disabled value="">
+                {{ filteredPresets.length ? 'Choose a matching preset' : 'No matches. Try the custom model adapter.' }}
               </option>
               <option v-for="p in filteredPresets" :key="p.id" :value="p.id">
                 {{ p.model_label }}{{ p.is_mla ? ' · MLA' : p.is_moe ? ' · MoE' : ''
@@ -531,7 +521,7 @@ watch(
               aria-label="Search model presets"
             />
           </div>
-          <div class="ob-muted">
+          <div v-if="selectedVisible" class="ob-muted">
             {{ presetSpecParts.join(' · ') }} —
             <a :href="preset.github_url" target="_blank" rel="noopener">
               <code>{{ preset.path }}</code>
@@ -558,7 +548,7 @@ watch(
               @click="selectMode('online_managed_local')"
             >
               <span v-if="modeHasExactConfig('online_managed_local')" class="ob-dot ob-dot-ok" />
-              Online · Single Node <span class="ob-seg-meta">0 TB disk, 1 cmd</span>
+              Online · Single Node <span class="ob-seg-meta">Managed capture</span>
             </button>
             <button
               type="button"
@@ -567,7 +557,7 @@ watch(
               @click="selectMode('online_external')"
             >
               <span v-if="modeHasExactConfig('online_external')" class="ob-dot ob-dot-ok" />
-              Online · Multi-Node <span class="ob-seg-meta">0 TB disk, RDMA</span>
+              Online · Multi-Node <span class="ob-seg-meta">External capture</span>
             </button>
             <button
               type="button"
@@ -589,13 +579,13 @@ watch(
                 Exceeds typical NVMe — switch to Online
               </span>
               <span v-else-if="diskEst.totalGB > 300" class="ob-warn">Needs fast shared NVMe</span>
-              <span v-else class="ob-ok">Fits local NVMe</span>
+              <span v-else class="ob-ok">Check available space</span>
             </span>
             <span v-else>
               Hidden-state disk saved by Online mode ({{ diskEst.samples.toLocaleString() }} ×
               {{ diskEst.avgLen.toLocaleString() }} tok):
               <strong>{{ formatSize(diskEst.totalGB) }}</strong> —
-              <span class="ob-ok">0 TB written to disk</span>
+              <span class="ob-ok">Models, data and outputs still need disk space</span>
             </span>
             <button
               type="button"
@@ -664,6 +654,7 @@ watch(
               type="button"
               class="ob-seg-btn"
               :class="{ active: state.dataState === 'pretokenized' }"
+              :disabled="state.mode === 'offline_colocated'"
               @click="selectDataState('pretokenized')"
             >
               Pre-tokenized IDs
@@ -682,11 +673,23 @@ watch(
               type="button"
               class="ob-seg-btn"
               :class="{ active: state.gpus === n }"
-              :disabled="state.mode === 'online_managed_local' && n > 8"
+              :disabled="state.mode !== 'online_external' && n > 8"
               @click="state.gpus = n"
             >
               {{ n }} GPUs
             </button>
+          </div>
+          <div class="ob-muted">
+            Target <code>{{ targetPath }}</code>
+            <template v-if="state.mode !== 'offline_colocated'">
+              · {{ matchInfo.exact ? matchInfo.config?.mooncake_protocol || 'Platform default' : 'tcp' }}
+              <span v-if="matchInfo.exact && matchInfo.config?.rdma_devices" class="ob-warn">
+                · Requires {{ matchInfo.config.rdma_devices }}
+              </span>
+              <label v-if="showTcp">
+                <input v-model="state.preferTcp" type="checkbox" /> Use the 4+4 TCP config (BF16)
+              </label>
+            </template>
           </div>
         </div>
       </div>
@@ -700,16 +703,17 @@ watch(
             <input
               type="text"
               class="ob-mono"
-              :value="state.targetPathOverride || preset.target_model_path || ''"
+              :value="targetPath"
               @input="onTargetInput"
             />
           </div>
           <div>
-            <span class="ob-field-k">Dataset JSONL path</span>
+            <span class="ob-field-k">Training JSONL {{ state.dataState === 'hf_example' ? '(set by example)' : 'path' }}</span>
             <input
               type="text"
               class="ob-mono"
               :value="effectiveDataPathDisplay"
+              :readonly="state.dataState === 'hf_example'"
               @input="onDataPathInput"
             />
           </div>
@@ -734,17 +738,19 @@ watch(
       </details>
     </section>
 
+    <p v-if="inputError" role="alert" class="ob-warn">{{ inputError }}</p>
+    <template v-else>
     <!-- Status Strip -->
     <div class="ob-meta-strip">
       <div>
         <template v-if="preset.serving_status === 'research_only'">
           <span class="ob-dot ob-dot-err" /><span class="ob-err">Research only</span>
         </template>
-        <template v-else-if="matchInfo.exact">
-          <span class="ob-dot ob-dot-ok" /><span class="ob-ok">Verified repo recipe</span>
+        <template v-else-if="matchInfo.exact && !state.targetPathOverride && !state.lrOverride && state.lossChoice === 'default'">
+          <span class="ob-dot ob-dot-ok" /><span class="ob-ok">Checked-in config</span>
         </template>
         <template v-else>
-          <span class="ob-dot ob-dot-warn" /><span class="ob-warn">Synthesized from preset</span>
+          <span class="ob-dot ob-dot-warn" /><span class="ob-warn">Template</span>
         </template>
         <span v-if="matchInfo.reason"> — {{ matchInfo.reason }}</span>
       </div>
@@ -782,9 +788,21 @@ watch(
     </div>
 
     <!-- Mode-Aware Prerequisites Bar -->
-    <details class="ob-prereq">
-      <summary>{{ prereqSummary }}</summary>
-      <div class="ob-code-block" style="margin-top: 10px">
+    <details open class="ob-prereq">
+      <summary>Prepare your environment · {{ cudaDocker ? 'NVIDIA Docker' : 'Platform setup' }}</summary>
+      <p>
+        <a :href="platformLink">Install from source for {{ state.hardware === 'rocm' ? 'AMD ROCm' : state.hardware === 'npu' ? 'Ascend NPU' : 'CUDA' }} →</a>
+        <template v-if="usingVllmOffline"> Use a separate vLLM capture environment with extract_hidden_states support and shared storage.</template>
+        <template v-else-if="preset.algorithm === 'dmtp'"> DMTP capture requires an SGLang build supporting --enable-return-mtp-hidden-states.</template>
+        <template v-else-if="!cudaDocker"> Check accelerator-specific dependencies and adapt the template before running it.</template>
+      </p>
+      <p v-if="cudaDocker">
+        Run this once on the host. The current folder keeps the data, outputs, reports and Hugging Face cache.
+        Keep this shell open. For each extra terminal on the same machine, run
+        <code>docker exec -it specforge-cookbook bash</code> on the host.
+        <span v-if="state.mode === 'online_external'">Start a container on each host. Use host networking only on a trusted cluster.</span>
+      </p>
+      <div v-if="cudaDocker" class="ob-code-block" style="margin-top: 10px">
         <div class="ob-code-head">
           <span>bash · environment setup</span>
           <button
@@ -857,28 +875,7 @@ watch(
 
     <!-- TAB 1: Runbook -->
     <div v-if="activeTab === 'runbook'">
-      <div class="ob-step">
-        <div class="ob-step-head">
-          <h3>{{ runbook.step0.title }}</h3>
-          <span class="ob-step-tag">{{ runbook.step0.tag }}</span>
-        </div>
-        <p class="ob-step-desc" v-html="runbook.step0.note" />
-        <div class="ob-code-block">
-          <div class="ob-code-head">
-            <span>bash</span>
-            <button
-              type="button"
-              class="ob-copy-btn"
-              @click="copyText(runbook.step0.cmd, 'Command copied')"
-            >
-              Copy
-            </button>
-          </div>
-          <pre class="ob-pre">{{ runbook.step0.cmd }}</pre>
-        </div>
-      </div>
-
-      <div v-for="(blk, idx) in runbook.trainBlocks" :key="idx" class="ob-step">
+      <div v-for="(blk, idx) in runSteps" :key="idx" class="ob-step">
         <div class="ob-step-head">
           <h3>{{ blk.title }}</h3>
           <span class="ob-step-tag">{{ blk.tag }}</span>
@@ -903,46 +900,25 @@ watch(
             Stock vLLM
           </button>
         </div>
-        <div class="ob-code-block">
+        <div v-for="(part, n) in commandParts(blk.cmd)" :key="n" class="ob-code-block">
           <div class="ob-code-head">
-            <span>{{ blk.lang }}</span>
+            <span>{{ part.startsWith('# Terminal') ? part.split('\n')[0].slice(2) : blk.lang }}</span>
             <button
               type="button"
               class="ob-copy-btn"
-              @click="copyText(blk.cmd, 'Command copied')"
+              @click="copyText(part, 'Command copied')"
             >
               Copy
             </button>
           </div>
-          <pre class="ob-pre">{{ blk.cmd }}</pre>
+          <pre class="ob-pre">{{ part }}</pre>
         </div>
       </div>
 
       <div class="ob-step">
         <div class="ob-step-head">
-          <h3>{{ runbook.exportBlock.title }}</h3>
-          <span class="ob-step-tag">{{ runbook.exportBlock.tag }}</span>
-        </div>
-        <p class="ob-step-desc" v-html="runbook.exportBlock.note" />
-        <div class="ob-code-block">
-          <div class="ob-code-head">
-            <span>bash</span>
-            <button
-              type="button"
-              class="ob-copy-btn"
-              @click="copyText(runbook.exportBlock.cmd, 'Command copied')"
-            >
-              Copy
-            </button>
-          </div>
-          <pre class="ob-pre">{{ runbook.exportBlock.cmd }}</pre>
-        </div>
-      </div>
-
-      <div class="ob-step">
-        <div class="ob-step-head">
-          <h3>3. Serve in SGLang &amp; Benchmark Speedup</h3>
-          <span class="ob-step-tag">
+          <h3>3. Serve and compare throughput</h3>
+          <span class="ob-step-tag" v-if="!runbook.serveCmd.startsWith('# Switch')">
             {{ runbook.hasServeToggle && state.serveView === 'matrix' ? 'Auto-launches SGLang' : 'Manual server' }}
           </span>
         </div>
@@ -950,11 +926,12 @@ watch(
           <template v-if="runbook.hasServeToggle && state.serveView === 'matrix'">
             <code>specforge benchmark --config ...</code> launches SGLang automatically for baseline
             (target-only) and speculative configs, printing <code>tok/s</code>, acceptance length,
-            and accuracy.
+            and accuracy. Check for zero failures. Divide draft tok/s by baseline tok/s.
+            Below 1× means slower. A smoke test measures a short run and cannot predict production speed.
           </template>
-          <template v-else>
+          <template v-else-if="runbook.serveCmd.includes('# Terminal')">
             Launch SGLang with your exported draft in Terminal A, then benchmark throughput and
-            acceptance length in Terminal B.
+            acceptance length in Terminal B after the server is ready. Stop A with Ctrl+C when finished.
           </template>
         </p>
         <div v-if="runbook.hasServeToggle" class="ob-seg-row" style="margin-bottom: 8px">
@@ -975,26 +952,24 @@ watch(
             Manual SGLang Server + Bench
           </button>
         </div>
-        <div class="ob-code-block">
+        <div v-for="(part, n) in commandParts(runbook.serveCmd)" :key="n" class="ob-code-block">
           <div class="ob-code-head">
-            <span>bash</span>
+            <span>{{ part.startsWith('# Terminal') ? part.split('\n')[0].slice(2) : 'bash' }}</span>
             <button
               type="button"
               class="ob-copy-btn"
-              @click="copyText(runbook.serveCmd, 'Command copied')"
+              @click="copyText(part, 'Command copied')"
             >
               Copy
             </button>
           </div>
-          <pre class="ob-pre">{{ runbook.serveCmd }}</pre>
+          <pre class="ob-pre">{{ part }}</pre>
         </div>
       </div>
 
       <div class="ob-defaults-note">
-        <strong>Enabled by default (no extra YAML needed):</strong> FSDP2 runtime, fused Triton
-        CE/L1 head<template v-if="preset.has_conv || preset.algorithm === 'dflash2'">, Triton grouped conv, strict DFlash2 selector</template>,
-        Liger kernels, chunked checkpointed loss, global-token-normalized gradient accumulation,
-        post-norm capture, and FP32 master/optimizer + per-rank RNG resume.
+        Check the generated commands before executing. Smoke Test limits training steps.
+        Data preparation, model downloads and feature capture can still consume significant time and storage.
       </div>
     </div>
 
@@ -1008,7 +983,7 @@ watch(
             :class="{ active: yamlView === 'minimal' }"
             @click="yamlView = 'minimal'"
           >
-            Minimal Config (~22 lines)
+            Run template
           </button>
           <button
             type="button"
@@ -1052,9 +1027,8 @@ watch(
         <pre class="ob-pre">{{ displayedYaml.content }}</pre>
       </div>
       <div class="ob-defaults-note">
-        <strong>Runtime defaults omitted for brevity:</strong> FSDP2, fused Triton CE/L1 head,
-        Liger, chunked loss, global-token-normalized gradient accumulation, and FP32
-        master/optimizer resume are active automatically.
+        The checked-in YAML is the original file and can include a full training schedule.
+        Use the Runbook for the selected limits and fresh run directories.
       </div>
     </div>
 
@@ -1064,7 +1038,7 @@ watch(
         <div>
           <h4>First 50–100 Steps Sanity Check</h4>
           <ul>
-            <li>Loss should drop cleanly within 50 steps (e.g., DFlash/DSpark CE drops from ~8–10 to ~2–3 on on-policy data).</li>
+            <li>Check that loss stays finite and inspect the trend. Its scale depends on the recipe.</li>
             <li>If loss is flat or NaN, verify <code>chat_template</code> alignment or pass pre-tokenized <code>input_ids + loss_mask</code> JSONL.</li>
             <li>SpecForge fails fast on non-finite gradient norms before modifying optimizer state.</li>
             <li>Always evaluate with <code>specforge benchmark</code> on held-out prompts rather than training loss alone.</li>
@@ -1076,7 +1050,7 @@ watch(
             <li><strong>Acceptance length &lt; 2.0:</strong> Usually off-policy responses (human/GPT-4 text). Regenerate with your target model.</li>
             <li><strong>Capture server OOM:</strong> Lower <code>mem_fraction_static</code> (0.4–0.5) or raise capture <code>tp_size</code>.</li>
             <li><strong>Trainer OOM:</strong> Lower <code>training.batch_size</code> (preserve effective batch via grad accum) or reduce <code>loss.execution.chunk_size</code>.</li>
-            <li><strong>Restarting after a failed online run:</strong> Use a fresh <code>output_dir</code> and restart <code>mooncake_master</code> (or override <code>deployment.disaggregated.store_id=&lt;new-id&gt;</code>) to avoid stale-key <code>get_into failed</code> errors. Keep identical <code>mooncake-transfer-engine</code> versions across master, capture, and trainer.</li>
+            <li><strong>Restarting after a failed online run:</strong> Use fresh output, control and consumer-state directories and restart <code>mooncake_master</code> (or override <code>deployment.disaggregated.store_id=&lt;new-id&gt;</code>) to avoid stale-key <code>get_into failed</code> errors. Keep identical <code>mooncake-transfer-engine</code> versions across master, capture, and trainer.</li>
           </ul>
         </div>
       </div>
@@ -1098,28 +1072,28 @@ watch(
               <td>Dense 4B–8B</td>
               <td>1× 8-GPU node</td>
               <td>1× TP1 capture + DP7 trainer (<code>managed-local</code>)</td>
-              <td>Local TCP / RDMA</td>
+              <td>TCP</td>
               <td><code>managed-local/qwen3-8b-dflash-1server-dp7.yaml</code></td>
             </tr>
             <tr>
               <td>Dense 27B–32B</td>
               <td>1× 8-GPU node</td>
               <td>4× TP1 capture + DP4 trainer (or 5+3 on H200 FP8)</td>
-              <td>RDMA loopback / NVLink</td>
+              <td>TCP or RDMA on the H200 recipe</td>
               <td><code>managed-local/qwen3.8-27b-dflash2-4server-dp4.yaml</code></td>
             </tr>
             <tr>
               <td>Dense 70B / Medium MoE</td>
               <td>2× 8-GPU nodes</td>
               <td>Node 0 capture (TP2/TP4) + Node 1 DP8 trainer</td>
-              <td>Strict RDMA / GPUDirect</td>
+              <td>Check the reference transport</td>
               <td><code>external/qwen3.8-27b-dflash2.yaml</code></td>
             </tr>
             <tr>
               <td>Frontier MoE / MLA (120B–671B)</td>
               <td>2–4× 8-GPU nodes</td>
               <td>1–2 capture nodes (TP8/EP) + 1–2 trainer nodes</td>
-              <td>GPUDirect RDMA / GB300 NVLink</td>
+              <td>TCP example</td>
               <td><code>external/deepseek-v4-flash-dspark.yaml</code></td>
             </tr>
           </tbody>
@@ -1147,6 +1121,8 @@ watch(
         <pre class="ob-pre ob-wrap">{{ agentPrompt }}</pre>
       </div>
     </div>
+
+    </template>
 
     <!-- Production Architecture -->
     <section id="ob-architecture" class="ob-section">
@@ -1355,7 +1331,7 @@ watch(
           </select>
           <select v-model="catServing" aria-label="Filter by serving status">
             <option value="all">All serving status</option>
-            <option value="sglang_verified">SGLang verified</option>
+            <option value="sglang">SGLang export</option>
             <option value="native_merge">Native MTP</option>
             <option value="research_only">Research only</option>
           </select>
@@ -1398,7 +1374,7 @@ watch(
                 }}
               </td>
               <td style="white-space: nowrap">
-                <template v-if="p.serving_status === 'sglang_verified'">
+                <template v-if="p.serving_status === 'sglang'">
                   <span class="ob-dot ob-dot-ok" />SGLang
                 </template>
                 <template v-else-if="p.serving_status === 'native_merge'">Native MTP</template>

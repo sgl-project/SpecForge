@@ -92,7 +92,7 @@ const p = (path: string) => withBase(path + '.html')
             draft models. Train once, export once, serve at speed.
           </p>
           <div class="sf-actions">
-            <a class="sf-btn sf-btn-brand" :href="p('/onboarding')">Onboarding Cookbook <span aria-hidden="true">→</span></a>
+            <a class="sf-btn sf-btn-brand" :href="p('/onboarding')">Train your first draft <span aria-hidden="true">→</span></a>
             <a class="sf-btn sf-btn-alt" :href="p('/specbundle')">Browse SpecBundle</a>
           </div>
         </div>
