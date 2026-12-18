@@ -439,9 +439,11 @@ separate `loss_execution`, old top-level loss flags, and loss coefficients in
 `loss.fused` has three settings. Unset (auto) uses an optimized implementation
 wherever one applies. Unsupported devices, dtypes and missing optional kernels
 use the reference formula. On Ascend, Triton Ascend supports FP16/BF16/FP32
-`ce` and `ce_l1` for reduced token losses without top-k candidates. `true`
-requires optimized execution and raises where a categorical loss cannot be
-optimized. `false` always evaluates the reference. The implementations chosen for
+`ce` and `ce_l1`; when top-k candidates are requested (such as DFlash2 or
+DSpine), native `torch.topk` selects candidates and Triton fuses only their
+backward gradients with CE and teacher L1. `true` requires optimized execution
+and raises where a categorical loss cannot be optimized. `false` always
+evaluates the reference. The implementations chosen for
 each loss group are logged once and recorded for resume. On resume an unset
 `fused` takes the setting the checkpoint recorded, so a run written with the
 reference formulas (including every checkpoint from before the auto setting

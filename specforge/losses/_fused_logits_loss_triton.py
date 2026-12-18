@@ -4,6 +4,8 @@ The public loss contract, validation and eager reference live in fused.py.
 This module is imported lazily only when the fused CE/L1 backend is selected.
 """
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -12,35 +14,60 @@ from .fused import _calculate_settings
 
 MAX_FUSED_TOP_K = 64
 _MAX_NPU_GRID = 65535
+_MIN_NPU_TOPK_BLOCK = 16
 
 
 def _launch_rows(kernel, grid, logits, *args, **kwargs):
     """Split large Ascend grids along rows without copying the vocabulary."""
     rows = grid[0]
-    if logits.device.type != "npu" or rows <= _MAX_NPU_GRID:
+    tiles = math.prod(grid[1:])
+    if logits.device.type != "npu" or rows * tiles <= _MAX_NPU_GRID:
         kernel[grid](logits, *args, **kwargs)
         return
+    if tiles > _MAX_NPU_GRID:
+        raise ValueError(
+            f"Ascend grid non-row dimensions {tiles} exceed {_MAX_NPU_GRID}"
+        )
 
-    # Ascend limits the grid to 65535 programs. Every tensor argument starts
-    # at the same logical row as the logits.
-    for start in range(0, rows, _MAX_NPU_GRID):
-        size = min(_MAX_NPU_GRID, rows - start)
+    # Ascend limits the product of the grid dimensions to 65535 programs.
+    # Every tensor argument starts at the same logical row as the logits.
+    chunk = _MAX_NPU_GRID // tiles
+    for start in range(0, rows, chunk):
+        size = min(chunk, rows - start)
         buffers = [x[start:] if isinstance(x, torch.Tensor) else x for x in args]
         kernel[(size, *grid[1:])](logits[start:], *buffers, **kwargs)
 
 
-def _statistics(logits, targets, top_k=0, *, layout=None):
+def _stats_top_k(logits, top_k):
+    # Ascend uses native top-k and shares the same statistics layout with the
+    # teacher, independent of how many candidates the selector requests.
+    return top_k if logits.device.type == "cuda" and top_k <= MAX_FUSED_TOP_K else 0
+
+
+def _statistics(
+    logits, targets, top_k=0, *, layout=None, row_max=None, inv_exp_sum=None
+):
     rows = logits.shape[0]
     lse = torch.empty(rows, device=logits.device, dtype=torch.float32)
     target = torch.empty_like(lse)
     top1 = torch.empty_like(lse)
     ids = torch.empty(rows, device=logits.device, dtype=torch.long)
-    fused_k = top_k if top_k <= MAX_FUSED_TOP_K else 0
+    fused_k = _stats_top_k(logits, top_k)
     topv = torch.empty(rows, fused_k, device=logits.device, dtype=torch.float32)
     topi = torch.empty(rows, fused_k, device=logits.device, dtype=torch.long)
     if rows:
         _launch_stats(
-            logits, targets, lse, target, ids, topv, topi, top1, layout=layout
+            logits,
+            targets,
+            lse,
+            target,
+            ids,
+            topv,
+            topi,
+            top1,
+            layout=layout,
+            row_max=row_max,
+            inv_exp_sum=inv_exp_sum,
         )
     if fused_k != top_k:
         topv, topi = torch.topk(logits, top_k, dim=-1)
@@ -52,7 +79,7 @@ class _FusedCEL1Loss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, logits, targets, teacher, top_k, teacher_l1_grad=True):
         rows, vocab = logits.shape
-        fused_k = top_k if top_k <= MAX_FUSED_TOP_K else 0
+        fused_k = _stats_top_k(logits, top_k)
         # Share the exact tile/split/warp reduction between draft and teacher
         # logits when top-k narrows draft tiles so identical inputs give 0 L1.
         layout = (
@@ -60,13 +87,29 @@ class _FusedCEL1Loss(torch.autograd.Function):
             if rows and teacher is not None and fused_k > 0
             else None
         )
+        # Keep (row_max, inv_exp_sum) alongside lse so L1 and backward compute
+        # exp(x - row_max) * inv_exp_sum without losing mantissa bits to log(V).
+        row_max = torch.empty(rows, device=logits.device, dtype=torch.float32)
+        inv_exp_sum = torch.empty_like(row_max)
         lse, target, ids, top1, topv, topi = _statistics(
-            logits, targets, top_k, layout=layout
+            logits,
+            targets,
+            top_k,
+            layout=layout,
+            row_max=row_max,
+            inv_exp_sum=inv_exp_sum,
         )
-        teacher_lse = teacher_ids = teacher_top1 = l1_dot = l1 = None
+        teacher_row_max = teacher_inv_exp_sum = None
+        teacher_ids = teacher_top1 = l1_dot = l1 = None
         if teacher is not None:
-            teacher_lse, _, teacher_ids, teacher_top1, _, _ = _statistics(
-                teacher, targets, layout=layout
+            teacher_row_max = torch.empty_like(row_max)
+            teacher_inv_exp_sum = torch.empty_like(row_max)
+            _, _, teacher_ids, teacher_top1, _, _ = _statistics(
+                teacher,
+                targets,
+                layout=layout,
+                row_max=teacher_row_max,
+                inv_exp_sum=teacher_inv_exp_sum,
             )
             tiles = triton.cdiv(vocab, 4096)
             partial = torch.empty(
@@ -81,8 +124,10 @@ class _FusedCEL1Loss(torch.autograd.Function):
                     (rows, 1 if row_loop else tiles),
                     logits,
                     teacher,
-                    lse,
-                    teacher_lse,
+                    row_max,
+                    inv_exp_sum,
+                    teacher_row_max,
+                    teacher_inv_exp_sum,
                     # Offset by row and keep the full stride between planes.
                     partial.flatten(0, 1),
                     vocab,
@@ -90,14 +135,27 @@ class _FusedCEL1Loss(torch.autograd.Function):
                     TILES=tiles,
                     ROW_LOOP=row_loop,
                     BLOCK=4096,
+                    # Round both probabilities before subtracting. Fusing one
+                    # multiply into p - q can give nonzero L1 for identical logits.
+                    **({} if row_loop else {"enable_fp_fusion": False}),
                 )
             l1, l1_dot = partial.sum(-1).unbind(0)
         if teacher_l1_grad:
             ctx.save_for_backward(
-                logits, targets, lse, teacher, teacher_lse, l1_dot, topi
+                logits,
+                targets,
+                row_max,
+                inv_exp_sum,
+                teacher,
+                teacher_row_max,
+                teacher_inv_exp_sum,
+                l1_dot,
+                topi,
             )
         else:
-            ctx.save_for_backward(logits, targets, lse, None, None, None, topi)
+            ctx.save_for_backward(
+                logits, targets, row_max, inv_exp_sum, None, None, None, None, topi
+            )
         ctx.set_materialize_grads(False)
         diagnostics = [topi, ids, top1]
         if teacher is not None:
@@ -111,8 +169,18 @@ class _FusedCEL1Loss(torch.autograd.Function):
     def backward(ctx, grad_ce, grad_l1, grad_topv, *_diagnostics):
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None
-        logits, targets, lse, teacher, teacher_lse, l1_dot, topi = ctx.saved_tensors
-        grad_ce = torch.zeros_like(lse) if grad_ce is None else grad_ce.contiguous()
+        (
+            logits,
+            targets,
+            row_max,
+            inv_exp_sum,
+            teacher,
+            teacher_row_max,
+            teacher_inv_exp_sum,
+            l1_dot,
+            topi,
+        ) = ctx.saved_tensors
+        grad_ce = torch.zeros_like(row_max) if grad_ce is None else grad_ce.contiguous()
         has_l1 = teacher is not None and grad_l1 is not None
         grad_l1 = None if grad_l1 is None else grad_l1.contiguous()
         grad_logits = torch.empty_like(logits)
@@ -130,10 +198,12 @@ class _FusedCEL1Loss(torch.autograd.Function):
                 logits,
                 grad_logits,
                 targets,
-                lse,
+                row_max,
+                inv_exp_sum,
                 grad_ce,
                 teacher,
-                teacher_lse,
+                teacher_row_max,
+                teacher_inv_exp_sum,
                 l1_dot,
                 grad_l1,
                 vocab,
@@ -143,21 +213,34 @@ class _FusedCEL1Loss(torch.autograd.Function):
                 num_warps=warps,
             )
             if grad_topv is not None and topi.shape[-1]:
-                _topk_grad_kernel[(rows,)](
+                top_k = topi.shape[-1]
+                block = triton.next_power_of_2(top_k)
+                if logits.device.type == "npu":
+                    # Avoid scalar indirect stores in Triton Ascend and bound
+                    # candidate tiles for large vocabularies.
+                    block = max(
+                        _MIN_NPU_TOPK_BLOCK,
+                        _calculate_settings(top_k, logits.device)[0],
+                    )
+                _launch_rows(
+                    _topk_grad_kernel,
+                    (rows, triton.cdiv(top_k, block)),
                     logits,
                     grad_logits,
                     targets,
-                    lse,
+                    row_max,
+                    inv_exp_sum,
                     grad_ce,
                     teacher,
-                    teacher_lse,
+                    teacher_row_max,
+                    teacher_inv_exp_sum,
                     l1_dot,
                     grad_l1,
                     topi,
                     grad_topv.contiguous(),
                     vocab,
-                    topi.shape[-1],
-                    BLOCK=triton.next_power_of_2(topi.shape[-1]),
+                    top_k,
+                    BLOCK=block,
                     HAS_L1=has_l1,
                 )
         return grad_logits, None, None, None, None
@@ -167,8 +250,10 @@ class _FusedCEL1Loss(torch.autograd.Function):
 def _l1_stats_kernel(
     logits,
     teacher,
-    lse,
-    teacher_lse,
+    row_max,
+    inv_exp_sum,
+    teacher_row_max,
+    teacher_inv_exp_sum,
     partial,
     vocab,
     plane,
@@ -177,21 +262,31 @@ def _l1_stats_kernel(
     ROW_LOOP: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
+    rm = tl.load(row_max + row)
+    inv_es = tl.load(inv_exp_sum + row)
+    trm = tl.load(teacher_row_max + row)
+    tinv_es = tl.load(teacher_inv_exp_sum + row)
     count = tl.cdiv(vocab, BLOCK) if ROW_LOOP else 1
     for i in range(count):
         tile = tl.program_id(1) + i
         cols = tile * BLOCK + tl.arange(0, BLOCK)
-        p = tl.exp(
-            tl.load(logits + row * vocab + cols, cols < vocab, other=float("-inf")).to(
-                tl.float32
+        p = (
+            tl.exp(
+                tl.load(
+                    logits + row * vocab + cols, cols < vocab, other=float("-inf")
+                ).to(tl.float32)
+                - rm
             )
-            - tl.load(lse + row)
+            * inv_es
         )
-        q = tl.exp(
-            tl.load(teacher + row * vocab + cols, cols < vocab, other=float("-inf")).to(
-                tl.float32
+        q = (
+            tl.exp(
+                tl.load(
+                    teacher + row * vocab + cols, cols < vocab, other=float("-inf")
+                ).to(tl.float32)
+                - trm
             )
-            - tl.load(teacher_lse + row)
+            * tinv_es
         )
         sign = (p > q).to(tl.float32) - (p < q).to(tl.float32)
         tl.store(partial + row * TILES + tile, tl.sum(tl.abs(p - q), 0))
@@ -201,13 +296,15 @@ def _l1_stats_kernel(
 @triton.jit
 def _loss_gradient(
     logits,
-    targets,
-    lse,
-    grad_ce,
+    target_val,
+    row_max_val,
+    inv_exp_sum_val,
+    grad_ce_val,
     teacher,
-    teacher_lse,
-    l1_dot,
-    grad_l1,
+    teacher_row_max_val,
+    teacher_inv_exp_sum_val,
+    l1_dot_val,
+    grad_l1_val,
     row,
     cols,
     mask,
@@ -215,18 +312,16 @@ def _loss_gradient(
     HAS_L1: tl.constexpr,
 ):
     x = tl.load(logits + row * vocab + cols, mask, other=float("-inf")).to(tl.float32)
-    p = tl.exp(x - tl.load(lse + row))
-    grad = tl.load(grad_ce + row) * (
-        p - (cols == tl.load(targets + row)).to(tl.float32)
-    )
+    p = tl.exp(x - row_max_val) * inv_exp_sum_val
+    grad = grad_ce_val * (p - (cols == target_val).to(tl.float32))
     if HAS_L1:
         y = tl.load(teacher + row * vocab + cols, mask, other=float("-inf")).to(
             tl.float32
         )
-        q = tl.exp(y - tl.load(teacher_lse + row))
+        q = tl.exp(y - teacher_row_max_val) * teacher_inv_exp_sum_val
         sign = (p > q).to(tl.float32) - (p < q).to(tl.float32)
         # d sum|p-q| / dx_i = p_i * (sign_i - sum_j p_j * sign_j).
-        grad += tl.load(grad_l1 + row) * p * (sign - tl.load(l1_dot + row))
+        grad += grad_l1_val * p * (sign - l1_dot_val)
     return grad
 
 
@@ -235,10 +330,12 @@ def _logits_grad_kernel(
     logits,
     grad_logits,
     targets,
-    lse,
+    row_max,
+    inv_exp_sum,
     grad_ce,
     teacher,
-    teacher_lse,
+    teacher_row_max,
+    teacher_inv_exp_sum,
     l1_dot,
     grad_l1,
     vocab,
@@ -247,19 +344,34 @@ def _logits_grad_kernel(
     ROW_LOOP: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
+    target_val = tl.load(targets + row)
+    row_max_val = tl.load(row_max + row)
+    inv_exp_sum_val = tl.load(inv_exp_sum + row)
+    grad_ce_val = tl.load(grad_ce + row)
+    teacher_row_max_val = 0.0
+    teacher_inv_exp_sum_val = 0.0
+    l1_dot_val = 0.0
+    grad_l1_val = 0.0
+    if HAS_L1:
+        teacher_row_max_val = tl.load(teacher_row_max + row)
+        teacher_inv_exp_sum_val = tl.load(teacher_inv_exp_sum + row)
+        l1_dot_val = tl.load(l1_dot + row)
+        grad_l1_val = tl.load(grad_l1 + row)
     count = tl.cdiv(vocab, BLOCK) if ROW_LOOP else 1
     for i in range(count):
         tile = tl.program_id(1) + i
         cols = tile * BLOCK + tl.arange(0, BLOCK)
         grad = _loss_gradient(
             logits,
-            targets,
-            lse,
-            grad_ce,
+            target_val,
+            row_max_val,
+            inv_exp_sum_val,
+            grad_ce_val,
             teacher,
-            teacher_lse,
-            l1_dot,
-            grad_l1,
+            teacher_row_max_val,
+            teacher_inv_exp_sum_val,
+            l1_dot_val,
+            grad_l1_val,
             row,
             cols,
             cols < vocab,
@@ -274,10 +386,12 @@ def _topk_grad_kernel(
     logits,
     grad_logits,
     targets,
-    lse,
+    row_max,
+    inv_exp_sum,
     grad_ce,
     teacher,
-    teacher_lse,
+    teacher_row_max,
+    teacher_inv_exp_sum,
     l1_dot,
     grad_l1,
     topi,
@@ -288,17 +402,32 @@ def _topk_grad_kernel(
     HAS_L1: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    k = tl.arange(0, BLOCK)
+    target_val = tl.load(targets + row)
+    row_max_val = tl.load(row_max + row)
+    inv_exp_sum_val = tl.load(inv_exp_sum + row)
+    grad_ce_val = tl.load(grad_ce + row)
+    teacher_row_max_val = 0.0
+    teacher_inv_exp_sum_val = 0.0
+    l1_dot_val = 0.0
+    grad_l1_val = 0.0
+    if HAS_L1:
+        teacher_row_max_val = tl.load(teacher_row_max + row)
+        teacher_inv_exp_sum_val = tl.load(teacher_inv_exp_sum + row)
+        l1_dot_val = tl.load(l1_dot + row)
+        grad_l1_val = tl.load(grad_l1 + row)
+    k = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     cols = tl.load(topi + row * top_k + k, k < top_k, other=0)
     grad = _loss_gradient(
         logits,
-        targets,
-        lse,
-        grad_ce,
+        target_val,
+        row_max_val,
+        inv_exp_sum_val,
+        grad_ce_val,
         teacher,
-        teacher_lse,
-        l1_dot,
-        grad_l1,
+        teacher_row_max_val,
+        teacher_inv_exp_sum_val,
+        l1_dot_val,
+        grad_l1_val,
         row,
         cols,
         k < top_k,
@@ -365,11 +494,17 @@ def _launch_stats(
     top1=None,
     *,
     layout=None,
+    row_max=None,
+    inv_exp_sum=None,
 ):
     """Write each row's FP32 log-sum-exp, target logit, argmax, and top-k."""
     num_rows, vocab_size = logits.shape
     if top1 is None:
         top1 = torch.empty_like(lse)
+    if row_max is None:
+        row_max = torch.empty_like(lse)
+    if inv_exp_sum is None:
+        inv_exp_sum = torch.empty_like(lse)
     top_k = topk_ids.shape[-1]
     if logits.device.type == "npu":
         # Use the same on-chip tile limit as the distillation kernels. CUDA
@@ -426,6 +561,8 @@ def _launch_stats(
         partial_topk_values,
         partial_topk_ids,
         lse,
+        row_max,
+        inv_exp_sum,
         target_logit,
         argmax_ids,
         topk_values,
@@ -549,6 +686,8 @@ def _logits_combine_stats_kernel(
     partial_topk_values_ptr,
     partial_topk_ids_ptr,
     lse_ptr,
+    row_max_ptr,
+    inv_exp_sum_ptr,
     target_logit_ptr,
     argmax_ptr,
     topk_values_ptr,
@@ -606,8 +745,11 @@ def _logits_combine_stats_kernel(
         mask=target_in_bounds,
         other=float("nan"),
     ).to(tl.float32)
-    tl.store(top1_ptr + row, 1.0 / exp_sum)
+    inv_exp_sum = 1.0 / exp_sum
+    tl.store(top1_ptr + row, inv_exp_sum)
     tl.store(lse_ptr + row, row_max + tl.log(exp_sum))
+    tl.store(row_max_ptr + row, row_max)
+    tl.store(inv_exp_sum_ptr + row, inv_exp_sum)
     tl.store(target_logit_ptr + row, target_logit)
     tl.store(argmax_ptr + row, argmax.to(tl.int64))
 
