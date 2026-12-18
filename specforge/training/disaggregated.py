@@ -152,7 +152,11 @@ def _env(name: str) -> str:
 
 
 def _mooncake_store(cfg: Config, *, retain_on_release: bool = False):
-    from specforge.config.schema import validate_receive_buffers
+    from specforge.config.schema import (
+        ARENA_PROTOCOLS,
+        MOONCAKE_PROTOCOLS,
+        validate_receive_buffers,
+    )
     from specforge.runtime.data_plane.disaggregated import AuthPolicy
     from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
 
@@ -165,14 +169,19 @@ def _mooncake_store(cfg: Config, *, retain_on_release: bool = False):
     }
     if os.environ.get("DISAGG_RECEIVE_BUFFERS"):
         receive_kwargs["receive_buffers"] = os.environ["DISAGG_RECEIVE_BUFFERS"]
+    if protocol not in MOONCAKE_PROTOCOLS:
+        raise ValueError(
+            f"unsupported MOONCAKE_PROTOCOL {protocol!r}; "
+            f"expected one of {MOONCAKE_PROTOCOLS}"
+        )
     validate_receive_buffers(receive_kwargs["receive_buffers"], protocol)
-    if protocol == "nvlink":
-        # Currently only online NVLink capture uses the arena: objects stay on
-        # the capture servers and there is no store to join.
+    if protocol in ARENA_PROTOCOLS:
         from specforge.runtime.data_plane.mooncake_arena import ArenaObjectClient
 
         store_kwargs: Dict[str, Any] = {
-            "store": ArenaObjectClient(local_hostname=local_hostname),
+            "store": ArenaObjectClient(
+                local_hostname=local_hostname, protocol=protocol
+            ),
             "close_store": True,
         }
     else:

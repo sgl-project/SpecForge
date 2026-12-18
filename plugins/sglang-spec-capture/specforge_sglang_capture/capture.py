@@ -23,7 +23,7 @@ Per scheduler process, on the attention-TP writer rank:
    ``last_hidden_states``.
 2. ``CaptureDeviceOutput.copy_to_host`` copies them to pinned host memory with
    the generation result, or keeps device tensors for device publication (RDMA,
-   or the NVLink arena under ``MOONCAKE_PROTOCOL=nvlink``).
+   or the NVLink arena under ``MOONCAKE_PROTOCOL=nvlink`` or ``nvlink_intra``).
 3. ``CaptureHostOutput.consume`` publishes single-forward prefills directly and
    assembles contiguous chunked-prefill slices per request until the full prompt
    is captured, then passes each finished request's completion to
@@ -1018,9 +1018,12 @@ def install(scheduler) -> CaptureRuntime:
     model_runner.forward_observer = runtime.observer
     scheduler.output_streamer.spec_capture_results = runtime.results
     scheduler._specforge_capture_runtime = runtime
+    publication = "device" if runtime.gpu_put else "host"
+    if nvlink:
+        publication = os.environ["MOONCAKE_PROTOCOL"]
     logger.info(
         "SpecForge spec capture enabled (%s publication, writer=%s, chunked_prefill_size=%s)",
-        "nvlink" if nvlink else "device" if runtime.gpu_put else "host",
+        publication,
         runtime.is_writer,
         chunked_prefill_size,
     )
@@ -1034,7 +1037,7 @@ def install(scheduler) -> CaptureRuntime:
             "(chunked_prefill_size=%s); assembled prompt tensors stay in GPU HBM "
             "across chunks (set SGLANG_SPEC_CAPTURE_GPU_PUT=0 on RDMA to stage "
             "in host RAM)",
-            "nvlink" if nvlink else "device",
+            publication,
             chunked_prefill_size,
         )
     return runtime

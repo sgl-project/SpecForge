@@ -9,11 +9,9 @@
 """Mooncake object API for captures kept in a capture server's arena.
 
 A capture server can keep feature objects in an arena it owns instead of the
-Mooncake store. Currently only online NVLink capture (``MOONCAKE_PROTOCOL=
-nvlink``) uses the arena: Mooncake's NVLink transport can only export fabric
-memory, and the store cannot place objects there. The server returns each
-object's address, which :class:`SGLangServerCaptureAdapter` stores in
-``SampleRef.metadata``.
+Mooncake store. Multi-node NVLink uses fabric allocations, and intra-node
+NVLink uses CUDA IPC. The server returns each object's address, which
+:class:`SGLangServerCaptureAdapter` stores in ``SampleRef.metadata``.
 
 :class:`ArenaObjectClient` implements the part of the Mooncake store API that
 :class:`MooncakeFeatureStore` uses, so the store's lifecycle (generations,
@@ -30,12 +28,14 @@ copies left by a lost response followed by a retry on another server.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import socket
 import threading
 from typing import Any, Dict, Iterable, List, Set, Tuple
 
+from specforge.config.schema import validate_arena_transport_env
 from specforge.runtime.data_plane.mooncake_store import MOONCAKE_OBJECT_NOT_FOUND
 
 #: Ref metadata: session, read addresses, and all attempted control endpoints.
@@ -46,8 +46,9 @@ _CONNECT_TIMEOUT_S = 30.0
 class ArenaObjectClient:
     """Mooncake store API backed by reads from capture-server arenas."""
 
-    def __init__(self, *, local_hostname: str) -> None:
+    def __init__(self, *, local_hostname: str, protocol: str = "nvlink") -> None:
         self._local_hostname = local_hostname
+        self._protocol = protocol
         self._engine = None
         # key -> (transfer-engine session, device address, control endpoint)
         self._objects: Dict[str, Tuple[str, int, str]] = {}
@@ -186,22 +187,24 @@ class ArenaObjectClient:
     def _transfer_engine(self):
         with self._lock:
             if self._engine is None:
-                # Currently only online NVLink capture uses the arena.
-                from mooncake import engine as mooncake_engine
+                protocol = self._protocol
+                validate_arena_transport_env(
+                    protocol, os.environ, error_cls=RuntimeError
+                )
+                mooncake_engine = importlib.import_module("mooncake.engine")
 
-                if not getattr(mooncake_engine, "SUPPORT_MNNVL", False):
+                supported, build_flag = (
+                    (mooncake_engine.SUPPORT_INTRA_NVLINK, "USE_INTRA_NVLINK")
+                    if protocol == "nvlink_intra"
+                    else (mooncake_engine.SUPPORT_MNNVL, "USE_MNNVL")
+                )
+                if not supported:
                     raise RuntimeError(
-                        "MOONCAKE_PROTOCOL=nvlink needs a Mooncake build with "
-                        "USE_MNNVL (the aarch64 CUDA wheels)"
-                    )
-                if os.environ.get("MC_FORCE_MNNVL") is None:
-                    raise RuntimeError(
-                        "MOONCAKE_PROTOCOL=nvlink needs MC_FORCE_MNNVL so Mooncake "
-                        "selects NVLink over the RDMA NICs"
+                        f"MOONCAKE_PROTOCOL={protocol} needs a Mooncake build with {build_flag}"
                     )
                 engine = mooncake_engine.TransferEngine()
                 rc = engine.initialize(
-                    self._local_hostname, "P2PHANDSHAKE", "nvlink", ""
+                    self._local_hostname, "P2PHANDSHAKE", protocol, ""
                 )
                 if int(rc) != 0:
                     raise RuntimeError(f"Mooncake NVLink transfer engine failed ({rc})")

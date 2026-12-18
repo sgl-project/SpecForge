@@ -625,19 +625,49 @@ class TrainerDeploymentConfig(StrictConfigModel):
         return self
 
 
+MOONCAKE_PROTOCOLS = ("tcp", "rdma", "nvlink", "nvlink_intra")
+MooncakeProtocol = Literal["tcp", "rdma", "nvlink", "nvlink_intra"]
+ARENA_PROTOCOLS = ("nvlink", "nvlink_intra")
+ARENA_TRANSPORT_FLAGS = {
+    "nvlink": ("MC_FORCE_MNNVL", "MC_INTRANODE_NVLINK"),
+    "nvlink_intra": ("MC_INTRANODE_NVLINK", "MC_FORCE_MNNVL"),
+}
+
+
+def validate_arena_transport_env(
+    protocol: str,
+    env: Mapping[str, Optional[str]],
+    *,
+    error_cls: type[Exception] = ValueError,
+    where: Optional[str] = None,
+) -> None:
+    """Reject Mooncake transport flags that override or conflict with an NVLink arena."""
+    suffix = f" in {where}" if where else ""
+    if env.get("MC_FORCE_TCP") is not None:
+        raise error_cls(
+            f"MOONCAKE_PROTOCOL={protocol} requires MC_FORCE_TCP to be unset{suffix}"
+        )
+    transport_flag, other_flag = ARENA_TRANSPORT_FLAGS[protocol]
+    if env.get(transport_flag) in (None, "", "0") or env.get(other_flag) is not None:
+        raise error_cls(
+            f"MOONCAKE_PROTOCOL={protocol} requires {transport_flag}=1 "
+            f"and requires {other_flag} to be unset{suffix}"
+        )
+
+
 def validate_receive_buffers(receive_buffers: str, protocol: str) -> None:
     """Device receive buffers need a transport that writes device memory.
 
     NVLink reads only into device memory, so it also requires them.
     """
-    if receive_buffers == "cuda" and protocol not in ("rdma", "nvlink"):
+    if receive_buffers == "cuda" and protocol not in ("rdma", *ARENA_PROTOCOLS):
         raise ValueError(
             "deployment.disaggregated.receive_buffers=cuda needs an RDMA or NVLink "
             f"Mooncake transport; the effective MOONCAKE_PROTOCOL is {protocol!r}"
         )
-    if protocol == "nvlink" and receive_buffers != "cuda":
+    if protocol in ARENA_PROTOCOLS and receive_buffers != "cuda":
         raise ValueError(
-            "MOONCAKE_PROTOCOL=nvlink reads into device memory; set "
+            f"MOONCAKE_PROTOCOL={protocol} reads into device memory; set "
             "deployment.disaggregated.receive_buffers=cuda"
         )
 
@@ -663,14 +693,14 @@ class ManagedLocalMooncakeConfig(StrictConfigModel):
     #: Transport for every owned Mooncake client. None is resolved once when
     #: the launch plan is built: tcp on Ascend hosts and rdma everywhere else;
     #: the launch fails when no usable HCA is found. tcp opts out of RDMA.
-    protocol: Optional[Literal["tcp", "rdma", "nvlink"]] = None
-    #: nvlink keeps captures in server GPU arenas; see arena_bytes.
+    protocol: Optional[MooncakeProtocol] = None
+    #: Both NVLink transports keep captures in server GPU arenas.
     #: Comma-separated HCAs for rdma. None selects every usable HCA of one link
     #: layer; a listed device that is not usable is an error.
     rdma_devices: Optional[str] = None
     global_segment_size_bytes: int = Field(default=32 << 30, gt=0)
     #: Arena size: HBM each capture server reserves for capture objects.
-    #: Required with ``nvlink``. Leave room for it below ``mem_fraction_static``.
+    #: Required with either NVLink transport. Leave room below ``mem_fraction_static``.
     arena_bytes: Optional[int] = Field(default=None, gt=0)
     local_buffer_size_bytes: int = Field(default=1 << 30, gt=0)
     startup_timeout_s: float = Field(default=60.0, gt=0)
@@ -688,12 +718,10 @@ class ManagedLocalMooncakeConfig(StrictConfigModel):
         ports = (self.rpc_port, self.metadata_port, self.metrics_port)
         if len(set(ports)) != len(ports):
             raise ValueError("managed_local Mooncake ports must be unique")
-        # Currently only online NVLink capture uses the arena.
-        if (self.protocol == "nvlink") != (self.arena_bytes is not None):
+        if (self.protocol in ARENA_PROTOCOLS) != (self.arena_bytes is not None):
             raise ValueError(
-                "managed_local.mooncake.arena_bytes is required with protocol "
-                "'nvlink', the only protocol that uses the arena, and applies "
-                "only to it"
+                "managed_local.mooncake.arena_bytes is required with NVLink "
+                "protocols and applies only to them"
             )
         if (
             not self.local_hostname
@@ -840,22 +868,23 @@ class ManagedLocalStackConfig(StrictConfigModel):
         ):
             raise ValueError(
                 "managed_local capture_servers[].gpu_put needs mooncake.protocol "
-                f"'rdma' or 'nvlink'; the {self.mooncake.protocol!r} transport "
-                "cannot read device memory"
+                "'rdma', 'nvlink' or 'nvlink_intra'; "
+                f"the {self.mooncake.protocol!r} transport cannot read device memory"
             )
-        if self.mooncake.protocol == "nvlink" and any(
+        if self.mooncake.protocol in ARENA_PROTOCOLS and any(
             server.gpu_put is False for server in self.capture_servers
         ):
             raise ValueError(
-                "managed_local mooncake.protocol 'nvlink' publishes device "
+                f"managed_local mooncake.protocol {self.mooncake.protocol!r} publishes device "
                 "memory; capture_servers[].gpu_put cannot be false"
             )
-        overlap = mooncake_ports.intersection(capture_ports)
-        if overlap:
-            raise ValueError(
-                "managed_local capture and Mooncake ports must not overlap: "
-                f"{sorted(overlap)}"
-            )
+        if self.mooncake.protocol not in ARENA_PROTOCOLS:
+            overlap = mooncake_ports.intersection(capture_ports)
+            if overlap:
+                raise ValueError(
+                    "managed_local capture and Mooncake ports must not overlap: "
+                    f"{sorted(overlap)}"
+                )
 
         server_devices = [
             device
@@ -906,7 +935,7 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
     mooncake_metadata_server: Optional[str] = None
     mooncake_master_server_addr: Optional[str] = None
     mooncake_local_hostname: Optional[str] = None
-    mooncake_protocol: Optional[str] = None
+    mooncake_protocol: Optional[MooncakeProtocol] = None
     mooncake_rdma_devices: Optional[str] = None
     #: Offline Mooncake producers own ingested feature objects until the
     #: consumer acknowledges them, so they require a positive segment. Online
@@ -1447,7 +1476,7 @@ class Config(StrictConfigModel):
                     "model.sglang_disable_radix_cache=false"
                 )
             mooncake = managed_local.mooncake
-            if mooncake.protocol == "nvlink":
+            if mooncake.protocol in ARENA_PROTOCOLS:
                 arenas = mooncake.arena_bytes * len(managed_local.capture_servers)
                 watermark = self.runtime.resident_high_watermark_bytes
                 if watermark is None or watermark > arenas:

@@ -1,7 +1,6 @@
 """Arena placement: captures read from capture-server arenas (no GPU).
 
-Currently only online NVLink capture (MOONCAKE_PROTOCOL=nvlink) uses the
-arena. A stub capture server returns the sink's arena result rows (object
+A stub capture server returns the sink's arena result rows (object
 addresses plus the control endpoint) and a fake TransferEngine reads those
 addresses, so the real client stack runs end to end: adapter -> ref metadata ->
 ``MooncakeFeatureStore`` -> ``ArenaObjectClient`` reads and frees.
@@ -11,10 +10,12 @@ import copy
 import ctypes
 import json
 import socketserver
+import sys
 import threading
 import time
 import unittest
 from dataclasses import replace
+from types import ModuleType
 from unittest import mock
 
 import torch
@@ -448,6 +449,302 @@ class ArenaStoreFactoryTest(unittest.TestCase):
                 close_mock.assert_called_once_with()
             with self.assertRaisesRegex(ValueError, "receive_buffers=cuda"):
                 _mooncake_store(self._cfg("pinned"))
+
+    def test_arena_client_rejects_forced_tcp(self):
+        for protocol, flag in (
+            ("nvlink", "MC_FORCE_MNNVL"),
+            ("nvlink_intra", "MC_INTRANODE_NVLINK"),
+        ):
+            with (
+                self.subTest(protocol=protocol),
+                mock.patch.dict(
+                    "os.environ", {flag: "1", "MC_FORCE_TCP": "0"}, clear=True
+                ),
+            ):
+                client = ArenaObjectClient(
+                    local_hostname="127.0.0.1", protocol=protocol
+                )
+                with self.assertRaisesRegex(RuntimeError, "MC_FORCE_TCP"):
+                    client._transfer_engine()
+            for falsy in ("", "0"):
+                with (
+                    self.subTest(protocol=protocol, falsy=falsy),
+                    mock.patch.dict("os.environ", {flag: falsy}, clear=True),
+                ):
+                    client = ArenaObjectClient(
+                        local_hostname="127.0.0.1", protocol=protocol
+                    )
+                    with self.assertRaisesRegex(RuntimeError, f"{flag}=1"):
+                        client._transfer_engine()
+
+    def test_intra_node_nvlink_uses_the_cuda_ipc_transfer_engine(self):
+        engine = mock.Mock()
+        engine.initialize.return_value = 0
+        engine.transfer_sync_read.return_value = 0
+        module = ModuleType("mooncake.engine")
+        module.TransferEngine = mock.Mock(return_value=engine)
+        module.SUPPORT_INTRA_NVLINK = True
+        package = ModuleType("mooncake")
+        package.engine = module
+        env = {"MOONCAKE_PROTOCOL": "nvlink_intra", "MC_INTRANODE_NVLINK": "1"}
+        with (
+            mock.patch.dict("os.environ", env, clear=True),
+            mock.patch.dict(
+                sys.modules, {"mooncake": package, "mooncake.engine": module}
+            ),
+        ):
+            store = _mooncake_store(self._cfg("cuda"))
+            self.addCleanup(store.close)
+            client = store._store
+            client.locate_ref_objects(
+                {"hidden": "key"},
+                {
+                    REF_METADATA_KEY: {
+                        "session": SESSION,
+                        "control": "127.0.0.1:12345",
+                        "addresses": {"hidden": 8192},
+                    }
+                },
+            )
+            self.assertEqual(client.get_into("key", 4096, 32), 32)
+            engine.initialize.assert_called_once_with(
+                "127.0.0.1", "P2PHANDSHAKE", "nvlink_intra", ""
+            )
+            engine.transfer_sync_read.assert_called_once_with(SESSION, 4096, 8192, 32)
+
+    def test_cuda_slot_reads_bind_the_owning_cuda_device(self):
+        from contextlib import contextmanager, nullcontext
+        from types import SimpleNamespace
+
+        from specforge.runtime.contracts import FeatureSpec
+        from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
+
+        events = []
+
+        @contextmanager
+        def record_device(dev):
+            events.append(("enter", dev))
+            try:
+                yield
+            finally:
+                events.append(("exit", dev))
+
+        backing = torch.arange(16, dtype=torch.uint8)
+
+        class _FakeCudaStorage:
+            is_cuda = True
+            device = torch.device("cuda", 3)
+
+            def data_ptr(self):
+                return backing.data_ptr()
+
+            def __getitem__(self, item):
+                return backing[item]
+
+        pool = mock.Mock()
+        pool.acquire.return_value = (SimpleNamespace(storage=_FakeCudaStorage()), True)
+        pool.copy_stream.return_value = mock.Mock()
+
+        backend = mock.Mock()
+        backend.is_exist = mock.Mock(return_value=1)
+        backend.remove = mock.Mock(return_value=0)
+        backend.put_from = mock.Mock(return_value=0)
+
+        def record_get_into(key, ptr, nbytes):
+            events.append(("get_into", ptr, nbytes))
+            return nbytes
+
+        backend.get_into = mock.Mock(side_effect=record_get_into)
+        store = MooncakeFeatureStore(store=backend, store_id="run0")
+        self.addCleanup(store.close)
+        store._receive_pool = pool
+
+        target_dev = torch.device("cuda", 3)
+        with (
+            mock.patch.object(torch.cuda, "device", side_effect=record_device),
+            mock.patch.object(torch.cuda, "stream", return_value=nullcontext()),
+        ):
+            # int64 stays on host, so _fetch_tensor_once clones CPU view without CUDA kernels.
+            result = store._fetch_tensor_once(
+                "run0/s0/g1/tokens",
+                FeatureSpec(name="tokens", shape=(2,), dtype="int64"),
+                target_dev,
+            )
+        self.assertEqual(result.shape, (2,))
+        self.assertEqual(
+            events,
+            [
+                ("enter", target_dev),
+                ("get_into", backing.data_ptr(), 16),
+                ("exit", target_dev),
+            ],
+        )
+
+    def test_live_intra_node_nvlink_arena_read_and_free_across_processes(self):
+        import os
+        import subprocess
+        import textwrap
+        from pathlib import Path
+
+        if torch.cuda.device_count() < 2:
+            self.skipTest("requires at least 2 CUDA GPUs")
+        try:
+            from mooncake import engine as mooncake_engine
+        except ImportError:
+            self.skipTest("requires mooncake.engine")
+        if not mooncake_engine.SUPPORT_INTRA_NVLINK:
+            self.skipTest("requires Mooncake built with USE_INTRA_NVLINK")
+
+        visible = [
+            token.strip()
+            for token in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+            if token.strip()
+        ]
+        if len(visible) < 2:
+            visible = [str(i) for i in range(min(torch.cuda.device_count(), 3))]
+        writer_cvd = visible[0]
+        reader_tokens = visible[1:3]
+        reader_cvd = ",".join(reader_tokens)
+        reader_dev_idx = 1 if len(reader_tokens) >= 2 else 0
+
+        repo_root = Path(__file__).resolve().parents[2]
+        py_path = os.pathsep.join(
+            [
+                str(repo_root),
+                str(repo_root / "plugins/sglang-spec-capture"),
+                os.environ.get("PYTHONPATH", ""),
+            ]
+        )
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("MC_FORCE_TCP", "MC_FORCE_MNNVL")
+        }
+        base_env.update(
+            {
+                "PYTHONPATH": py_path,
+                "MOONCAKE_PROTOCOL": "nvlink_intra",
+                "MC_INTRANODE_NVLINK": "1",
+                "MOONCAKE_LOCAL_HOSTNAME": "127.0.0.1",
+            }
+        )
+
+        writer_script = textwrap.dedent(
+            """
+            import json, os, time, torch
+            from specforge_sglang_capture.sink import NvlinkArena
+
+            os.environ["SGLANG_SPEC_CAPTURE_ARENA_BYTES"] = str(16 << 20)
+            arena = NvlinkArena(torch.device("cuda", 0))
+            tensor = torch.arange(2048, dtype=torch.bfloat16, device="cuda:0")
+            (addr,) = arena.publish(["run0/s0/g1/hidden"], [tensor], [])
+            print(
+                "READY "
+                + json.dumps(
+                    {
+                        "session": arena.session,
+                        "control": arena.control,
+                        "addr": addr,
+                    }
+                ),
+                flush=True,
+            )
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if arena.receive_frees(timeout=0.2) > 0:
+                    assert arena.health()["free_bytes"] == arena.capacity
+                    print("FREED", flush=True)
+                    break
+            """
+        )
+        reader_script = textwrap.dedent(
+            """
+            import json, sys, torch
+            from concurrent.futures import ThreadPoolExecutor
+            from specforge.runtime.contracts import FeatureSpec
+            from specforge.runtime.data_plane.mooncake_arena import (
+                ArenaObjectClient,
+                REF_METADATA_KEY,
+            )
+            from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
+
+            info = json.loads(sys.argv[1])
+            dev_idx = int(sys.argv[2])
+            client = ArenaObjectClient(local_hostname="127.0.0.1", protocol="nvlink_intra")
+            store = MooncakeFeatureStore(
+                store=client,
+                store_id="run0",
+                close_store=True,
+                receive_buffers="cuda",
+                receive_pool_bytes=64 << 20,
+            )
+            client.locate_ref_objects(
+                {"hidden": "run0/s0/g1/hidden"},
+                {
+                    REF_METADATA_KEY: {
+                        "session": info["session"],
+                        "control": info["control"],
+                        "addresses": {"hidden": info["addr"]},
+                    }
+                },
+            )
+            target_dev = torch.device("cuda", dev_idx)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                out = pool.submit(
+                    store._fetch_tensor,
+                    "run0/s0/g1/hidden",
+                    FeatureSpec(name="hidden", shape=(2048,), dtype="bfloat16"),
+                    target_dev,
+                ).result()
+            expected = torch.arange(2048, dtype=torch.bfloat16, device=target_dev)
+            assert out.device == target_dev
+            assert torch.equal(out, expected)
+            assert client.remove("run0/s0/g1/hidden") == 0
+            store.close()
+            """
+        )
+
+        writer = subprocess.Popen(
+            [sys.executable, "-c", writer_script],
+            env={**base_env, "CUDA_VISIBLE_DEVICES": writer_cvd},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_payload = None
+            assert writer.stdout is not None
+            while True:
+                line = writer.stdout.readline()
+                if not line:
+                    break
+                if line.startswith("READY "):
+                    ready_payload = line[len("READY ") :].strip()
+                    break
+            if ready_payload is None:
+                err = writer.stderr.read() if writer.stderr is not None else ""
+                self.fail(f"writer exited before READY: {err}")
+            reader = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    reader_script,
+                    ready_payload,
+                    str(reader_dev_idx),
+                ],
+                env={**base_env, "CUDA_VISIBLE_DEVICES": reader_cvd},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(reader.returncode, 0, reader.stderr)
+            writer_out, writer_err = writer.communicate(timeout=15)
+            self.assertEqual(writer.returncode, 0, writer_err)
+            self.assertIn("FREED", writer_out)
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+                writer.wait(timeout=5)
 
 
 if __name__ == "__main__":
