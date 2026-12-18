@@ -88,11 +88,43 @@ tracking are also config features rather than custom launchers; see the
 ## Draft components and architectures
 
 Copy a YAML file from `specforge/config/draft/presets/` and pass its path as
-`draft` in the run config. Named `attention_configs` select GQA, MHA or MLA;
+`draft` in the run config. Named `attention_configs` select GQA, MHA, MLA or
+DeepSeek-V4's attention;
 `mlp_configs` define FFNs; `layer_configs` composes these nodes and `layer_types`
 selects one named layer per position. Attention direction and sliding windows are
 explicit on each attention node. Changing components does not require a new
 training launcher.
+
+`type: deepseek_v4` is the attention of DeepSeek-V4 and V4.1: low-rank queries
+(`q_lora_rank`), one key/value head shared by every query head, a learned sink per
+head inside the softmax, RoPE on the trailing `qk_rope_head_dim` of each head, and an
+output projection in `o_groups` groups of rank `o_lora_rank`.
+
+```yaml
+attention_configs:
+  deepseek_v4:
+    type: deepseek_v4
+    rope_parameters: null
+    num_attention_heads: 64
+    head_dim: 512
+    qk_rope_head_dim: 64
+    q_lora_rank: 1280
+    o_groups: 8
+    o_lora_rank: 1024
+    q_head_norm: false    # true: DeepSeek-V4's per-head query norm; false: DeepSeek-V4.1
+    is_causal: false
+    sliding_window: null
+    attention_dropout: 0.0
+```
+
+The sink needs a differentiable attention log-sum-exp, so this node trains on
+`eager`, `flex_attention`, or Ulysses `usp` (`sp_ring_size=1` with an LSE-capable
+local backend), and refuses `sdpa` and `fa`.
+
+Architecture-specific `spec_config` fields are documented in their concept
+guides: [EAGLE3](../concepts/EAGLE3.md), [EAGLE4](../concepts/EAGLE4.md),
+[DFlash2](../concepts/DFlash2.md), [DSpark](../concepts/DSpark.md),
+[Domino](../concepts/Domino.md), and [DMTP](../concepts/DMTP.md).
 
 `residual_config` sets the residual layout of the whole model. `standard` is one
 stream. `mhc` is DeepSeek's manifold-constrained hyper-connections: every sublayer
@@ -178,15 +210,19 @@ and reduction belong to the caller; use `0.5 * terms.teacher_l1` for TV.
 `top_k=K` additionally returns differentiable `topk_values` and integer
 `topk_ids` with shape `[..., K]`, for DFlash2's selector. `argmax_ids` and the
 optional draft/teacher top-1 probabilities are detached diagnostics. The
-fused implementation requires CUDA and Triton; use `ce_l1_loss` on CPU.
+fused implementation requires Triton on CUDA/ROCm or Triton Ascend on NPU.
+On Ascend, candidate selection always uses native `torch.topk` rather than
+the fused statistics kernel; only the top-k candidate gradients are fused
+with the CE and teacher L1 backward in FP32 before casting to the logits
+dtype. Use `ce_l1_loss` on CPU.
 Importing the public module does not require Triton. The eager reference promotes low-precision
 CE to FP32 and preserves explicitly supplied FP64 inputs for numerical checks.
 
 `training.loss.fused` is unset by default: objectives then use an
 optimized implementation where one applies and the reference elsewhere.
 `false` always evaluates the reference.
-An explicit `fused: true` for a categorical loss raises off
-CUDA/ROCm or outside FP16/BF16/FP32; it does not fall back (see
+An explicit `fused: true` for a categorical loss raises if no kernel supports
+the device, dtype or requested outputs (see
 [loss execution](/draft_training.md#loss-execution)).
 Domino selects its specialized CE kernel under the same flag.
 

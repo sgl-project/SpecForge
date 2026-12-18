@@ -33,6 +33,15 @@ class DFlashSpec(ArchitectureSpec):
     def absent_field_defaults(cls) -> Mapping[str, object]:
         return {"mtp": None}
 
+    def bound_table_width(self, hidden_size: int) -> int:
+        # a narrower draft maps to and from the target's tables through adapters
+        if hidden_size > self.target_features.hidden_size:
+            raise ValueError(
+                "DFlash hidden_size must not exceed "
+                "spec_config.target_features.hidden_size when binding target tables"
+            )
+        return self.target_features.hidden_size
+
     @property
     def mtp_conditioning(self) -> MTPConditioningSpec | None:
         return self.mtp
@@ -40,3 +49,7 @@ class DFlashSpec(ArchitectureSpec):
     @property
     def protocol(self) -> BlockProtocol:
         return resolve_mtp_protocol(self.block, self.mtp)
+
+    @property
+    def mask_token(self) -> int:
+        return self.target_features.mask_token_id

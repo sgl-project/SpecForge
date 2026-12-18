@@ -26,8 +26,8 @@ counting, interval checkpoints, and durable acknowledgements. The step frame
 runner sees its micro-batches. `DataParallelRunner` executes each micro-batch
 and applies the update: it issues the step's collectives across samples (the
 loss denominator, the window's metrics, the replay statistics), normalizes the
-gradients and owns the RNG. That includes the `microbatch` reduction (DSpark,
-whose protocol batches are `global_microbatch`): the objective returns its loss
+gradients and owns the RNG. That includes the `microbatch` reduction (for protocol
+batches using `global_microbatch`): the objective returns its loss
 terms and the runner pools each term's denominator over the ranks between the
 forward and the backward. No objective issues a collective across samples. The
 program the runner calls
@@ -206,7 +206,7 @@ without gradients, and pools the pass once at the end through
 every rank. `evaluate` reduces nothing across samples, so a rank may hold fewer
 evaluation batches than another, or none, unless the forward itself
 communicates (a sharded wrapper, or sequence-parallel attention). An objective that normalizes each rank's micro-batch over
-all ranks in training (DSpark) is normalized on its own rank in evaluation; the
+all ranks in training (`microbatch`) is normalized on its own rank in evaluation; the
 evaluator pools numerators and denominators of the whole pass instead.
 
 Natural end-of-stream is accepted only at an optimizer boundary. If the stream

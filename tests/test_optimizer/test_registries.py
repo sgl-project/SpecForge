@@ -527,6 +527,8 @@ class RuntimeOwnedStepTest(unittest.TestCase):
 
 
 class _DummyProgram(nn.Module):
+    delayed_scales = None
+
     def __init__(self, *, microbatch: bool = False) -> None:
         super().__init__()
         self.linear = nn.Linear(2, 1, bias=False)

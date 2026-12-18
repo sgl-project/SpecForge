@@ -20,6 +20,7 @@ class RMSNorm(nn.Module):
         positive_int("hidden_size", hidden_size)
         self.config = config
         self.liger_norm = None
+        self.use_fused_triton = False
         self.weight = (
             nn.Parameter(torch.empty(hidden_size, device=device, dtype=dtype))
             if config.has_weight
@@ -36,6 +37,17 @@ class RMSNorm(nn.Module):
         self._reset()
 
     def forward(self, hidden: Tensor) -> Tensor:
+        if self.use_fused_triton:
+            if torch.compiler.is_compiling():
+                raise ValueError("use_fused_rmsnorm does not support torch.compile")
+            from ..kernels_triton import fused_rmsnorm
+
+            return fused_rmsnorm(
+                hidden,
+                self.weight,
+                self.config.eps,
+                weight_offset=self.config.weight_offset,
+            )
         if self.liger_norm is not None:
             offset = float(self.config.weight_offset)
             return self.liger_norm(

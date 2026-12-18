@@ -19,6 +19,7 @@ class DenseFFN(nn.Module):
         positive_int("hidden_size", hidden_size)
         self.config = config
         self.liger_swiglu = None
+        self._fp8_projections = None
         self.act_fn = ACT2FN[config.hidden_act]
         self.gate_proj = nn.Linear(
             hidden_size,
@@ -43,6 +44,22 @@ class DenseFFN(nn.Module):
         )
 
     def forward(self, hidden: Tensor) -> Tensor:
+        if self._fp8_projections is not None:
+            from ..fp8_triton import (
+                delayed_fp8_linear,
+                delayed_fp8_multi_linear,
+                fused_swiglu_down_fp8,
+            )
+
+            gate_up_projections, down_projection = self._fp8_projections
+            gate, up = delayed_fp8_multi_linear(
+                hidden, (self.gate_proj, self.up_proj), gate_up_projections
+            )
+            if self.config.hidden_act in ("silu", "swish"):
+                return fused_swiglu_down_fp8(gate, up, self.down_proj, down_projection)
+            return delayed_fp8_linear(
+                self.act_fn(gate) * up, self.down_proj, down_projection
+            )
         gate, up = self.gate_proj(hidden), self.up_proj(hidden)
         activated = (
             self.liger_swiglu(gate, up)

@@ -20,6 +20,7 @@ Start with [speculative decoding](./speculative_decoding.md) for the common
 verification procedure. [DFlash2](./DFlash2.md) describes one of the parallel
 draft architectures that can be used inside DMTP.
 
+[Paper](https://arxiv.org/html/2611.37561) ·
 [Method blog](https://sylvan820.github.io/D-MTP/) ·
 [Training implementation](#training) ·
 [Inference implementation](https://github.com/Sylvan820/sglang-dmtp/tree/dmtp-qsa-four-slot-20261113) ·
@@ -230,6 +231,16 @@ python scripts/prepare_hidden_states.py \
 Then train offline with `specforge train` pointing `data.hidden_states_path` at
 `./cache/hidden_states/qwen3.6-27b-dmtp` and `draft` at
 `specforge/config/draft/presets/qwen3.6-27b-dmtp.yaml`.
+
+To warm-start a dual-anchor linear low-rank residual run from an existing
+canonical DFlash2 checkpoint (preserving its backbone, convolutions, context
+projection, and selector while initializing only `mtp_fusion`), see
+`examples/configs/offline/colocated/qwen3.8-27b-dmtp-residual.yaml` and its
+preset `specforge/config/draft/presets/qwen3.8-27b-dmtp-residual.yaml`:
+
+```bash
+specforge train -c examples/configs/offline/colocated/qwen3.8-27b-dmtp-residual.yaml
+```
 
 ## Inference
 

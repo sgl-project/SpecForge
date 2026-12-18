@@ -452,6 +452,16 @@ class CheckpointManager:
         return state.get("runtime")
 
     @classmethod
+    def recorded_state(cls, path: str) -> Dict[str, Any]:
+        """The shared payload a checkpoint records; its tensors stay on disk."""
+        return torch.load(
+            os.path.join(cls.resolve_resume_dir(path), STATE_FILE),
+            map_location="cpu",
+            weights_only=False,
+            mmap=True,
+        )
+
+    @classmethod
     def resolve_resume_dir(cls, path: str) -> str:
         from specforge.checkpoint.resolve import resolve_run_directory
 

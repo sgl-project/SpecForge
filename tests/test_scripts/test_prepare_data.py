@@ -249,6 +249,74 @@ class TestPrepareData(unittest.TestCase):
             self.assertTrue((output_directory / "ultrachat_train.jsonl").exists())
             self.assertTrue((output_directory / "ultrachat_test.jsonl").exists())
 
+    def _ultrachat_row(self, prompt_id, role="assistant"):
+        return {
+            "prompt_id": prompt_id,
+            "messages": [
+                {"role": "user", "content": f"{prompt_id} question"},
+                {"role": role, "content": f"{prompt_id} answer"},
+            ],
+        }
+
+    def test_failed_conversion_is_not_reused_by_the_next_run(self):
+        with TemporaryDirectory() as temporary_directory:
+            output_directory = Path(temporary_directory)
+            with self.assertRaisesRegex(ValueError, "Unsupported UltraChat role"):
+                prepare_data.process_and_save_dataset(
+                    [
+                        self._ultrachat_row("first"),
+                        self._ultrachat_row("bad", role="system"),
+                    ],
+                    output_directory,
+                    prepare_data.process_ultrachat_row,
+                    "ultrachat",
+                )
+            self.assertEqual([], list(output_directory.iterdir()))
+
+            output_path = prepare_data.process_and_save_dataset(
+                [self._ultrachat_row("first"), self._ultrachat_row("second")],
+                output_directory,
+                prepare_data.process_ultrachat_row,
+                "ultrachat",
+            )
+
+            self.assertEqual(
+                ["first", "second"],
+                [
+                    json.loads(line)["id"]
+                    for line in output_path.read_text().splitlines()
+                ],
+            )
+            self.assertEqual([output_path], list(output_directory.iterdir()))
+
+    def test_split_eval_rewrites_a_train_only_output(self):
+        with TemporaryDirectory() as temporary_directory:
+            output_directory = Path(temporary_directory)
+            rows = [self._ultrachat_row("train"), self._ultrachat_row("eval")]
+            prepare_data.process_and_save_dataset(
+                rows,
+                output_directory,
+                prepare_data.process_ultrachat_row,
+                "ultrachat",
+            )
+
+            prepare_data.process_and_save_dataset(
+                rows[:1],
+                output_directory,
+                prepare_data.process_ultrachat_row,
+                "ultrachat",
+                eval_dataset=rows[1:],
+            )
+
+            def ids(name):
+                path = output_directory / name
+                return [
+                    json.loads(line)["id"] for line in path.read_text().splitlines()
+                ]
+
+            self.assertEqual(["train"], ids("ultrachat_train.jsonl"))
+            self.assertEqual(["eval"], ids("ultrachat_test.jsonl"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

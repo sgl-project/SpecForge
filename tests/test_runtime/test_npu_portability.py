@@ -219,7 +219,8 @@ class NPUReductionTest(unittest.TestCase):
 
         device = SimpleNamespace(type="npu")
         program = SimpleNamespace(
-            parameters=lambda: iter([SimpleNamespace(device=device)])
+            parameters=lambda: iter([SimpleNamespace(device=device)]),
+            delayed_scales=None,
         )
         runner = DataParallelRunner(
             program, SimpleNamespace(process_group=None), fake_spec()

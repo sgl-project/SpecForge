@@ -39,6 +39,10 @@ class PEagleSpec(ArchitectureSpec):
         return None
 
     @property
+    def mask_token(self) -> int:
+        return self.mask_token_id
+
+    @property
     def mask_hidden_shape(self) -> tuple[int, int, int]:
         return (1, 1, self.target_features.input_width)
 

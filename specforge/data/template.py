@@ -382,6 +382,33 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+# DeepSeek-V4.1 renders with the chat_template.jinja its repository ships.
+# The template emits </think> (chat / dropped-thinking turns) or <think>
+# (active thinking turns) as part of the prompt transition, never model output.
+TEMPLATE_REGISTRY.register(
+    name="deepseek-v4.1",
+    template=ChatTemplate(
+        assistant_header="<｜Assistant｜></think>",
+        user_header="<｜User｜>",
+        system_prompt=None,
+        end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="thinking",
+        enable_thinking=False,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
+    name="deepseek-v4.1-thinking",
+    template=ChatTemplate(
+        assistant_header="<｜Assistant｜><think>",
+        user_header="<｜User｜>",
+        system_prompt=None,
+        end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="thinking",
+        enable_thinking=True,
+    ),
+)
+
 TEMPLATE_REGISTRY.register(
     name="glm-5.2",
     template=ChatTemplate(
@@ -468,6 +495,37 @@ TEMPLATE_REGISTRY.register(
         end_of_turn_token="<|im_end|>\n",
         parser_type="thinking",
         enable_thinking=True,
+    ),
+)
+
+# Qwen4 uses Qwen4Tokenizer's Python Qwen4ChatEncoder rather than a Jinja
+# template. Every assistant turn renders as
+#   '<|im_start|>assistant\n<think>' + reasoning + '</think>' + content + tool_calls + '<|im_end|>\n'
+# with no newline after '<think>'. enable_thinking=None preserves Qwen4's native
+# default (reasoning_effort="high") while allowing per-row overrides.
+TEMPLATE_REGISTRY.register(
+    name="qwen4",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n<think>",
+        user_header="<|im_start|>user\n",
+        system_prompt=None,
+        end_of_turn_token="<|im_end|>",
+        parser_type="qwen4",
+        enable_thinking=None,
+    ),
+)
+
+# Non-thinking Qwen4 variant: forces enable_thinking=False (reasoning_effort="off"),
+# excluding prefilled empty '</think>' from the loss mask.
+TEMPLATE_REGISTRY.register(
+    name="qwen4-non-thinking",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n<think>",
+        user_header="<|im_start|>user\n",
+        system_prompt=None,
+        end_of_turn_token="<|im_end|>",
+        parser_type="qwen4",
+        enable_thinking=False,
     ),
 )
 

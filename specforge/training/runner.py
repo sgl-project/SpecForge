@@ -200,6 +200,7 @@ class DataParallelRunner:
         self._unwrapped: TrainingProgram = (
             program.module if isinstance(program, DistributedDataParallel) else program
         )
+        self._scales = self._unwrapped.delayed_scales
         self._ratio_totals: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._sum_totals: Dict[str, torch.Tensor] = {}
         self._after_step_totals: Dict[str, torch.Tensor] = {}
@@ -246,11 +247,32 @@ class DataParallelRunner:
         return self._reduce(values, dist.ReduceOp.MAX)
 
     def _reduce(self, values: torch.Tensor, op: Any) -> torch.Tensor:
-        if self._world_size() > 1:
-            # The ranks exchange tensors of the training device; a rank with
-            # nothing to report built its own on the host.
-            values = values.to(self._device())
-            dist.all_reduce(values, op=op, group=self.backend.process_group)
+        world_size = self._world_size()
+        if world_size <= 1:
+            return values
+        device = self._device()
+        if (
+            device.type == "npu"
+            and values.dtype == torch.float64
+            and op == dist.ReduceOp.SUM
+        ):
+            # HCCL cannot reduce float64; gather the small metric buffers as
+            # bytes and sum their original float64 values on the host.
+            packed = values.contiguous().view(torch.uint8).flatten().to(device)
+            gathered = packed.new_empty(world_size * packed.numel())
+            dist.all_gather_into_tensor(
+                gathered, packed, group=self.backend.process_group
+            )
+            return (
+                gathered.cpu()
+                .view(torch.float64)
+                .reshape(world_size, *values.shape)
+                .sum(0)
+            )
+        # The ranks exchange tensors of the training device; a rank with
+        # nothing to report built its own on the host.
+        values = values.to(device)
+        dist.all_reduce(values, op=op, group=self.backend.process_group)
         return values
 
     def _device(self) -> torch.device:
@@ -304,6 +326,12 @@ class DataParallelRunner:
         replicated = self.backend.optimizer_state_is_replicated
         try:
             # This rank's own work, once the gather is over.
+            rank = {
+                "optimizer": None if replicated else state["optimizer"],
+                "rng": state["rng"],
+            }
+            if self._scales is not None:
+                rank["delayed_scales"] = self._scales.state_dict()
             return CheckpointState(
                 # Only the rank that writes the shared file selects the
                 # draft's weights; what the others hold of the model is
@@ -313,10 +341,7 @@ class DataParallelRunner:
                     if self._first_rank()
                     else {}
                 ),
-                rank={
-                    "optimizer": None if replicated else state["optimizer"],
-                    "rng": state["rng"],
-                },
+                rank=rank,
                 replicated=state["optimizer"] if replicated else None,
                 kernels=dict(self._unwrapped.kernel_record()),
             )
@@ -331,6 +356,9 @@ class DataParallelRunner:
 
     def load_resume(self, state: Mapping[str, Any]) -> None:
         self.backend.load_state_dict(state)
+        # A weights-only step-0 checkpoint restores an empty rank state.
+        if self._scales is not None and state:
+            self._scales.load_state_dict(state["delayed_scales"])
 
     def agree(self, error: Optional[str], *, value: Any = None) -> None:
         if dist.is_available() and dist.is_initialized():
@@ -365,6 +393,8 @@ class DataParallelRunner:
 
     @contextlib.contextmanager
     def evaluation(self):
+        # Evaluation forwards can initialize scales and record new maxima.
+        saved_scales = self._scales.state_dict() if self._scales is not None else None
         was_training = self.program.training
         device = self._device()
         self.program.eval()
@@ -390,6 +420,8 @@ class DataParallelRunner:
             self._evaluating = False
             self.program.train(was_training)
             self._mode_unset = True
+            if saved_scales is not None:
+                self._scales.load_state_dict(saved_scales)
 
     def evaluate(self, batch: TrainBatch, ctx: StepContext) -> "ObjectiveResult":
         if not self._evaluating:
@@ -590,6 +622,27 @@ class DataParallelRunner:
         # place, so the runner starts no window on top of its gradients.
         self._pending = None
         try:
+            saturation = None
+            if self._scales is not None:
+                local_maxima = self._scales.maxima()
+                local_saturation = torch.where(
+                    torch.isfinite(local_maxima).all(),
+                    self._scales.saturation(local_maxima),
+                    float("inf"),
+                ).reshape(1)
+                packed = torch.cat((local_maxima, local_saturation))
+                # ReduceOp.MAX drops NaN in favor of finite peers; map any
+                # non-finite entry to +inf first so every rank raises together.
+                packed = torch.where(torch.isfinite(packed), packed, float("inf"))
+                pooled = self.reduce_max(packed)
+                maxima = pooled[:-1]
+                saturation = pooled[-1].item()
+                if not math.isfinite(saturation):
+                    raise FloatingPointError(
+                        "delayed scaling pooled a non-finite activation, weight "
+                        "or gradient maximum"
+                    )
+                self._scales.update(maxima)
             post_metrics = self._apply_after_step_statistics(window.after_step_totals)
         except BaseException as error:
             self._broken = f"{type(error).__name__}: {error}"
@@ -610,6 +663,9 @@ class DataParallelRunner:
                 if isinstance(grad_norm, torch.Tensor)
                 else float(grad_norm)
             )
+        metrics.update(self.backend.learning_rate_metrics())
+        if saturation is not None:
+            metrics["fp8/max_saturation"] = saturation
         overlap = sorted(metrics.keys() & post_metrics.keys())
         if overlap:
             self._broken = f"ValueError: duplicate post-step metrics {overlap}"

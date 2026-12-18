@@ -153,6 +153,47 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(metrics.num_scored, 2)
         self.assertEqual(metrics.accuracy, 0.5)
 
+    def test_scoring_ignores_reasoning_and_unfinished_thoughts(self):
+        samples = [
+            Sample(turns=["closed"], label="4"),
+            Sample(turns=["truncated"], label="4"),
+            Sample(turns=["wrong final"], label="4"),
+        ]
+        client = FakeClient(
+            responses=[
+                Generation(
+                    text="<think>\nmaybe 5\n</think>\n\nso 4", completion_tokens=6
+                ),
+                # max_new_tokens hit mid-thought: no final answer was given.
+                Generation(text="<think>\nthe answer is 4", completion_tokens=6),
+                Generation(text="<think>\nit is 4\n</think>\n\n5", completion_tokens=6),
+            ]
+        )
+        metrics = _runner(
+            NumberTask(samples), client, concurrency=1, warmup=False
+        ).run()
+        self.assertEqual(metrics.num_scored, 3)
+        self.assertAlmostEqual(metrics.accuracy, 1 / 3)
+
+    def test_scoring_treats_reasoning_opened_by_the_prompt_as_unfinished(self):
+        class OpenThinkRenderer(FakeRenderer):
+            # DeepSeek-R1 style templates end the prompt with an open <think>.
+            def render(self, messages):
+                return super().render(messages) + " | assistant:<think>\n"
+
+        samples = [Sample(turns=["a"], label="4"), Sample(turns=["b"], label="4")]
+        client = FakeClient(
+            responses=[
+                Generation(text="thinking 4\n</think>\n\n4", completion_tokens=6),
+                Generation(text="still thinking about 4", completion_tokens=6),
+            ]
+        )
+        runner = _runner(NumberTask(samples), client, concurrency=1, warmup=False)
+        runner.renderer = OpenThinkRenderer()
+        metrics = runner.run()
+        self.assertEqual(metrics.num_scored, 2)
+        self.assertEqual(metrics.accuracy, 0.5)
+
     def test_unscored_tasks_report_no_accuracy(self):
         metrics = _runner(ChatTask(), FakeClient(), warmup=False).run()
         self.assertIsNone(metrics.accuracy)
@@ -809,7 +850,7 @@ class ManagedServerLifecycleTest(unittest.TestCase):
 
 class PromptRendererTest(unittest.TestCase):
     def _renderer(self, apply_fn, enable_thinking=False):
-        tok = mock.Mock()
+        tok = mock.Mock(bos_token=None)
         tok.apply_chat_template.side_effect = apply_fn
         with mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=tok):
             return PromptRenderer("fake-model", enable_thinking=enable_thinking), tok
@@ -842,6 +883,53 @@ class PromptRendererTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "mapping"):
             renderer.render([{"role": "user", "content": "hi"}])
         self.assertEqual(len(calls), 1)
+
+
+class FakeBosTokenizer:
+    """A tokenizer whose template writes BOS, like Llama 3's."""
+
+    def __init__(self, bos_token="<|begin_of_text|>", adds_bos=True):
+        self.bos_token = bos_token
+        self.bos_token_id = 1 if bos_token is not None else None
+        self.adds_bos = adds_bos
+
+    def encode(self, text):
+        return ([self.bos_token_id] if self.adds_bos else []) + [2] * len(text)
+
+    def apply_chat_template(self, messages, **kwargs):
+        body = "".join(f"<{m['role']}>{m['content']}" for m in messages)
+        return (self.bos_token or "") + body + "<assistant>"
+
+
+class PromptRendererBosTest(unittest.TestCase):
+    def _render(self, tokenizer):
+        with mock.patch(
+            "transformers.AutoTokenizer.from_pretrained", return_value=tokenizer
+        ):
+            renderer = PromptRenderer("fake-model")
+        return renderer.render([{"role": "user", "content": "hi"}])
+
+    def test_drops_the_template_bos_the_server_adds_again(self):
+        self.assertEqual(self._render(FakeBosTokenizer()), "<user>hi<assistant>")
+
+    def test_keeps_the_template_bos_when_the_tokenizer_does_not_add_one(self):
+        self.assertEqual(
+            self._render(FakeBosTokenizer(adds_bos=False)),
+            "<|begin_of_text|><user>hi<assistant>",
+        )
+
+    def test_keeps_prompts_of_tokenizers_without_bos(self):
+        self.assertEqual(
+            self._render(FakeBosTokenizer(bos_token=None, adds_bos=False)),
+            "<user>hi<assistant>",
+        )
+
+    def test_drops_only_one_bos(self):
+        tokenizer = FakeBosTokenizer()
+        tokenizer.apply_chat_template = (
+            lambda messages, **kwargs: "<|begin_of_text|><|begin_of_text|>x"
+        )
+        self.assertEqual(self._render(tokenizer), "<|begin_of_text|>x")
 
 
 class ReportTest(unittest.TestCase):

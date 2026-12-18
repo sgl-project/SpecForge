@@ -15,6 +15,7 @@ from specforge.config.draft.registry import register_spec
 from tests.test_config.draft_fixtures import draft_config
 from tests.test_config.test_draft_canonical_codec import shorthand
 from tests.test_config.test_draft_dmtp_spec import dmtp_config
+from tests.test_config.test_draft_dspark_spec import dspark_spec
 from tests.test_config.test_draft_peagle_spec import peagle_config
 
 TARGET = {"hidden_size": 32, "vocab_size": 64, "num_hidden_layers": 8}
@@ -68,12 +69,34 @@ class TargetSettingsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "target_features.hidden_size"):
             parse_draft(payload, target_config=TARGET)
 
-    def test_bound_tables_require_the_target_width_to_equal_the_draft_width(self):
-        payload = encode_config(draft_config())
+    def test_bound_tables_require_the_target_width_without_adapters(self):
+        payload = encode_config(
+            draft_config(architecture="DSparkDraftModel", spec_config=dspark_spec())
+        )
         payload["spec_config"]["target_features"]["hidden_size"] = 64
         for reader in (parse_draft, decode_config):
             with self.assertRaisesRegex(ValueError, "target_features.hidden_size"):
                 reader(payload, target_config=None)
+
+    def test_dflash_binds_target_tables_wider_than_the_draft(self):
+        payload = encode_config(draft_config())
+        payload["spec_config"]["target_features"]["hidden_size"] = 64
+        target = {**TARGET, "hidden_size": 64}
+        node = parse_draft(payload, target_config=target)
+        self.assertEqual(node.hidden_size, 32)
+        self.assertEqual(node.spec_config.bound_table_width(node.hidden_size), 64)
+        self.assertEqual(decode_config(encode_config(node), target_config=target), node)
+        with self.assertRaisesRegex(ValueError, "bound target hidden_size"):
+            parse_draft(payload, target_config=TARGET)
+
+    def test_dflash_rejects_bound_target_tables_narrower_than_the_draft(self):
+        with self.assertRaisesRegex(ValueError, "must not exceed"):
+            replace(draft_config(), hidden_size=64)
+        wider_payload = encode_config(draft_config(hidden_size=64))
+        wider_payload["spec_config"]["target_features"]["hidden_size"] = 32
+        for reader in (parse_draft, decode_config):
+            with self.assertRaisesRegex(ValueError, "must not exceed"):
+                reader(wider_payload, target_config=TARGET)
 
     def test_registration_requires_an_explicit_target_validator(self):
         @dataclass(frozen=True)
@@ -215,6 +238,15 @@ class TargetSettingsTest(unittest.TestCase):
             decode_config(payload, target_config=TARGET)
         payload["spec_config"]["target_features"]["target_layer_ids"] = [1, 6]
         decode_config(payload, target_config=TARGET)
+        # DeepSeek-V4 targets name the layer that reads the state, so their last layer is a tap.
+        payload["spec_config"]["target_features"]["target_layer_ids"] = [1, 7]
+        for model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
+            decode_config(payload, target_config={**TARGET, "model_type": model_type})
+        payload["spec_config"]["target_features"]["target_layer_ids"] = [1, 8]
+        with self.assertRaisesRegex(ValueError, "exceed target num_hidden_layers"):
+            decode_config(
+                payload, target_config={**TARGET, "model_type": "deepseek_v41_text"}
+            )
 
     def test_bound_vocab_uses_the_padded_target_size(self):
         payload = encode_config(draft_config(vocab_size=128, draft_vocab_size=128))

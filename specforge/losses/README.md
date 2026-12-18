@@ -7,6 +7,7 @@ not register algorithms or choose execution policies.
 | --- | --- |
 | `fused.py` | Reference and fused token losses |
 | `domino.py` | Weighted loss for base logits and suffix corrections |
+| `quantized_frozen_head.py` | CE through an FP8/NVFP4-quantized frozen LM head |
 | `position_weights.py` | Detached position weighting |
 
 Private Triton modules implement the kernels. Importing loss modules does not

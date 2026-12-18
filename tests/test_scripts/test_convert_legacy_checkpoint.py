@@ -51,8 +51,10 @@ def _fixture(name):
         fixture["config"] |= variant["config"]
         fixture["target_config"] |= variant["target_config"]
         fixture["expected"]["config"] |= variant["expected"]
-    # Recorded before spec_config.mtp existed: upgrade as the converter does.
-    fixture["expected"]["config"] = fill_absent_mtp(fixture["expected"]["config"])
+    # Recorded before later optional fields existed: read and rewrite as the package does.
+    fixture["expected"]["config"] = encode_config(
+        decode_config(fill_absent_mtp(fixture["expected"]["config"]))
+    )
     return fixture
 
 

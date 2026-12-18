@@ -1,6 +1,6 @@
 """Small effective draft configurations shared by configuration tests."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import ClassVar
 
 from specforge.config.draft import DraftConfig
@@ -67,7 +67,7 @@ def draft_config(**overrides):
                 interleaved=False, rope_theta=10000, partial_rotary_factor=1.0
             ),
             "spec_config": DFlashSpec(
-                block=AnchoredBlockSpec(block_size=8),
+                block=AnchoredBlockSpec(block_size=8, shift_label=False),
                 target_features=TargetFeatureSpec(
                     hidden_size=hidden_size,
                     mask_token_id=63,
@@ -81,3 +81,8 @@ def draft_config(**overrides):
             **overrides,
         }
     )
+
+
+def narrow_draft_config(**overrides):
+    """DFlash draft of width 16 bound to target tables of width 32."""
+    return replace(draft_config(**overrides), hidden_size=16)

@@ -737,6 +737,8 @@ class LossRoutingTest(unittest.TestCase):
         from specforge.losses import fused as fused_loss
 
         npu_kinds = (
+            "ce",
+            "ce_l1",
             "soft_ce",
             "kl",
             "reverse_kl",
@@ -747,7 +749,7 @@ class LossRoutingTest(unittest.TestCase):
             "neg_log_overlap",
             "lk",
         )
-        cuda_only_kinds = ("ce", "ce_l1", "lk_alpha", "lk_tv", "lk_lambda")
+        cuda_only_kinds = ("lk_alpha", "lk_tv", "lk_lambda")
         all_token_kinds = npu_kinds + cuda_only_kinds
 
         with patch.dict(
@@ -784,6 +786,16 @@ class LossRoutingTest(unittest.TestCase):
                     )
                     self.assertEqual(
                         select_implementation(req, fused=True).name, f"token_{kind}"
+                    )
+
+            for kind in ("ce", "ce_l1"):
+                req = self._device_request(TokenLoss(kind), device_type="npu")
+                self.assertTrue(fused_loss.supports_fused_ce_l1_loss(req.input_tensor))
+                candidates = replace(req, requested_outputs={"top_k": 2})
+                for fused in (True, None):
+                    self.assertEqual(
+                        select_implementation(candidates, fused=fused).name,
+                        f"token_{kind}",
                     )
 
             kl_req = self._device_request(TokenLoss("kl"), device_type="npu")

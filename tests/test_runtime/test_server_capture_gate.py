@@ -29,6 +29,7 @@ A separate server interpreter can be set with
 
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,7 @@ ENABLED = os.environ.get("SPECFORGE_RUN_SERVER_CAPTURE_TESTS") == "1"
 PORT = int(os.environ.get("SPECFORGE_CAPTURE_GATE_PORT", "30989"))
 AUX_LAYER_IDS = [1, 3, 4]
 H, TOL = 64, 2e-2  # fixture hidden size; documented bf16 tolerance
+CHUNKED_PREFILL_SIZE = 16  # the chunked-prefill server splits prompts at this size
 
 
 def _capture_schema(algorithm: str, *, teacher_metrics: bool = True):
@@ -173,6 +175,20 @@ class TestServerCaptureGate(unittest.TestCase):
 
         cls._ensure_mooncake_master()
 
+        cls.server = cls._spawn_server(PORT, -1, "server.log")
+        cls._wait_healthy(cls.server, PORT, "server.log")
+
+    @classmethod
+    def _spawn_server(
+        cls,
+        port,
+        chunked_prefill_size,
+        log_name,
+        *,
+        mem_fraction_static=0.2,
+        extra_args=(),
+        extra_env=None,
+    ):
         env = dict(
             os.environ,
             FLASHINFER_DISABLE_VERSION_CHECK="1",
@@ -180,6 +196,8 @@ class TestServerCaptureGate(unittest.TestCase):
                 "MOONCAKE_LOCAL_HOSTNAME", "127.0.0.1"
             ),
         )
+        if extra_env:
+            env.update(extra_env)
         if SERVER_CAPTURE == "plugin":
             env["SPECFORGE_SPEC_CAPTURE"] = "1"
         server_python = os.environ.get("SPECFORGE_CAPTURE_GATE_SERVER_PYTHON")
@@ -190,7 +208,7 @@ class TestServerCaptureGate(unittest.TestCase):
             env["PATH"] = server_bin + os.pathsep + env.get("PATH", "")
             env.pop("PYTHONPATH", None)
             env.pop("VIRTUAL_ENV", None)
-        cls.server = subprocess.Popen(
+        return subprocess.Popen(
             [
                 server_python or sys.executable,
                 "-m",
@@ -201,7 +219,7 @@ class TestServerCaptureGate(unittest.TestCase):
                 "--attention-backend",
                 "triton",
                 "--mem-fraction-static",
-                "0.3",
+                str(mem_fraction_static),
                 "--max-total-tokens",
                 "4096",
                 (
@@ -211,34 +229,38 @@ class TestServerCaptureGate(unittest.TestCase):
                 ),
                 "4",
                 "--chunked-prefill-size",
-                "-1",
+                str(chunked_prefill_size),
                 "--tp-size",
                 os.environ.get("SPECFORGE_CAPTURE_GATE_TP_SIZE", "1"),
                 *_capture_server_flags(),
+                *extra_args,
                 "--port",
-                str(PORT),
+                str(port),
             ],
-            stdout=open(os.path.join(cls.workdir, "server.log"), "w"),
+            stdout=open(os.path.join(cls.workdir, log_name), "w"),
             stderr=subprocess.STDOUT,
             env=env,
             start_new_session=True,
         )
+
+    @classmethod
+    def _wait_healthy(cls, server, port, log_name):
         import requests
 
         deadline = time.time() + 300
         while time.time() < deadline:
             try:
-                if requests.get(f"http://localhost:{PORT}/health", timeout=5).ok:
+                if requests.get(f"http://localhost:{port}/health", timeout=5).ok:
                     return
             except requests.RequestException:
                 pass
-            if cls.server.poll() is not None:
+            if server.poll() is not None:
                 break
             time.sleep(5)
         raise RuntimeError(
             "sglang server did not become healthy "
-            f"(exit code {cls.server.poll()}); tail of {cls.workdir}/server.log:\n"
-            + _log_tail(os.path.join(cls.workdir, "server.log"))
+            f"(exit code {server.poll()}); tail of {cls.workdir}/{log_name}:\n"
+            + _log_tail(os.path.join(cls.workdir, log_name))
         )
 
     @classmethod
@@ -388,6 +410,70 @@ class TestServerCaptureGate(unittest.TestCase):
                     rtol=TOL,
                     atol=TOL,
                 )
+
+    def test_chunked_prefill_capture_matches_reference(self):
+        """A prompt prefilled in several chunks captures the same rows as the
+        HF reference: the plugin assembles every chunk before publication."""
+        from specforge.offline_capture import OfflineCaptureClient
+        from tests.test_algorithms.fixtures import builtin_algorithm_registry
+
+        port = PORT + 1
+        server = self._spawn_server(port, CHUNKED_PREFILL_SIZE, "server_chunked.log")
+        # The server mounts a store segment that later tests may write into, so it
+        # stays up until the class tears down.
+        type(self).addClassCleanup(terminate_process_trees, server, grace_s=30)
+        self._wait_healthy(server, port, "server_chunked.log")
+        layout = (
+            builtin_algorithm_registry()
+            .resolve("eagle3")
+            .providers.offline_for("text")
+            .capture_layout
+        )
+        # Four prefill chunks, the last one partial.
+        row = [(7 * i + 3) % 256 for i in range(3 * CHUNKED_PREFILL_SIZE + 5)]
+        log_path = os.path.join(self.workdir, "server_chunked.log")
+        log_start = os.path.getsize(log_path)
+        with OfflineCaptureClient(
+            [f"http://localhost:{port}"],
+            target_model_path=self.target_dir,
+            capture_layers=AUX_LAYER_IDS,
+            layout=layout,
+            target_hidden_size=H,
+        ) as client:
+            with client.capture_rows([row], sample_ids=["chunked"]) as rows:
+                aux = rows[0]["aux_hidden_states"].float().reshape(len(row), -1)
+                last_hidden = rows[0]["last_hidden_states"].clone()
+        # The scheduler logs one line per prefill batch; this row is the only
+        # request since the server became healthy.
+        with open(log_path, errors="replace") as f:
+            f.seek(log_start)
+            chunks = [
+                int(n)
+                for n in re.findall(
+                    r"Prefill batch[^,]*, .*?#new-token: (\d+)", f.read()
+                )
+            ]
+        self.assertEqual(
+            chunks,
+            [CHUNKED_PREFILL_SIZE] * 3 + [5],
+            f"expected four prefill chunks; tail of {log_path}:\n"
+            + _log_tail(log_path),
+        )
+        aux_ref, logits_ref = self._hf_reference([row])
+        torch.testing.assert_close(
+            aux, aux_ref[0].float().reshape(len(row), -1), rtol=TOL, atol=TOL
+        )
+        from tests.test_runtime import _fixtures as fx
+
+        head = fx.load_target_head(self.target_dir)
+        with torch.no_grad():
+            recomputed = head(last_hidden.cuda()).cpu().float()
+        torch.testing.assert_close(
+            recomputed.reshape(len(row), -1),
+            logits_ref[0].float().reshape(len(row), -1),
+            rtol=TOL,
+            atol=TOL,
+        )
 
     def test_eagle3_zero_copy_end_to_end(self):
         from specforge.inference.adapters.server_capture import (
@@ -589,6 +675,215 @@ class TestServerCaptureGate(unittest.TestCase):
                 out["hidden_states"].float(), aux_ref[i].float(), rtol=TOL, atol=TOL
             )
             store.release(handle)
+
+    def test_prefix_cache_reuse_eviction_and_flush_match_reference(self):
+        """Live UnifiedRadixCache prefix reuse, hidden-budget eviction, /flush_cache
+        reset, and aux-only prefix caching all match the independent HF reference."""
+        import requests
+
+        from specforge.inference.adapters.server_capture import (
+            SGLangServerCaptureAdapter,
+        )
+        from specforge.inference.capture import CaptureConfig
+        from specforge.runtime.contracts import SampleRef
+        from tests.test_runtime import _fixtures as fx
+
+        default_info = requests.get(
+            f"http://localhost:{PORT}/server_info", timeout=10
+        ).json()
+        default_state = default_info["internal_states"][0]
+        self.assertNotIn("spec_capture_prefix_page_size", default_state)
+        self.assertNotIn("spec_capture_prefix_capacity_tokens", default_state)
+
+        page_size = 16
+        # Exact budget for 2 pages (32 tokens) of bf16 aux + last_hidden.
+        budget_bytes = 2 * page_size * (len(AUX_LAYER_IDS) + 1) * H * 2
+        port = PORT + 2
+        server = self._spawn_server(
+            port,
+            -1,
+            "server_prefix.log",
+            extra_args=("--page-size", str(page_size)),
+            extra_env={"SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES": str(budget_bytes)},
+        )
+        type(self).addClassCleanup(terminate_process_trees, server, grace_s=30)
+        self._wait_healthy(server, port, "server_prefix.log")
+
+        prefix_info = requests.get(
+            f"http://localhost:{port}/server_info", timeout=10
+        ).json()
+        prefix_state = prefix_info["internal_states"][0]
+        self.assertEqual(prefix_state["spec_capture_prefix_page_size"], page_size)
+        self.assertEqual(
+            prefix_state["spec_capture_prefix_capacity_tokens"], 2 * page_size
+        )
+
+        log_path = os.path.join(self.workdir, "server_prefix.log")
+
+        def prefill_new_tokens(start_offset: int) -> list[int]:
+            with open(log_path, errors="replace") as f:
+                f.seek(start_offset)
+                return [
+                    int(n)
+                    for n in re.findall(
+                        r"Prefill batch[^,]*, .*?#new-token: (\d+)", f.read()
+                    )
+                ]
+
+        from specforge.runtime.contracts import PromptTask
+
+        def single_task(name, row):
+            return [
+                PromptTask(
+                    task_id=name,
+                    run_id="gate0",
+                    source_id="gate",
+                    payload={
+                        "input_ids": list(row),
+                        "loss_mask": [0] + [1] * (len(row) - 2) + [0],
+                    },
+                    max_length=len(row),
+                )
+            ]
+
+        head = fx.load_target_head(self.target_dir)
+
+        def verify_eagle3_ref(store, ref, row):
+            self.assertIsInstance(ref, SampleRef, f"expected SampleRef, got: {ref}")
+            out, handle = store.get(ref)
+            aux_ref, logits_ref = self._hf_reference([row])
+            torch.testing.assert_close(
+                out["hidden_states"].float(), aux_ref[0].float(), rtol=TOL, atol=TOL
+            )
+            with torch.no_grad():
+                recomputed = head(out["target_last_hidden_states"].cuda()).cpu().float()
+            torch.testing.assert_close(
+                recomputed, logits_ref[0].float(), rtol=TOL, atol=TOL
+            )
+            store.release(handle)
+
+        shared_a = [(3 * i + 5) % 240 + 2 for i in range(2 * page_size)]
+        prompt_a1 = shared_a + [11, 12, 13, 14, 15]
+        prompt_a2 = shared_a + [21, 22, 23, 24, 25, 26, 27]
+        prompt_a3 = shared_a + [51, 52, 53]
+
+        shared_b = [(5 * i + 97) % 240 + 2 for i in range(2 * page_size)]
+        self.assertNotEqual(shared_a[0], shared_b[0])
+        prompt_b1 = shared_b + [31, 32, 33, 34, 35, 36]
+        prompt_b2 = shared_b + [41, 42, 43, 44]
+
+        store = self._store("gate-prefix-eagle3")
+        adapter = SGLangServerCaptureAdapter(
+            f"http://localhost:{port}",
+            store,
+            run_id="gate_pf1",
+            algorithm="eagle3",
+            schema=_capture_schema("eagle3"),
+            server_capture="auto",
+            prefix_cache=True,
+        )
+        eagle3_contract = CaptureConfig.from_strategy(
+            required_features={
+                "input_ids",
+                "hidden_states",
+                "target_last_hidden_states",
+                "loss_mask",
+            },
+            aux_hidden_state_layer_ids=tuple(AUX_LAYER_IDS),
+            target_repr="hidden_state",
+            target_hidden_size=H,
+        )
+
+        # 1. Cold warmup populates 2 pages (32 tokens); follow-up prefills only 7 tokens.
+        mark = os.path.getsize(log_path)
+        (ref_a1,) = adapter.produce_refs(
+            single_task("a1", prompt_a1), capture=eagle3_contract
+        )
+        self.assertEqual(prefill_new_tokens(mark), [len(prompt_a1)])
+        verify_eagle3_ref(store, ref_a1, prompt_a1)
+
+        mark = os.path.getsize(log_path)
+        (ref_a2,) = adapter.produce_refs(
+            single_task("a2", prompt_a2), capture=eagle3_contract
+        )
+        self.assertEqual(
+            prefill_new_tokens(mark),
+            [len(prompt_a2) - 2 * page_size],
+            f"expected 32-token prefix hit; tail:\n{_log_tail(log_path)}",
+        )
+        verify_eagle3_ref(store, ref_a2, prompt_a2)
+
+        # 2. Hidden-budget eviction: shared_b evicts shared_a's 2 pages cleanly.
+        mark = os.path.getsize(log_path)
+        (ref_b1,) = adapter.produce_refs(
+            single_task("b1", prompt_b1), capture=eagle3_contract
+        )
+        self.assertEqual(prefill_new_tokens(mark), [len(prompt_b1)])
+        verify_eagle3_ref(store, ref_b1, prompt_b1)
+
+        mark = os.path.getsize(log_path)
+        (ref_b2,) = adapter.produce_refs(
+            single_task("b2", prompt_b2), capture=eagle3_contract
+        )
+        self.assertEqual(prefill_new_tokens(mark), [len(prompt_b2) - 2 * page_size])
+        verify_eagle3_ref(store, ref_b2, prompt_b2)
+
+        mark = os.path.getsize(log_path)
+        (ref_a3,) = adapter.produce_refs(
+            single_task("a3", prompt_a3), capture=eagle3_contract
+        )
+        self.assertEqual(prefill_new_tokens(mark), [len(prompt_a3)])
+        verify_eagle3_ref(store, ref_a3, prompt_a3)
+
+        # 3. /flush_cache triggers UnifiedRadixCache.reset and allows aux-only reuse.
+        flush_resp = requests.post(f"http://localhost:{port}/flush_cache", timeout=10)
+        self.assertTrue(flush_resp.ok)
+
+        store_aux = self._store("gate-prefix-dflash-aux")
+        aux_adapter = SGLangServerCaptureAdapter(
+            f"http://localhost:{port}",
+            store_aux,
+            run_id="gate_pf2",
+            algorithm="dflash",
+            schema=_capture_schema("dflash", teacher_metrics=False),
+            server_capture="auto",
+            prefix_cache=True,
+        )
+        dflash_aux_contract = CaptureConfig.from_strategy(
+            required_features={"input_ids", "hidden_states", "loss_mask"},
+            aux_hidden_state_layer_ids=tuple(AUX_LAYER_IDS),
+            target_repr="hidden_state",
+            target_hidden_size=H,
+        )
+        mark = os.path.getsize(log_path)
+        (ref_aux1,) = aux_adapter.produce_refs(
+            single_task("aux_b1", prompt_b1), capture=dflash_aux_contract
+        )
+        self.assertEqual(prefill_new_tokens(mark), [len(prompt_b1)])
+
+        mark = os.path.getsize(log_path)
+        (ref_aux2,) = aux_adapter.produce_refs(
+            single_task("aux_b2", prompt_b2), capture=dflash_aux_contract
+        )
+        self.assertEqual(prefill_new_tokens(mark), [len(prompt_b2) - 2 * page_size])
+
+        for ref, row in ((ref_aux1, prompt_b1), (ref_aux2, prompt_b2)):
+            self.assertIsInstance(ref, SampleRef)
+            generation = int(ref.metadata["generation"])
+            self.assertFalse(
+                store_aux._store_exists(
+                    store_aux._tkey(
+                        ref.sample_id, generation, "target_last_hidden_states"
+                    )
+                )
+            )
+            out, handle = store_aux.get(ref)
+            self.assertEqual(["hidden_states", "input_ids", "loss_mask"], sorted(out))
+            aux_ref, _ = self._hf_reference([row])
+            torch.testing.assert_close(
+                out["hidden_states"].float(), aux_ref[0].float(), rtol=TOL, atol=TOL
+            )
+            store_aux.release(handle)
 
 
 if __name__ == "__main__":

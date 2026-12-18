@@ -746,6 +746,47 @@ def _build_online(
                 attention_mask_feature=layout.attention_mask_feature,
                 mtp_hidden_feature=layout.mtp_hidden_feature,
             )
+            deployment = cfg.deployment.disaggregated
+            server_urls = _server_urls(cfg)
+            prompt_seed = _online_prompt_seed(cfg)
+            prefix_mode = (
+                deployment.server_capture_prefix_cache if deployment else "auto"
+            )
+            if prefix_mode is True:
+                if input_adapter is not None:
+                    raise ValueError(
+                        "deployment.disaggregated.server_capture_prefix_cache=true "
+                        "requires standard text capture without a custom "
+                        "request_input_adapter"
+                    )
+                if layout.mtp_hidden_feature is not None:
+                    raise ValueError(
+                        "deployment.disaggregated.server_capture_prefix_cache=true "
+                        "is incompatible with mtp_hidden capture"
+                    )
+            effective_prefix_mode: bool | str = prefix_mode
+            prefix_auto_plans = [None] * len(server_urls)
+            if prefix_mode == "auto":
+                if input_adapter is not None or layout.mtp_hidden_feature is not None:
+                    effective_prefix_mode = False
+                else:
+                    from specforge.inference.prefix_cache import (
+                        PrefixCacheAutoPlan,
+                        sample_prompt_token_ids,
+                    )
+
+                    sampled_token_ids = sample_prompt_token_ids(
+                        prompts, seed=prompt_seed
+                    )
+                    prefix_auto_plans = [
+                        PrefixCacheAutoPlan(
+                            sampled_token_ids=sampled_token_ids,
+                            endpoint=endpoint,
+                            num_endpoints=len(server_urls),
+                            lease=cfg.runtime.producer_lease,
+                        )
+                        for endpoint in range(len(server_urls))
+                    ]
             adapters = [
                 SGLangServerCaptureAdapter(
                     url,
@@ -757,8 +798,10 @@ def _build_online(
                     target_model_version=cfg.model.target_model_path,
                     server_capture=_server_capture(cfg),
                     target_hidden_source=target_hidden_source,
+                    prefix_cache=effective_prefix_mode,
+                    prefix_auto_plan=auto_plan,
                 )
-                for url in _server_urls(cfg)
+                for url, auto_plan in zip(server_urls, prefix_auto_plans, strict=True)
             ]
             target_repr = streaming.target_representation
             peer_wait_timeout_s = _optional_timeout_s("DISAGG_PEER_WAIT_TIMEOUT")
@@ -780,7 +823,7 @@ def _build_online(
                 mtp_hidden_size=mtp_hidden_size,
                 target_hidden_source=target_hidden_source,
                 prompt_epochs=cfg.training.num_epochs,
-                prompt_seed=_online_prompt_seed(cfg),
+                prompt_seed=prompt_seed,
                 lease=cfg.runtime.producer_lease,
                 in_flight_high_watermark=in_flight_high_watermark,
                 in_flight_low_watermark=in_flight_low_watermark,

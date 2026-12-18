@@ -41,25 +41,19 @@ class CountingRunner(DataParallelRunner):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.counts = []
+        self.numerators = []
         self.denominators = []
         self.aux_ratios = []
-        self.terms = []
 
     def _forward(self, batch, ctx, **replay):
         result = super()._forward(batch, ctx, **replay)
         if self.program.training:
             self.counts.append(result.statistics[EXPERT_COUNTS])
+            self.numerators.append(result.numerator.detach().clone())
             self.denominators.append(result.denominator.detach().clone())
             if "moe_balance" in result.ratios:
                 num, den = result.ratios["moe_balance"]
                 self.aux_ratios.append((num.detach().clone(), den.detach().clone()))
-            if result.terms:
-                self.terms.append(
-                    tuple(
-                        (c, n.detach().clone(), d.detach().clone())
-                        for c, n, d in result.terms
-                    )
-                )
         return result
 
 
@@ -214,20 +208,15 @@ def _balanced_worker(rank, world, workdir, mode, coefficient=0.0, rate=RATE):
     dist.all_reduce(pooled)  # what the runner summed: both ranks, both micro-batches
     expected_loss = None
     if coefficient:
-        microbatch_base = []
-        for mb_terms in runner.terms:
-            mb_loss = 0.0
-            for term_coef, num, den in mb_terms[:-1]:
-                num_sum = num.clone()
-                den_sum = den.clone()
-                dist.all_reduce(num_sum)
-                dist.all_reduce(den_sum)
-                mb_loss += term_coef * (num_sum / den_sum.clamp(min=1)).item()
-            microbatch_base.append(mb_loss)
-        expected_loss = (
-            sum(microbatch_base) / len(microbatch_base)
-            + coefficient * materialized["moe_balance"]
+        base_num = sum(runner.numerators) - coefficient * sum(
+            num for num, _ in runner.aux_ratios
         )
+        den_sum = sum(runner.denominators)
+        dist.all_reduce(base_num)
+        dist.all_reduce(den_sum)
+        expected_loss = (base_num / den_sum).item() + coefficient * materialized[
+            "moe_balance"
+        ]
     # Evaluate the same batch on both ranks to verify identical updated weights.
     eval_batch = batches(config, 999, count=1)[0]
     with runner.evaluation():

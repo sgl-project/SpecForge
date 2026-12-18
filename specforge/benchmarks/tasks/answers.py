@@ -24,8 +24,35 @@ REASON_STEP_BY_STEP = (
 )
 
 _NUMBER = re.compile(r"[-+]?\d*\.?\d+(?:e[-+]?\d+)?", re.IGNORECASE)
+_GROUPED_NUMBER = re.compile(
+    # A complete scalar or a numeric TeX argument; commas in a tuple delimit entries.
+    r"(?:^|(?<=\{))[-+]?\d{1,3}(?:,\d{3})+(?:\.\d*)?(?:e[-+]?\d+)?"
+    r"(?=(?:_(?:\d+|\{\d+\}))?(?:\}|$))",
+    re.IGNORECASE,
+)
 _CODE_BLOCK = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
 _FUNCTION = re.compile(r"(def\s+\w+\s*\(.*?)(?=\n\S|\Z)", re.DOTALL)
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+def strip_reasoning(output: str, prompt: str = "") -> str:
+    """Return the part of ``output`` a reasoning model gives as its answer.
+
+    ``/generate`` returns raw text, so a thinking model's reply carries its
+    ``<think>...</think>`` block, and some chat templates (e.g. DeepSeek-R1)
+    open that block in the prompt so the reply only has the closing tag.
+    Scoring the reasoning would read draft code, intermediate numbers, or a
+    rejected choice as the answer.  Text after the last ``</think>`` is the
+    answer; a reply whose reasoning never closed (``<think>`` in the reply or
+    left open at the end of ``prompt``) has no answer and maps to ``""``.
+    """
+    close = output.rfind(_THINK_CLOSE)
+    if close >= 0:
+        return output[close + len(_THINK_CLOSE) :].lstrip()
+    if _THINK_OPEN in output or prompt.rfind(_THINK_OPEN) > prompt.rfind(_THINK_CLOSE):
+        return ""
+    return output
 
 
 def extract_boxed(text: str) -> Optional[str]:
@@ -67,12 +94,19 @@ def extract_final_number(text: str) -> Optional[str]:
     return extract_last_number(text)
 
 
+def _normalize_number(answer: str) -> str:
+    answer = answer.strip().rstrip(".")
+    if "," not in answer:
+        return answer
+    return _GROUPED_NUMBER.sub(lambda match: match[0].replace(",", ""), answer)
+
+
 def numbers_equal(prediction: Optional[str], label: Optional[str]) -> bool:
     """Compare two answers as numbers, falling back to normalized strings."""
     if prediction is None or label is None:
         return False
-    pred = prediction.strip().replace(",", "").rstrip(".")
-    ref = label.strip().replace(",", "").rstrip(".")
+    pred = _normalize_number(prediction)
+    ref = _normalize_number(label)
     if pred == ref:
         return True
     try:
@@ -87,18 +121,19 @@ def normalize_math(answer: str) -> str:
     text = re.sub(r"\\text\{([^}]*)\}", r"\1", text)
     text = text.replace("\\left", "").replace("\\right", "")
     text = text.replace("\\!", "").replace("\\,", "").replace("\\;", "")
-    text = text.replace("$", "").replace(" ", "")
+    # Drop an escaped dollar sign whole; removing only "$" leaves a backslash.
+    text = text.replace("\\$", "").replace("$", "").replace(" ", "")
+    # Degree markers, as in the reference MATH answer normalization.
+    text = re.sub(r"\^\{\\circ\}|\^\\circ", "", text)
     text = re.sub(r"\\dfrac|\\tfrac", r"\\frac", text)
-    text = text.rstrip(".")
+    text = _normalize_number(text)
     return text.lower()
 
 
 def math_answers_equal(prediction: Optional[str], label: Optional[str]) -> bool:
     if prediction is None or label is None:
         return False
-    if numbers_equal(prediction, label):
-        return True
-    return normalize_math(prediction) == normalize_math(label)
+    return numbers_equal(normalize_math(prediction), normalize_math(label))
 
 
 def extract_choice(text: str, choices: str = "ABCD") -> Optional[str]:
@@ -185,4 +220,5 @@ __all__ = [
     "normalize_math",
     "numbers_equal",
     "run_python_tests",
+    "strip_reasoning",
 ]

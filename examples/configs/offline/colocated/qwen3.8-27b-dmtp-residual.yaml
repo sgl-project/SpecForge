@@ -1,0 +1,38 @@
+model:
+  target_model_path: /path/to/Qwen3.8-27B
+  torch_dtype: bfloat16
+draft: specforge/config/draft/presets/qwen3.8-27b-dmtp-residual.yaml
+initialization:
+  weights_from:
+    checkpoint: /path/to/canonical-dflash2
+    allow_new: [mtp_fusion]
+data:
+  hidden_states_path: /path/to/captured-features
+  max_length: 32768
+training:
+  max_steps: 3634
+  num_epochs: 3
+  batch_size: 1
+  accumulation_steps: 8
+  learning_rate: 0.0001
+  min_lr_ratio: 0.1
+  warmup_ratio: 0.02752
+  weight_decay: 0.1
+  max_grad_norm: 0.5
+  attention_backend: flex_attention
+  weighting:
+    kind: exponential
+    gamma: 4
+  objective_options:
+    num_anchors: 512
+    selector_warmup_ratio: 0.0005
+    selector_ramp_ratio: 0.0005
+  save_interval: 1000
+  log_interval: 10
+  seed: 3407
+deployment:
+  mode: local_colocated
+  trainer:
+    nproc_per_node: 8
+run_id: qwen3.8-27b-dmtp-residual
+output_dir: ./outputs/qwen3.8-27b-dmtp-residual
