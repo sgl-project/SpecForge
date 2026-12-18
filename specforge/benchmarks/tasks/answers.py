@@ -36,10 +36,6 @@ _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 
 
-def prompt_opens_reasoning(prompt: str) -> bool:
-    return prompt.rfind(_THINK_OPEN) > prompt.rfind(_THINK_CLOSE)
-
-
 def strip_reasoning(output: str, prompt: str = "") -> str:
     """Return the part of ``output`` a reasoning model gives as its answer.
 
@@ -54,7 +50,7 @@ def strip_reasoning(output: str, prompt: str = "") -> str:
     close = output.rfind(_THINK_CLOSE)
     if close >= 0:
         return output[close + len(_THINK_CLOSE) :].lstrip()
-    if _THINK_OPEN in output or prompt_opens_reasoning(prompt):
+    if _THINK_OPEN in output or prompt.rfind(_THINK_OPEN) > prompt.rfind(_THINK_CLOSE):
         return ""
     return output
 

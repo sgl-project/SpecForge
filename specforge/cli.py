@@ -373,7 +373,7 @@ def export(
 @click.option(
     "--reasoning-parser",
     default=None,
-    help="SGLang --reasoning-parser for launched servers (e.g. qwen3).",
+    help="SGLang --reasoning-parser for launched servers (e.g. qwen3, qwen4).",
 )
 @click.option("--list-tasks", is_flag=True, help="Print the available tasks and exit.")
 @click.argument("overrides", nargs=-1)

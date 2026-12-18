@@ -140,6 +140,7 @@ class SGLangClient:
     def __init__(self, base_url: str, timeout_seconds: float = 3600.0):
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
+        self._supports_enable_thinking = True
 
     def is_ready(self) -> bool:
         import requests
@@ -194,7 +195,6 @@ class SGLangClient:
 
         body: Dict[str, Any] = {
             "messages": messages,
-            "chat_template_kwargs": {"enable_thinking": enable_thinking},
             "return_spec_tokens_details": True,
             # The chat endpoint fills unset sampling fields from the model's
             # generation_config; /generate leaves these two neutral. Pinning
@@ -202,13 +202,22 @@ class SGLangClient:
             "min_p": 0.0,
             "repetition_penalty": 1.0,
         }
+        if self._supports_enable_thinking:
+            body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
         for name, value in sampling_params.items():
             body[_CHAT_SAMPLING_FIELDS.get(name, name)] = value
-        response = requests.post(
-            f"{self.base_url}/v1/chat/completions",
-            json=body,
-            timeout=self.timeout_seconds,
-        )
+        url = f"{self.base_url}/v1/chat/completions"
+        response = requests.post(url, json=body, timeout=self.timeout_seconds)
+        if (
+            response.status_code == 400
+            and "chat_template_kwargs" in body
+            and "unexpected keyword argument 'enable_thinking'" in response.text
+        ):
+            # Custom tokenizers without a thinking switch reject the extra kwarg,
+            # matching PromptRenderer._apply_chat_template on the /generate path.
+            self._supports_enable_thinking = False
+            body.pop("chat_template_kwargs")
+            response = requests.post(url, json=body, timeout=self.timeout_seconds)
         response.raise_for_status()
         return Generation.from_chat_response(response.json())
 

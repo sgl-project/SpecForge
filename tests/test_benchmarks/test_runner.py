@@ -80,7 +80,9 @@ class FakeClient:
         return self._next_generation()
 
     def chat(self, messages, sampling_params, enable_thinking=False):
-        self.chat_requests.append((copy.deepcopy(messages), enable_thinking))
+        self.chat_requests.append(
+            (copy.deepcopy(messages), dict(sampling_params), enable_thinking)
+        )
         return self._next_generation()
 
     def _next_generation(self):
@@ -190,20 +192,71 @@ class TaskRunnerTest(unittest.TestCase):
             def render(self, messages):
                 return super().render(messages) + " | assistant:<think>\n"
 
-        for turns in (["a"], ["a", "b"]):
-            for output, expected in (
-                ("thinking 4\n</think>\n\n4", 1.0),
-                ("still thinking about 4", 0.0),
-                ("</think>4", 1.0),
-            ):
-                with self.subTest(turns=turns, output=output):
-                    sample = Sample(turns=turns, label="4")
-                    client = FakeClient(reply=output)
-                    runner = _runner(NumberTask([sample]), client, warmup=False)
-                    runner.renderer = OpenThinkRenderer()
-                    metrics = runner.run()
-                    self.assertEqual(metrics.num_scored, 1)
-                    self.assertEqual(metrics.accuracy, expected)
+        for output, expected in (
+            ("thinking 4\n</think>\n\n4", 1.0),
+            ("still thinking about 4", 0.0),
+            ("</think>4", 1.0),
+        ):
+            with self.subTest(output=output):
+                sample = Sample(turns=["a"], label="4")
+                client = FakeClient(reply=output)
+                runner = _runner(NumberTask([sample]), client, warmup=False)
+                runner.renderer = OpenThinkRenderer()
+                metrics = runner.run()
+                self.assertEqual(metrics.num_scored, 1)
+                self.assertEqual(metrics.accuracy, expected)
+
+    def test_scored_multi_turn_uses_server_parsed_reasoning_without_client_render(self):
+        class NoLocalChatTemplateRenderer:
+            # Models served via SGLang chat_encoding (e.g. DeepSeek-V4) have no
+            # HuggingFace tokenizer.chat_template on the client.
+            def render(self, messages):
+                raise AssertionError("live multi-turn must not render client-side")
+
+        cases = (
+            (
+                Generation(text="\n\n4", completion_tokens=6, reasoning="thinking 4"),
+                1.0,
+            ),
+            (Generation(text="4", completion_tokens=2, reasoning=""), 1.0),
+            (
+                Generation(
+                    text="", completion_tokens=6, reasoning="still thinking about 4"
+                ),
+                0.0,
+            ),
+            (
+                Generation(
+                    text="XML uses <think> tags; answer 4",
+                    completion_tokens=8,
+                    reasoning="done",
+                ),
+                1.0,
+            ),
+        )
+        for final_reply, expected in cases:
+            with self.subTest(final_reply=final_reply):
+                client = FakeClient(
+                    responses=[
+                        Generation(text="step 1", completion_tokens=4, reasoning="r1"),
+                        final_reply,
+                    ]
+                )
+                runner = _runner(
+                    NumberTask([Sample(turns=["a", "b"], label="4")]),
+                    client,
+                    concurrency=1,
+                    warmup=False,
+                )
+                runner.renderer = NoLocalChatTemplateRenderer()
+                runner.enable_thinking = True
+                metrics = runner.run()
+                self.assertEqual(metrics.num_scored, 1)
+                self.assertEqual(metrics.accuracy, expected)
+                self.assertEqual(
+                    [params for _, params, _ in client.chat_requests],
+                    [{"max_new_tokens": 8}, {"max_new_tokens": 8}],
+                )
 
     def test_unscored_tasks_report_no_accuracy(self):
         metrics = _runner(ChatTask(), FakeClient(), warmup=False).run()
@@ -217,10 +270,11 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(metrics.num_requests, 2)
         self.assertEqual(client.prompts, [])
         system = {"role": "system", "content": "be brief"}
+        params = {"max_new_tokens": 8}
         self.assertEqual(
             client.chat_requests,
             [
-                ([system, {"role": "user", "content": "hi"}], False),
+                ([system, {"role": "user", "content": "hi"}], params, False),
                 (
                     [
                         system,
@@ -228,6 +282,7 @@ class TaskRunnerTest(unittest.TestCase):
                         {"role": "assistant", "content": "ok"},
                         {"role": "user", "content": "again"},
                     ],
+                    params,
                     False,
                 ),
             ],
@@ -243,7 +298,8 @@ class TaskRunnerTest(unittest.TestCase):
         runner = _runner(ChatTask(), client, concurrency=1, warmup=False)
         runner.enable_thinking = True
         runner.run()
-        history, enable_thinking = client.chat_requests[1]
+        history, params, enable_thinking = client.chat_requests[1]
+        self.assertEqual(params, {"max_new_tokens": 8})
         self.assertTrue(enable_thinking)
         self.assertEqual(
             history[2],
@@ -733,12 +789,19 @@ class _HealthHandler(BaseHTTPRequestHandler):
 class _ChatHandler(BaseHTTPRequestHandler):
     bodies: list = []
     reply: dict = {}
+    responder = None
 
     def do_POST(self):
         length = int(self.headers["Content-Length"])
-        type(self).bodies.append((self.path, json.loads(self.rfile.read(length))))
-        payload = json.dumps(type(self).reply).encode()
-        self.send_response(200)
+        body = json.loads(self.rfile.read(length))
+        cls = type(self)
+        cls.bodies.append((self.path, body))
+        if cls.responder is not None:
+            status, reply = cls.responder(body)
+        else:
+            status, reply = 200, cls.reply
+        payload = json.dumps(reply).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -833,6 +896,73 @@ class ChatClientTest(unittest.TestCase):
             self.assertIsNone(generation.spec_accept_length)
             self.assertIsNone(generation.reasoning)
             self.assertEqual(generation.assistant_message(), message)
+
+    def _start_chat_server(self, responder):
+        handler = type(
+            "Handler",
+            (_ChatHandler,),
+            {"bodies": [], "responder": staticmethod(responder)},
+        )
+        httpd = HTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return SGLangClient(f"http://127.0.0.1:{httpd.server_address[1]}"), handler
+
+    def test_chat_drops_enable_thinking_once_when_server_template_rejects_kwarg(self):
+        def responder(body):
+            if "chat_template_kwargs" in body:
+                return 400, {
+                    "error": {
+                        "message": (
+                            "TypeError: apply_chat_template() got an unexpected "
+                            "keyword argument 'enable_thinking'"
+                        )
+                    }
+                }
+            return 200, {
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"completion_tokens": 2},
+            }
+
+        client, handler = self._start_chat_server(responder)
+        first = client.chat(
+            [{"role": "user", "content": "hi"}],
+            {"max_new_tokens": 16},
+            enable_thinking=False,
+        )
+        second = client.chat(
+            [{"role": "user", "content": "again"}],
+            {"max_new_tokens": 16},
+            enable_thinking=False,
+        )
+        self.assertEqual(first.text, "ok")
+        self.assertEqual(second.text, "ok")
+        self.assertEqual(len(handler.bodies), 3)
+        self.assertIn("chat_template_kwargs", handler.bodies[0][1])
+        self.assertNotIn("chat_template_kwargs", handler.bodies[1][1])
+        self.assertNotIn("chat_template_kwargs", handler.bodies[2][1])
+
+    def test_chat_surfaces_unrelated_bad_request_without_retrying(self):
+        def responder(_body):
+            return 400, {
+                "error": {
+                    "message": (
+                        "Conflicting thinking settings for Qwen4: "
+                        "enable_thinking=True with reasoning_effort='off'"
+                    )
+                }
+            }
+
+        client, handler = self._start_chat_server(responder)
+        with self.assertRaises(requests.HTTPError):
+            client.chat(
+                [{"role": "user", "content": "hi"}],
+                {"max_new_tokens": 16},
+                enable_thinking=True,
+            )
+        self.assertEqual(len(handler.bodies), 1)
 
 
 class ManagedServerLifecycleTest(unittest.TestCase):

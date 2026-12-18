@@ -35,7 +35,7 @@ from specforge.benchmarks.report import (
 )
 from specforge.benchmarks.server import ManagedServer, build_server_args
 from specforge.benchmarks.tasks import TASKS, BenchmarkTask, Sample
-from specforge.benchmarks.tasks.answers import prompt_opens_reasoning, strip_reasoning
+from specforge.benchmarks.tasks.answers import strip_reasoning
 
 
 @dataclass(frozen=True)
@@ -54,8 +54,10 @@ class SampleOutcome:
     final_output: str
     requests: List[RequestStats] = field(default_factory=list)
     failed: bool = False
-    #: Prompt that produced ``final_output``; tells whether it opened reasoning.
+    #: Prompt that produced ``final_output`` on ``/generate``; tells whether it opened reasoning.
     final_prompt: str = ""
+    #: True when the chat endpoint already split reasoning out of ``final_output``.
+    reasoning_separated: bool = False
 
     @property
     def output_tokens(self) -> int:
@@ -165,25 +167,13 @@ class TaskRunner:
             # The chat endpoint returns it in the fields the chat template renders,
             # keeping reasoning separate from the answer.
             live_conversation = len(sample.turns) > 1
-            for index, turn in enumerate(sample.turns):
+            for turn in sample.turns:
                 if stop_event is not None and stop_event.is_set():
                     return outcome
                 messages.append({"role": "user", "content": turn})
                 if live_conversation:
-                    params = self.sampling_params
-                    if self.task.scored and index == len(sample.turns) - 1:
-                        prompt = self.renderer.render(messages)
-                        if prompt_opens_reasoning(prompt):
-                            # This reply is scored, never replayed. Keep the closing
-                            # marker so an empty thought differs from a cut-off one.
-                            outcome.final_prompt = prompt
-                            params = dict(
-                                params,
-                                separate_reasoning=False,
-                                skip_special_tokens=False,
-                            )
                     generation = self.client.chat(
-                        messages, params, self.enable_thinking
+                        messages, self.sampling_params, self.enable_thinking
                     )
                 else:
                     outcome.final_prompt = self.renderer.render(messages)
@@ -193,6 +183,7 @@ class TaskRunner:
                     )
                 messages.append(generation.assistant_message())
                 outcome.final_output = generation.text
+                outcome.reasoning_separated = generation.reasoning is not None
                 outcome.requests.append(
                     RequestStats(
                         completion_tokens=generation.completion_tokens,
@@ -249,7 +240,11 @@ class TaskRunner:
         if self.task.scored:
             verdicts = [
                 self.task.score(
-                    strip_reasoning(outcome.final_output, outcome.final_prompt),
+                    (
+                        outcome.final_output
+                        if outcome.reasoning_separated
+                        else strip_reasoning(outcome.final_output, outcome.final_prompt)
+                    ),
                     sample.label,
                 )
                 for sample, outcome in zip(samples, outcomes)

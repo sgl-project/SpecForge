@@ -116,26 +116,14 @@ the target tokenizer's chat template and sent to `/generate`. `mmstar` emits
 multimodal `{"type": "image"}` content blocks for vision-language chat templates
 and passes the image path as `image_data`.
 
-Live multi-turn conversations (`mtbench`, and `jsonl` rows with several user
-turns) go through `/v1/chat/completions`, and each reply returns to the next
-turn as the server's structured assistant message. The server renders the chat
-template with `enable_thinking`. The client requests
-`return_spec_tokens_details` so speculative telemetry matches `/generate`, and
-sends `min_p: 0` and `repetition_penalty: 1` so the server does not fill them
-from the model's `generation_config` and both endpoints sample alike. For
-reasoning models, launch the server with `--reasoning-parser` (or set
-`server.reasoning_parser` / `--reasoning-parser` when the benchmark launches
-it). The reply's reasoning then stays in `reasoning_content` and the next turn
-renders it where the model's template expects. Without a parser the server
-returns the whole reply as `content`. The client sends each reply back in the
-fields the server's parser produced, including a reply cut off by
-`max_new_tokens` before its reasoning ends, so thinking runs need a
-`max_new_tokens` that covers the reasoning.
-
-For a scored multi-turn plugin, the last reply is scored without being
-replayed. If the template opens a `<think>` block, the runner requests inline
-reasoning and retains special tokens on that turn. The scorer then uses the
-closing marker to distinguish an empty thought from unfinished reasoning.
+Live multi-turn conversations (`mtbench`, and `jsonl` rows with multiple `user`
+turns) use `/v1/chat/completions` so the server renders the chat template and
+each reply feeds back as a structured assistant message. For reasoning models,
+set `server.reasoning_parser` / `--reasoning-parser` (or launch an external
+server with `--reasoning-parser`, e.g. `qwen3`, `qwen4`, `deepseek-r1`; Qwen4
+requires `qwen4` because `</think>` is a special token in its tokenizer) so
+`reasoning_content` stays separate from `content` across turns, and set
+`max_new_tokens` high enough to finish reasoning.
 
 ### Benchmarking a local JSONL file
 

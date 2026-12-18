@@ -178,9 +178,10 @@ class ServerConfig(StrictModel):
     launch_timeout_seconds: int = Field(default=600, gt=0)
     #: Per-request HTTP timeout.
     request_timeout_seconds: int = Field(default=3600, gt=0)
-    #: ``--reasoning-parser`` for a launched server (e.g. ``qwen3``). Reasoning
-    #: models need it so live multi-turn history keeps reasoning separate from
-    #: the answer; a running server needs the same flag at its own launch.
+    #: ``--reasoning-parser`` for a launched server (e.g. ``qwen3``, ``qwen4``,
+    #: ``deepseek-r1``). Reasoning models need it so live multi-turn history
+    #: keeps reasoning separate from the answer; Qwen4 requires ``qwen4``
+    #: because ``</think>`` is a special token in its tokenizer.
     reasoning_parser: Optional[str] = None
     #: Extra ``sglang.launch_server`` arguments passed through verbatim, e.g.
     #: ``["--tp-size", "2", "--mem-fraction-static", "0.8"]``.
