@@ -379,6 +379,27 @@ class TestAsyncDurableAck(unittest.TestCase):
     def test_ack_group_is_not_created_without_a_process_group(self):
         self.assertIsNone(new_durable_ack_process_group())
 
+    def test_device_binding_failure_reaches_close(self):
+        failure = RuntimeError("device binding failed")
+        ack = mock.Mock()
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "is_initialized", return_value=True),
+            mock.patch.object(torch.cuda, "current_device", return_value=1),
+            mock.patch.object(torch.cuda, "set_device", side_effect=failure),
+        ):
+            runner = _AsyncAckRunner(ack)
+            runner.submit(["s1"], 1)
+            errors = []
+            closer = threading.Thread(
+                target=lambda: errors.append(runner.close()), daemon=True
+            )
+            closer.start()
+            closer.join(5)
+            self.assertFalse(closer.is_alive(), "close() blocked after binding failed")
+            self.assertEqual(errors, [failure])
+            ack.assert_not_called()
+
     def test_interrupted_submit_cannot_strand_close(self):
         # SIGTERM unwinds the training thread as a BaseException. Even when it
         # lands inside submit(), the lifecycle close() must still return.
