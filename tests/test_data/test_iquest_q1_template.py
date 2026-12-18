@@ -124,7 +124,7 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertEqual(t.user_header, "<|iquest_user|>")
         self.assertIsNone(t.system_prompt)
         self.assertEqual(t.end_of_turn_token, "<|iquest_end|>")
-        self.assertEqual(t.parser_type, "thinking")
+        self.assertEqual(t.parser_type, "iquest-q1")
         self.assertEqual(t.assistant_pattern_type, "general")
         self.assertFalse(t.enable_thinking)
 
@@ -135,7 +135,7 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertEqual(t.user_header, "<|iquest_user|>")
         self.assertIsNone(t.system_prompt)
         self.assertEqual(t.end_of_turn_token, "<|iquest_end|>")
-        self.assertEqual(t.parser_type, "thinking")
+        self.assertEqual(t.parser_type, "iquest-q1")
         self.assertEqual(t.assistant_pattern_type, "nonempty_think")
         self.assertTrue(t.enable_thinking)
 
@@ -302,22 +302,32 @@ class TestIQuestQ1LossMask(unittest.TestCase):
         ]
         self.assertEqual(self._spans("iquest-q1-thinking", conversation), [])
 
-    def test_null_reasoning_content_preserves_inline_think_parsing(self):
-        # OpenAI-compatible dumps often emit "reasoning_content": null alongside
-        # inline '<think>...</think>' content when reasoning parsing was disabled.
+    def test_blank_reasoning_content_preserves_inline_think_parsing(self):
+        # Some dumps carry a placeholder field alongside inline reasoning.
         conversation = [
             {"role": "user", "content": "What is 2+2?"},
             {
                 "role": "assistant",
-                "reasoning_content": None,
                 "content": "<think>add two and two</think>It is 4.",
             },
         ]
-        self.assertEqual(
-            self._spans("iquest-q1-thinking", conversation),
-            ["add two and two</think>It is 4.<|iquest_end|>"],
-        )
-        self.assertEqual(self._spans("iquest-q1", conversation), [])
+        for placeholder in (None, "", " \n "):
+            conversation[-1]["reasoning_content"] = placeholder
+            with self.subTest(placeholder=placeholder, thinking=True):
+                self.assertEqual(
+                    self._spans("iquest-q1-thinking", conversation),
+                    ["add two and two</think>It is 4.<|iquest_end|>"],
+                )
+            with self.subTest(placeholder=placeholder, thinking=False):
+                self.assertEqual(self._spans("iquest-q1", conversation), [])
+
+    def test_blank_reasoning_without_inline_think_is_answer_only(self):
+        conversation = [
+            {"role": "user", "content": "What is 2+2?"},
+            {"role": "assistant", "reasoning_content": "  ", "content": "4"},
+        ]
+        self.assertEqual(self._spans("iquest-q1-thinking", conversation), [])
+        self.assertEqual(self._spans("iquest-q1", conversation), ["4<|iquest_end|>"])
 
     def test_tool_calling_masks_system_user_and_tool_turns(self):
         tools = [
@@ -382,6 +392,32 @@ class TestIQuestQ1LossMask(unittest.TestCase):
             },
         ]
         self.assertEqual(self._spans("iquest-q1", conversation), [])
+
+    def test_train_only_last_turn_never_falls_back_to_an_earlier_mode(self):
+        user = {"role": "user", "content": "Question"}
+        plain = {"role": "assistant", "content": "Plain"}
+        thinking = {
+            "role": "assistant",
+            "reasoning_content": "why",
+            "content": "Answer",
+        }
+        for template, first, last, expected in (
+            ("iquest-q1", plain, thinking, "Plain<|iquest_end|>"),
+            ("iquest-q1-thinking", thinking, plain, "why</think>Answer<|iquest_end|>"),
+        ):
+            with self.subTest(template=template):
+                conversation = [user, first, user, last]
+                self.assertEqual(self._spans(template, conversation), [expected])
+                self.assertEqual(
+                    self._spans(template, conversation, train_only_last_turn=True),
+                    [],
+                )
+                self.assertEqual(
+                    self._spans(
+                        template, [user, last, user, first], train_only_last_turn=True
+                    ),
+                    [expected],
+                )
 
     def test_train_only_last_turn_masks_earlier_assistant_turns(self):
         non_thinking = [

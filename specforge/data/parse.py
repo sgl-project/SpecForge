@@ -20,6 +20,7 @@ __all__ = [
     "GeneralParser",
     "GLMParser",
     "HarmonyParser",
+    "IQuestQ1Parser",
     "MuseParser",
     "Qwen4Parser",
     "ThinkingParser",
@@ -598,6 +599,26 @@ class ThinkingParser(GeneralParser):
         return super().parse(
             conversation, max_length, preformatted, train_only_last_turn, tool, **kwargs
         )
+
+
+class IQuestQ1Parser(ThinkingParser):
+    """Handle IQuest-Q1's two generation prefixes within mixed conversations."""
+
+    def _sanitize_message(self, message: dict) -> dict:
+        cleaned = super()._sanitize_message(message)
+        # The Jinja template only extracts inline reasoning if the field is absent.
+        reasoning = cleaned.get("reasoning_content")
+        if isinstance(reasoning, str) and not reasoning.strip():
+            del cleaned["reasoning_content"]
+        return cleaned
+
+    def _select_matches(self, matches, conversation, train_only_last_turn):
+        # Each mode matches only a subset of assistant turns. A later turn in
+        # the other mode must leave the entire example unsupervised.
+        if train_only_last_turn and matches:
+            if conversation.find("<|iquest_assistant|>", matches[-1].end()) != -1:
+                return []
+        return super()._select_matches(matches, conversation, train_only_last_turn)
 
 
 class DeepSeekV4Parser(ThinkingParser):

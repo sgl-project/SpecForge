@@ -560,7 +560,7 @@ TEMPLATE_REGISTRY.register(
         user_header="<|iquest_user|>",
         system_prompt=None,
         end_of_turn_token="<|iquest_end|>",
-        parser_type="thinking",
+        parser_type="iquest-q1",
         enable_thinking=False,
     ),
 )
@@ -576,7 +576,7 @@ TEMPLATE_REGISTRY.register(
         user_header="<|iquest_user|>",
         system_prompt=None,
         end_of_turn_token="<|iquest_end|>",
-        parser_type="thinking",
+        parser_type="iquest-q1",
         assistant_pattern_type="nonempty_think",
         enable_thinking=True,
     ),
