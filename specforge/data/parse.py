@@ -45,15 +45,18 @@ def require_right_truncation(tokenizer: PreTrainedTokenizer) -> None:
 class PrefixTokenCounter:
     """Token count of ``conversation[:char]`` without re-tokenizing the whole prefix.
 
-    Loss-mask spans are placed with ``len(tokenizer.encode(conversation[:c]))``.
-    Doing that literally re-tokenizes the prefix for every span edge, so a
-    conversation with many turns (two edges per assistant turn, plus one span per
-    ignore token) costs O(turns x length).
+    Counts tokens under ``add_special_tokens=False`` and right truncation (matching
+    ``_tokenize_and_mask_text``). Loss-mask spans are placed with
+    ``len(tokenizer.encode(conversation[:c]))``; doing that literally re-tokenizes
+    the prefix for every span edge, so a conversation with many turns (two edges per
+    assistant turn, plus one span per ignore token) costs O(turns x length).
 
-    Here the conversation is tokenized once without truncation so added-token
-    boundaries past ``max_length`` can short-circuit truncated tails in O(1).
-    Unnormalized added tokens (role headers, end of turn, ``<think>``...) are split
-    out before normalization and pre-tokenization:
+    Here the conversation is tokenized once without truncation (with ``verbose=False``
+    so rows longer than ``tokenizer.model_max_length`` do not emit false warnings
+    before ``max_length`` slicing) so added-token boundaries past ``max_length`` can
+    short-circuit truncated tails in O(1). Unnormalized added tokens (role headers,
+    end of turn, ``<think>``...) are split out before normalization and
+    pre-tokenization:
 
     * a safe edge of an added token maps directly to the token count from offsets;
     * any position past the first safe added-token edge at or beyond ``max_length``
@@ -74,14 +77,20 @@ class PrefixTokenCounter:
         self,
         tokenizer: PreTrainedTokenizerBase,
         conversation: str,
-        encode_kwargs: dict,
+        *,
+        max_length: Optional[int] = None,
     ):
+        require_right_truncation(tokenizer)
+        if max_length is not None and max_length <= 0:
+            raise ValueError(f"max_length must be positive, got {max_length}")
         self.tokenizer = tokenizer
         self.conversation = conversation
-        self.encode_kwargs = encode_kwargs
-        max_length = encode_kwargs.get("max_length")
-        truncating = bool(encode_kwargs.get("truncation")) and max_length is not None
-        self.limit: Optional[int] = max_length if truncating else None
+        self.limit = max_length
+        self.encode_kwargs = (
+            dict(max_length=max_length, truncation=True, add_special_tokens=False)
+            if max_length is not None
+            else dict(truncation=False, add_special_tokens=False)
+        )
         self.ids: Optional[List[int]] = None
 
         added_decoder = (
@@ -91,15 +100,20 @@ class PrefixTokenCounter:
         )
         if not added_decoder:
             self.input_ids = tokenizer(
-                conversation, return_tensors="pt", **encode_kwargs
+                conversation, return_tensors="pt", **self.encode_kwargs
             ).input_ids[0]
             return
 
         has_normalizer = tokenizer.backend_tokenizer.normalizer is not None
-        full_kwargs = dict(encode_kwargs)
-        full_kwargs.pop("max_length", None)
-        full_kwargs["truncation"] = False
-        enc = tokenizer(conversation, return_offsets_mapping=True, **full_kwargs)
+        enc = tokenizer(
+            conversation,
+            return_offsets_mapping=True,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+            truncation=False,
+            add_special_tokens=False,
+            verbose=False,
+        )
         full_ids = enc.input_ids
         full_offsets = enc.offset_mapping
 
@@ -166,12 +180,14 @@ class PrefixTokenCounter:
         self.added_ends = added_ends
         self.safe_left_set = safe_left_set
         self.safe_right_set = safe_right_set
-        self.tail_kwargs = full_kwargs
 
     def _encode_len(self, char: int) -> int:
-        return len(
-            self.tokenizer.encode(self.conversation[:char], **self.encode_kwargs)
+        kwargs = (
+            {**self.encode_kwargs, "verbose": False}
+            if isinstance(self.tokenizer, PreTrainedTokenizerBase)
+            else self.encode_kwargs
         )
+        return len(self.tokenizer.encode(self.conversation[:char], **kwargs))
 
     def __call__(self, char: int) -> int:
         if char <= 0:
@@ -194,7 +210,10 @@ class PrefixTokenCounter:
             return self._encode_len(char)
         j = self.added[a - 1]
         tail = self.tokenizer.encode(
-            self.conversation[self.starts[j] : char], **self.tail_kwargs
+            self.conversation[self.starts[j] : char],
+            truncation=False,
+            add_special_tokens=False,
+            verbose=False,
         )
         total = j + len(tail)
         return min(total, self.limit) if self.limit is not None else total
@@ -214,10 +233,7 @@ def _tokenize_and_mask_text(
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.unk_token_id
 
-    encode_kwargs = dict(
-        max_length=max_length, truncation=True, add_special_tokens=False
-    )
-    prefix_len = PrefixTokenCounter(tokenizer, conversation, encode_kwargs)
+    prefix_len = PrefixTokenCounter(tokenizer, conversation, max_length=max_length)
     input_ids = prefix_len.input_ids
     loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
 

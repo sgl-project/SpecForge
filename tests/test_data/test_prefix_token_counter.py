@@ -1,5 +1,7 @@
 """PrefixTokenCounter must give the same token count as re-encoding the prefix."""
 
+import copy
+import logging
 import re
 import unittest
 
@@ -168,13 +170,19 @@ class PrefixTokenCounterTest(unittest.TestCase):
 
     @staticmethod
     def kwargs(max_length):
-        return dict(max_length=max_length, truncation=True, add_special_tokens=False)
+        return (
+            dict(max_length=max_length, truncation=True, add_special_tokens=False)
+            if max_length is not None
+            else dict(truncation=False, add_special_tokens=False)
+        )
 
     def check_all_positions(self, max_length):
         kwargs = self.kwargs(max_length)
         for name, tokenizer in self.tokenizers.items():
             for conv_name, conversation in CONVERSATIONS.items():
-                counter = PrefixTokenCounter(tokenizer, conversation, kwargs)
+                counter = PrefixTokenCounter(
+                    tokenizer, conversation, max_length=max_length
+                )
                 self.assertIsNotNone(counter.ids)
                 expected_ids = tokenizer(
                     conversation, return_tensors="pt", **kwargs
@@ -198,7 +206,7 @@ class PrefixTokenCounterTest(unittest.TestCase):
 
     def test_added_token_edges_need_no_encode(self):
         tokenizer = self.tokenizers["byte_level"]
-        counter = PrefixTokenCounter(tokenizer, CONVERSATION, self.kwargs(4096))
+        counter = PrefixTokenCounter(tokenizer, CONVERSATION, max_length=4096)
         calls = []
 
         class NoEncode:
@@ -220,7 +228,7 @@ class PrefixTokenCounterTest(unittest.TestCase):
             "<|assistant|>\ndef f(x):\n    return x * 2<|eot|>\n"
         )
         kwargs = self.kwargs(4096)
-        counter = PrefixTokenCounter(tokenizer, conv, kwargs)
+        counter = PrefixTokenCounter(tokenizer, conv, max_length=4096)
         self.assertEqual(len(counter.added), 4)
         for char in range(len(conv) + 1):
             self.assertEqual(
@@ -246,7 +254,7 @@ class PrefixTokenCounterTest(unittest.TestCase):
         tokenizer = self.tokenizers["byte_level"]
         long_conv = CONVERSATION * 20
         max_length = 25
-        counter = PrefixTokenCounter(tokenizer, long_conv, self.kwargs(max_length))
+        counter = PrefixTokenCounter(tokenizer, long_conv, max_length=max_length)
         self.assertEqual(len(counter.input_ids), max_length)
         self.assertIsNotNone(counter.cutoff_char)
 
@@ -318,11 +326,64 @@ class PrefixTokenCounterTest(unittest.TestCase):
 
         tokenizer = self.tokenizers["byte_level"]
         kwargs = self.kwargs(4096)
-        counter = PrefixTokenCounter(Slow(tokenizer), CONVERSATION, kwargs)
+        counter = PrefixTokenCounter(Slow(tokenizer), CONVERSATION, max_length=4096)
         self.assertIsNone(counter.ids)
         for char in (0, 5, 40, len(CONVERSATION)):
             expected = len(tokenizer.encode(CONVERSATION[:char], **kwargs))
             self.assertEqual(counter(char), expected)
+
+    def test_untruncated_mode_and_contract_validation(self):
+        tokenizer = copy.deepcopy(self.tokenizers["byte_level"])
+        self.check_all_positions(max_length=None)
+
+        with self.assertRaisesRegex(ValueError, "positive"):
+            PrefixTokenCounter(tokenizer, CONVERSATION, max_length=0)
+        with self.assertRaisesRegex(ValueError, "positive"):
+            PrefixTokenCounter(tokenizer, CONVERSATION, max_length=-5)
+
+        tokenizer.truncation_side = "left"
+        with self.assertRaisesRegex(ValueError, "truncation_side='right'"):
+            PrefixTokenCounter(tokenizer, CONVERSATION, max_length=16)
+
+    def test_no_overlength_warning_when_conversation_exceeds_model_max_length(self):
+        tokenizer = copy.deepcopy(self.tokenizers["byte_level"])
+        tokenizer.model_max_length = 16
+        tokenizer.deprecation_warnings.clear()
+
+        records = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+
+        hf_logger = logging.getLogger("transformers")
+        handler = CaptureHandler()
+        prev_level = hf_logger.level
+        hf_logger.addHandler(handler)
+        hf_logger.setLevel(logging.WARNING)
+        try:
+            pattern = (
+                re.escape("<|assistant|>")
+                + r"([\s\S]*?(?:"
+                + re.escape("<|eot|>")
+                + "|$))"
+            )
+            ids, mask = _tokenize_and_mask_text(
+                tokenizer,
+                CONVERSATION * 4,
+                pattern,
+                max_length=16,
+                ignore_tokens=("<think>", "</think>"),
+            )
+        finally:
+            hf_logger.removeHandler(handler)
+            hf_logger.setLevel(prev_level)
+
+        self.assertEqual(len(ids), 16)
+        self.assertEqual(len(mask), 16)
+        self.assertEqual(
+            [msg for msg in records if "maximum sequence length" in msg], []
+        )
 
 
 if __name__ == "__main__":
