@@ -1,11 +1,22 @@
 """PrefixTokenCounter must give the same token count as re-encoding the prefix."""
 
+import re
 import unittest
 
-from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, trainers
+import torch
+from tokenizers import (
+    AddedToken,
+    Tokenizer,
+    decoders,
+    models,
+    normalizers,
+    pre_tokenizers,
+    processors,
+    trainers,
+)
 from transformers import PreTrainedTokenizerFast
 
-from specforge.data.parse import PrefixTokenCounter
+from specforge.data.parse import PrefixTokenCounter, _tokenize_and_mask_text
 
 SPECIALS = ["<|user|>", "<|assistant|>", "<think>", "</think>", "<|eot|>"]
 CORPUS = [
@@ -31,9 +42,13 @@ CONVERSATIONS = {
 }
 
 
-def byte_level_tokenizer() -> PreTrainedTokenizerFast:
+def byte_level_tokenizer(
+    *, add_prefix_space: bool = False, trim_offsets: bool = False
+) -> PreTrainedTokenizerFast:
     tok = Tokenizer(models.BPE())
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=add_prefix_space)
+    if trim_offsets:
+        tok.post_processor = processors.ByteLevel(trim_offsets=True)
     tok.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(
         vocab_size=400,
@@ -59,12 +74,96 @@ def metaspace_tokenizer() -> PreTrainedTokenizerFast:
     return fast
 
 
+def sentencepiece_prepend_tokenizer() -> PreTrainedTokenizerFast:
+    # Legacy HF SentencePiece conversion: Prepend("▁") runs in the normalizer,
+    # before `normalized=True` added tokens are split out.
+    tok = Tokenizer(models.BPE(unk_token="<unk>"))
+    tok.normalizer = normalizers.Sequence(
+        [normalizers.Prepend("▁"), normalizers.Replace(" ", "▁")]
+    )
+    tok.pre_tokenizer = pre_tokenizers.Split("▁", behavior="merged_with_next")
+    trainer = trainers.BpeTrainer(vocab_size=300, special_tokens=["<unk>"] + SPECIALS)
+    tok.train_from_iterator(
+        [line.replace(" ", " ▁") for line in CORPUS] * 20, trainer=trainer
+    )
+    fast = PreTrainedTokenizerFast(tokenizer_object=tok, unk_token="<unk>")
+    fast.add_tokens([AddedToken("<tool>", lstrip=True, rstrip=True)])
+    return fast
+
+
+def rstrip_role_tokenizer() -> PreTrainedTokenizerFast:
+    # Phi-3 style: role headers and end-of-turn markers have rstrip=True.
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=300,
+        special_tokens=[],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tok.train_from_iterator(CORPUS * 20, trainer=trainer)
+    fast = PreTrainedTokenizerFast(tokenizer_object=tok)
+    fast.add_special_tokens(
+        {
+            "additional_special_tokens": [
+                AddedToken("<|user|>", rstrip=True, special=True),
+                AddedToken("<|assistant|>", rstrip=True, special=True),
+                AddedToken("<|eot|>", rstrip=True, special=True),
+            ]
+        }
+    )
+    return fast
+
+
+def naive_tokenize_and_mask(
+    tokenizer,
+    conversation: str,
+    assistant_pattern: str,
+    *,
+    max_length: int,
+    train_only_last_turn: bool,
+    ignore_tokens,
+):
+    encode_kwargs = dict(
+        max_length=max_length, truncation=True, add_special_tokens=False
+    )
+    input_ids = tokenizer(conversation, return_tensors="pt", **encode_kwargs).input_ids[
+        0
+    ]
+    loss_mask = torch.zeros(len(input_ids), dtype=torch.long)
+
+    def set_span(start_char: int, end_char: int, value: int) -> None:
+        start = len(tokenizer.encode(conversation[:start_char], **encode_kwargs))
+        if start < len(input_ids):
+            end = len(tokenizer.encode(conversation[:end_char], **encode_kwargs))
+            loss_mask[start:end] = value
+
+    matches = list(re.finditer(assistant_pattern, conversation, re.DOTALL))
+    if train_only_last_turn and matches:
+        matches = [matches[-1]]
+    for match in matches:
+        set_span(match.start(1), match.end(1), 1)
+    for token in ignore_tokens:
+        start = 0
+        while True:
+            idx = conversation.find(token, start)
+            if idx == -1:
+                break
+            start = idx + len(token)
+            set_span(idx, start, 0)
+    return input_ids, loss_mask
+
+
 class PrefixTokenCounterTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tokenizers = {
             "byte_level": byte_level_tokenizer(),
+            "byte_level_trim_offsets": byte_level_tokenizer(
+                add_prefix_space=True, trim_offsets=True
+            ),
             "metaspace": metaspace_tokenizer(),
+            "sentencepiece_prepend": sentencepiece_prepend_tokenizer(),
         }
 
     @staticmethod
@@ -113,6 +212,96 @@ class PrefixTokenCounterTest(unittest.TestCase):
             counter(start)
             counter(start + len(token))
         self.assertEqual(calls, [])
+
+    def test_rstrip_role_headers_remain_fast_anchors(self):
+        tokenizer = rstrip_role_tokenizer()
+        conv = (
+            "<|user|>\nhello world<|eot|>\n"
+            "<|assistant|>\ndef f(x):\n    return x * 2<|eot|>\n"
+        )
+        kwargs = self.kwargs(4096)
+        counter = PrefixTokenCounter(tokenizer, conv, kwargs)
+        self.assertEqual(len(counter.added), 4)
+        for char in range(len(conv) + 1):
+            self.assertEqual(
+                counter(char), len(tokenizer.encode(conv[:char], **kwargs))
+            )
+
+        calls = []
+
+        class NoEncode:
+            def encode(self, *args, **kwargs):
+                calls.append(args)
+                return []
+
+        counter.tokenizer = NoEncode()
+        header = "<|assistant|>\n"
+        span_start = conv.index(header) + len(header)
+        span_end = conv.rindex("<|eot|>\n") + len("<|eot|>\n")
+        self.assertGreater(counter(span_start), 0)
+        self.assertEqual(counter(span_end), len(counter.input_ids))
+        self.assertEqual(calls, [])
+
+    def test_truncated_long_tail_short_circuits_without_reencoding(self):
+        tokenizer = self.tokenizers["byte_level"]
+        long_conv = CONVERSATION * 20
+        max_length = 25
+        counter = PrefixTokenCounter(tokenizer, long_conv, self.kwargs(max_length))
+        self.assertEqual(len(counter.input_ids), max_length)
+        self.assertIsNotNone(counter.cutoff_char)
+
+        calls = []
+
+        class NoEncode:
+            def encode(self, *args, **kwargs):
+                calls.append(args)
+                return []
+
+        counter.tokenizer = NoEncode()
+        start = counter.cutoff_char
+        checked = 0
+        while True:
+            idx = long_conv.find("<|assistant|>", start)
+            if idx == -1:
+                break
+            self.assertEqual(counter(idx), max_length)
+            self.assertEqual(counter(idx + len("<|assistant|>")), max_length)
+            start = idx + len("<|assistant|>")
+            checked += 1
+        self.assertGreater(checked, 30)
+        self.assertEqual(counter(len(long_conv)), max_length)
+        self.assertEqual(calls, [])
+
+    def test_tokenize_and_mask_text_matches_naive_prefix_encode_end_to_end(self):
+        long_conv = CONVERSATION * 4
+        pattern = (
+            re.escape("<|assistant|>") + r"([\s\S]*?(?:" + re.escape("<|eot|>") + "|$))"
+        )
+        ignore = ("<think>", "</think>")
+        for name, tokenizer in self.tokenizers.items():
+            for max_length in (4096, 55, 19):
+                for last_only in (False, True):
+                    with self.subTest(
+                        tokenizer=name, max_length=max_length, last_only=last_only
+                    ):
+                        got_ids, got_mask = _tokenize_and_mask_text(
+                            tokenizer,
+                            long_conv,
+                            pattern,
+                            max_length=max_length,
+                            train_only_last_turn=last_only,
+                            ignore_tokens=ignore,
+                        )
+                        exp_ids, exp_mask = naive_tokenize_and_mask(
+                            tokenizer,
+                            long_conv,
+                            pattern,
+                            max_length=max_length,
+                            train_only_last_turn=last_only,
+                            ignore_tokens=ignore,
+                        )
+                        self.assertTrue(got_ids.equal(exp_ids))
+                        self.assertTrue(got_mask.equal(exp_mask))
 
     def test_tokenizer_without_added_tokens_falls_back_to_prefix_encode(self):
         class Slow:

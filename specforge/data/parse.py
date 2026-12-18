@@ -9,7 +9,11 @@ from collections.abc import Sequence
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
+from transformers import (
+    PreTrainedTokenizer,
+    PreTrainedTokenizerBase,
+    PreTrainedTokenizerFast,
+)
 
 from .encoders.deepseek_v4 import encode_messages as encode_deepseek_v4_messages
 from .template import ChatTemplate
@@ -46,61 +50,123 @@ class PrefixTokenCounter:
     conversation with many turns (two edges per assistant turn, plus one span per
     ignore token) costs O(turns x length).
 
-    Here the conversation is tokenized once. Added tokens (role headers, end of turn,
-    ``<think>``...) are split out before normalization and pre-tokenization, so the
-    text up to the end of an added token always encodes to exactly the tokens before
-    it, and the text after it is tokenized independently of what came earlier:
+    Here the conversation is tokenized once without truncation so added-token
+    boundaries past ``max_length`` can short-circuit truncated tails in O(1).
+    Unnormalized added tokens (role headers, end of turn, ``<think>``...) are split
+    out before normalization and pre-tokenization:
 
-    * a position right after an added token, or right before one, maps to the token
-      count read from the offsets;
-    * any other position re-encodes only from the last added token before it (the
-      added token is kept at the front, so the tail is tokenized in the same context
-      as in the full string) and adds the tokens before that added token.
+    * a safe edge of an added token maps directly to the token count from offsets;
+    * any position past the first safe added-token edge at or beyond ``max_length``
+      saturates at ``max_length`` without re-encoding;
+    * any other position re-encodes only from the last safe added token before it
+      (keeping that added token at the front so the tail sees the same context as
+      in the full string) and adds the tokens before it.
 
     A plain token edge is not enough: byte-level pre-tokenizers look ahead, so
-    ``"\\n\\n"`` before ``"def"`` is two tokens while a prefix ending in ``"\\n\\n"`` is
-    one. A tokenizer without offsets or added tokens, and a position before the first
-    added token, fall back to the full prefix encode, so the count is always the one
-    the prefix encode gives.
+    ``"\n\n"`` before ``"def"`` is two tokens while a prefix ending in ``"\n\n"`` is
+    one. Fast tokenizers with ``lstrip``/``rstrip`` added tokens or ``trim_offsets``
+    post-processors only use edges where no stripped whitespace was hidden. Non-fast
+    tokenizers, tokenizers without added tokens, and positions before the first
+    usable added token fall back to the full prefix encode.
     """
 
-    def __init__(self, tokenizer, conversation: str, encode_kwargs: dict):
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        conversation: str,
+        encode_kwargs: dict,
+    ):
         self.tokenizer = tokenizer
         self.conversation = conversation
         self.encode_kwargs = encode_kwargs
-        self.max_length = encode_kwargs.get("max_length") or float("inf")
+        max_length = encode_kwargs.get("max_length")
+        truncating = bool(encode_kwargs.get("truncation")) and max_length is not None
+        self.limit: Optional[int] = max_length if truncating else None
         self.ids: Optional[List[int]] = None
-        added_vocab = {}
-        if getattr(tokenizer, "is_fast", False):
-            try:
-                added_vocab = {i: t for t, i in tokenizer.get_added_vocab().items()}
-            except (AttributeError, NotImplementedError):
-                pass
-        if not added_vocab:
+
+        added_decoder = (
+            tokenizer.added_tokens_decoder
+            if isinstance(tokenizer, PreTrainedTokenizerFast)
+            else None
+        )
+        if not added_decoder:
             self.input_ids = tokenizer(
                 conversation, return_tensors="pt", **encode_kwargs
             ).input_ids[0]
             return
-        enc = tokenizer(conversation, return_offsets_mapping=True, **encode_kwargs)
-        self.ids = list(enc.input_ids)
-        self.input_ids = torch.tensor(self.ids, dtype=torch.long)
-        self.starts = [s for s, _ in enc.offset_mapping]
-        self.ends = [e for _, e in enc.offset_mapping]
-        # Token indices of added tokens matched in the text, with their end offsets
-        # (increasing). The text check skips ids that also come out of the model,
-        # e.g. ``<unk>`` for an unknown character.
-        self.added = [
-            k
-            for k, i in enumerate(self.ids)
-            if i in added_vocab
-            and conversation[self.starts[k] : self.ends[k]] == added_vocab[i]
-        ]
-        self.added_ends = [self.ends[k] for k in self.added]
-        self.added_set = set(self.added)
-        tail_kwargs = dict(encode_kwargs)
-        tail_kwargs.pop("max_length", None)
-        tail_kwargs["truncation"] = False
-        self.tail_kwargs = tail_kwargs
+
+        has_normalizer = tokenizer.backend_tokenizer.normalizer is not None
+        full_kwargs = dict(encode_kwargs)
+        full_kwargs.pop("max_length", None)
+        full_kwargs["truncation"] = False
+        enc = tokenizer(conversation, return_offsets_mapping=True, **full_kwargs)
+        full_ids = enc.input_ids
+        full_offsets = enc.offset_mapping
+
+        kept = full_ids[: self.limit] if self.limit is not None else list(full_ids)
+        self.input_ids = torch.tensor(kept, dtype=torch.long)
+
+        starts: List[int] = []
+        ends: List[int] = []
+        added: List[int] = []
+        added_ends: List[int] = []
+        safe_left_set = set()
+        safe_right_set = set()
+        self.cutoff_char: Optional[int] = None
+
+        # Scan tokens up to the first safe added-token boundary at or past `self.limit`.
+        # The text check skips ids that also come out of the model (e.g. ``<unk>``),
+        # and `has_normalizer` skips `normalized=True` added tokens that are split
+        # after context-dependent normalizers (such as SentencePiece `Prepend("▁")`).
+        for k, (tok_id, (s, e)) in enumerate(zip(full_ids, full_offsets)):
+            within_limit = self.limit is None or k < self.limit
+            if within_limit:
+                starts.append(s)
+                ends.append(e)
+
+            tok_def = added_decoder.get(tok_id)
+            if tok_def is None or not tok_def.content:
+                continue
+            if has_normalizer and tok_def.normalized:
+                continue
+            raw = conversation[s:e]
+            check = raw.lstrip() if tok_def.lstrip else raw
+            check = check.rstrip() if tok_def.rstrip else check
+            if check != tok_def.content:
+                continue
+
+            left_ok = (not tok_def.lstrip) or (
+                raw.startswith(tok_def.content)
+                and (s == 0 or not conversation[s - 1].isspace())
+            )
+            right_ok = (not tok_def.rstrip) or (
+                e == len(conversation) or not conversation[e].isspace()
+            )
+
+            if not within_limit:
+                if left_ok:
+                    self.cutoff_char = s
+                    break
+                if right_ok:
+                    self.cutoff_char = e
+                    break
+                continue
+
+            if right_ok:
+                added.append(k)
+                added_ends.append(e)
+                safe_right_set.add(k)
+            if left_ok:
+                safe_left_set.add(k)
+
+        self.ids = kept
+        self.starts = starts
+        self.ends = ends
+        self.added = added
+        self.added_ends = added_ends
+        self.safe_left_set = safe_left_set
+        self.safe_right_set = safe_right_set
+        self.tail_kwargs = full_kwargs
 
     def _encode_len(self, char: int) -> int:
         return len(
@@ -110,13 +176,17 @@ class PrefixTokenCounter:
     def __call__(self, char: int) -> int:
         if char <= 0:
             return 0
+        if char >= len(self.conversation):
+            return len(self.input_ids)
         if self.ids is None:
             return self._encode_len(char)
-        n = len(self.ids)
+        if self.cutoff_char is not None and char >= self.cutoff_char:
+            return len(self.input_ids)
+        n = len(self.ends)
         k = bisect.bisect_right(self.ends, char)
-        if k > 0 and self.ends[k - 1] == char and k - 1 in self.added_set:
+        if k > 0 and self.ends[k - 1] == char and (k - 1) in self.safe_right_set:
             return k
-        if k < n and self.starts[k] == char and k in self.added_set:
+        if k < n and self.starts[k] == char and k in self.safe_left_set:
             if k == 0 or self.ends[k - 1] <= char:
                 return k
         a = bisect.bisect_right(self.added_ends, char)
@@ -126,7 +196,8 @@ class PrefixTokenCounter:
         tail = self.tokenizer.encode(
             self.conversation[self.starts[j] : char], **self.tail_kwargs
         )
-        return min(j + len(tail), self.max_length)
+        total = j + len(tail)
+        return min(total, self.limit) if self.limit is not None else total
 
 
 def _tokenize_and_mask_text(
