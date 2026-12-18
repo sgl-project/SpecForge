@@ -459,15 +459,24 @@ publishes the exact schedule horizon and the consumer trains to EOF.
 The launcher creates every process group from the typed run config:
 
 - Online target TP/EP belongs to each external SGLang capture server, not the
-  trainer. Online consumers keep `training.tp_size` and both SP sizes at 1;
-  every trainer rank receives a disjoint feature stream.
+  trainer. Online consumers keep `training.tp_size` at 1. Objectives without
+  sequence-parallel support also keep both SP sizes at 1, so every trainer rank
+  receives a disjoint feature stream.
+- Sequence-parallel objectives can use USP in online training as well. Block
+  objectives (`dflash`, `dflash2`, `domino`, and `dspark`) use Ulysses SP by
+  setting `training.attention_backend: usp`, `training.sp_ulysses_size > 1`,
+  and `training.sp_ring_size: 1`, while `eagle3` additionally supports
+  `training.sp_ring_size > 1`. Each SP group receives the same captured sample
+  and shards it on the host before H2D placement, so keep
+  `deployment.disaggregated.receive_buffers` on `pinned` or `pageable`.
 - Offline consumers also keep `training.tp_size` at 1. Without USP, every
   trainer rank receives a disjoint reference shard and participates as data
   parallelism.
-- EAGLE3 offline can set `training.attention_backend: usp` and choose
-  `training.sp_ulysses_size` and `training.sp_ring_size`. Their product must be
-  greater than one, USP currently uses `training.batch_size: 1`, and SP peers
-  share one sequence while draft-DP groups receive disjoint references.
+- Under USP (offline or online), `sp_ulysses_size * sp_ring_size` must exceed
+  1 and `training.batch_size` is 1. SP peers share one sequence while draft-DP
+  groups receive disjoint references, and runtime scales
+  `training.accumulation_steps` by the SP group size so one configured
+  accumulation unit still represents `world_size` full sequences per step.
 
 The world size must be divisible by
 `training.sp_ulysses_size * training.sp_ring_size`. Use a shared `output_dir`

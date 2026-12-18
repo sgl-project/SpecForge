@@ -120,6 +120,188 @@ class ApplicationCompositionTest(unittest.TestCase):
         ):
             _validate_training_topology(invalid_config, FeatureMode.OFFLINE)
 
+    def test_online_usp_follows_registered_sequence_parallel_support(self):
+        block_presets = {
+            "dflash": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
+            "dflash2": "specforge/config/draft/presets/qwen3.8-27b-dflash2.yaml",
+            "domino": "specforge/config/draft/presets/qwen3-8b-domino.yaml",
+            "dspark": "specforge/config/draft/presets/qwen3-8b-dspark.yaml",
+        }
+        for family, preset in block_presets.items():
+            with self.subTest(family=family):
+                payload = _payload("dflash")
+                payload["draft"] = preset
+                payload["training"].update(
+                    {
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 2,
+                        "sp_ring_size": 1,
+                    }
+                )
+                resolved = resolve_run(Config.model_validate(payload))
+                self.assertEqual(resolved.config.training.attention_backend, "usp")
+
+                ring_payload = _payload("dflash")
+                ring_payload["draft"] = preset
+                ring_payload["training"].update(
+                    {
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 1,
+                        "sp_ring_size": 2,
+                    }
+                )
+                with self.assertRaisesRegex(ValueError, "ring sequence parallelism"):
+                    resolve_run(Config.model_validate(ring_payload))
+
+        eagle3_payload = _payload("eagle3")
+        eagle3_payload["training"].update(
+            {
+                "attention_backend": "usp",
+                "sp_ulysses_size": 2,
+                "sp_ring_size": 2,
+            }
+        )
+        eagle3_resolved = resolve_run(Config.model_validate(eagle3_payload))
+        self.assertEqual(eagle3_resolved.config.training.sp_ring_size, 2)
+
+        for unsupported in ("dspine", "peagle"):
+            with self.subTest(unsupported=unsupported):
+                payload = _payload(unsupported)
+                payload["training"].update(
+                    {
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 2,
+                        "sp_ring_size": 1,
+                    }
+                )
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "sequence parallelism requires an objective supporting USP",
+                ):
+                    resolve_run(Config.model_validate(payload))
+
+    def test_resolve_run_rejects_eagle3_cached_flash_or_usp_with_sliding_window_or_dropout(
+        self,
+    ):
+        import yaml
+
+        flex_payload = _payload("eagle3")
+        flex_payload["draft"] = "specforge/config/draft/presets/qwen3-4b-eagle4.yaml"
+        flex_payload["model"].pop("vocab_mapping_path")
+        self.assertEqual(
+            resolve_run(
+                Config.model_validate(flex_payload)
+            ).config.training.attention_backend,
+            "flex_attention",
+        )
+
+        for backend, sp_ulysses in (("usp", 2), ("fa", 1)):
+            with self.subTest(backend=backend):
+                bad = _payload("eagle3")
+                bad["draft"] = "specforge/config/draft/presets/qwen3-4b-eagle4.yaml"
+                bad["model"].pop("vocab_mapping_path")
+                bad["training"].update(
+                    {
+                        "role": "producer",
+                        "attention_backend": backend,
+                        "sp_ulysses_size": sp_ulysses,
+                        "sp_ring_size": 1,
+                    }
+                )
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "cached Flash/USP requires causal full attention without dropout",
+                ):
+                    resolve_run(Config.model_validate(bad))
+
+        eagle3_draft = yaml.safe_load(
+            Path("specforge/config/draft/presets/qwen3-8b-eagle3.yaml").read_text()
+        )
+        next(iter(eagle3_draft["attention_configs"].values()))[
+            "attention_dropout"
+        ] = 0.1
+        dropout_payload = _payload("eagle3")
+        dropout_payload["draft"] = eagle3_draft
+        dropout_payload["training"].update(
+            {
+                "role": "producer",
+                "attention_backend": "usp",
+                "sp_ulysses_size": 2,
+                "sp_ring_size": 1,
+            }
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "cached Flash/USP requires causal full attention without dropout",
+        ):
+            resolve_run(Config.model_validate(dropout_payload))
+
+    def test_resolve_run_validates_draft_head_divisibility_for_sp_ulysses(self):
+        import yaml
+
+        for algorithm in ("dspark", "eagle3"):
+            with self.subTest(algorithm=algorithm):
+                bad_q = _payload(algorithm)
+                bad_q["training"].update(
+                    {
+                        "role": "producer",
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 3,
+                        "sp_ring_size": 1,
+                    }
+                )
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "num_attention_heads=32 must be divisible by sp_ulysses_size=3",
+                ):
+                    resolve_run(Config.model_validate(bad_q))
+
+        block_draft = yaml.safe_load(
+            Path("specforge/config/draft/presets/qwen3-8b-dspark.yaml").read_text()
+        )
+        block_attn = next(iter(block_draft["attention_configs"].values()))
+        block_attn["num_attention_heads"] = 12
+        block_attn["num_key_value_heads"] = 3
+        for sp_ulysses, expected in (
+            (2, "num_key_value_heads=3 must be divisible by sp_ulysses_size=2"),
+            (4, "sp_ulysses_size=4 must be divisible by num_key_value_heads=3"),
+        ):
+            with self.subTest(block_sp_ulysses=sp_ulysses):
+                bad_kv = _payload("dspark")
+                bad_kv["draft"] = block_draft
+                bad_kv["training"].update(
+                    {
+                        "role": "producer",
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": sp_ulysses,
+                        "sp_ring_size": 1,
+                    }
+                )
+                with self.assertRaisesRegex(ValueError, expected):
+                    resolve_run(Config.model_validate(bad_kv))
+
+        eagle_draft = yaml.safe_load(
+            Path("specforge/config/draft/presets/qwen3-8b-eagle3.yaml").read_text()
+        )
+        eagle_attn = next(iter(eagle_draft["attention_configs"].values()))
+        eagle_attn["num_attention_heads"] = 12
+        eagle_attn["num_key_value_heads"] = 3
+        eagle_ok = _payload("eagle3")
+        eagle_ok["draft"] = eagle_draft
+        eagle_ok["training"].update(
+            {
+                "attention_backend": "usp",
+                "sp_ulysses_size": 4,
+                "sp_ring_size": 1,
+            }
+        )
+        self.assertEqual(
+            resolve_run(
+                Config.model_validate(eagle_ok)
+            ).config.training.sp_ulysses_size,
+            4,
+        )
+
     def test_peagle_remains_server_streaming_capable(self):
         resolved = resolve_run(Config.model_validate(_payload("peagle")))
 

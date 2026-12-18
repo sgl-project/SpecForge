@@ -264,9 +264,11 @@ can therefore differ numerically; acceptance impact must be measured before the
 training cutover.
 
 Runtime attention names are `eager`, `sdpa`, `flex_attention`, and `fa`, matching
-training configuration. `usp` is available for canonical EAGLE3 offline
-training: the objective's cached rollout selects it together with the
-sequence-parallel groups, and `resolve_attention_backend("usp")` itself still
-fails explicitly.
+training configuration. `usp` is available for offline and online training on sequence-parallel
+objectives (`dflash`, `dflash2`, `domino`, `dspark`, and `eagle3`). The
+objective selects it together with the sequence-parallel process groups, while
+`resolve_attention_backend("usp")` itself still fails explicitly. Block
+objectives (`dflash`, `dflash2`, `domino`, and `dspark`) support the Ulysses
+axis only, so keep `sp_ring_size` at 1 for them.
 Flex defaults to the general TRITON kernel for sparse short-query batches; an
 explicit `FlexAttentionBackend(kernel_backend="FLASH")` uses `(256, 128)` blocks.

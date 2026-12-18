@@ -150,22 +150,14 @@ def _validate_training_topology(
             )
         if cfg.model.shard_target_output:
             raise ValueError(
-                "model.shard_target_output is unavailable with external server "
-                "capture"
+                "model.shard_target_output is unavailable with external server capture"
             )
-        if (
-            cfg.training.tp_size != 1
-            or cfg.training.sp_ulysses_size != 1
-            or cfg.training.sp_ring_size != 1
-        ):
+        if cfg.training.tp_size != 1:
             raise ValueError(
-                "the disaggregated online consumer uses every trainer rank for "
-                "data parallelism; configure target TP on the external server and "
-                "keep training.tp_size/sp sizes at 1"
+                "the disaggregated online consumer does not implement trainer "
+                "tensor parallelism; configure target TP on the external server "
+                "and keep training.tp_size=1"
             )
-
-    if cfg.training.attention_backend == "usp" and mode is not FeatureMode.OFFLINE:
-        raise ValueError("USP attention currently requires offline features")
 
 
 def _uses_full_vocabulary(cfg: Config) -> bool:

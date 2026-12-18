@@ -130,10 +130,14 @@ class Trainer:
             )
         trainer_id = controller.register_trainer({"role": "trainer", "run_id": run_id})
         # Pooled reads finish their device copies before yielding to the trainer.
-        consumer_device = getattr(store, "consumer_device", None)
-        loader_device = consumer_device() if callable(consumer_device) else None
-        if not isinstance(loader_device, torch.device):
-            loader_device = "cpu"
+        # Under sequence parallelism (sp_size > 1), keep raw captures on CPU so
+        # per_sample_transform slices this rank's 1/sp_size shard before H2D copy.
+        loader_device: torch.device | str = "cpu"
+        if topology.sp_size <= 1:
+            consumer_device = getattr(store, "consumer_device", None)
+            resolved_device = consumer_device() if callable(consumer_device) else None
+            if isinstance(resolved_device, torch.device):
+                loader_device = resolved_device
         loader = FeatureDataLoader(
             store,
             **ref_source,

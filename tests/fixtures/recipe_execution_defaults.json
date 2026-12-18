@@ -243,6 +243,15 @@
    "loss_checkpoint": null,
    "loss_chunk": 0
   },
+  "online/disaggregated/external/glm-5.2-dspark-online-120k-usp.yaml": {
+   "attention_backend": "usp",
+   "dataloader_workers": 2,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": false,
+   "loss_checkpoint": true,
+   "loss_chunk": 128
+  },
   "online/disaggregated/external/glm-5.2-dspark.yaml": {
    "attention_backend": "flex_attention",
    "dataloader_workers": 8,

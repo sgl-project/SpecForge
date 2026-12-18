@@ -434,15 +434,23 @@ class CandidateTrainingTest(unittest.TestCase):
                     ):
                         resolve_run(bad_loss_cfg, target_config=target_meta)
 
-                    # All EAGLE3 attention backends (including fa, flex_flash, usp, and varlen) resolve cleanly.
+                    # Sliding-window EAGLE-4 presets resolve window-capable backends and
+                    # reject cached Flash/USP at resolve_run (matching Eagle3DraftModel.new_rollout).
                     for extra in (
-                        ["training.attention_backend=fa"],
                         ["training.attention_backend=flex_flash"],
                         [
                             "training.attention_backend=sdpa",
                             "training.batching=varlen",
                             "training.batch_size=4",
                         ],
+                    ):
+                        backend_cfg = load_config(
+                            str(recipe_path), overrides=extracted_overrides + extra
+                        )
+                        resolve_run(backend_cfg, target_config=target_meta)
+
+                    cached_backends = (
+                        ["training.attention_backend=fa"],
                         [
                             "training.attention_backend=fa",
                             "training.batching=varlen",
@@ -452,9 +460,36 @@ class CandidateTrainingTest(unittest.TestCase):
                             "training.attention_backend=usp",
                             "training.sp_ulysses_size=2",
                         ],
-                    ):
+                    )
+                    for extra in cached_backends:
                         backend_cfg = load_config(
                             str(recipe_path), overrides=extracted_overrides + extra
+                        )
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            "cached Flash/USP requires causal full attention without dropout",
+                        ):
+                            resolve_run(backend_cfg, target_config=target_meta)
+
+                    # Full-attention stage-2 presets resolve cached Flash and USP cleanly.
+                    import re
+
+                    full_stage2 = Path(tmp) / f"{stem}-full-stage2.yaml"
+                    full_stage2.write_text(
+                        re.sub(
+                            r"sliding_window:\s*\d+",
+                            "sliding_window: null",
+                            stage2_preset.read_text(),
+                            count=1,
+                        )
+                    )
+                    full_overrides = [
+                        (f"draft={full_stage2}" if item.startswith("draft=") else item)
+                        for item in extracted_overrides
+                    ]
+                    for extra in cached_backends:
+                        backend_cfg = load_config(
+                            str(recipe_path), overrides=full_overrides + extra
                         )
                         resolve_run(backend_cfg, target_config=target_meta)
 
