@@ -86,9 +86,12 @@ class CandidateSelector(nn.Module):
     ) -> torch.Tensor:
         """Build SGLang's K-by-K transition lattice for every proposal slot."""
 
+        k = candidate_ids.shape[-1]
+        if candidate_ids.shape[1] == 0:
+            return unary_logits.new_empty((*unary_logits.shape, k))
         predecessor_ids = torch.cat(
             [
-                anchor_token_ids[:, None, None].expand(-1, 1, self.top_k),
+                anchor_token_ids[:, None, None].expand(-1, 1, k),
                 candidate_ids[:, :-1],
             ],
             dim=1,
