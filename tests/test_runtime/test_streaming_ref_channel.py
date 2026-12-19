@@ -221,37 +221,58 @@ class TestStreamingRefChannel(unittest.TestCase):
         self.assertEqual(len(rest), 3)
 
     def test_bounded_poll_reads_linear_bytes_across_batches(self):
-        refs = [_ref(f"s{i}") for i in range(128)]
+        refs = [_ref(f"s{i:04d}") for i in range(256)]
+        for ref in refs:
+            ref.metadata["pad"] = "x" * 1800
         StreamingRefChannel(self.path).publish_batch(refs)
         with open(self.path, "rb") as stream:
             data = stream.read()
-        total = 0
+        logical_total = 0
+        physical_total = 0
+        cluster_blksize = 2 * 1024 * 1024
 
-        class CountingStream(io.BytesIO):
+        class CountingRawFile(io.FileIO):
+            def readinto(self, buffer):
+                nonlocal physical_total
+                count = super().readinto(buffer)
+                if count:
+                    physical_total += count
+                return count
+
+        class CountingBufferedReader(io.BufferedReader):
             def read(self, size=-1):
-                nonlocal total
+                nonlocal logical_total
                 chunk = super().read(size)
-                total += len(chunk)
+                logical_total += len(chunk)
                 return chunk
 
             def readline(self, size=-1):
-                nonlocal total
+                nonlocal logical_total
                 line = super().readline(size)
-                total += len(line)
+                logical_total += len(line)
                 return line
+
+        def open_on_cluster_fs(path, mode="rb", buffering=-1):
+            raw = CountingRawFile(path, mode)
+            buffer_size = cluster_blksize if buffering < 0 else buffering
+            return CountingBufferedReader(raw, buffer_size=buffer_size)
 
         reader = StreamingRefChannel(self.path)
         with mock.patch(
             "specforge.runtime.data_plane.streaming_ref_channel.open",
-            side_effect=lambda *_: CountingStream(data),
+            side_effect=open_on_cluster_fs,
         ):
             for start in range(0, len(refs), 4):
                 self.assertEqual(reader.poll(max_n=4), refs[start : start + 4])
             self.assertEqual(reader.poll(max_n=4), [])
         self.assertEqual(reader._read_offset, len(data))
         # A complete line can be read once as lookahead and once as a result.
-        self.assertGreaterEqual(total, len(data))
-        self.assertLessEqual(total, 2 * len(data))
+        self.assertGreaterEqual(logical_total, len(data))
+        self.assertLessEqual(logical_total, 2 * len(data))
+        # Physical FileIO reads must stay linear even on multi-MiB st_blksize mounts
+        # (unbounded 2 MiB BufferedReader readahead would read ~64 * len(data) here).
+        self.assertGreaterEqual(physical_total, len(data))
+        self.assertLessEqual(physical_total, 3 * len(data))
 
     def test_bounded_poll_skips_blanks_without_consuming_lookahead(self):
         def record(name):

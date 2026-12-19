@@ -69,7 +69,7 @@ class AuthPolicy:
 class SharedDirFeatureStore(FeatureStore):
     """A disaggregated ``FeatureStore`` backed by a shared directory."""
 
-    # get() clones each tensor out of load_feature_file()'s mmap before returning.
+    # get() copies each tensor out of load_feature_file()'s mmap before returning.
     get_returns_fresh_tensors = True
 
     def __init__(
@@ -208,9 +208,7 @@ class SharedDirFeatureStore(FeatureStore):
             raw_key = raw_key.split("/")[-1] if "/" in raw_key else raw_key
             if raw_key not in raw:
                 raise KeyError(f"{data_path} missing key {raw_key!r} for feature {n!r}")
-            out[n] = raw[raw_key].clone()
-        if str(device) != "cpu":
-            out = {k: v.to(device) for k, v in out.items()}
+            out[n] = raw[raw_key].to(device=device, copy=True)
         with self._lock:
             self._counter += 1
             handle = FeatureHandle(

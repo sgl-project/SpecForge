@@ -89,12 +89,27 @@ class TestDisaggregatedStore(unittest.TestCase):
 
     def test_fetched_tensors_remain_writable_after_unlink(self):
         store = SharedDirFeatureStore(self.root, retain_on_release=False)
-        ref = store.put({"x": torch.arange(4)}, sample_id="s0", metadata={})
-        out, handle = store.get(ref)
-        store.release(handle)
-        self.assertEqual(os.listdir(store.root), [])
-        out["x"].add_(1)
-        torch.testing.assert_close(out["x"], torch.arange(1, 5))
+        devices = [torch.device("cpu", 0)]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda", 0))
+        for idx, target_device in enumerate(devices):
+            with self.subTest(device=str(target_device)):
+                ref = store.put(
+                    {"x": torch.arange(4)}, sample_id=f"s{idx}", metadata={}
+                )
+                with mock.patch.object(
+                    torch.Tensor,
+                    "clone",
+                    side_effect=AssertionError(
+                        "get() must copy directly via Tensor.to(copy=True)"
+                    ),
+                ):
+                    out, handle = store.get(ref, device=target_device)
+                store.release(handle)
+                self.assertEqual(os.listdir(store.root), [])
+                self.assertEqual(out["x"].device.type, target_device.type)
+                out["x"].add_(1)
+                torch.testing.assert_close(out["x"].cpu(), torch.arange(1, 5))
 
     def test_loader_uses_store_fresh_tensor_contract(self):
         store = SharedDirFeatureStore(self.root)
