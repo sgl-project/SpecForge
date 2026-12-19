@@ -9,12 +9,17 @@ def expected_acceptance(predictions, outputs, supervision):
     A position accepts with probability sum(min(p, q)) over the draft
     vocabulary: q is the draft distribution and p the teacher's probability of
     each draft token under its full vocabulary.
+
+    Every supervised position counts, including one whose teacher argmax falls
+    outside the draft vocabulary: the loss skips it, but serving still verifies
+    a draft there and accepts only through the teacher mass the draft
+    vocabulary keeps.
     """
     draft = outputs["logits"].float().softmax(-1)
     teacher = supervision.teacher.float().softmax(-1)
     if supervision.teacher_mass is not None:
         teacher = teacher * supervision.teacher_mass[..., None]
-    mask = supervision.mask.float()
+    mask = predictions.mask.float()
     accepted = torch.minimum(teacher, draft).sum(-1)
     return {"accepted": (accepted * mask).sum(), "supervised": mask.sum()}
 
