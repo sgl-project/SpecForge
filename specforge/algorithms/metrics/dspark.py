@@ -21,12 +21,13 @@ def measure(
     mask = mask[..., pred_slice]
     weights = weights[..., pred_slice]
     probabilities = logits.softmax(-1)
-    ids = logits.argmax(-1)
+    ids = full_ids[..., pred_slice]
     valid = mask > 0
     denominator = valid.sum().float()
     ce = F.cross_entropy(
         logits.flatten(0, 1), labels.flatten(), reduction="none"
     ).view_as(mask)
+    del logits
     ratios = {
         "ce_loss": ((ce * weights).sum(), weights.sum()),
         "ce_position": ((ce * valid).sum(0), valid.sum(0).float()),

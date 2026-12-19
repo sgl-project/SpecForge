@@ -25,6 +25,7 @@ def measure(
         ce = F.cross_entropy(
             logits.flatten(0, 1), labels.flatten(), reduction="none"
         ).view_as(mask)
+        del logits
         ratios[f"{name}_loss"] = ((ce * weights).sum(), weights.sum())
         correct = ids == labels
         prefix = (correct | ~valid).long().cumprod(-1) * valid

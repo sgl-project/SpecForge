@@ -113,6 +113,7 @@ def diagnostic_weights(runtime, predictions, slices):
                 p.teacher.logits() if "teacher_logits" in weighting.requires else None
             )
             probabilities.append(weighting.chain_probability(logits, p.labels, teacher))
+            del logits, teacher
         statistics = ChainStatistics(predictions.mask, torch.cat(probabilities))
         return chain_weights([predictions], [statistics], weighting)[0][0].view_as(
             predictions.mask
@@ -172,16 +173,15 @@ def collect_block_metrics(
             position_den=position_den,
             prediction_start=prediction_start,
         )
-        teacher_logits = (
-            p.teacher.logits().unsqueeze(0)
-            if teacher_metrics and p.teacher is not None
-            else None
-        )
         teacher = dflash_teacher_terms(
             lambda value: value,
             unary=unary,
             greedy_ids=greedy.selected_ids,
-            aligned_target_hidden=teacher_logits,
+            aligned_target_hidden=(
+                p.teacher.logits().unsqueeze(0)
+                if teacher_metrics and p.teacher is not None
+                else None
+            ),
             weight_mask=mask,
             position_den=position_den,
             prediction_start=prediction_start,
@@ -199,7 +199,7 @@ def collect_block_metrics(
             total_blocks=units,
             prediction_start=prediction_start,
         )
-        del unary, teacher_logits
+        del unary
         terms = (
             chunk
             if terms is None
@@ -315,6 +315,7 @@ def collect_prediction_metrics(
         values, tokens = measure(
             chunk.project(), chunk.labels, chunk.mask, teacher, weights[part]
         )
+        del teacher
         for name, pair in values.items():
             ratios[name] = (
                 tuple(a + b for a, b in zip(ratios[name], pair))
@@ -361,4 +362,5 @@ def measure_predictions(runtime, predictions, measure):
         )
         for name, value in measure(chunk, chunk.project(), supervision).items():
             totals[name] = totals[name] + value if name in totals else value
+        del supervision
     return totals
