@@ -9,7 +9,7 @@ case "${MODEL_PROFILE}" in
     qwen3-8b)
         DEFAULT_MODEL_PATH="Qwen/Qwen3-8B"
         DEFAULT_INPUT_FILE="${ROOT_DIR}/cache/dataset/sharegpt_train.jsonl"
-        DEFAULT_OUTPUT_FILE="${ROOT_DIR}/cache/dataset/sharegpt_train_regen_qwen3_8b_temperature0_non_reasoning.jsonl"
+        DEFAULT_OUTPUT_PATH="${ROOT_DIR}/cache/dataset/sharegpt_train_regen_qwen3_8b_temperature0_non_reasoning"
         REASONING_MODE=disable
         DEFAULT_MAX_TOKENS=4096
         VALIDATION_MODE=(--expect-non-reasoning)
@@ -17,7 +17,7 @@ case "${MODEL_PROFILE}" in
     qwen3.6-27b)
         DEFAULT_MODEL_PATH="Qwen/Qwen3.6-27B"
         DEFAULT_INPUT_FILE="${ROOT_DIR}/cache/dataset/sharegpt_train.jsonl"
-        DEFAULT_OUTPUT_FILE="${ROOT_DIR}/cache/dataset/sharegpt_train_regen_qwen3.6-27b_temperature0_reasoning.jsonl"
+        DEFAULT_OUTPUT_PATH="${ROOT_DIR}/cache/dataset/sharegpt_train_regen_qwen3.6-27b_temperature0_reasoning"
         REASONING_MODE=save
         DEFAULT_MAX_TOKENS=32768
         VALIDATION_MODE=(--expect-reasoning)
@@ -32,7 +32,9 @@ esac
 PYTHON="${PYTHON:-python}"
 MODEL_PATH="${MODEL_PATH:-${DEFAULT_MODEL_PATH}}"
 INPUT_FILE="${INPUT_FILE:-${DEFAULT_INPUT_FILE}}"
-OUTPUT_FILE="${OUTPUT_FILE:-${DEFAULT_OUTPUT_FILE}}"
+OUTPUT_PATH="${OUTPUT_PATH:-${DEFAULT_OUTPUT_PATH}}"
+INPUT_NAME="${INPUT_FILE##*/}"
+OUTPUT_FILE="${OUTPUT_PATH}/${INPUT_NAME%.*}_regenerated.jsonl"
 SERVER_ADDRESSES="${SERVER_ADDRESSES:-localhost:30000}"
 CONCURRENCY="${CONCURRENCY:-64}"
 MAX_TOKENS="${MAX_TOKENS:-${DEFAULT_MAX_TOKENS}}"
@@ -41,17 +43,12 @@ if [[ ! -f "${INPUT_FILE}" ]]; then
     echo "Input dataset does not exist: ${INPUT_FILE}" >&2
     exit 1
 fi
-if [[ "${OUTPUT_FILE}" != *.jsonl ]]; then
-    echo "OUTPUT_FILE must end in .jsonl: ${OUTPUT_FILE}" >&2
-    exit 1
-fi
-
-ERROR_FILE="${OUTPUT_FILE%.jsonl}_error.jsonl"
-SKIPPED_FILE="${OUTPUT_FILE%.jsonl}_skipped.jsonl"
-for path in "${OUTPUT_FILE}" "${ERROR_FILE}" "${SKIPPED_FILE}"; do
+ERROR_FILE="${OUTPUT_PATH}/error.jsonl"
+SKIPPED_FILE="${OUTPUT_PATH}/skipped.jsonl"
+for path in "${OUTPUT_FILE}" "${ERROR_FILE}" "${SKIPPED_FILE}" "${OUTPUT_PATH}/checkpoint.sqlite3"; do
     if [[ -e "${path}" ]]; then
         echo "Refusing to reuse an existing regeneration output: ${path}" >&2
-        echo "Choose a fresh OUTPUT_FILE or remove the old run explicitly." >&2
+        echo "Choose a fresh OUTPUT_PATH or remove the old run explicitly." >&2
         exit 1
     fi
 done
@@ -67,7 +64,7 @@ read -r -a server_args <<< "${SERVER_ADDRESSES}"
     --max-tokens "${MAX_TOKENS}" \
     --server-address "${server_args[@]}" \
     --input-file-path "${INPUT_FILE}" \
-    --output-file-path "${OUTPUT_FILE}"
+    --output-path "${OUTPUT_PATH}"
 
 INPUT_ROWS=$(awk 'END {print NR}' "${INPUT_FILE}")
 SUCCESS_ROWS=$(awk 'END {print NR}' "${OUTPUT_FILE}")

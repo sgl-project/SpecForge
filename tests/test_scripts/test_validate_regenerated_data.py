@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import os
 import subprocess
 import sys
@@ -32,6 +33,68 @@ def make_row(row_id="row-1", content="answer"):
 
 
 class TestValidateRegeneratedData(TestCase):
+    def test_checkpoint_reuses_staged_rows_and_refills_free_server(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "input.jsonl"
+            output = root / "input_regenerated.jsonl"
+            staged = root / "checkpoint.sqlite3"
+            rows = [make_row(str(i)) for i in range(14)]
+            source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            output.write_text(json.dumps(rows[0]) + "\n")
+            with sqlite3.connect(staged) as db:
+                db.execute(
+                    "CREATE TABLE pending (idx INTEGER PRIMARY KEY, result TEXT NOT NULL)"
+                )
+                db.execute("INSERT INTO pending VALUES (3, ?)", (json.dumps(rows[3]),))
+            released = threading.Event()
+            calls = {}
+
+            def fake_call(args, address, data, max_tokens=None):
+                if max_tokens is not None:
+                    return {"status": "success"}
+                calls[data["id"]] = address
+                if data["id"] == "1":
+                    self.assertTrue(released.wait(timeout=5))
+                if data["id"] == "13":
+                    with sqlite3.connect(staged) as reader:
+                        self.assertIsNotNone(
+                            reader.execute(
+                                "SELECT 1 FROM pending WHERE idx=12"
+                            ).fetchone()
+                        )
+                    released.set()
+                return data
+
+            argv = [
+                "regenerate_train_data.py",
+                "--model",
+                "test",
+                "--server-address",
+                "one",
+                "two",
+                "--concurrency",
+                "1",
+                "--input-file-path",
+                str(source),
+                "--output-path",
+                str(root),
+                "--resume",
+            ]
+            with (
+                patch("sys.argv", argv),
+                patch("scripts.regenerate_train_data.call_sglang", fake_call),
+            ):
+                regenerate_main()
+            self.assertNotIn("0", calls)
+            self.assertNotIn("3", calls)
+            self.assertNotEqual(calls["1"], calls["13"])
+            self.assertEqual(
+                [json.loads(line) for line in output.read_text().splitlines()], rows
+            )
+            self.assertEqual(db.execute("SELECT * FROM pending").fetchall(), [])
+            db.close()
+
     def test_valid_non_reasoning_dataset_allows_duplicate_ids_with_warning(self):
         with TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "data.jsonl"
@@ -163,7 +226,7 @@ class TestRegenerationGuards(TestCase):
             "Qwen/Qwen3-8B",
             "--input-file-path",
             "in.jsonl",
-            "--output-file-path",
+            "--output-path",
             "out.jsonl",
         ]
         messages = [{"role": "user", "content": "question"}]
@@ -187,7 +250,7 @@ class TestRegenerationGuards(TestCase):
             "Qwen/Qwen3-8B",
             "--input-file-path",
             "in.jsonl",
-            "--output-file-path",
+            "--output-path",
             "out.jsonl",
             "--repetition-penalty",
             "0",
@@ -349,7 +412,7 @@ class TestRegenerationGuards(TestCase):
     def test_num_samples_limits_submitted_jobs_under_concurrency(self):
         with TemporaryDirectory() as tmpdir:
             input_path = Path(tmpdir) / "input.jsonl"
-            output_path = Path(tmpdir) / "output.jsonl"
+            output_path = Path(tmpdir) / "input_regenerated.jsonl"
             rows = [[]] + [
                 {
                     "id": str(index),
@@ -385,8 +448,8 @@ class TestRegenerationGuards(TestCase):
                 "localhost:30000",
                 "--input-file-path",
                 str(input_path),
-                "--output-file-path",
-                str(output_path),
+                "--output-path",
+                str(output_path.parent),
                 "--num-samples",
                 "2",
                 "--concurrency",
@@ -398,7 +461,7 @@ class TestRegenerationGuards(TestCase):
             ):
                 regenerate_main()
 
-            skipped_path = Path(str(output_path).replace(".jsonl", "_skipped.jsonl"))
+            skipped_path = output_path.with_name("skipped.jsonl")
             self.assertEqual(submitted, 2)
             self.assertEqual(len(output_path.read_text().splitlines()), 2)
             self.assertEqual(len(skipped_path.read_text().splitlines()), 1)
@@ -413,6 +476,9 @@ class TestRegenerationGuards(TestCase):
             def __init__(self, *args, **kwargs):
                 self.updates = 0
 
+            def close(self):
+                pass
+
             def update(self, n=1):
                 self.updates += n
                 if self.interrupt_after and self.updates >= self.interrupt_after:
@@ -420,7 +486,7 @@ class TestRegenerationGuards(TestCase):
 
         with TemporaryDirectory() as tmpdir:
             input_path = Path(tmpdir) / "input.jsonl"
-            output_path = Path(tmpdir) / "output.jsonl"
+            output_path = Path(tmpdir) / "input_regenerated.jsonl"
             rows = [
                 {
                     "id": str(index),
@@ -462,8 +528,8 @@ class TestRegenerationGuards(TestCase):
                 "localhost:30000",
                 "--input-file-path",
                 str(input_path),
-                "--output-file-path",
-                str(output_path),
+                "--output-path",
+                str(output_path.parent),
                 "--concurrency",
                 "2",
             ]
@@ -478,9 +544,7 @@ class TestRegenerationGuards(TestCase):
                 finally:
                     first_row_released.set()
 
-                skipped_path = Path(
-                    str(output_path).replace(".jsonl", "_skipped.jsonl")
-                )
+                skipped_path = output_path.with_name("skipped.jsonl")
                 # Invalid row 2 must not be written ahead of in-flight row 0.
                 self.assertEqual(skipped_path.read_text().splitlines(), [])
 
@@ -520,7 +584,7 @@ class TestRegenerationGuards(TestCase):
             "localhost:30000",
             "--input-file-path",
             str(input_path),
-            "--output-file-path",
+            "--output-path",
             str(output_path),
             "--concurrency",
             "1",
@@ -553,27 +617,28 @@ class TestRegenerationGuards(TestCase):
     def _ids(path):
         return [json.loads(line)["id"] for line in path.read_text().splitlines()]
 
-    def test_rejects_output_without_jsonl_suffix(self):
+    def test_creates_nested_output_directory(self):
         with TemporaryDirectory() as tmpdir:
-            input_path = Path(tmpdir) / "input.jsonl"
-            self._write_rows(input_path, ["0"])
-            for name in ("regen.json", "qwen3.6-27b-regen", ".jsonl"):
-                with self.assertRaisesRegex(ValueError, "must end with '.jsonl'"):
-                    self._run_regeneration(input_path, Path(tmpdir) / name)
+            source = Path(tmpdir) / "train.v1.jsonl"
+            self._write_rows(source, ["0"])
+            directory = Path(tmpdir) / "runs" / "new"
+            self._run_regeneration(source, directory)
+            self.assertEqual(self._ids(directory / "train.v1_regenerated.jsonl"), ["0"])
+            self.assertTrue((directory / "checkpoint.sqlite3").exists())
 
     def test_jsonl_in_a_directory_name_keeps_logs_next_to_the_output(self):
         with TemporaryDirectory() as tmpdir:
             input_path = Path(tmpdir) / "input.jsonl"
             run_dir = Path(tmpdir) / "sharegpt.jsonl.runs"
             run_dir.mkdir()
-            output_path = run_dir / "regen.jsonl"
+            output_path = run_dir / "input_regenerated.jsonl"
             self._write_rows(input_path, ["0", "skip", "error"])
 
-            self._run_regeneration(input_path, output_path)
+            self._run_regeneration(input_path, run_dir)
 
             self.assertEqual(self._ids(output_path), ["0"])
-            self.assertEqual(self._ids(run_dir / "regen_error.jsonl"), ["error"])
-            self.assertEqual(self._ids(run_dir / "regen_skipped.jsonl"), ["skip"])
+            self.assertEqual(self._ids(run_dir / "error.jsonl"), ["error"])
+            self.assertEqual(self._ids(run_dir / "skipped.jsonl"), ["skip"])
 
     def test_refuses_to_write_over_the_input_file(self):
         with TemporaryDirectory() as tmpdir:
@@ -581,14 +646,26 @@ class TestRegenerationGuards(TestCase):
             self._write_rows(input_path, ["0", "1"])
             original = input_path.read_text(encoding="utf-8")
 
-            for output_path in (
-                input_path,
-                Path(tmpdir) / "." / "data_error.jsonl",
-                Path(tmpdir) / "data.jsonl",
-            ):
-                with self.assertRaisesRegex(ValueError, "conflicts with output path"):
-                    self._run_regeneration(input_path, output_path)
+            alias = Path(tmpdir) / "data_error_regenerated.jsonl"
+            alias.symlink_to(input_path)
+            with self.assertRaisesRegex(ValueError, "same file as source") as error:
+                self._run_regeneration(input_path, Path(tmpdir))
+            self.assertIn(str(alias), str(error.exception))
+            self.assertIn(str(input_path), str(error.exception))
             self.assertEqual(input_path.read_text(encoding="utf-8"), original)
+
+    def test_reports_both_conflicting_outputs(self):
+        with TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            source = directory / "train.jsonl"
+            self._write_rows(source, ["0"])
+            (directory / "skipped.jsonl").symlink_to(directory / "error.jsonl")
+            with self.assertRaisesRegex(
+                ValueError, "same file as another output"
+            ) as error:
+                self._run_regeneration(source, directory)
+            self.assertIn("skipped.jsonl", str(error.exception))
+            self.assertIn("error.jsonl", str(error.exception))
 
 
 class TestQwenRegenerationRecipe(TestCase):
@@ -607,7 +684,7 @@ if args and args[0].endswith("regenerate_train_data.py"):
         return args[args.index(flag) + 1]
 
     input_path = Path(value("--input-file-path"))
-    output_path = Path(value("--output-file-path"))
+    output_path = Path(value("--output-path")) / "input_regenerated.jsonl"
     rows = [json.loads(line) for line in input_path.read_text().splitlines() if line]
     error_rows = int(os.environ.get("FAKE_ERROR_ROWS", "0"))
     drop_rows = int(os.environ.get("FAKE_DROP_ROWS", "0"))
@@ -628,10 +705,10 @@ if args and args[0].endswith("regenerate_train_data.py"):
             ],
         }}) + "\\n" for row in successes
     ))
-    Path(str(output_path).replace(".jsonl", "_error.jsonl")).write_text(
+    output_path.with_name("error.jsonl").write_text(
         "".join(json.dumps({{"status": "error"}}) + "\\n" for _ in rows[:error_rows])
     )
-    Path(str(output_path).replace(".jsonl", "_skipped.jsonl")).write_text("")
+    output_path.with_name("skipped.jsonl").write_text("")
     Path(os.environ["CAPTURE_ARGS"]).write_text(json.dumps(args))
     raise SystemExit(0)
 
@@ -653,7 +730,7 @@ os.execv(sys.executable, [sys.executable, *args])
     ):
         directory = Path(tmpdir)
         input_path = directory / "input.jsonl"
-        output_path = directory / "output.jsonl"
+        output_path = directory / "input_regenerated.jsonl"
         capture_path = directory / "args.json"
         input_text = "".join(
             json.dumps(
@@ -674,7 +751,7 @@ os.execv(sys.executable, [sys.executable, *args])
             "MODEL_PROFILE": model_profile,
             "PYTHON": str(self._make_fake_python(directory)),
             "INPUT_FILE": str(input_path),
-            "OUTPUT_FILE": str(output_path),
+            "OUTPUT_PATH": str(directory),
             "CAPTURE_ARGS": str(capture_path),
             "FAKE_ERROR_ROWS": str(error_rows),
             "FAKE_DROP_ROWS": str(drop_rows),

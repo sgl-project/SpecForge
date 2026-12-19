@@ -1,6 +1,13 @@
 """
-This script will re-generate the dataset from target model,
-which better aligns the draft model with the target model’s output distribution.
+Regenerate assistant turns in a JSONL dataset using one or more SGLang servers.
+
+Use a separate output directory for each dataset. The script writes successful
+rows to <input_stem>_regenerated.jsonl and routes other rows to error.jsonl or
+skipped.jsonl. One checkpoint.sqlite3 database holds results awaiting earlier rows.
+
+Resume with the same input order and generation settings. Checkpoints identify
+rows by zero-based line number. A fresh run overwrites the outputs and clears
+pending results.
 
 Usage:
 1. Set up one or more SGLang servers for the target model.
@@ -25,7 +32,7 @@ python scripts/regenerate_train_data.py \
     --server-address localhost:30000 localhost:30010 localhost:30020 localhost:30030 localhost:30040 localhost:30050 localhost:30060 localhost:30070 \
     --temperature 0.8 \
     --input-file-path /data/jiapingW/pr/SpecForge/cache/dataset/opc_train_first_turn.jsonl \
-    --output-file-path ./cache/dataset/opc_train_regen_first_turn.jsonl \
+    --output-path ./cache/dataset \
     --resume \
     --reasoning save
 """
@@ -34,9 +41,11 @@ import argparse
 import json
 import os
 import random
-from collections import deque
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from typing import Any, Dict, List, Tuple
+import sqlite3
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Any, Dict, List
 
 from tqdm import tqdm
 
@@ -66,6 +75,7 @@ def validate_regen_input(data: Any) -> str | None:
 
 
 def set_skipped(data: Any, error: str) -> Dict[str, Any]:
+    """Mark a dictionary in place or wrap a non-object row for the skipped log."""
     if not isinstance(data, dict):
         return {"status": "skipped", "error": error, "data": data}
     data["status"] = "skipped"
@@ -73,27 +83,38 @@ def set_skipped(data: Any, error: str) -> Dict[str, Any]:
     return data
 
 
-def resolve_output_paths(
-    input_file_path: str, output_file_path: str
-) -> Tuple[str, str]:
-    """Validate the ``.jsonl`` output path and return distinct error/skipped paths."""
-    basename = os.path.basename(output_file_path)
-    if not basename.endswith(".jsonl") or basename == ".jsonl":
-        raise ValueError(
-            f"--output-file-path must end with '.jsonl', got {output_file_path!r}"
-        )
-    stem = output_file_path.removesuffix(".jsonl")
-    error_path, skipped_path = f"{stem}_error.jsonl", f"{stem}_skipped.jsonl"
-    input_real = os.path.realpath(input_file_path)
-    for path in (output_file_path, error_path, skipped_path):
-        if os.path.realpath(path) == input_real:
+def resolve_output_paths(source: Path, directory: Path):
+    """Create the directory and check the result, error, skipped, and checkpoint paths for conflicts."""
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = (
+        directory / f"{source.stem}_regenerated.jsonl",
+        directory / "error.jsonl",
+        directory / "skipped.jsonl",
+        directory / "checkpoint.sqlite3",
+    )
+
+    # samefile detects hard links, while resolve also handles symlinks to
+    # output files that have not yet been created.
+    src_path = source.resolve()
+    for index, path in enumerate(paths):
+        if path.exists() and path.samefile(src_path):
             raise ValueError(
-                f"--input-file-path ({input_file_path!r}) conflicts with output path {path!r}"
+                f"Cannot write output '{path}' because it points to the same file "
+                f"as source '{src_path}'. Choose a different --output-path."
             )
-    return error_path, skipped_path
+        for other in paths[:index]:
+            if path.resolve() == other.resolve() or (
+                path.exists() and other.exists() and path.samefile(other)
+            ):
+                raise ValueError(
+                    f"Cannot write output '{path}' because it points to the same file "
+                    f"as another output '{other}'. Choose a different --output-path."
+                )
+    return paths
 
 
-def count_lines(path: str) -> int:
+def count_lines(path: Path) -> int:
+    """Count lines without loading the dataset into memory."""
     with open(path, encoding="utf-8") as handle:
         return sum(1 for _ in handle)
 
@@ -176,10 +197,13 @@ def parse_arguments():
     # data related arguments
     data_group = parser.add_argument_group("data")
     data_group.add_argument(
-        "--input-file-path", type=str, required=True, help="Path to the input file"
+        "--input-file-path", type=Path, required=True, help="Path to the input file"
     )
     data_group.add_argument(
-        "--output-file-path", type=str, required=True, help="Path to the output file"
+        "--output-path",
+        type=Path,
+        required=True,
+        help="Output directory for one dataset and its SQLite checkpoint",
     )
     data_group.add_argument(
         "--num-samples",
@@ -218,15 +242,11 @@ def get_random_reasoning_effort() -> str:
 
 
 def compute_context_length(conversations: List[Dict[str, Any]]) -> int:
-    """
-    This is a rough estimate of the context length measured in untokenized
-    tokens.
-    """
+    """Estimate context length by counting whitespace-separated words in text parts."""
     length = 0
     for message in conversations:
         content = message.get("content")
         if isinstance(content, str):
-            # {"role": "assistant", "content": "Hi, how can I help?"}
             length += len(content.split())
         elif isinstance(content, list):
             for part in content:
@@ -238,10 +258,12 @@ def compute_context_length(conversations: List[Dict[str, Any]]) -> int:
 
 
 def build_query_kwargs(args, messages, max_tokens=None):
+    """Build chat completion arguments without modifying the saved conversation."""
     effective_max_tokens = max_tokens if max_tokens is not None else args.max_tokens
 
     query_messages = messages
     if args.reasoning == "save":
+        # Keep reasoning in the output but omit it from later turns sent to the model.
         query_messages = []
         for message in messages:
             query_message = dict(message)
@@ -286,7 +308,11 @@ def call_sglang(
     data: List[Dict[str, Any]],
     max_tokens=None,
 ) -> str:
-    """Send a batch of prompts to sglang /v1/completions."""
+    """Regenerate one conversation and return the updated row with its status.
+
+    Each user turn receives a new reply based on the regenerated history.
+    Original assistant turns are ignored.
+    """
     if OpenAI is None:
         raise ModuleNotFoundError(
             "dataset regeneration requires the OpenAI client; install "
@@ -297,7 +323,6 @@ def call_sglang(
     messages = data["conversations"]
     regenerated_messages = []
 
-    # ignore data which starts with an assistant message
     if messages[0]["role"] == "assistant":
         data["status"] = "error"
         data["error"] = "Data starts with an assistant message"
@@ -371,8 +396,204 @@ def call_sglang(
     return data
 
 
+class ProgressManager:
+    """Track requests and persist completed rows in input order.
+
+    Only the dispatch thread uses SQLite and the output streams. Workers
+    return results through futures, so slow rows do not block other servers.
+    """
+
+    @classmethod
+    @contextmanager
+    def open(cls, args, addresses, paths, skip_lines):
+        """Open the run's files and cancel queued requests on interruption."""
+        output, errors, skipped, checkpoint = paths
+        mode = "a" if args.resume and skip_lines else "w"
+        print(f"File open mode: {mode} ({'append' if mode == 'a' else 'overwrite'})")
+        with (
+            closing(sqlite3.connect(checkpoint)) as db,
+            output.open(mode, encoding="utf-8") as successes,
+            errors.open(mode, encoding="utf-8") as failures,
+            skipped.open(mode, encoding="utf-8") as skips,
+        ):
+            manager = cls(args, addresses, db, successes, failures, skips, skip_lines)
+            try:
+                yield manager
+                manager.finish()
+            finally:
+                manager.executor.shutdown(wait=False, cancel_futures=True)
+
+    def __init__(self, args, addresses, db, successes, failures, skips, skip_lines):
+        self.skip_lines = skip_lines
+        self.args = args
+        self.db = db
+        self.output_file_handle = successes
+        self.error_file_handle = failures
+        self.skipped_file_handle = skips
+        self.in_flight = {address: {} for address in addresses}
+        self.context_token_sum = 0
+        self.context_token_min = None
+        self.context_token_max = 0
+        self.success_samples = 0
+        self.error_samples = 0
+        self.skipped_samples = 0
+        self.submitted_samples = 0
+
+        # Reuse the rollback journal instead of creating a file per transaction.
+        self.db.execute("PRAGMA journal_mode=TRUNCATE")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS pending (idx INTEGER PRIMARY KEY, result TEXT NOT NULL)"
+        )
+        with self.db:
+            if args.resume:
+                # An interruption can occur after a JSONL flush but before SQLite cleanup.
+                self.db.execute("DELETE FROM pending WHERE idx < ?", (skip_lines,))
+            else:
+                self.db.execute("DELETE FROM pending")
+        self.next_write = skip_lines
+        self.submitted_end = skip_lines
+
+        self.executor = ThreadPoolExecutor(
+            max_workers=args.concurrency * len(addresses)
+        )
+
+    def process(self, index, data):
+        """Account for one input row, reusing a pending result when available."""
+        invalid_reason = validate_regen_input(data)
+        if invalid_reason is None:
+            self.submitted_samples += 1
+        if not self._is_cached(index):
+            if invalid_reason is not None:
+                self._stage(index, set_skipped(data, invalid_reason))
+            else:
+                self._submit(index, data)
+        self.submitted_end = index + 1
+        self._collect_results()
+
+    def _is_cached(self, index):
+        return (
+            self.args.resume
+            and self.db.execute(
+                "SELECT 1 FROM pending WHERE idx = ?", (index,)
+            ).fetchone()
+            is not None
+        )
+
+    def _submit(self, index, data):
+        """Refill the least busy server without exceeding its concurrency limit."""
+        while all(
+            len(active) >= self.args.concurrency for active in self.in_flight.values()
+        ):
+            self._collect_results(block=True)
+        address = min(self.in_flight, key=lambda key: len(self.in_flight[key]))
+        future = self.executor.submit(call_sglang, self.args, address, data)
+        self.in_flight[address][future] = index
+
+    def finish(self):
+        """Drain all outstanding requests before closing the output files."""
+        while any(self.in_flight.values()):
+            self._collect_results(block=True)
+
+    def _stage(self, index, result):
+        """Queue one result in the current transaction for the next collection pass."""
+        self.db.execute(
+            "INSERT INTO pending VALUES (?, ?)",
+            (index, json.dumps(result, ensure_ascii=False)),
+        )
+
+    def _collect_results(self, block=False):
+        """Checkpoint completed requests, then write consecutive rows up to the first gap.
+
+        When all servers are busy, block=True waits for any request to finish
+        so a slow early row cannot prevent other servers from taking work.
+        """
+        if block:
+            wait(
+                [f for active in self.in_flight.values() for f in active],
+                return_when=FIRST_COMPLETED,
+            )
+        for active in self.in_flight.values():
+            for future in list(active):
+                if future.done():
+                    self._stage(active.pop(future), future.result())
+        self.db.commit()
+
+        self._write_ready_rows()
+
+    def _write_ready_rows(self):
+        """Stop at the first missing row so resume can use the combined line count."""
+        start = self.next_write
+        # A resumed checkpoint can contain rows beyond this run’s sample limit.
+        while self.next_write < self.submitted_end:
+            row = self.db.execute(
+                "SELECT result FROM pending WHERE idx = ?", (self.next_write,)
+            ).fetchone()
+            if row is None:
+                break
+            self._write_result(row[0])
+            self.next_write += 1
+        if self.next_write > start:
+            with self.db:
+                self.db.execute("DELETE FROM pending WHERE idx < ?", (self.next_write,))
+
+    def _write_result(self, payload):
+        """Route one JSON row and update statistics for this run."""
+        regen_data = json.loads(payload)
+        if regen_data["status"] == "error":
+            file_handle = self.error_file_handle
+            self.error_samples += 1
+        elif regen_data["status"] == "skipped":
+            file_handle = self.skipped_file_handle
+            self.skipped_samples += 1
+        else:
+            ctx_len = compute_context_length(regen_data.get("conversations", []))
+            self.context_token_sum += ctx_len
+            if self.context_token_min is None:
+                self.context_token_min = ctx_len
+            else:
+                self.context_token_min = min(self.context_token_min, ctx_len)
+            self.context_token_max = max(self.context_token_max, ctx_len)
+            file_handle = self.output_file_handle
+            self.success_samples += 1
+        file_handle.write(payload + "\n")
+        # Flush before deleting the checkpoint so resume can count this row.
+        file_handle.flush()
+
+    def print_summary(self):
+        """Report new results separately from previously written rows."""
+        skip_lines = self.skip_lines
+        print("\nProcessing completed!")
+        if self.success_samples > 0:
+            avg_len = self.context_token_sum / self.success_samples
+            print("Context length statistics (token count over conversations):")
+            print(f"Number of successful examples: {self.success_samples}")
+            print(f"Shortest context length: {self.context_token_min}")
+            print(f"Longest context length: {self.context_token_max}")
+            print(f"Average context length: {avg_len:.2f}")
+        else:
+            print("No successful examples to compute context length statistics.")
+
+        total_processed = (
+            self.success_samples + self.error_samples + self.skipped_samples
+        )
+        if skip_lines > 0:
+            print(f"\nResume processing completed!")
+            print(f"  Previously processed: {skip_lines}")
+            print(
+                f"  Newly processed: {total_processed} "
+                f"({self.success_samples} success, {self.error_samples} failed, "
+                f"{self.skipped_samples} skipped)"
+            )
+            print(f"  Total: {skip_lines + total_processed}")
+        else:
+            print(
+                f"\nProcessing completed! {self.success_samples} samples regenerated, "
+                f"{self.error_samples} samples failed, {self.skipped_samples} samples skipped."
+            )
+
+
 def main():
-    # Parse command line arguments
+    """Dispatch conversations concurrently and write results in input order."""
     args = parse_arguments()
 
     # Validate parameters
@@ -385,9 +606,8 @@ def main():
     if args.repetition_penalty is not None and args.repetition_penalty <= 0:
         raise ValueError("Repetition penalty must be greater than 0 (1.0 = none)")
 
-    error_file_path, skipped_file_path = resolve_output_paths(
-        args.input_file_path, args.output_file_path
-    )
+    paths = resolve_output_paths(args.input_file_path, args.output_path)
+    output_file_path, error_file_path, skipped_file_path, checkpoint = paths
 
     print(f"Configuration:")
     print(f"  Model path: {args.model}")
@@ -396,21 +616,24 @@ def main():
     print(f"  Temperature: {args.temperature}")
     print(f"  API URL: {args.server_address}")
     print(f"  Input file: {args.input_file_path}")
-    print(f"  Output file: {args.output_file_path}")
+    print(f"  Output file: {output_file_path}")
+    print(f"  Checkpoint: {checkpoint}")
     print(f"  Resume mode: {args.resume}")
     print("-" * 50)
     total_lines = count_lines(args.input_file_path)
 
     skip_lines = 0
 
-    if args.resume and os.path.exists(args.output_file_path):
-        existing_success = count_lines(args.output_file_path)
+    if args.resume and os.path.exists(output_file_path):
+        existing_success = count_lines(output_file_path)
         existing_error = 0
         if os.path.exists(error_file_path):
             existing_error = count_lines(error_file_path)
         existing_skipped = 0
         if os.path.exists(skipped_file_path):
             existing_skipped = count_lines(skipped_file_path)
+        # Each processed input row appears in exactly one of the three files.
+        # Ordered writes make their combined line count the next input index.
         skip_lines = existing_success + existing_error + existing_skipped
         print(f"Resume mode enabled:")
         print(f"  Found {existing_success} successful samples in output file")
@@ -447,146 +670,29 @@ def main():
     )
     print("-" * 50)
 
-    # Determine file open mode based on resume flag
-    file_mode = "a" if (args.resume and skip_lines > 0) else "w"
-    print(
-        f"Regenerating dataset and saving the output to {args.output_file_path} and error log to {error_file_path}"
-    )
-    print(
-        f"File open mode: {file_mode} ({'append' if file_mode == 'a' else 'overwrite'})"
-    )
-    print("-" * 50)
-    context_token_sum = 0
-    context_token_min = None
-    context_token_max = 0
-    success_samples = 0
-    error_samples = 0
-    skipped_samples = 0
-    submitted_samples = 0
-
-    # Create progress bar
     with (
-        open(args.input_file_path, "r") as input_file,
-        open(args.output_file_path, file_mode) as output_file_handle,
-        open(error_file_path, file_mode) as error_file_handle,
-        open(skipped_file_path, file_mode, encoding="utf-8") as skipped_file_handle,
+        args.input_file_path.open(encoding="utf-8") as input_file,
+        ProgressManager.open(
+            args, valid_server_addresses, paths, skip_lines
+        ) as progress,
+        closing(tqdm(total=total_lines, desc="Processing", initial=skip_lines)) as pbar,
     ):
-        max_workers = args.concurrency * len(valid_server_addresses)
-        # Cap buffered completed rows when an early slow request stalls the head.
-        max_pending_results = max_workers * 4
-        executor = ThreadPoolExecutor(max_workers=max_workers)
-        # Requests finish out of order, but results are written in input
-        # order: --resume skips as many input lines as the output files hold,
-        # so those files must always contain a prefix of the input.
-        pending_results = deque()
-        in_flight = {server_address: set() for server_address in valid_server_addresses}
-        pbar = tqdm(total=total_lines, desc="Processing", initial=skip_lines)
-        start_server_index = 0
-
-        def write_finished_results(wait_for_all: bool = False) -> None:
-            nonlocal success_samples, error_samples, skipped_samples
-            nonlocal context_token_sum, context_token_min, context_token_max
-            while pending_results and (wait_for_all or pending_results[0].done()):
-                regen_data = pending_results.popleft().result()
-                if regen_data["status"] == "error":
-                    file_handle = error_file_handle
-                    error_samples += 1
-                elif regen_data["status"] == "skipped":
-                    file_handle = skipped_file_handle
-                    skipped_samples += 1
-                else:
-                    ctx_len = compute_context_length(
-                        regen_data.get("conversations", [])
-                    )
-                    context_token_sum += ctx_len
-                    if context_token_min is None:
-                        context_token_min = ctx_len
-                    else:
-                        context_token_min = min(context_token_min, ctx_len)
-                    context_token_max = max(context_token_max, ctx_len)
-                    file_handle = output_file_handle
-                    success_samples += 1
-                file_handle.write(json.dumps(regen_data, ensure_ascii=False) + "\n")
-                # Flush every row so a killed run leaves no gap across the files.
-                file_handle.flush()
-
         if skip_lines > 0:
             print(f"Skipping {skip_lines} already processed samples...")
             for _ in range(skip_lines):
                 next(input_file, None)
             print(f"Resuming from sample {skip_lines + 1}")
 
-        for line in input_file:
-            if args.num_samples is not None and submitted_samples >= args.num_samples:
+        for index, line in enumerate(input_file, start=skip_lines):
+            if (
+                args.num_samples is not None
+                and progress.submitted_samples >= args.num_samples
+            ):
                 break
-
-            while len(pending_results) >= max_pending_results:
-                wait((pending_results[0],))
-                write_finished_results()
-
-            data = json.loads(line.strip())
-            invalid_reason = validate_regen_input(data)
-            if invalid_reason is not None:
-                # Queued like a request so it is written in input order.
-                skipped_result = Future()
-                skipped_result.set_result(set_skipped(data, invalid_reason))
-                pending_results.append(skipped_result)
-                write_finished_results()
-                pbar.update(1)
-                continue
-
-            # find server address with the least waiting requests
-            server_address = valid_server_addresses[start_server_index]
-            start_server_index = (start_server_index + 1) % len(valid_server_addresses)
-
-            # wait for a free request slot on this server
-            server_in_flight = in_flight[server_address]
-            while len(server_in_flight) >= args.concurrency:
-                finished, _ = wait(server_in_flight, return_when=FIRST_COMPLETED)
-                server_in_flight -= finished
-                write_finished_results()
-
-            req_future = executor.submit(
-                call_sglang,
-                args,
-                server_address,
-                data,
-            )
-            server_in_flight.add(req_future)
-            pending_results.append(req_future)
-            submitted_samples += 1
+            progress.process(index, json.loads(line))
             pbar.update(1)
-            write_finished_results()
 
-        # deal with all the remaining requests
-        write_finished_results(wait_for_all=True)
-
-    print(f"\nProcessing completed!")
-    if success_samples > 0:
-        avg_len = context_token_sum / success_samples
-        print("Context length statistics (token count over conversations):")
-        print(f"Number of successful examples: {success_samples}")
-        print(f"Shortest context length: {context_token_min}")
-        print(f"Longest context length: {context_token_max}")
-        print(f"Average context length: {avg_len:.2f}")
-    else:
-        print("No successful examples to compute context length statistics.")
-
-    total_processed = success_samples + error_samples + skipped_samples
-    if skip_lines > 0:
-        print(f"\nResume processing completed!")
-        print(f"  Previously processed: {skip_lines}")
-        print(
-            f"  Newly processed: {total_processed} "
-            f"({success_samples} success, {error_samples} failed, "
-            f"{skipped_samples} skipped)"
-        )
-        print(f"  Total: {skip_lines + total_processed}")
-    else:
-        print(
-            f"\nProcessing completed! {success_samples} samples regenerated, "
-            f"{error_samples} samples failed, {skipped_samples} samples skipped."
-        )
+    progress.print_summary()
 
 
 if __name__ == "__main__":
