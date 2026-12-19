@@ -446,9 +446,11 @@ class GeneralParser(Parser):
                 role_header = header[: -len("<think>")]
                 self._select_plain_think_turns = False
             else:
+                role_header = ""
+            if not role_header:
                 raise ValueError(
-                    "assistant_pattern_type='think_prefix' requires "
-                    "assistant_header ending with '<think>' or '<think></think>'"
+                    "assistant_pattern_type='think_prefix' requires a non-empty "
+                    "role prefix before '<think>' or '<think></think>'"
                 )
             plain = re.escape(role_header) + r"<think>\s*</think>"
             thinking = re.escape(role_header) + r"<think>"
