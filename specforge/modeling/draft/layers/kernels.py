@@ -18,6 +18,8 @@ from .mlp.moe import MoEFFN, SharedExpert
 from .norm.rms import RMSNorm
 from .residual import StandardResidualConnection
 
+_MAX_NORM_HIDDEN_NPU = 8192
+
 
 def _uses_swiglu(module) -> bool:
     return isinstance(module, DenseFFN) or (
@@ -76,11 +78,14 @@ def fused_qknorm_rope_unsupported(attentions):
     """Why Triton fused QK-Norm+RoPE cannot run on these attention modules, or None."""
     for module in attentions:
         for norm in (module.q_norm, module.k_norm):
-            if not norm.weight.is_cuda or norm.weight.dtype not in (
+            if norm.weight.device.type not in (
+                "cuda",
+                "npu",
+            ) or norm.weight.dtype not in (
                 torch.float16,
                 torch.bfloat16,
             ):
-                return "requires CUDA/ROCm FP16/BF16 weights"
+                return "requires CUDA/ROCm/Ascend NPU FP16/BF16 weights"
     if not all(supports_fused_qknorm_rope_dim(m.config.head_dim) for m in attentions):
         return "requires a power-of-two head_dim in [16, 256]"
     return _triton_unavailable()
@@ -187,14 +192,20 @@ def configure_kernels(
             if isinstance(m, RMSNorm) and m.weight is not None
         ]
         if not weights or any(
-            not w.is_cuda
+            w.device.type not in ("cuda", "npu")
             or w.dtype not in (torch.float16, torch.bfloat16)
-            or w.numel() > MAX_NORM_HIDDEN
+            or w.numel()
+            > (_MAX_NORM_HIDDEN_NPU if w.device.type == "npu" else MAX_NORM_HIDDEN)
             for w in weights
         ):
+            max_width = (
+                _MAX_NORM_HIDDEN_NPU
+                if weights and any(w.device.type == "npu" for w in weights)
+                else MAX_NORM_HIDDEN
+            )
             raise ValueError(
-                "use_fused_rmsnorm requires weighted CUDA/ROCm FP16/BF16 RMSNorm "
-                f"with width <= {MAX_NORM_HIDDEN}"
+                "use_fused_rmsnorm requires weighted CUDA/ROCm/Ascend NPU FP16/BF16 RMSNorm "
+                f"with width <= {max_width}"
             )
         reason = _triton_unavailable()
         if reason:

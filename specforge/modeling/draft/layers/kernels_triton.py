@@ -28,6 +28,38 @@ except ImportError:
 
 __all__ = ["fused_qknorm_rope", "fused_rmsnorm", "fused_add_rmsnorm"]
 
+_MAX_NPU_GRID = 65535
+_DEFAULT_NPU_VECTOR_CORES = 40
+# Cap each Ascend QK-Norm+RoPE 2D tile to 2048 half-dim elements (8 KB/tensor
+# in FP32) so forward and backward stay well inside the 192 KB Unified Buffer.
+_NPU_QKNORM_MAX_TILE_HALF_ELEMS = 2048
+# Ascend 910B3's 192 KB UB fits block_size <= 8192 (hidden_size <= 8192) when
+# multibuffer is disabled above 4096; wider norms exceed single-pass UB.
+MAX_NORM_HIDDEN_NPU = 8192
+
+
+def _npu_vector_core_count(device: torch.device) -> int:
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return _DEFAULT_NPU_VECTOR_CORES
+    try:
+        props = npu.get_device_properties(device)
+        cores = getattr(props, "vector_core_num", None)
+        if isinstance(cores, int) and cores > 0:
+            return cores
+    except (AttributeError, RuntimeError, TypeError):
+        return _DEFAULT_NPU_VECTOR_CORES
+    return _DEFAULT_NPU_VECTOR_CORES
+
+
+def _iter_1d_chunks(total: int, device: torch.device):
+    """Yield ``(start, size)`` chunks within Ascend's 65535 program grid cap."""
+    if device.type != "npu" or total <= _MAX_NPU_GRID:
+        yield 0, total
+        return
+    for start in range(0, total, _MAX_NPU_GRID):
+        yield start, min(_MAX_NPU_GRID, total - start)
+
 
 def fused_qknorm_rope(
     hidden: Tensor,
@@ -41,7 +73,7 @@ def fused_qknorm_rope(
     """Fuse head-wise RMSNorm, full-head non-interleaved RoPE, and ``[B,L,H,D]->[B,H,L,D]``.
 
     Args:
-        hidden: ``[B, L, H, D]`` projected query or key tensor on CUDA (FP16/BF16).
+        hidden: ``[B, L, H, D]`` projected query or key tensor on CUDA or Ascend NPU (FP16/BF16).
         weight: ``[D]`` RMSNorm weight.
         cos: ``[B_rope, L, D]`` cosine table (``B_rope`` is ``1`` or ``B``).
         sin: ``[B_rope, L, D]`` sine table matching ``cos``.
@@ -51,8 +83,13 @@ def fused_qknorm_rope(
     Returns:
         ``[B, H, L, D]`` normalized, rotated tensor in ``hidden.dtype``.
     """
-    if not hidden.is_cuda or hidden.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("fused_qknorm_rope requires CUDA FP16/BF16 hidden states")
+    if hidden.device.type not in ("cuda", "npu") or hidden.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        raise ValueError(
+            "fused_qknorm_rope requires CUDA/Ascend NPU FP16/BF16 hidden states"
+        )
     if hidden.ndim != 4:
         raise ValueError("fused_qknorm_rope expects [batch, seq_len, heads, head_dim]")
     head_dim = hidden.shape[-1]
@@ -77,13 +114,19 @@ def fused_rmsnorm(
     *,
     weight_offset: float = 0.0,
 ) -> Tensor:
-    """Zero-atomic persistent Triton RMSNorm for CUDA FP16/BF16 tensors."""
-    if not hidden.is_cuda or hidden.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("fused_rmsnorm requires CUDA FP16/BF16 hidden states")
-    hidden_size = hidden.shape[-1]
-    if next_power_of_2(hidden_size) > MAX_NORM_HIDDEN:
+    """Zero-atomic persistent Triton RMSNorm for CUDA/Ascend NPU FP16/BF16 tensors."""
+    if hidden.device.type not in ("cuda", "npu") or hidden.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+    ):
         raise ValueError(
-            f"fused_rmsnorm supports hidden_size <= {MAX_NORM_HIDDEN}, got {hidden_size}"
+            "fused_rmsnorm requires CUDA/Ascend NPU FP16/BF16 hidden states"
+        )
+    hidden_size = hidden.shape[-1]
+    max_hidden = MAX_NORM_HIDDEN_NPU if hidden.device.type == "npu" else MAX_NORM_HIDDEN
+    if next_power_of_2(hidden_size) > max_hidden:
+        raise ValueError(
+            f"fused_rmsnorm supports hidden_size <= {max_hidden}, got {hidden_size}"
         )
     return _FusedRMSNormFunction.apply(hidden, weight, float(eps), float(weight_offset))
 
@@ -97,16 +140,20 @@ def fused_add_rmsnorm(
     weight_offset: float = 0.0,
 ) -> tuple[Tensor, Tensor]:
     """Fuse ``summed = hidden + residual`` and ``normed = rmsnorm(summed, weight)``."""
-    if not hidden.is_cuda or hidden.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("fused_add_rmsnorm requires CUDA FP16/BF16 tensors")
+    if hidden.device.type not in ("cuda", "npu") or hidden.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        raise ValueError("fused_add_rmsnorm requires CUDA/Ascend NPU FP16/BF16 tensors")
     if hidden.shape != residual.shape:
         raise ValueError(
             "fused_add_rmsnorm requires matching hidden and residual shapes"
         )
     hidden_size = hidden.shape[-1]
-    if next_power_of_2(hidden_size) > MAX_NORM_HIDDEN:
+    max_hidden = MAX_NORM_HIDDEN_NPU if hidden.device.type == "npu" else MAX_NORM_HIDDEN
+    if next_power_of_2(hidden_size) > max_hidden:
         raise ValueError(
-            f"fused_add_rmsnorm supports hidden_size <= {MAX_NORM_HIDDEN}, got {hidden_size}"
+            f"fused_add_rmsnorm supports hidden_size <= {max_hidden}, got {hidden_size}"
         )
     return _FusedAddRMSNormFunction.apply(
         hidden, residual, weight, float(eps), float(weight_offset)
@@ -135,11 +182,12 @@ def _qknorm_rope_fwd_kernel(
     num_heads,
     eps,
     weight_offset,
+    row_start,
     rope_batch_gt_1: tl.constexpr,
     half_dim: tl.constexpr,
     head_dim: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64) + row_start
     head = pid % num_heads
     bl = pid // num_heads
     pos = bl % seq_len
@@ -257,6 +305,215 @@ def _qknorm_rope_bwd_persist_kernel(
 
     tl.store(grad_w_part_ptr + pid * head_dim + offs_half, dw1_acc)
     tl.store(grad_w_part_ptr + pid * head_dim + half_dim + offs_half, dw2_acc)
+
+
+@triton.jit
+def _qknorm_rope_fwd_persist_2d_kernel(
+    x_ptr,
+    w_ptr,
+    cos_ptr,
+    sin_ptr,
+    out_ptr,
+    rstd_ptr,
+    stride_xb,
+    stride_xl,
+    stride_xh,
+    stride_cb,
+    stride_cl,
+    stride_ob,
+    stride_oh,
+    stride_ol,
+    stride_rb,
+    stride_rl,
+    seq_len,
+    num_heads,
+    num_h_tiles,
+    total_tiles,
+    eps,
+    weight_offset,
+    num_progs,
+    rope_batch_gt_1: tl.constexpr,
+    half_dim: tl.constexpr,
+    head_dim: tl.constexpr,
+    block_h: tl.constexpr,
+):
+    """Persistent head-tiled QK-Norm+RoPE forward for Ascend NPU vector cores.
+
+    Loads ``[block_h, half_dim]`` tiles so MTE2 DMA stays wide and each token's
+    cos/sin table is shared across all heads in the tile.
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    offs_d = tl.arange(0, half_dim)
+    w1 = tl.load(w_ptr + offs_d).to(tl.float32) + weight_offset
+    w2 = tl.load(w_ptr + half_dim + offs_d).to(tl.float32) + weight_offset
+    for tile_id in range(pid, total_tiles, num_progs):
+        h_tile = tile_id % num_h_tiles
+        bl = tile_id // num_h_tiles
+        pos = bl % seq_len
+        batch = bl // seq_len
+        rope_b = batch if rope_batch_gt_1 else 0
+        offs_h = h_tile * block_h + tl.arange(0, block_h)
+        h_mask = offs_h < num_heads
+
+        c_row = cos_ptr + rope_b * stride_cb + pos * stride_cl
+        s_row = sin_ptr + rope_b * stride_cb + pos * stride_cl
+        c1 = tl.load(c_row + offs_d).to(tl.float32)
+        c2 = tl.load(c_row + half_dim + offs_d).to(tl.float32)
+        s1 = tl.load(s_row + offs_d).to(tl.float32)
+        s2 = tl.load(s_row + half_dim + offs_d).to(tl.float32)
+
+        x_base = (
+            x_ptr + batch * stride_xb + pos * stride_xl + offs_h[:, None] * stride_xh
+        )
+        x1 = tl.load(x_base + offs_d[None, :], mask=h_mask[:, None], other=0.0).to(
+            tl.float32
+        )
+        x2 = tl.load(
+            x_base + half_dim + offs_d[None, :], mask=h_mask[:, None], other=0.0
+        ).to(tl.float32)
+        variance = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) / head_dim
+        rstd = tl.rsqrt(variance + eps)
+        tl.store(
+            rstd_ptr + batch * stride_rb + pos * stride_rl + offs_h,
+            rstd,
+            mask=h_mask,
+        )
+
+        n1 = x1 * rstd[:, None] * w1[None, :]
+        n2 = x2 * rstd[:, None] * w2[None, :]
+        o1 = n1 * c1[None, :] - n2 * s1[None, :]
+        o2 = n2 * c2[None, :] + n1 * s2[None, :]
+
+        out_base = (
+            out_ptr + batch * stride_ob + offs_h[:, None] * stride_oh + pos * stride_ol
+        )
+        tl.store(
+            out_base + offs_d[None, :],
+            o1.to(out_ptr.dtype.element_ty),
+            mask=h_mask[:, None],
+        )
+        tl.store(
+            out_base + half_dim + offs_d[None, :],
+            o2.to(out_ptr.dtype.element_ty),
+            mask=h_mask[:, None],
+        )
+
+
+@triton.jit
+def _qknorm_rope_bwd_persist_2d_kernel(
+    x_ptr,
+    w_ptr,
+    cos_ptr,
+    sin_ptr,
+    rstd_ptr,
+    grad_out_ptr,
+    grad_x_ptr,
+    grad_w_part_ptr,
+    stride_xb,
+    stride_xl,
+    stride_xh,
+    stride_dxb,
+    stride_dxl,
+    stride_dxh,
+    stride_cb,
+    stride_cl,
+    stride_ob,
+    stride_oh,
+    stride_ol,
+    stride_rb,
+    stride_rl,
+    seq_len,
+    num_heads,
+    num_h_tiles,
+    total_tiles,
+    weight_offset,
+    num_progs,
+    rope_batch_gt_1: tl.constexpr,
+    half_dim: tl.constexpr,
+    head_dim: tl.constexpr,
+    block_h: tl.constexpr,
+):
+    """Persistent head-tiled QK-Norm+RoPE backward for Ascend NPU vector cores."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs_d = tl.arange(0, half_dim)
+    w1 = tl.load(w_ptr + offs_d).to(tl.float32) + weight_offset
+    w2 = tl.load(w_ptr + half_dim + offs_d).to(tl.float32) + weight_offset
+    dw1_acc = tl.zeros((half_dim,), dtype=tl.float32)
+    dw2_acc = tl.zeros((half_dim,), dtype=tl.float32)
+    for tile_id in range(pid, total_tiles, num_progs):
+        h_tile = tile_id % num_h_tiles
+        bl = tile_id // num_h_tiles
+        pos = bl % seq_len
+        batch = bl // seq_len
+        rope_b = batch if rope_batch_gt_1 else 0
+        offs_h = h_tile * block_h + tl.arange(0, block_h)
+        h_mask = offs_h < num_heads
+
+        c_row = cos_ptr + rope_b * stride_cb + pos * stride_cl
+        s_row = sin_ptr + rope_b * stride_cb + pos * stride_cl
+        c1 = tl.load(c_row + offs_d).to(tl.float32)
+        c2 = tl.load(c_row + half_dim + offs_d).to(tl.float32)
+        s1 = tl.load(s_row + offs_d).to(tl.float32)
+        s2 = tl.load(s_row + half_dim + offs_d).to(tl.float32)
+
+        x_base = (
+            x_ptr + batch * stride_xb + pos * stride_xl + offs_h[:, None] * stride_xh
+        )
+        x1 = tl.load(x_base + offs_d[None, :], mask=h_mask[:, None], other=0.0).to(
+            tl.float32
+        )
+        x2 = tl.load(
+            x_base + half_dim + offs_d[None, :], mask=h_mask[:, None], other=0.0
+        ).to(tl.float32)
+        rstd = tl.load(
+            rstd_ptr + batch * stride_rb + pos * stride_rl + offs_h,
+            mask=h_mask,
+            other=0.0,
+        )
+
+        do_base = (
+            grad_out_ptr
+            + batch * stride_ob
+            + offs_h[:, None] * stride_oh
+            + pos * stride_ol
+        )
+        do1 = tl.load(do_base + offs_d[None, :], mask=h_mask[:, None], other=0.0).to(
+            tl.float32
+        )
+        do2 = tl.load(
+            do_base + half_dim + offs_d[None, :], mask=h_mask[:, None], other=0.0
+        ).to(tl.float32)
+
+        dn1 = do1 * c1[None, :] + do2 * s2[None, :]
+        dn2 = do2 * c2[None, :] - do1 * s1[None, :]
+        dw1_acc += tl.sum(dn1 * x1 * rstd[:, None], axis=0)
+        dw2_acc += tl.sum(dn2 * x2 * rstd[:, None], axis=0)
+
+        dwx1 = dn1 * w1[None, :]
+        dwx2 = dn2 * w2[None, :]
+        dot = (tl.sum(dwx1 * x1, axis=1) + tl.sum(dwx2 * x2, axis=1)) / head_dim
+        dx1 = rstd[:, None] * (dwx1 - x1 * (rstd * rstd * dot)[:, None])
+        dx2 = rstd[:, None] * (dwx2 - x2 * (rstd * rstd * dot)[:, None])
+
+        dx_base = (
+            grad_x_ptr
+            + batch * stride_dxb
+            + pos * stride_dxl
+            + offs_h[:, None] * stride_dxh
+        )
+        tl.store(
+            dx_base + offs_d[None, :],
+            dx1.to(grad_x_ptr.dtype.element_ty),
+            mask=h_mask[:, None],
+        )
+        tl.store(
+            dx_base + half_dim + offs_d[None, :],
+            dx2.to(grad_x_ptr.dtype.element_ty),
+            mask=h_mask[:, None],
+        )
+
+    tl.store(grad_w_part_ptr + pid * head_dim + offs_d, dw1_acc)
+    tl.store(grad_w_part_ptr + pid * head_dim + half_dim + offs_d, dw2_acc)
 
 
 @triton.jit
@@ -415,32 +672,71 @@ class _FusedQKNormRoPEFunction(torch.autograd.Function):
         )
         total_rows = batch * seq_len * num_heads
         if total_rows:
-            _qknorm_rope_fwd_kernel[(total_rows,)](
-                hidden,
-                weight,
-                cos_c,
-                sin_c,
-                out,
-                rstd,
-                hidden.stride(0),
-                hidden.stride(1),
-                hidden.stride(2),
-                cos_c.stride(0),
-                cos_c.stride(1),
-                out.stride(0),
-                out.stride(1),
-                out.stride(2),
-                rstd.stride(0),
-                rstd.stride(1),
-                seq_len,
-                num_heads,
-                eps,
-                weight_offset,
-                rope_batch_gt_1=cos_c.shape[0] > 1,
-                half_dim=head_dim // 2,
-                head_dim=head_dim,
-                num_warps=2,
-            )
+            if hidden.device.type == "npu":
+                half_dim = head_dim // 2
+                max_h = max(1, _NPU_QKNORM_MAX_TILE_HALF_ELEMS // half_dim)
+                block_h = min(next_power_of_2(num_heads), max_h)
+                num_h_tiles = (num_heads + block_h - 1) // block_h
+                total_tiles = batch * seq_len * num_h_tiles
+                num_progs = min(_npu_vector_core_count(hidden.device), total_tiles)
+                _qknorm_rope_fwd_persist_2d_kernel[(num_progs,)](
+                    hidden,
+                    weight,
+                    cos_c,
+                    sin_c,
+                    out,
+                    rstd,
+                    hidden.stride(0),
+                    hidden.stride(1),
+                    hidden.stride(2),
+                    cos_c.stride(0),
+                    cos_c.stride(1),
+                    out.stride(0),
+                    out.stride(1),
+                    out.stride(2),
+                    rstd.stride(0),
+                    rstd.stride(1),
+                    seq_len,
+                    num_heads,
+                    num_h_tiles,
+                    total_tiles,
+                    eps,
+                    weight_offset,
+                    num_progs,
+                    rope_batch_gt_1=cos_c.shape[0] > 1,
+                    half_dim=half_dim,
+                    head_dim=head_dim,
+                    block_h=block_h,
+                )
+            else:
+                for row_start, chunk_rows in _iter_1d_chunks(total_rows, hidden.device):
+                    _qknorm_rope_fwd_kernel[(chunk_rows,)](
+                        hidden,
+                        weight,
+                        cos_c,
+                        sin_c,
+                        out,
+                        rstd,
+                        hidden.stride(0),
+                        hidden.stride(1),
+                        hidden.stride(2),
+                        cos_c.stride(0),
+                        cos_c.stride(1),
+                        out.stride(0),
+                        out.stride(1),
+                        out.stride(2),
+                        rstd.stride(0),
+                        rstd.stride(1),
+                        seq_len,
+                        num_heads,
+                        eps,
+                        weight_offset,
+                        row_start,
+                        rope_batch_gt_1=cos_c.shape[0] > 1,
+                        half_dim=head_dim // 2,
+                        head_dim=head_dim,
+                        num_warps=2,
+                    )
         ctx.save_for_backward(hidden, weight, cos_c, sin_c, rstd)
         ctx.weight_dtype = weight.dtype
         ctx.weight_offset = weight_offset
@@ -461,6 +757,57 @@ class _FusedQKNormRoPEFunction(torch.autograd.Function):
         if not total_rows:
             grad_w = torch.zeros_like(weight, dtype=ctx.weight_dtype)
             return grad_x, grad_w, None, None, None, None
+        if hidden.device.type == "npu":
+            half_dim = head_dim // 2
+            max_h = max(1, _NPU_QKNORM_MAX_TILE_HALF_ELEMS // half_dim)
+            block_h = min(next_power_of_2(num_heads), max_h)
+            num_h_tiles = (num_heads + block_h - 1) // block_h
+            total_tiles = batch * seq_len * num_h_tiles
+            num_progs = min(_npu_vector_core_count(hidden.device), total_tiles)
+            grad_w_part = torch.empty(
+                (num_progs, head_dim), device=hidden.device, dtype=torch.float32
+            )
+            _qknorm_rope_bwd_persist_2d_kernel[(num_progs,)](
+                hidden,
+                weight,
+                cos_c,
+                sin_c,
+                rstd,
+                grad_out_c,
+                grad_x,
+                grad_w_part,
+                hidden.stride(0),
+                hidden.stride(1),
+                hidden.stride(2),
+                grad_x.stride(0),
+                grad_x.stride(1),
+                grad_x.stride(2),
+                cos_c.stride(0),
+                cos_c.stride(1),
+                grad_out_c.stride(0),
+                grad_out_c.stride(1),
+                grad_out_c.stride(2),
+                rstd.stride(0),
+                rstd.stride(1),
+                seq_len,
+                num_heads,
+                num_h_tiles,
+                total_tiles,
+                ctx.weight_offset,
+                num_progs,
+                rope_batch_gt_1=cos_c.shape[0] > 1,
+                half_dim=half_dim,
+                head_dim=head_dim,
+                block_h=block_h,
+            )
+            return (
+                grad_x,
+                grad_w_part.sum(0).to(ctx.weight_dtype),
+                None,
+                None,
+                None,
+                None,
+            )
         num_ctas = min(2048, total_rows)
         rows_per_cta = (total_rows + num_ctas - 1) // num_ctas
         grad_w_part = torch.empty(
@@ -512,17 +859,19 @@ class _FusedRMSNormFunction(torch.autograd.Function):
         rstd = torch.empty((num_rows,), device=hidden.device, dtype=torch.float32)
         block_size = next_power_of_2(hidden_size)
         if num_rows:
-            _rmsnorm_fwd_kernel[(num_rows,)](
-                x2,
-                weight,
-                y2,
-                rstd,
-                hidden_size,
-                eps,
-                weight_offset,
-                block_size=block_size,
-                num_warps=8 if block_size >= 2048 else 4,
-            )
+            for start, chunk_rows in _iter_1d_chunks(num_rows, hidden.device):
+                end = start + chunk_rows
+                _rmsnorm_fwd_kernel[(chunk_rows,)](
+                    x2[start:end],
+                    weight,
+                    y2[start:end],
+                    rstd[start:end],
+                    hidden_size,
+                    eps,
+                    weight_offset,
+                    block_size=block_size,
+                    num_warps=8 if block_size >= 2048 else 4,
+                )
         ctx.save_for_backward(x2, weight, rstd)
         ctx.shape = shape
         ctx.weight_dtype = weight.dtype
@@ -543,11 +892,20 @@ class _FusedRMSNormFunction(torch.autograd.Function):
                 None,
                 None,
             )
-        num_ctas = min(320, num_rows)
+        num_ctas = (
+            min(_npu_vector_core_count(x2.device), num_rows)
+            if x2.device.type == "npu"
+            else min(320, num_rows)
+        )
         dw_part = torch.empty(
             (num_ctas, hidden_size), device=x2.device, dtype=torch.float32
         )
         block_size = next_power_of_2(hidden_size)
+        extra_kwargs = (
+            {"multibuffer": False}
+            if x2.device.type == "npu" and block_size > 4096
+            else {}
+        )
         _rmsnorm_bwd_persist_kernel[(num_ctas,)](
             x2,
             weight,
@@ -561,6 +919,7 @@ class _FusedRMSNormFunction(torch.autograd.Function):
             ctx.weight_offset,
             block_size=block_size,
             num_warps=8 if block_size >= 2048 else 4,
+            **extra_kwargs,
         )
         return dx2.view(ctx.shape), dw_part.sum(0).to(ctx.weight_dtype), None, None
 
@@ -578,19 +937,21 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
         rstd = torch.empty((num_rows,), device=hidden.device, dtype=torch.float32)
         block_size = next_power_of_2(hidden_size)
         if num_rows:
-            _add_rmsnorm_fwd_kernel[(num_rows,)](
-                x2,
-                r2,
-                weight,
-                h2,
-                y2,
-                rstd,
-                hidden_size,
-                eps,
-                weight_offset,
-                block_size=block_size,
-                num_warps=8 if block_size >= 2048 else 4,
-            )
+            for start, chunk_rows in _iter_1d_chunks(num_rows, hidden.device):
+                end = start + chunk_rows
+                _add_rmsnorm_fwd_kernel[(chunk_rows,)](
+                    x2[start:end],
+                    r2[start:end],
+                    weight,
+                    h2[start:end],
+                    y2[start:end],
+                    rstd[start:end],
+                    hidden_size,
+                    eps,
+                    weight_offset,
+                    block_size=block_size,
+                    num_warps=8 if block_size >= 2048 else 4,
+                )
         ctx.save_for_backward(h2, weight, rstd)
         ctx.shape = shape
         ctx.weight_dtype = weight.dtype
@@ -609,11 +970,20 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
         # Autograd materializes an unused output's gradient as zeros.
         dh2 = grad_sum.reshape(num_rows, hidden_size).contiguous()
         dy2 = grad_y.reshape(num_rows, hidden_size).contiguous()
-        num_ctas = min(320, num_rows)
+        num_ctas = (
+            min(_npu_vector_core_count(h2.device), num_rows)
+            if h2.device.type == "npu"
+            else min(320, num_rows)
+        )
         dw_part = torch.empty(
             (num_ctas, hidden_size), device=h2.device, dtype=torch.float32
         )
         block_size = next_power_of_2(hidden_size)
+        extra_kwargs = (
+            {"multibuffer": False}
+            if h2.device.type == "npu" and block_size > 4096
+            else {}
+        )
         _add_rmsnorm_bwd_persist_kernel[(num_ctas,)](
             h2,
             weight,
@@ -628,6 +998,7 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
             ctx.weight_offset,
             block_size=block_size,
             num_warps=8 if block_size >= 2048 else 4,
+            **extra_kwargs,
         )
         dx = dx2.view(ctx.shape)
         return dx, dx, dw_part.sum(0).to(ctx.weight_dtype), None, None

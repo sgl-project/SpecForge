@@ -507,11 +507,21 @@ class BlockMergeAndSplitFlexTest(unittest.TestCase):
                 torch.testing.assert_close(v.grad, v_e.grad, rtol=3e-2, atol=3e-2)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+def _triton_device():
+    if torch.cuda.is_available():
+        return "cuda"
+    npu = getattr(torch, "npu", None)
+    if npu is not None and npu.is_available():
+        return "npu"
+    return None
+
+
+@unittest.skipUnless(_triton_device() is not None, "CUDA or NPU required")
 class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
     def test_fused_qknorm_rope_matches_eager(self):
         from specforge.modeling.draft.layers.kernels_triton import fused_qknorm_rope
 
+        device = _triton_device()
         torch.manual_seed(31)
         for dtype in (torch.bfloat16, torch.float16):
             for weight_offset in (0.0, 1.0):
@@ -525,15 +535,15 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
                             seq_len,
                             heads,
                             head_dim,
-                            device="cuda",
+                            device=device,
                             dtype=dtype,
                             requires_grad=True,
                         )
                         w = torch.randn(
-                            head_dim, device="cuda", dtype=dtype, requires_grad=True
+                            head_dim, device=device, dtype=dtype, requires_grad=True
                         )
                         angles = torch.randn(
-                            rope_batch, seq_len, head_dim, device="cuda"
+                            rope_batch, seq_len, head_dim, device=device
                         )
                         cos, sin = angles.cos(), angles.sin()
                         eps = 1e-6
@@ -573,8 +583,9 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
     def test_add_rmsnorm_uses_rounded_residual_in_both_directions(self):
         from specforge.modeling.draft.layers.kernels_triton import fused_add_rmsnorm
 
+        device = _triton_device()
         x = torch.ones(
-            (1, 128), dtype=torch.bfloat16, device="cuda", requires_grad=True
+            (1, 128), dtype=torch.bfloat16, device=device, requires_grad=True
         )
         residual = torch.full_like(x, 2**-8)
         weight = torch.ones_like(x[0])
@@ -592,17 +603,18 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
             fused_rmsnorm,
         )
 
+        device = _triton_device()
         torch.manual_seed(37)
         for dtype in (torch.bfloat16, torch.float16):
             for weight_offset in (0.0, 1.0):
                 with self.subTest(dtype=dtype, offset=weight_offset):
                     x = torch.randn(
-                        2, 128, 384, device="cuda", dtype=dtype, requires_grad=True
+                        2, 128, 384, device=device, dtype=dtype, requires_grad=True
                     )
                     r = torch.randn(
-                        2, 128, 384, device="cuda", dtype=dtype, requires_grad=True
+                        2, 128, 384, device=device, dtype=dtype, requires_grad=True
                     )
-                    w = torch.randn(384, device="cuda", dtype=dtype, requires_grad=True)
+                    w = torch.randn(384, device=device, dtype=dtype, requires_grad=True)
                     eps = 1e-6
 
                     y = fused_rmsnorm(x, w, eps, weight_offset=weight_offset)
@@ -648,6 +660,7 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
                     torch.testing.assert_close(wa.grad, wr.grad, rtol=tol, atol=tol)
 
     def test_decoder_layer_fused_qknorm_rope_and_add_rmsnorm_parity(self):
+        device = _triton_device()
         torch.manual_seed(41)
         hidden_size = 128
         rope = RotarySpec(
@@ -680,20 +693,20 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
                 norm=norm,
                 rope=rope,
                 backend="sdpa",
-                device="cuda",
+                device=device,
                 dtype=torch.bfloat16,
             ),
             DenseFFN(
                 mlp_cfg,
                 hidden_size=hidden_size,
-                device="cuda",
+                device=device,
                 dtype=torch.bfloat16,
             ),
             hidden_size=hidden_size,
             norm=norm,
             attention_connection=StandardResidualConnection(res_cfg),
             mlp_connection=StandardResidualConnection(res_cfg),
-            device="cuda",
+            device=device,
             dtype=torch.bfloat16,
         )
         fused_layer = copy.deepcopy(eager_layer)
@@ -706,18 +719,18 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
 
         batch, seq_len = 2, 32
         x = torch.randn(
-            batch, seq_len, hidden_size, device="cuda", dtype=torch.bfloat16
+            batch, seq_len, hidden_size, device=device, dtype=torch.bfloat16
         ).requires_grad_()
         xf = x.detach().clone().requires_grad_()
-        angles = torch.randn(batch, seq_len, 32, device="cuda")
+        angles = torch.randn(batch, seq_len, 32, device=device)
         pos_emb = (angles.cos(), angles.sin())
 
-        positions = torch.arange(seq_len, device="cuda").unsqueeze(0).expand(batch, -1)
+        positions = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch, -1)
         layout = AttentionLayout(
             query_positions=positions,
             key_positions=positions,
             visibility=torch.ones(
-                (batch, 1, seq_len, seq_len), dtype=torch.bool, device="cuda"
+                (batch, 1, seq_len, seq_len), dtype=torch.bool, device=device
             ),
         )
         with AttentionPreparationScope() as scope:
@@ -747,6 +760,24 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
 
 
 class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
+    def test_npu_1d_grid_chunking_respects_65535_limit(self):
+        try:
+            from specforge.modeling.draft.layers.kernels_triton import (
+                _MAX_NPU_GRID,
+                _iter_1d_chunks,
+            )
+        except ImportError:
+            self.skipTest("requires Triton")
+        chunks = list(_iter_1d_chunks(150000, SimpleNamespace(type="npu")))
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(sum(size for _, size in chunks), 150000)
+        for _, size in chunks:
+            self.assertLessEqual(size, _MAX_NPU_GRID)
+        self.assertEqual(
+            list(_iter_1d_chunks(150000, torch.device("cuda:0"))),
+            [(0, 150000)],
+        )
+
     def test_auto_enables_and_false_disables_on_a_supported_model(self):
         _, runtime = build_runtime("DFlash2DraftModel")
         model = runtime.draft_model
@@ -792,7 +823,7 @@ class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
         model = runtime.draft_model
         configure_kernels(model, use_fused_qknorm_rope=None)
         self.assertFalse(fused_qknorm_rope_enabled(model))
-        with self.assertRaisesRegex(ValueError, "CUDA/ROCm FP16/BF16"):
+        with self.assertRaisesRegex(ValueError, "CUDA/ROCm/Ascend NPU FP16/BF16"):
             configure_kernels(model, use_fused_qknorm_rope=True)
         with self.assertRaisesRegex(ValueError, "use_fused_rmsnorm requires"):
             configure_kernels(model, use_fused_rmsnorm=True)
