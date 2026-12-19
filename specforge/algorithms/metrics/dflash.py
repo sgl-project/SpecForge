@@ -185,8 +185,10 @@ def dflash_teacher_terms(
 
     block_size = aligned_target_hidden.shape[2]
     teacher_logits = teacher_head(aligned_target_hidden)
-    teacher_probabilities = torch.softmax(teacher_logits.float(), dim=-1)
+    del aligned_target_hidden
     teacher_ids = teacher_logits.argmax(dim=-1)
+    teacher_probabilities = torch.softmax(teacher_logits.float(), dim=-1)
+    del teacher_logits
     expected_acceptance = (
         1.0 - 0.5 * (unary.probabilities - teacher_probabilities).abs().sum(dim=-1)
     ).clamp(0.0, 1.0)

@@ -4,9 +4,12 @@ import unittest
 from dataclasses import replace
 from functools import partial
 from pkgutil import resolve_name
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from specforge.algorithms.metrics.domino import measure as domino_measure
 from specforge.algorithms.metrics.dspark import measure as dspark_measure
@@ -16,7 +19,10 @@ from specforge.algorithms.objectives.diagnostics import (
     diagnostic_slices,
 )
 from specforge.algorithms.objectives.inputs import prepare_blocks
+from specforge.algorithms.objectives.losses import PositionWeighting, TokenLoss
 from specforge.algorithms.objectives.plan import LossPlan, LossTerm
+from specforge.algorithms.objectives.predictions import Predictions, Teacher
+from specforge.algorithms.objectives.projection import Projection
 from specforge.training.runner import _reduce_ratio_metrics
 from tests.test_algorithms.test_objective_contracts import build_runtime
 from tests.test_algorithms.test_objectives import training_batch
@@ -44,7 +50,189 @@ def wide_batch(config, *, rows=2, length=140):
     )
 
 
+class _VocabularyStorage(TorchDispatchMode):
+    """Observe live vocabulary outputs without retaining tensors or double-counting views."""
+
+    def __init__(self, vocab_size):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.storages = {}
+        self.peak = 0
+
+    def live_bytes(self):
+        return sum(size for ref, size in self.storages.items() if not ref.expired())
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        for tensor in result if isinstance(result, tuple) else (result,):
+            if isinstance(tensor, torch.Tensor) and tensor.shape[-1:] == (
+                self.vocab_size,
+            ):
+                storage = tensor.untyped_storage()
+                self.storages[StorageWeakRef(storage)] = storage.nbytes()
+                self.peak = max(self.peak, self.live_bytes())
+        return result
+
+
+def _block_report(units, chunk_size, teacher_metrics, *, weighting_kind="uniform"):
+    # Uniform predictions over a power-of-two vocabulary keep chunk sums exact.
+    vocab = 64
+    mask = torch.ones(units, 4, dtype=torch.float32)
+    labels = torch.arange(mask.numel()).view_as(mask) % vocab
+    positions = torch.arange(4).unsqueeze(0).expand_as(labels)
+    trace = _VocabularyStorage(vocab)
+    before_projection = []
+
+    def project(hidden):
+        before_projection.append(trace.live_bytes())
+        return {"logits": hidden.new_zeros((*hidden.shape[:2], vocab))}
+
+    predictions = Predictions(
+        hidden=mask.unsqueeze(-1),
+        labels=labels,
+        mask=mask,
+        positions=positions,
+        projection=Projection(project),
+        teacher=Teacher(mask, lambda x: x.new_zeros((*x.shape, vocab))),
+        plan=LossPlan((LossTerm(loss=TokenLoss(kind="ce")),)),
+        chain_ids=torch.arange(units).unsqueeze(1).expand_as(labels),
+        sequence_ids=torch.zeros_like(labels),
+    )
+    blocks = SimpleNamespace(
+        weights=mask[None], predecessors=labels, anchors=torch.arange(units)[None]
+    )
+    runtime = SimpleNamespace(
+        weighting=PositionWeighting(kind=weighting_kind),
+        execution=SimpleNamespace(chunk_size=None),
+        sequence_parallel=None,
+    )
+    with trace:
+        report = collect_block_metrics(
+            runtime,
+            predictions,
+            blocks,
+            chunk_size=chunk_size,
+            top_k=4,
+            selector=None,
+            teacher_metrics=teacher_metrics,
+        )
+    return report, before_projection, trace.peak
+
+
 class BlockDiagnosticsTest(unittest.TestCase):
+    def test_exact_chunked_block_metrics(self):
+        for teacher in (False, True):
+            for units in (0, 2, 5):
+                with self.subTest(teacher=teacher, units=units):
+                    expected, _, _ = _block_report(units, 0, teacher)
+                    actual, _, _ = _block_report(units, 2, teacher)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_vocabulary_storage_is_released_between_chunks(self):
+        chunk_bytes = 2 * 4 * 64 * 4
+        for weighting_kind, expected_calls in (("uniform", 3), ("dpace", 6)):
+            for teacher in (False, True):
+                _, before, peak = _block_report(
+                    5, 2, teacher, weighting_kind=weighting_kind
+                )
+                with self.subTest(
+                    weighting=weighting_kind, teacher=teacher, check="projection"
+                ):
+                    self.assertEqual(before, [0] * expected_calls)
+                with self.subTest(
+                    weighting=weighting_kind, teacher=teacher, check="peak"
+                ):
+                    # Draft logits + probabilities, or draft probabilities with
+                    # teacher probabilities, difference and absolute value (teacher
+                    # logits are freed before the L1 difference).
+                    self.assertGreaterEqual(peak, chunk_bytes)
+                    self.assertLessEqual(peak, chunk_bytes * (4 if teacher else 2))
+
+    def test_prediction_metrics_release_vocabulary_storage_between_chunks(self):
+        vocab = 64
+        units = 5
+        mask = torch.ones(units, 4, dtype=torch.float32)
+        labels = torch.arange(mask.numel()).view_as(mask) % vocab
+        blocks = SimpleNamespace(
+            weights=mask[None], predecessors=labels, anchors=torch.arange(units)[None]
+        )
+        runtime = SimpleNamespace(
+            weighting=PositionWeighting(),
+            execution=SimpleNamespace(chunk_size=None),
+            sequence_parallel=None,
+        )
+        fp32_chunk_bytes = 2 * 4 * vocab * 4
+
+        # 1. DSpark with BF16 draft & teacher logits across chunks
+        dspark_trace = _VocabularyStorage(vocab)
+        before_teacher = []
+
+        def dspark_project(hidden):
+            return {
+                "logits": hidden.new_zeros(
+                    (*hidden.shape[:2], vocab), dtype=torch.bfloat16
+                )
+            }
+
+        def dspark_teacher(x):
+            before_teacher.append(dspark_trace.live_bytes())
+            return x.new_zeros((*x.shape, vocab), dtype=torch.bfloat16)
+
+        dspark_preds = Predictions(
+            hidden=mask.unsqueeze(-1),
+            labels=labels,
+            mask=mask,
+            positions=labels,
+            projection=Projection(dspark_project),
+            teacher=Teacher(mask, dspark_teacher),
+            plan=LossPlan((LossTerm(loss=TokenLoss(kind="ce")),)),
+        )
+        with dspark_trace:
+            collect_prediction_metrics(
+                runtime,
+                dspark_preds,
+                blocks,
+                partial(dspark_measure, pred_slice=slice(1, None)),
+                chunk_size=2,
+                slots=slice(1, None),
+            )
+        self.assertEqual(before_teacher, [0, 0, 0])
+        # BF16 draft + BF16 teacher (= 1x FP32 chunk) + 4x FP32 (probs, target, diff, abs),
+        # while dead FP32 logits are freed after cross_entropy before teacher L1 distance.
+        self.assertLessEqual(dspark_trace.peak, 5 * fp32_chunk_bytes)
+
+        # 2. Domino with dual draft logits across chunks
+        domino_trace = _VocabularyStorage(vocab)
+        before_domino = []
+
+        def domino_project(hidden):
+            before_domino.append(domino_trace.live_bytes())
+            zeros = hidden.new_zeros((*hidden.shape[:2], vocab), dtype=torch.bfloat16)
+            return {"logits": zeros, "base_logits": zeros.clone()}
+
+        domino_preds = Predictions(
+            hidden=mask.unsqueeze(-1),
+            labels=labels,
+            mask=mask,
+            positions=labels,
+            projection=Projection(domino_project),
+            teacher=None,
+            plan=LossPlan((LossTerm(loss=TokenLoss(kind="ce")),)),
+        )
+        with domino_trace:
+            collect_prediction_metrics(
+                runtime,
+                domino_preds,
+                blocks,
+                partial(domino_measure, base_weight=0.5),
+                chunk_size=2,
+                slots=slice(None),
+            )
+        self.assertEqual(before_domino, [0, 0, 0])
+        # 2x BF16 outputs (= 1x FP32 chunk) + FP32 logits + FP32 log_softmax inside cross_entropy,
+        # freeing "final" FP32 logits before casting "base" to FP32.
+        self.assertLessEqual(domino_trace.peak, 3 * fp32_chunk_bytes)
+
     def test_diagnostics_preserve_loss_gradients_and_rng(self):
         for architecture, weighting in (
             ("DFlashDraftModel", None),
@@ -239,6 +427,89 @@ class BlockDiagnosticsTest(unittest.TestCase):
                 for name, count in sums.items():
                     self.assertEqual(count.shape, nonempty_sums[name].shape)
                     self.assertEqual(count.sum().item(), 0.0, name)
+
+    def test_dspark_reuses_vocabulary_distance(self):
+        class VocabularyOps(TorchDispatchMode):
+            sub_count = 0
+            argmax_count = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if (
+                    args
+                    and isinstance(args[0], torch.Tensor)
+                    and args[0].shape[-1:] == (8,)
+                ):
+                    if func is torch.ops.aten.sub.Tensor:
+                        self.sub_count += 1
+                    elif func is torch.ops.aten.argmax.default:
+                        self.argmax_count += 1
+                return func(*args, **(kwargs or {}))
+
+        for units in (0, 3):
+            for confidence in (False, True):
+                for pred_slice in (slice(None), slice(1, None)):
+                    with self.subTest(
+                        units=units, confidence=confidence, pred_slice=pred_slice
+                    ):
+                        # Uniform draft vs. one-hot teacher gives L1 = 7/4 and acceptance = 1/8.
+                        logits = torch.zeros(units, 3, 8)
+                        if pred_slice == slice(1, None):
+                            logits[:, 0, 5] = 1.0
+                        teacher = torch.full_like(logits, -torch.inf)
+                        teacher[..., 0] = 0
+                        labels = torch.zeros(units, 3, dtype=torch.long)
+                        weights = torch.ones(units, 3)
+                        outputs = {"logits": logits}
+                        if confidence:
+                            outputs["confidence_scores"] = torch.zeros_like(weights)
+                        with VocabularyOps() as trace:
+                            ratios, ids = dspark_measure(
+                                outputs,
+                                labels,
+                                weights,
+                                teacher,
+                                weights,
+                                pred_slice=pred_slice,
+                            )
+
+                        slots = 3 if pred_slice == slice(None) else 2
+                        count = slots * units
+                        tau_per_unit = sum((1 / 8) ** k for k in range(slots + 1))
+                        expected = {
+                            "l1_loss": (count * 1.75, count),
+                            "tau_probabilistic": (units * tau_per_unit, units),
+                        }
+                        if confidence:
+                            expected["confidence_abs_error"] = (count * 0.375, count)
+                        self.assertEqual("confidence_loss" in ratios, confidence)
+                        for key, pair in expected.items():
+                            torch.testing.assert_close(
+                                torch.stack(ratios[key]),
+                                torch.tensor(pair, dtype=torch.float32),
+                                atol=0,
+                                rtol=0,
+                            )
+                        expected_full_ids = labels.clone()
+                        if pred_slice == slice(1, None):
+                            expected_full_ids[:, 0] = 5
+                        torch.testing.assert_close(
+                            torch.stack(ratios["teacher_agreement"]),
+                            torch.tensor((count, count), dtype=torch.float32),
+                            atol=0,
+                            rtol=0,
+                        )
+                        torch.testing.assert_close(
+                            ratios["accuracy_position"][0],
+                            torch.full((slots,), float(units)),
+                            atol=0,
+                            rtol=0,
+                        )
+                        torch.testing.assert_close(
+                            ids["dspark/hard_label"], expected_full_ids, atol=0, rtol=0
+                        )
+                        self.assertEqual(trace.sub_count, 1)
+                        # Exactly 1 argmax over draft logits (reused via pred_slice) + 1 over teacher.
+                        self.assertEqual(trace.argmax_count, 2)
 
     def test_zero_unit_prediction_diagnostics(self):
         for architecture, weighting, prefix, plan, measure_fn, slots in (

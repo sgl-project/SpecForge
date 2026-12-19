@@ -98,12 +98,10 @@ def _reduce_ratio_metrics(
         (name, torch.as_tensor(sums[name]).detach().float().flatten().to(device))
         for name in sorted(sums)
     ]
+    ratio_width = sum(numerator.numel() for _, numerator, _ in normalized)
     packed = torch.cat(
-        [
-            tensor
-            for _, numerator, denominator in normalized
-            for tensor in (numerator, denominator)
-        ]
+        [numerator for _, numerator, _ in normalized]
+        + [denominator for _, _, denominator in normalized]
         + [tensor for _, tensor in normalized_sums]
     )
     if reduce and dist.is_available() and dist.is_initialized():
@@ -118,19 +116,21 @@ def _reduce_ratio_metrics(
             else:
                 dist.all_reduce(packed, group=process_group)
 
+    all_ratios = packed[:ratio_width]
+    if ratio_width:
+        all_ratios = all_ratios / packed[ratio_width : 2 * ratio_width].clamp_min(1e-12)
+
     output: Dict[str, torch.Tensor] = {}
     cursor = 0
-    for name, numerator, _denominator in normalized:
+    for name, numerator, _ in normalized:
         width = numerator.numel()
-        summed_numerator = packed[cursor : cursor + width]
+        ratios = all_ratios[cursor : cursor + width]
         cursor += width
-        summed_denominator = packed[cursor : cursor + width]
-        cursor += width
-        ratios = summed_numerator / summed_denominator.clamp_min(1e-12)
         if width == 1:
             output[name] = ratios.reshape(())
         else:
             output.update({f"{name}_{index}": ratios[index] for index in range(width)})
+    cursor = 2 * ratio_width
     for name, tensor in normalized_sums:
         width = tensor.numel()
         total = packed[cursor : cursor + width]
