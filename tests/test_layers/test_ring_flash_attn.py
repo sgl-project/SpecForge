@@ -139,5 +139,34 @@ class RingFlashAttnBackwardDtypeTest(unittest.TestCase):
         torch.testing.assert_close(q.grad, torch.zeros_like(q.grad), rtol=0, atol=1e-2)
 
 
+class TestRingUtilsNegInfAndUnflatten(unittest.TestCase):
+    def test_update_out_and_lse_neginf_and_unflatten_varlen_tail(self):
+        from specforge.layers.ring.utils import unflatten_varlen_lse, update_out_and_lse
+
+        out0 = torch.zeros(1, 3, 2, 4, dtype=torch.float32)
+        lse0 = torch.tensor(
+            [[[float("-inf"), 1.0, float("-inf")], [2.0, float("-inf"), 0.5]]]
+        )
+        blk1 = torch.ones(1, 3, 2, 4, dtype=torch.float32) * 3.0
+        lse1 = torch.tensor(
+            [[[float("-inf"), 2.0, 1.5], [float("-inf"), float("-inf"), 0.5]]]
+        )
+
+        out, lse = update_out_and_lse(None, None, out0, lse0)
+        out, lse = update_out_and_lse(out, lse, blk1, lse1)
+        self.assertFalse(torch.isnan(out).any())
+        self.assertFalse(torch.isnan(lse).any())
+        self.assertTrue(torch.equal(out[0, 0, 0], torch.zeros(4)))
+        self.assertTrue(torch.isneginf(lse[0, 0, 0, 0]))
+        self.assertTrue(torch.isneginf(lse[0, 1, 1, 0]))
+        self.assertTrue(torch.allclose(out[0, 2, 0], torch.full((4,), 3.0), atol=1e-5))
+
+        flat = torch.ones(5, 2, 1, dtype=torch.float32)
+        cu = torch.tensor([0, 2, 5], dtype=torch.int32)
+        unflat = unflatten_varlen_lse(flat, cu, max_seqlen=4)
+        self.assertTrue(torch.isneginf(unflat[0, :, 2:]).all())
+        self.assertTrue(torch.isneginf(unflat[1, :, 3:]).all())
+
+
 if __name__ == "__main__":
     unittest.main()
