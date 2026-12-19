@@ -3,6 +3,7 @@
 
 import os
 import unittest
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest import mock
 
@@ -10,6 +11,12 @@ import torch
 
 import specforge.distributed as sf_dist
 from specforge.training.backend import FSDPTrainingBackend
+
+
+@dataclass(frozen=True)
+class _FakeDevice:
+    type: str
+    index: int = 0
 
 
 class _Mesh:
@@ -236,6 +243,98 @@ class NPUReductionTest(unittest.TestCase):
         values.to.assert_called_once_with(device)
         self.assertIs(reduced, values.to.return_value)
         self.assertIs(reduce.call_args.args[0], reduced)
+
+
+class NPURuntimeDataPlaneTest(unittest.TestCase):
+    def test_prepared_batch_records_and_waits_on_npu_stream_events(self):
+        from specforge.runtime.contracts import TrainBatch
+        from specforge.runtime.data_plane.feature_dataloader import (
+            FeatureDataLoader,
+            _PreparedBatch,
+        )
+
+        npu_device = _FakeDevice("npu", 1)
+        tensor = mock.Mock()
+        tensor.device = npu_device
+        batch = TrainBatch(
+            sample_ids=["s0"],
+            strategy="eagle3",
+            tensors={"hidden_state": tensor},
+            metadata={},
+        )
+        producer_stream = object()
+        consumer_stream = mock.Mock()
+        event = mock.Mock()
+        npu_module = mock.Mock()
+        npu_module.Event.return_value = event
+        npu_module.current_stream.side_effect = [producer_stream, consumer_stream]
+
+        loader = object.__new__(FeatureDataLoader)
+        loader._timed_make_batch = mock.Mock(return_value=batch)
+
+        with mock.patch.object(torch, "npu", npu_module, create=True):
+            prepared = loader._prepare_batch(["ref0"])
+            self.assertIsInstance(prepared, _PreparedBatch)
+            self.assertEqual(prepared.ready, {npu_device: event})
+            event.record.assert_called_once_with(producer_stream)
+
+            consumed = prepared.consume()
+
+        self.assertIs(consumed, batch)
+        consumer_stream.wait_event.assert_called_once_with(event)
+        tensor.record_stream.assert_called_once_with(consumer_stream)
+
+    def test_async_ack_runner_binds_initialized_npu_device(self):
+        import threading
+
+        from specforge.training.controller import _AsyncAckRunner
+
+        npu_module = mock.Mock()
+        npu_module.is_available.return_value = True
+        npu_module.is_initialized.return_value = True
+        npu_module.current_device.return_value = 3
+        events = []
+        npu_module.set_device.side_effect = lambda idx: events.append(("bind", idx))
+
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+            mock.patch.object(torch, "npu", npu_module, create=True),
+        ):
+            runner = _AsyncAckRunner(
+                lambda ids, step: events.append(("ack", list(ids), step))
+            )
+            runner.submit(["s1"], 1)
+            runner.submit(["s2"], 2)
+            self.assertIsNone(runner.close())
+
+        self.assertEqual(
+            events,
+            [("bind", 3), ("ack", ["s1"], 1), ("ack", ["s2"], 2)],
+        )
+
+        # Binding failures on NPU must propagate to close() without hanging.
+        failure = RuntimeError("npu bind failed")
+        npu_module.reset_mock()
+        npu_module.is_available.return_value = True
+        npu_module.is_initialized.return_value = True
+        npu_module.current_device.return_value = 3
+        npu_module.set_device.side_effect = failure
+        ack = mock.Mock()
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+            mock.patch.object(torch, "npu", npu_module, create=True),
+        ):
+            runner = _AsyncAckRunner(ack)
+            runner.submit(["s1"], 1)
+            errors = []
+            closer = threading.Thread(
+                target=lambda: errors.append(runner.close()), daemon=True
+            )
+            closer.start()
+            closer.join(5)
+            self.assertFalse(closer.is_alive())
+            self.assertEqual(errors, [failure])
+            ack.assert_not_called()
 
 
 if __name__ == "__main__":
