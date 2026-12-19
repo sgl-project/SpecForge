@@ -35,7 +35,6 @@ from specforge.benchmarks.report import (
 )
 from specforge.benchmarks.server import ManagedServer, build_server_args
 from specforge.benchmarks.tasks import TASKS, BenchmarkTask, Sample
-from specforge.benchmarks.tasks.answers import strip_reasoning
 
 
 @dataclass(frozen=True)
@@ -49,15 +48,10 @@ class RequestStats:
 
 @dataclass
 class SampleOutcome:
-    """Everything one conversation produced across its turns."""
+    """Per-sample request telemetry and failure status across turns."""
 
-    final_output: str
     requests: List[RequestStats] = field(default_factory=list)
     failed: bool = False
-    #: Prompt that produced ``final_output`` on ``/generate``; tells whether it opened reasoning.
-    final_prompt: str = ""
-    #: True when the chat endpoint already split reasoning out of ``final_output``.
-    reasoning_separated: bool = False
 
     @property
     def output_tokens(self) -> int:
@@ -132,7 +126,7 @@ class TaskRunner:
     ) -> SampleOutcome:
         import requests
 
-        outcome = SampleOutcome(final_output="")
+        outcome = SampleOutcome()
         try:
             if sample.request_messages is not None:
                 for prefix in sample.request_messages:
@@ -144,8 +138,6 @@ class TaskRunner:
                         self.sampling_params,
                         image_path=sample.image,
                     )
-                    outcome.final_output = generation.text
-                    outcome.final_prompt = prompt
                     outcome.requests.append(
                         RequestStats(
                             completion_tokens=generation.completion_tokens,
@@ -176,14 +168,12 @@ class TaskRunner:
                         messages, self.sampling_params, self.enable_thinking
                     )
                 else:
-                    outcome.final_prompt = self.renderer.render(messages)
+                    prompt = self.renderer.render(messages)
                     generation = self.client.generate(
-                        outcome.final_prompt,
+                        prompt,
                         self.sampling_params,
                     )
                 messages.append(generation.assistant_message())
-                outcome.final_output = generation.text
-                outcome.reasoning_separated = generation.reasoning is not None
                 outcome.requests.append(
                     RequestStats(
                         completion_tokens=generation.completion_tokens,
@@ -235,24 +225,6 @@ class TaskRunner:
             micro_length_sum / micro_verify_sum if micro_verify_sum > 0 else None
         )
 
-        accuracy = None
-        num_scored = 0
-        if self.task.scored:
-            verdicts = [
-                self.task.score(
-                    (
-                        outcome.final_output
-                        if outcome.reasoning_separated
-                        else strip_reasoning(outcome.final_output, outcome.final_prompt)
-                    ),
-                    sample.label,
-                )
-                for sample, outcome in zip(samples, outcomes)
-                if not outcome.failed
-            ]
-            scored = [verdict for verdict in verdicts if verdict is not None]
-            num_scored = len(scored)
-            accuracy = sum(scored) / num_scored if num_scored else None
         return TaskMetrics(
             num_samples=len(samples),
             num_requests=len(all_requests),
@@ -263,8 +235,6 @@ class TaskRunner:
             accept_length_micro=accept_length_micro,
             spec_verify_count=micro_verify_sum or None,
             num_requests_with_acceptance_stats=len(macro_values),
-            accuracy=accuracy,
-            num_scored=num_scored,
             num_failed=num_failed,
         )
 
@@ -392,7 +362,7 @@ def main(config: BenchmarkConfig) -> int:
     print(f"\nReport written to {path}")
     num_failed = sum(run.metrics.num_failed for run in report.runs)
     if num_failed:
-        # tok/s and accuracy above cover only the samples that succeeded
+        # tok/s and acceptance above cover only the samples that succeeded
         print(f"{num_failed} sample(s) failed; see the 'failed' column.")
         return 1
     return 0

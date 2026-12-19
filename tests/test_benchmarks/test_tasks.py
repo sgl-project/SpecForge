@@ -4,246 +4,81 @@ import tempfile
 import unittest
 from unittest import mock
 
-from specforge.benchmarks.tasks import (
-    TASKS,
-    BenchmarkTask,
-    Sample,
-    TaskRegistry,
-    answers,
-    humaneval,
-    mbpp,
-)
+from specforge.benchmarks.tasks import TASKS, BenchmarkTask, Sample, TaskRegistry
 from specforge.benchmarks.tasks.aime import AIMETask
 from specforge.benchmarks.tasks.ceval import CEvalTask
 from specforge.benchmarks.tasks.financeqa import FinanceQATask
 from specforge.benchmarks.tasks.gpqa import GPQATask
 from specforge.benchmarks.tasks.gsm8k import GSM8KTask
+from specforge.benchmarks.tasks.humaneval import HumanEvalTask
 from specforge.benchmarks.tasks.jsonl import JsonlTask
+from specforge.benchmarks.tasks.livecodebench import LiveCodeBenchTask
+from specforge.benchmarks.tasks.math500 import Math500Task
+from specforge.benchmarks.tasks.mbpp import MBPPTask
 from specforge.benchmarks.tasks.mmlu import MMLUTask
-from specforge.benchmarks.tasks.mmstar import MMStarTask, count_options
+from specforge.benchmarks.tasks.mmstar import MMStarTask
 from specforge.benchmarks.tasks.mtbench import MTBenchTask
-
-
-class AnswerHelpersTest(unittest.TestCase):
-    def test_boxed_handles_nested_braces_and_takes_the_last_box(self):
-        text = r"first \boxed{1} then \boxed{\frac{a}{b}}"
-        self.assertEqual(answers.extract_boxed(text), r"\frac{a}{b}")
-        self.assertEqual(answers.extract_boxed(r"\boxed 42 end"), "42")
-        self.assertIsNone(answers.extract_boxed("no box"))
-
-    def test_final_number_prefers_boxed_and_strips_separators(self):
-        self.assertEqual(answers.extract_final_number(r"1 2 \boxed{1,234}"), "1234")
-        self.assertEqual(answers.extract_final_number("so 3 then 4.5"), "4.5")
-        self.assertIsNone(answers.extract_final_number("none"))
-
-    def test_numbers_equal_tolerates_formatting(self):
-        self.assertTrue(answers.numbers_equal("1,000", "1000"))
-        self.assertTrue(answers.numbers_equal("2.0", "2"))
-        self.assertFalse(answers.numbers_equal("2", "3"))
-        self.assertFalse(answers.numbers_equal(None, "3"))
-
-    def test_math_answers_equal_normalizes_latex(self):
-        self.assertTrue(answers.math_answers_equal(r"\dfrac{1}{2}", r"\frac{1}{2}"))
-        for prediction, label in [
-            (r"\text{cm}", "cm"),
-            (r"\frac{448}{15,625}", r"\frac{448}{15625}"),
-            (r"\dfrac{448}{15,625}", r"\frac{448}{15625}"),
-            ("10080", r"10,\!080"),
-            ("11111111100", r"11,\! 111,\! 111,\! 100"),
-            ("4,210_{5}", "4210_{5}"),
-        ]:
-            with self.subTest(prediction=prediction, label=label):
-                self.assertTrue(answers.math_answers_equal(prediction, label))
-        for prediction, label in [
-            ("x", "y"),
-            ("-21", "-2,1"),
-            ("(63,1,-1)", "(6,31,-1)"),
-            (r"(2,12) \cup (12102)", r"(2,12) \cup (12,102)"),
-        ]:
-            with self.subTest(prediction=prediction, label=label):
-                self.assertFalse(answers.math_answers_equal(prediction, label))
-
-    def test_math_answers_equal_drops_dollar_and_degree_markers(self):
-        # MATH-500 labels write money as \$36 and angles as 90^\circ, while a
-        # model often boxes the bare value or a differently escaped marker.
-        for prediction, label in [
-            ("36", r"\$36"),
-            ("$36", r"\$36"),
-            ("18.9", r"\$18.90"),
-            ("18.90", r"\$18.90"),
-            (r"\$18.90", r"\$18.90"),
-            ("32348", r"\$32,\!348"),
-            ("32,348", r"\$32,\!348"),
-            ("90", r"90^\circ"),
-            ("90.0", r"90^\circ"),
-            (r"90^{\circ}", r"90^\circ"),
-            (r"1,080^\circ", "1080"),
-        ]:
-            with self.subTest(prediction=prediction, label=label):
-                self.assertTrue(answers.math_answers_equal(prediction, label))
-        for prediction, label in [
-            ("37", r"\$36"),
-            ("18.95", r"\$18.90"),
-            ("91", r"90^\circ"),
-            (r"f \circ g", "fg"),
-        ]:
-            with self.subTest(prediction=prediction, label=label):
-                self.assertFalse(answers.math_answers_equal(prediction, label))
-
-    def test_choice_prefers_explicit_markers(self):
-        self.assertEqual(answers.extract_choice("A and B... Answer: C"), "C")
-        self.assertEqual(answers.extract_choice("Option B fails.\n**Answer:** C"), "C")
-        self.assertEqual(answers.extract_choice("Option B fails.\n**Answer**: C"), "C")
-        self.assertEqual(
-            answers.extract_choice("Option D fails.\nThe answer is: C"), "C"
-        )
-        self.assertEqual(
-            answers.extract_choice(
-                "This is a classic question. The correct answer is **C**."
-            ),
-            "C",
-        )
-        self.assertEqual(
-            answers.extract_choice("This is a classic question. I pick (C)."), "C"
-        )
-        self.assertEqual(answers.extract_choice(r"So \boxed{C}."), "C")
-        self.assertEqual(answers.extract_choice("答案：D"), "D")
-        self.assertEqual(answers.extract_choice("I pick (B)."), "B")
-        self.assertEqual(answers.extract_choice("Answer: E", "ABCDE"), "E")
-        self.assertIsNone(answers.extract_choice("no idea"))
-
-    def test_python_code_extraction(self):
-        fenced = "text\n```python\ndef f():\n    return 1\n```\nmore"
-        self.assertEqual(answers.extract_python_code(fenced), "def f():\n    return 1")
-        bare = "Here:\ndef g(x):\n    return x\nDone."
-        self.assertEqual(answers.extract_python_code(bare), "def g(x):\n    return x")
-        self.assertIsNone(answers.extract_python_code("   "))
-        body = "    total = 0\n    for x in xs:\n        total += x\n    return total\n"
-        dedented = "total = 0\nfor x in xs:\n    total += x\nreturn total"
-        self.assertEqual(answers.extract_python_code(f"```python\n{body}```"), dedented)
-        self.assertEqual(answers.extract_python_code(body), dedented)
-
-    def test_strip_reasoning_keeps_only_the_final_answer(self):
-        strip = answers.strip_reasoning
-        self.assertEqual(strip("plain 4"), "plain 4")
-        self.assertEqual(strip("<think>\na\n</think>\n\nfinal"), "final")
-        # a prompt-opened block leaves only the closing tag in the reply
-        self.assertEqual(strip("a</think>b</think>\nfinal", "<think>\n"), "final")
-        self.assertEqual(strip("<think>\ncut off at 4"), "")
-        self.assertEqual(strip("cut off at 4", "user | <think>\n"), "")
-        # a closed block earlier in the prompt (history, or thinking disabled)
-        self.assertEqual(strip("4", "<think>\n\n</think>\n\n"), "4")
-
-    def test_code_is_taken_from_the_answer_not_the_reasoning(self):
-        label = {
-            "prompt": 'def add(a, b):\n    """Add."""\n',
-            "test": "def check(f):\n    assert f(1, 2) == 3\n",
-            "entry_point": "add",
-        }
-        output = (
-            "<think>\nfirst try:\n```python\ndef add(a, b):\n    return a - b\n```\n"
-            "that is wrong\n</think>\n\n"
-            "```python\ndef add(a, b):\n    return a + b\n```"
-        )
-        task = humaneval.HumanEvalTask()
-        self.assertTrue(task.score(answers.strip_reasoning(output), label))
-
-    def test_run_python_tests_reports_pass_fail_timeout_and_early_exit(self):
-        self.assertTrue(answers.run_python_tests("assert 1 + 1 == 2\n"))
-        self.assertFalse(answers.run_python_tests("assert 1 + 1 == 3\n"))
-        self.assertFalse(
-            answers.run_python_tests("import sys\nsys.exit(0)\nassert False\n")
-        )
-        self.assertFalse(
-            answers.run_python_tests("while True:\n    pass\n", timeout_seconds=0.5)
-        )
-
-    def test_run_python_tests_does_not_read_program_output(self):
-        """Program output of any size or encoding must not reach the benchmark."""
-        self.assertTrue(
-            answers.run_python_tests(
-                "import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\nprint('x' * 100000)\n"
-            )
-        )
-        with mock.patch.object(
-            answers.subprocess, "run", wraps=answers.subprocess.run
-        ) as run:
-            answers.run_python_tests("print('chatty')\n")
-        self.assertIs(run.call_args.kwargs["stdout"], answers.subprocess.DEVNULL)
-
-
-class CodeTaskScoringTest(unittest.TestCase):
-    def test_humaneval_scores_body_only_and_full_function_outputs(self):
-        task = humaneval.HumanEvalTask()
-        label = {
-            "prompt": "from typing import List\n\ndef add(a: List[int]) -> int:\n",
-            "test": "def check(candidate):\n    assert candidate([2, 3]) == 5\n",
-            "entry_point": "add",
-        }
-        self.assertTrue(task.score("    return sum(a)", label))
-        multi_line_body = (
-            "    total = 0\n    for x in a:\n        total += x\n    return total\n"
-        )
-        self.assertTrue(task.score(f"```python\n{multi_line_body}```", label))
-        self.assertTrue(task.score(multi_line_body, label))
-        # Full function output without repeating prompt imports still passes.
-        self.assertTrue(
-            task.score(
-                "```python\ndef add(a: List[int]) -> int:\n    return sum(a)\n```",
-                label,
-            )
-        )
-        self.assertFalse(
-            task.score("def add(a: List[int]) -> int:\n    return 0", label)
-        )
-        # A __future__ import in the output stays ahead of the prompt's imports.
-        self.assertTrue(
-            task.score(
-                "```python\nfrom __future__ import annotations\n\n"
-                "def add(a: List[int]) -> int:\n    return sum(a)\n```",
-                label,
-            )
-        )
-        # Wrong solution ending with unittest.main() must not pass before check() runs.
-        self.assertFalse(
-            task.score(
-                "```python\nimport unittest\n"
-                "def add(a: List[int]) -> int:\n    return 0\n"
-                "class T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(add([]), 0)\n"
-                "if __name__ == '__main__':\n    unittest.main()\n```",
-                label,
-            )
-        )
-
-    def test_mbpp_runs_setup_then_asserts(self):
-        task = mbpp.MBPPTask()
-        label = {"setup": "import math", "tests": ["assert sq(3) == 9"]}
-        self.assertTrue(task.score("def sq(x):\n    return x * x", label))
-        self.assertFalse(task.score("def sq(x):\n    return x", label))
-        self.assertFalse(task.score("", label))
+from specforge.benchmarks.tasks.simpleqa import SimpleQATask
 
 
 class DatasetTaskTest(unittest.TestCase):
-    def test_gsm8k_extracts_reference_answers_and_limits_rows(self):
-        rows = [
+    def test_math_tasks_format_reasoning_prompts_and_limit_rows(self):
+        gsm_rows = [
             {"question": "Q1", "answer": "steps #### 1,200"},
             {"question": "Q2", "answer": "steps #### 7"},
         ]
-        with mock.patch("datasets.load_dataset", return_value=rows):
+        with mock.patch("datasets.load_dataset", return_value=gsm_rows):
             samples = GSM8KTask(num_samples=1).samples()
         self.assertEqual(len(samples), 1)
         self.assertTrue(samples[0].turns[0].startswith("Q1"))
         self.assertIn("boxed", samples[0].turns[0])
-        self.assertEqual(samples[0].label, "1200")
-        self.assertTrue(GSM8KTask().score(r"so \boxed{1200}", "1200"))
 
-    def test_mtbench_keeps_both_turns_and_is_unscored(self):
+        math_rows = [{"problem": "Find x+y.", "answer": "5"}]
+        with mock.patch("datasets.load_dataset", return_value=math_rows):
+            math_samples = Math500Task().samples()
+        self.assertEqual(len(math_samples), 1)
+        self.assertTrue(math_samples[0].turns[0].startswith("Find x+y."))
+        self.assertIn("boxed", math_samples[0].turns[0])
+
+        aime_rows = [{"Problem": "Find x.", "Answer": 42}]
+        with mock.patch("datasets.load_dataset", return_value=aime_rows):
+            aime_samples = AIMETask().samples()
+        self.assertEqual(AIMETask.max_new_tokens, 32768)
+        self.assertTrue(aime_samples[0].turns[0].startswith("Find x."))
+        self.assertIn("boxed", aime_samples[0].turns[0])
+
+    def test_code_tasks_format_prompts_with_signatures_and_tests(self):
+        he_rows = [
+            {
+                "prompt": "def add(a: int, b: int) -> int:\n",
+                "test": "assert add(1, 2) == 3",
+                "entry_point": "add",
+            }
+        ]
+        with mock.patch("datasets.load_dataset", return_value=he_rows):
+            he_samples = HumanEvalTask().samples()
+        self.assertEqual(len(he_samples), 1)
+        self.assertIn(
+            "```python\ndef add(a: int, b: int) -> int:", he_samples[0].turns[0]
+        )
+
+        mbpp_rows = [
+            {
+                "prompt": "Write a function to square a number.",
+                "test_list": ["assert sq(3) == 9", "assert sq(4) == 16"],
+            }
+        ]
+        with mock.patch("datasets.load_dataset", return_value=mbpp_rows):
+            mbpp_samples = MBPPTask().samples()
+        self.assertEqual(len(mbpp_samples), 1)
+        self.assertIn("Write a function to square a number.", mbpp_samples[0].turns[0])
+        self.assertIn("assert sq(3) == 9\nassert sq(4) == 16", mbpp_samples[0].turns[0])
+
+    def test_mtbench_keeps_both_turns(self):
         rows = [{"prompt": ["first", "second"]}]
         with mock.patch("datasets.load_dataset", return_value=rows):
             samples = MTBenchTask().samples()
         self.assertEqual(samples, [Sample(turns=["first", "second"])])
-        self.assertFalse(MTBenchTask().scored)
-        self.assertTrue(GSM8KTask().scored)
 
     def test_mmstar_loads_multimodal_messages_and_cleans_up(self):
         class _FakeImage:
@@ -255,9 +90,6 @@ class DatasetTaskTest(unittest.TestCase):
                     handle.write(b"fake-jpeg")
 
         question = "What?\nOptions:\nA. x\nB. y\nC. z\nD. w\nE. v"
-        self.assertEqual(count_options(question), 5)
-        self.assertEqual(count_options("no options"), 0)
-
         rows = [{"image": _FakeImage(), "question": question, "answer": "e"}]
         with mock.patch("datasets.load_dataset", return_value=rows):
             with MMStarTask(num_samples=1) as task:
@@ -278,13 +110,11 @@ class DatasetTaskTest(unittest.TestCase):
                         ]
                     ],
                 )
-                self.assertEqual(sample.label, {"answer": "E", "choices": "ABCDE"})
                 self.assertTrue(os.path.isfile(sample.image))
-                self.assertTrue(task.score("Answer: E", sample.label))
                 saved_path = sample.image
         self.assertFalse(os.path.exists(saved_path))
 
-    def test_dataset_row_loading_and_label_mapping(self):
+    def test_dataset_row_loading_and_prompt_formatting(self):
         gpqa_rows = [
             {
                 "Question": "Physics Q?",
@@ -295,12 +125,11 @@ class DatasetTaskTest(unittest.TestCase):
             }
         ]
         with mock.patch("datasets.load_dataset", return_value=gpqa_rows):
-            gpqa_samples = GPQATask(seed=0).samples()
-        self.assertEqual(len(gpqa_samples), 1)
-        self.assertIn(f"{gpqa_samples[0].label}) right", gpqa_samples[0].turns[0])
-        self.assertTrue(
-            GPQATask().score(f"Answer: {gpqa_samples[0].label}", gpqa_samples[0].label)
-        )
+            gpqa_a = GPQATask(seed=0).samples()
+            gpqa_b = GPQATask(seed=0).samples()
+        self.assertEqual(gpqa_a, gpqa_b)
+        self.assertIn("Physics Q?", gpqa_a[0].turns[0])
+        self.assertIn(") right", gpqa_a[0].turns[0])
 
         mmlu_rows = [
             {"question": "Q?", "choices": ["c0", "c1", "c2", "c3"], "answer": 2}
@@ -308,8 +137,7 @@ class DatasetTaskTest(unittest.TestCase):
         with mock.patch("datasets.load_dataset", return_value=mmlu_rows) as load_mock:
             mmlu_samples = MMLUTask(subset=["abstract_algebra"]).samples()
         load_mock.assert_called_once_with("cais/mmlu", "abstract_algebra", split="test")
-        self.assertEqual(mmlu_samples[0].label, "C")
-        self.assertTrue(MMLUTask().score("Answer: C", mmlu_samples[0].label))
+        self.assertIn("C) c2", mmlu_samples[0].turns[0])
 
         ceval_rows = [
             {
@@ -326,14 +154,7 @@ class DatasetTaskTest(unittest.TestCase):
         load_mock.assert_called_once_with(
             "ceval/ceval-exam", "accountant", split="test"
         )
-        self.assertEqual(ceval_samples[0].label, "B")
-        self.assertTrue(CEvalTask().score("答案：B", ceval_samples[0].label))
-
-        aime_rows = [{"Problem": "Find x.", "Answer": 42}]
-        with mock.patch("datasets.load_dataset", return_value=aime_rows):
-            aime_samples = AIMETask().samples()
-        self.assertEqual(aime_samples[0].label, "42")
-        self.assertTrue(AIMETask().score(r"\boxed{42}", aime_samples[0].label))
+        self.assertIn("B. 乙", ceval_samples[0].turns[0])
 
         fin_rows = [
             {"question": "Rev?", "context": "2024: $10M"},
@@ -343,7 +164,16 @@ class DatasetTaskTest(unittest.TestCase):
             fin_samples = FinanceQATask().samples()
         self.assertIn("2024: $10M", fin_samples[0].turns[0])
         self.assertEqual(fin_samples[1].turns, ["Plain?"])
-        self.assertFalse(FinanceQATask().scored)
+
+        with mock.patch(
+            "datasets.load_dataset", return_value=[{"problem": "  Who?  "}]
+        ):
+            self.assertEqual(SimpleQATask().samples(), [Sample(turns=["Who?"])])
+
+        with mock.patch(
+            "datasets.load_dataset", return_value=[{"question_content": "  Solve. \n"}]
+        ):
+            self.assertEqual(LiveCodeBenchTask().samples(), [Sample(turns=["Solve."])])
 
     def test_jsonl_drops_null_tool_calls(self):
         """A plain assistant turn exported with ``"tool_calls": null`` must load."""
@@ -557,14 +387,20 @@ class RegistryTest(unittest.TestCase):
     def test_builtin_tasks_are_registered(self):
         self.assertTrue(
             {
-                "gsm8k",
-                "math500",
-                "humaneval",
-                "mbpp",
-                "mtbench",
+                "aime",
                 "ceval",
-                "mmlu",
+                "financeqa",
+                "gpqa",
+                "gsm8k",
+                "humaneval",
                 "jsonl",
+                "livecodebench",
+                "math500",
+                "mbpp",
+                "mmlu",
+                "mmstar",
+                "mtbench",
+                "simpleqa",
             }
             <= set(TASKS.names())
         )

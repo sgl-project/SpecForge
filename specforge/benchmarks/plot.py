@@ -25,7 +25,6 @@ METRICS: Dict[str, str] = {
     "accept_length_macro": "Request-Level Mean Acceptance Length (tokens)",
     "accept_length_micro": "Step-Level Mean Acceptance Length (tokens)",
     "latency": "Total Elapsed Latency (s)",
-    "accuracy": "Accuracy (%)",
 }
 
 _METRIC_TITLES: Dict[str, str] = {
@@ -34,7 +33,6 @@ _METRIC_TITLES: Dict[str, str] = {
     "accept_length_macro": "Request-Level Mean Acceptance Length",
     "accept_length_micro": "Step-Level Mean Acceptance Length",
     "latency": "Total Elapsed Latency",
-    "accuracy": "Accuracy",
 }
 
 _PALETTE: Tuple[str, ...] = (
@@ -159,6 +157,8 @@ def extract_rows(
     multi_file: bool = False,
 ) -> List[PlotRow]:
     """Extract structured rows for ``dataset`` and ``metric`` from one report."""
+    if metric not in METRICS:
+        raise ValueError(f"unknown metric {metric!r}; available: {', '.join(METRICS)}")
     if not isinstance(result, dict):
         raise ValueError("benchmark report must be a JSON object")
 
@@ -350,8 +350,6 @@ def metric_rows(
 
 
 def _format_value(metric: str, value: float) -> str:
-    if metric == "accuracy":
-        return f"{value * 100:.1f}%"
     if metric in {"accept_length", "accept_length_macro", "accept_length_micro"}:
         return f"{value:.2f}"
     if metric == "latency":
@@ -582,7 +580,6 @@ def build_figure(
     from matplotlib.colors import to_rgba
     from matplotlib.figure import Figure
     from matplotlib.patches import Patch
-    from matplotlib.ticker import FuncFormatter
 
     layout = plan_layout(rows, dataset=dataset, metric=metric, multi_file=multi_file)
     row_unit_h = 0.66 if layout.has_paired else 0.52
@@ -619,13 +616,7 @@ def build_figure(
 
     peak = max(bar.value for bar in layout.bars)
     span = peak if peak > 0 else 1.0
-    if metric == "accuracy":
-        ax.set_xlim(0.0, max(1.16, span * 1.18))
-        ax.xaxis.set_major_formatter(
-            FuncFormatter(lambda x, _: f"{x * 100:.0f}%" if x <= 1.0 else "")
-        )
-    else:
-        ax.set_xlim(0.0, span * (1.28 if layout.has_paired else 1.25))
+    ax.set_xlim(0.0, span * (1.28 if layout.has_paired else 1.25))
 
     pad = span * 0.016
     for bar in layout.bars:

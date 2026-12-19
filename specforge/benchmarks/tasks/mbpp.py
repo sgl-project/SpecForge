@@ -6,13 +6,12 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""MBPP (sanitized): short Python tasks scored by running the listed asserts."""
+"""MBPP (sanitized): short Python synthesis prompts with reference asserts."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Iterable, List
 
-from specforge.benchmarks.tasks.answers import extract_python_code, run_python_tests
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
 
 PROMPT = (
@@ -21,14 +20,10 @@ PROMPT = (
 )
 
 
-def assemble_program(code: str, label: Dict[str, Any]) -> str:
-    return "\n".join([label["setup"], code, *label["tests"], ""])
-
-
 @TASKS.register
 class MBPPTask(BenchmarkTask):
     name = "mbpp"
-    description = "MBPP sanitized test split; pass rate against the reference asserts"
+    description = "MBPP sanitized test split; Python synthesis prompts"
     max_new_tokens = 1024
 
     def load(self) -> Iterable[Sample]:
@@ -37,16 +32,6 @@ class MBPPTask(BenchmarkTask):
         rows = load_dataset("google-research-datasets/mbpp", "sanitized", split="test")
         for row in self.limit(rows):
             tests: List[str] = list(row.get("test_list") or [])
-            setup = "\n".join(
-                [*(row.get("test_imports") or []), row.get("test_setup_code") or ""]
-            ).strip()
             yield Sample(
-                turns=[PROMPT.format(text=row["prompt"], tests="\n".join(tests))],
-                label={"setup": setup, "tests": tests},
+                turns=[PROMPT.format(text=row["prompt"], tests="\n".join(tests))]
             )
-
-    def score(self, output: str, label: Dict[str, Any]) -> Optional[bool]:
-        code = extract_python_code(output)
-        if code is None:
-            return False
-        return run_python_tests(assemble_program(code, label))

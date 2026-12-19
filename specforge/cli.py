@@ -384,8 +384,7 @@ def benchmark(
     overrides: Sequence[str],
     **flags,
 ) -> int:
-    """Measure throughput, acceptance length, and task accuracy on an SGLang
-    server.
+    """Measure throughput and acceptance length on an SGLang server.
 
     Tasks are ``name[:num_samples[:subset,...]]``, e.g. ``gsm8k:200`` or
     ``ceval:50:accountant,law``.  OVERRIDES are dotted ``section.field=value``

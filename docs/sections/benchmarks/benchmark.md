@@ -1,9 +1,9 @@
 # Benchmarking inference serving
 
 `specforge benchmark` measures an SGLang server on one or more tasks and
-reports output throughput, acceptance length, and, for scored tasks, accuracy.
-It can measure a server you already started, or launch one server per
-speculative-decoding configuration and sweep a matrix.
+reports output throughput and acceptance length. It can measure a server you
+already started, or launch one server per speculative-decoding configuration
+and sweep a matrix.
 
 ## Quick start
 
@@ -31,10 +31,10 @@ Every run prints a summary table and writes a JSON report to
 `output.dir/<output.name>_<timestamp>.json`.
 
 ```text
-config              task            samples  failed     tokens      tok/s  accept_macro  accept_micro   accuracy
-----------------------------------------------------------------------------------------------------------------
-baseline            gsm8k               200       0      61234      812.3             -             -      92.5%
-eagle3-s3-k1-d4     gsm8k               200       0      61102     2154.7         3.485         3.412      92.0%
+config              task            samples  failed     tokens      tok/s  accept_macro  accept_micro
+-----------------------------------------------------------------------------------------------------
+baseline            gsm8k               200       0      61234      812.3             -             -
+eagle3-s3-k1-d4     gsm8k               200       0      61102     2154.7         3.485         3.412
 ```
 
 ## Configuration
@@ -94,22 +94,25 @@ YAML entry above. `--list-tasks` prints the registry.
 
 ## Tasks
 
-| Task | Dataset | Scored |
+Built-in tasks provide prompt distributions across math reasoning, coding,
+multiple-choice QA, multimodal inputs, and multi-turn conversations:
+
+| Task | Dataset | Prompt workload |
 | --- | --- | --- |
-| `gsm8k` | openai/gsm8k test | final number |
-| `math500` | HuggingFaceH4/MATH-500 | boxed answer |
-| `aime` | Maxwell-Jia/AIME_2024 (32k-token cap) | integer answer |
-| `humaneval` | openai/openai_humaneval | runs the unit tests |
-| `mbpp` | google-research-datasets/mbpp sanitized | runs the asserts |
-| `ceval` | ceval/ceval-exam test, `subset` = subjects | choice letter |
-| `mmlu` | cais/mmlu test, `subset` = HF config names | choice letter |
-| `gpqa` | Idavidrein/gpqa main, seeded choice order | choice letter |
-| `mmstar` | Lin-Chen/MMStar val (image input) | choice letter |
-| `mtbench` | HuggingFaceH4/mt_bench_prompts, two turns | no |
-| `simpleqa` | basicv8vc/SimpleQA | no |
-| `financeqa` | AfterQuery/FinanceQA | no |
-| `livecodebench` | livecodebench/code_generation | no |
-| `jsonl` | local `.jsonl` file (`path`, single-turn or multi-turn) | no |
+| `gsm8k` | openai/gsm8k test | grade-school math reasoning |
+| `math500` | HuggingFaceH4/MATH-500 | competition math reasoning |
+| `aime` | Maxwell-Jia/AIME_2024 | olympiad math (32k-token cap) |
+| `humaneval` | openai/openai_humaneval | Python function completion |
+| `mbpp` | google-research-datasets/mbpp sanitized | Python synthesis with reference asserts |
+| `livecodebench` | livecodebench/code_generation | competitive programming |
+| `ceval` | ceval/ceval-exam test, `subset` = subjects | Chinese multiple-choice QA |
+| `mmlu` | cais/mmlu test, `subset` = HF config names | academic multiple-choice QA |
+| `gpqa` | Idavidrein/gpqa main | graduate-level QA (seeded choice order) |
+| `mmstar` | Lin-Chen/MMStar val | multimodal visual QA (image input) |
+| `mtbench` | HuggingFaceH4/mt_bench_prompts | two-turn open-ended chat |
+| `simpleqa` | basicv8vc/SimpleQA | short factual QA |
+| `financeqa` | AfterQuery/FinanceQA | financial QA with optional context |
+| `jsonl` | local `.jsonl` file (`path`, single-turn or multi-turn) | custom prompt or conversation logs |
 
 Single-turn prompts and recorded message prefixes are rendered client-side with
 the target tokenizer's chat template and sent to `/generate`. `mmstar` emits
@@ -149,32 +152,28 @@ use a task like `mmstar` that pairs `Sample.image` with `request_messages`.
 
 ### Adding a task
 
-Subclass `BenchmarkTask`, yield `Sample` objects from `load`, optionally
-implement `score`, and register the class. Built-in tasks live in
-`specforge/benchmarks/tasks/`; external ones are imported through `plugins`.
+Subclass `BenchmarkTask`, yield `Sample` objects from `load`, and register the
+class. Built-in tasks live in `specforge/benchmarks/tasks/`; external ones are
+imported through `plugins`.
 
 ```python
 from specforge.benchmarks.tasks import TASKS, BenchmarkTask, Sample
-from specforge.benchmarks.tasks.answers import extract_final_number, numbers_equal
 
 @TASKS.register
-class MyMathTask(BenchmarkTask):
-    name = "mymath"
-    description = "in-house math set"
+class MyWorkloadTask(BenchmarkTask):
+    name = "myworkload"
+    description = "in-house prompt set"
     max_new_tokens = 4096
 
     def load(self):
         for row in self.limit(load_my_rows()):
-            yield Sample(turns=[row["question"]], label=row["answer"])
-
-    def score(self, output, label):
-        return numbers_equal(extract_final_number(output), label)
+            yield Sample(turns=[row["question"]])
 ```
 
 ```yaml
 plugins: [my_package.benchmarks]
 tasks:
-  - name: mymath
+  - name: myworkload
 ```
 
 ## Metrics
@@ -190,10 +189,9 @@ tasks:
   length divided by total verification rounds (`sum_i(L_i) / sum_i(R_i)` =
   `sum_i(R_i * tau_i) / sum_i(R_i)`) across requests with `spec_verify_ct > 0`.
   Both fields are blank when the server reports no speculation.
-- **accuracy** is the fraction of scored samples the task marked correct.
 - **failed** counts samples whose request errored or timed out. They are left
-  out of tokens, acceptance and accuracy, so a row with failures describes only
-  the samples that succeeded. The report is still written and the command
+  out of token counts and acceptance metrics, so a row with failures describes
+  only the samples that succeeded. The report is still written and the command
   exits with status 1.
 
 ## Comparing results
@@ -213,17 +211,11 @@ python -m specforge.benchmarks.plot baseline.json speculative.json \
 ```
 
 Use `output_throughput` for tokens per second, `latency` for total elapsed seconds,
-`accuracy` for the scored percentage, or `accept_length` to plot both step-level
-(`micro`) and request-level (`macro`) mean acceptance length together in one
-chart (`accept_length_micro` and `accept_length_macro` are also available
-individually). When a baseline row is present at the same concurrency,
-sampling settings (`temp`, non-default `top_p`/`top_k`, `max_tokens`) are shown on the chart, and throughput/latency bars automatically annotate relative speedup against a baseline with matching concurrency and sampling. Legacy
-`bench_eagle3.py` reports remain supported, with repeated runs averaged per
-configuration and missing measurements omitted.
-
-## Safety
-
-`humaneval` and `mbpp` execute model-generated Python in a subprocess with a
-timeout. That isolates the benchmark from hangs, not from malicious code. Run
-scored code tasks only in an isolated environment without credentials or
-production data.
+or `accept_length` to plot both step-level (`micro`) and request-level
+(`macro`) mean acceptance length together in one chart (`accept_length_micro`
+and `accept_length_macro` are also available individually). When a baseline row
+is present at the same concurrency, sampling settings (`temp`, non-default
+`top_p`/`top_k`, `max_tokens`) are shown on the chart, and throughput/latency
+bars automatically annotate relative speedup against a baseline with matching
+concurrency and sampling. Legacy `bench_eagle3.py` reports remain supported,
+with repeated runs averaged per configuration and missing measurements omitted.
