@@ -79,6 +79,7 @@ MAX_FUSED_SIZE = 131072
 # kernels perform (logits + targets per block) beyond 4096 elements per block;
 # triton-ascend raises "ub overflow" at BLOCK_SIZE >= 8192.
 MAX_FUSED_SIZE_NPU = 4096
+_MAX_NPU_GRID = 65535
 
 # tl.constexpr instances: Triton kernels may only read globals wrapped this way.
 # Plain values live at module scope so importing never needs Triton;
@@ -172,6 +173,7 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
     stats_ptr,
     stats_row,
     n_cols,
+    ROW_START: tl.constexpr,
     OP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -180,7 +182,7 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
     Masked tail lanes can hold inf/nan before ``tl.where`` selects; they
     never enter an accumulator.
     """
-    pid = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64) + ROW_START
     logits_ptr += pid * n_cols
     targets_ptr += pid * n_cols
 
@@ -272,11 +274,12 @@ def loss_backward_kernel(
     stats_ptr,
     stats_row,
     n_cols,
+    ROW_START: tl.constexpr,
     OP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Recompute probabilities from the saved stats and apply the OP gradient."""
-    pid = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64) + ROW_START
     logits_ptr += pid * n_cols
     grad_in_ptr += pid * n_cols
 
@@ -366,6 +369,20 @@ def _require_triton():
     _TRITON_READY = True
 
 
+def _launch_loss(kernel, logits, *args, **kwargs):
+    rows = logits.shape[0]
+    if rows == 0:
+        return
+    if logits.device.type != "npu" or rows <= _MAX_NPU_GRID:
+        kernel[(rows,)](logits, *args, ROW_START=0, **kwargs)
+        return
+
+    # Keep whole buffers so every launch uses the same statistics stride.
+    for start in range(0, rows, _MAX_NPU_GRID):
+        size = min(rows - start, _MAX_NPU_GRID)
+        kernel[(size,)](logits, *args, ROW_START=start, **kwargs)
+
+
 class _FusedLoss(torch.autograd.Function):
     """Shared autograd wrapper; ``op`` selects the loss reduction.
 
@@ -381,7 +398,8 @@ class _FusedLoss(torch.autograd.Function):
         loss = torch.empty(B * T, device=logits.device, dtype=torch.float32)
         stats = torch.empty(_N_STATS, B * T, device=logits.device, dtype=torch.float32)
         BLOCK_SIZE, num_warps = _calculate_settings(V, logits_flat.device)
-        loss_forward_kernel[(B * T,)](
+        _launch_loss(
+            loss_forward_kernel,
             logits_flat,
             targets_flat,
             loss,
@@ -404,7 +422,8 @@ class _FusedLoss(torch.autograd.Function):
         B, T, V = ctx.shape
         BLOCK_SIZE, num_warps = ctx.settings
         grad_in = torch.empty_like(logits_flat)
-        loss_backward_kernel[(B * T,)](
+        _launch_loss(
+            loss_backward_kernel,
             logits_flat,
             targets_flat,
             grad_in,
