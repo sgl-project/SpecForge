@@ -15,12 +15,14 @@ from transformers import (
     PreTrainedTokenizerFast,
 )
 
+from .encoders.deepseek_v32 import encode_messages as encode_deepseek_v32_messages
 from .encoders.deepseek_v4 import encode_messages as encode_deepseek_v4_messages
 from .template import ChatTemplate
 
 Conversation = List[Dict[str, Any]]
 
 __all__ = [
+    "DeepSeekV32Parser",
     "DeepSeekV4Parser",
     "GeneralParser",
     "GLMParser",
@@ -30,6 +32,37 @@ __all__ = [
     "ThinkingParser",
     "require_right_truncation",
 ]
+
+
+def _split_inline_think(content: str) -> Tuple[Optional[str], str]:
+    """Extract an inline ``<think>...</think>`` block from assistant text."""
+    if "</think>" not in content:
+        return None, content
+    head, body = content.split("</think>", 1)
+    if "<think>" in head:
+        head = head.split("<think>", 1)[1]
+    return head, body
+
+
+def _render_kimi_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if content is None:
+        return ""
+    parts = []
+    for item in content:
+        if isinstance(item, dict):
+            if (
+                item.get("type") == "image"
+                or "image" in item
+                or "image_url" in item
+            ):
+                parts.append(
+                    "<|media_start|>image<|media_content|><|media_pad|><|media_end|>"
+                )
+            else:
+                parts.append(str(item.get("text", "")))
+    return "".join(parts)
 
 
 def require_right_truncation(tokenizer: PreTrainedTokenizer) -> None:
@@ -386,6 +419,8 @@ class GeneralParser(Parser):
         super().__init__(tokenizer, chat_template)
         self.system_prompt = chat_template.system_prompt
         self.assistant_message_separator = f"{chat_template.assistant_header}"
+        self._select_plain_think_turns: Optional[bool] = None
+        self._skip_empty_leading_think: bool = False
         self.set_assistant_pattern(chat_template)
 
     def apply_chat_template(self, messages, tool, **kwargs) -> str:
@@ -398,12 +433,33 @@ class GeneralParser(Parser):
         )
         return conversation
 
+    def _sanitize_message(self, message: dict) -> dict:
+        cleaned = super()._sanitize_message(message)
+        if (
+            self.chat_template.assistant_pattern_type
+            in ("deepseek_v3", "deepseek_r1_distill")
+            and cleaned.get("role") == "assistant"
+            and cleaned.get("tool_calls")
+        ):
+            for tc in cleaned["tool_calls"]:
+                func = tc.get("function")
+                if isinstance(func, dict) and not isinstance(
+                    func.get("arguments"), str
+                ):
+                    func["arguments"] = json.dumps(
+                        func.get("arguments", {}), ensure_ascii=False
+                    )
+            if not cleaned.get("content"):
+                cleaned["content"] = None
+        return cleaned
+
     @staticmethod
     def _prepare_system_message(message: dict) -> dict:
         return {"role": "system", "content": message["content"]}
 
     def set_assistant_pattern(self, chat_template: ChatTemplate):
         self._select_plain_think_turns: Optional[bool] = None
+        self._skip_empty_leading_think: bool = False
         if chat_template.assistant_pattern_type == "longcat":
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
@@ -446,15 +502,48 @@ class GeneralParser(Parser):
                 role_header = header[: -len("<think>")]
                 self._select_plain_think_turns = False
             else:
+                role_header = ""
+            if not role_header:
                 raise ValueError(
-                    "assistant_pattern_type='think_prefix' requires "
-                    "assistant_header ending with '<think>' or '<think></think>'"
+                    "assistant_pattern_type='think_prefix' requires a non-empty "
+                    "role prefix before '<think>' or '<think></think>'"
                 )
             plain = re.escape(role_header) + r"<think>\s*</think>"
             thinking = re.escape(role_header) + r"<think>"
             end = re.escape(self._end_of_turn_token())
             # Match empty/whitespace think blocks first so they stay in the prompt.
             self.assistant_pattern = rf"(?:{plain}|{thinking})([\s\S]*?(?:{end}|$))"
+        elif chat_template.assistant_pattern_type == "kimi_k2_thinking":
+            self._skip_empty_leading_think = True
+            self.assistant_pattern = (
+                re.escape(self.assistant_message_separator)
+                + r"([\s\S]*?(?:"
+                + re.escape(self._end_of_turn_token())
+                + "|$))"
+            )
+        elif chat_template.assistant_pattern_type == "deepseek_v3":
+            header = re.escape(self.assistant_message_separator)
+            tool_end = re.escape("<｜tool▁outputs▁end｜>")
+            user = re.escape(chat_template.user_header or "<｜User｜>")
+            end = re.escape(self._end_of_turn_token())
+            self.assistant_pattern = (
+                rf"(?:{header}|{tool_end}(?!{user}|$))([\s\S]*?(?:{end}|$))"
+            )
+        elif chat_template.assistant_pattern_type == "deepseek_r1_distill":
+            header = re.escape(self.assistant_message_separator)
+            tool_call_head = (
+                re.escape("<｜Assistant｜>")
+                + r"(?="
+                + re.escape("<｜tool▁calls▁begin｜>")
+                + r")"
+            )
+            tool_end = re.escape("<｜tool▁outputs▁end｜>")
+            user = re.escape(chat_template.user_header or "<｜User｜>")
+            end = re.escape(self._end_of_turn_token())
+            self.assistant_pattern = (
+                rf"(?:{header}|{tool_call_head}|{tool_end}(?!{user}|$))"
+                rf"([\s\S]*?(?:{end}|$))"
+            )
         elif chat_template.assistant_pattern_type == "general":
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
@@ -478,6 +567,10 @@ class GeneralParser(Parser):
                 for m in matches
                 if conversation[m.start() : m.start(1)].endswith("</think>")
                 == want_plain
+            ]
+        if self._skip_empty_leading_think:
+            return [
+                m for m in matches if not re.match(r"<think>\s*</think>", m.group(1))
             ]
         return matches
 
@@ -519,8 +612,15 @@ class GeneralParser(Parser):
         prefix = (
             "Tokenizer has no chat_template and fallback rendering does not support"
         )
-        if self.chat_template.assistant_pattern_type == "think_prefix":
-            raise ValueError(f"{prefix} assistant_pattern_type='think_prefix'.")
+        if self.chat_template.assistant_pattern_type in (
+            "think_prefix",
+            "kimi_k2_thinking",
+            "deepseek_r1_distill",
+        ):
+            raise ValueError(
+                f"{prefix} assistant_pattern_type="
+                f"{self.chat_template.assistant_pattern_type!r}."
+            )
         if tool:
             raise ValueError(f"{prefix} tools.")
         for msg, raw_msg in zip(messages, raw_messages):
@@ -773,17 +873,89 @@ class ThinkingParser(GeneralParser):
 
     def apply_chat_template(self, messages, tool, **kwargs) -> str:
         """Apply chat template to all messages, handling reasoning_content and tool_calls."""
+        pattern_type = self.chat_template.assistant_pattern_type
+        tools_arg = tool if tool else None
+
+        if pattern_type == "kimi_k2_thinking":
+            prepared = []
+            for msg in messages:
+                item = dict(msg)
+                if (
+                    item.get("role") == "assistant"
+                    and item.get("reasoning_content") is None
+                    and isinstance(item.get("content"), str)
+                ):
+                    inline_rc, body = _split_inline_think(item["content"])
+                    if inline_rc is not None:
+                        item["reasoning_content"] = inline_rc
+                        item["content"] = body
+                prepared.append(item)
+            if (
+                prepared
+                and prepared[-1]["role"] == "assistant"
+                and not prepared[-1].get("tool_calls")
+            ):
+                last = prepared[-1]
+                prefix = self.tokenizer.apply_chat_template(
+                    prepared[:-1],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    add_special_tokens=False,
+                    tools=tools_arg,
+                    **kwargs,
+                )
+                role_name = last.get("name") or "assistant"
+                default_hdr = "<|im_assistant|>assistant<|im_middle|>"
+                if role_name != "assistant" and prefix.endswith(default_hdr):
+                    prefix = (
+                        prefix[: -len(default_hdr)]
+                        + f"<|im_assistant|>{role_name}<|im_middle|>"
+                    )
+                rc = last.get("reasoning_content") or ""
+                body = _render_kimi_content(last.get("content"))
+                return f"{prefix}<think>{rc}</think>{body}{self._end_of_turn_token()}"
+            messages = prepared
+
+        elif (
+            pattern_type == "deepseek_r1_distill"
+            and messages
+            and messages[-1]["role"] == "assistant"
+            and not messages[-1].get("tool_calls")
+        ):
+            last = messages[-1]
+            prefix = self.tokenizer.apply_chat_template(
+                messages[:-1],
+                tokenize=False,
+                add_generation_prompt=True,
+                add_special_tokens=False,
+                tools=tools_arg,
+                **kwargs,
+            )
+            raw_content = last.get("content") or ""
+            rc = last.get("reasoning_content")
+            if rc is None and isinstance(raw_content, str):
+                rc, body = _split_inline_think(raw_content)
+            else:
+                body = raw_content
+            eos = self._end_of_turn_token()
+            if prefix.endswith(self.assistant_message_separator):
+                thought = rc.lstrip("\n") if isinstance(rc, str) and rc else ""
+                return f"{prefix}{thought}</think>{body}{eos}"
+            if prefix.endswith("<｜tool▁outputs▁end｜>"):
+                if isinstance(rc, str) and rc:
+                    return f"{prefix}<think>\n{rc.lstrip(chr(10))}</think>{body}{eos}"
+                return f"{prefix}{body}{eos}"
+
         # See GeneralParser.apply_chat_template: pass `None` rather than an empty
         # list so templates don't enter tool-use mode when there are no tools.
-        conversation = self.tokenizer.apply_chat_template(
+        return self.tokenizer.apply_chat_template(
             messages,
             tokenize=False,
             add_generation_prompt=False,
             add_special_tokens=False,
-            tools=tool if tool else None,
+            tools=tools_arg,
             **kwargs,
         )
-        return conversation
 
     def parse(
         self,
@@ -892,6 +1064,65 @@ class DeepSeekV4Parser(ThinkingParser):
             drop_thinking=kwargs.pop("drop_thinking", True),
             add_default_bos_token=kwargs.pop("add_default_bos_token", True),
             reasoning_effort=kwargs.pop("reasoning_effort", None),
+        )
+
+
+class DeepSeekV32Parser(DeepSeekV4Parser):
+    """Render DeepSeek-V3.2 conversations with its official Python encoder."""
+
+    accepted_dataset_columns: frozenset[str] = frozenset(
+        {
+            "enable_thinking",
+            "context",
+            "drop_thinking",
+            "add_default_bos_token",
+        }
+    )
+
+    def set_assistant_pattern(self, chat_template: ChatTemplate):
+        raw_header = self.assistant_message_separator or ""
+        header = re.escape(raw_header)
+        end = re.escape(self._end_of_turn_token())
+        if raw_header.endswith("<think>"):
+            tool_resume = re.escape("</function_results>\n\n<think>")
+        elif raw_header.endswith("</think>"):
+            tool_resume = re.escape("</function_results>\n\n</think>")
+        else:
+            raise ValueError(
+                "DeepSeekV32Parser requires assistant_header ending with "
+                "'<think>' or '</think>'"
+            )
+        self.assistant_pattern = rf"(?:{header}|{tool_resume})([\s\S]*?(?:{end}|$))"
+
+    def apply_chat_template(self, messages, tool, **kwargs) -> str:
+        prepared = []
+        for message in messages:
+            item = dict(message)
+            if (
+                item.get("role") == "assistant"
+                and item.get("reasoning_content") is None
+                and isinstance(item.get("content"), str)
+            ):
+                inline_rc, body = _split_inline_think(item["content"])
+                if inline_rc is not None:
+                    item["reasoning_content"] = inline_rc
+                    item["content"] = body
+            prepared.append(item)
+        if tool:
+            for item in prepared:
+                if item["role"] in ("system", "developer"):
+                    item.setdefault("tools", tool)
+                    break
+            else:
+                prepared.insert(0, {"role": "system", "content": "", "tools": tool})
+
+        enable_thinking = kwargs.pop("enable_thinking", False)
+        return encode_deepseek_v32_messages(
+            prepared,
+            thinking_mode="thinking" if enable_thinking else "chat",
+            context=kwargs.pop("context", None),
+            drop_thinking=kwargs.pop("drop_thinking", True),
+            add_default_bos_token=kwargs.pop("add_default_bos_token", True),
         )
 
 

@@ -36,6 +36,7 @@ from transformers import PreTrainedTokenizer
 
 from .loss_mask import normalize_loss_mask_1d
 from .parse import (
+    DeepSeekV32Parser,
     DeepSeekV4Parser,
     GeneralParser,
     GLMParser,
@@ -53,6 +54,7 @@ Conversation = List[Dict[str, str]]
 _PARSER_CLASSES = {
     "general": GeneralParser,
     "thinking": ThinkingParser,
+    "deepseek-v32": DeepSeekV32Parser,
     "deepseek-v4": DeepSeekV4Parser,
     "glm": GLMParser,
     "openai-harmony": HarmonyParser,
