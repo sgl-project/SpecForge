@@ -22,8 +22,18 @@ def _update_out_and_lse(
     # torch.exp(lse - new_lse) * out + torch.exp(block_lse - new_lse) * block_out
     # For additional context and discussion, please refer to:
     # https://github.com/zhuzilin/ring-flash-attention/pull/34#issuecomment-2076126795
-    out = out - F.sigmoid(block_lse - lse) * (out - block_out)
-    lse = lse - F.logsigmoid(lse - block_lse)
+    both_neg_inf = torch.isneginf(lse) & torch.isneginf(block_lse)
+    safe_diff = torch.where(both_neg_inf, torch.zeros_like(lse), block_lse - lse)
+    out = torch.where(
+        both_neg_inf,
+        out,
+        torch.where(
+            torch.isneginf(lse),
+            block_out,
+            out - F.sigmoid(safe_diff) * (out - block_out),
+        ),
+    )
+    lse = torch.logaddexp(lse, block_lse)
 
     return out, lse
 
@@ -64,8 +74,11 @@ def flatten_varlen_lse(lse, cu_seqlens):
 def unflatten_varlen_lse(lse, cu_seqlens, max_seqlen: int):
     num_seq = len(cu_seqlens) - 1
     num_head = lse.shape[-2]
-    new_lse = torch.empty(
-        (num_seq, max_seqlen, num_head, 1), dtype=torch.float32, device=lse.device
+    new_lse = torch.full(
+        (num_seq, max_seqlen, num_head, 1),
+        float("-inf"),
+        dtype=torch.float32,
+        device=lse.device,
     )
     for i in range(num_seq):
         start, end = cu_seqlens[i], cu_seqlens[i + 1]
