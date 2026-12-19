@@ -216,9 +216,11 @@ Use `output_throughput` for tokens per second, `latency` for total elapsed secon
 `accuracy` for the scored percentage, or `accept_length` to plot both step-level
 (`micro`) and request-level (`macro`) mean acceptance length together in one
 chart (`accept_length_micro` and `accept_length_macro` are also available
-individually). When a baseline row is present at the same concurrency,
-sampling settings (`temp`, non-default `top_p`/`top_k`, `max_tokens`) are shown on the chart, and throughput/latency bars automatically annotate relative speedup against a baseline with matching concurrency and sampling. Legacy
-`bench_eagle3.py` reports remain supported, with repeated runs averaged per
+individually). The chart shows sampling settings (`temp`, non-default `top_p`/`top_k`,
+`max_tokens`). Throughput and latency bars show a speedup only when a single
+positive baseline matches the target model, concurrency, sampling, and workload
+(requested and measured sample counts, subset, input path, and task options).
+Legacy `bench_eagle3.py` reports remain supported, with repeated runs averaged per
 configuration and missing measurements omitted.
 
 ## Safety
