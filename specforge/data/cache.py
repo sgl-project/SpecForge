@@ -99,10 +99,15 @@ def tokenized_dataset_cache_key(
     is_preformatted: bool = False,
     train_only_last_turn: bool = False,
     preselected_samples: int | None = None,
-    shuffle_seed: int = 42,
+    shuffle_seed: int | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> str:
-    """Build a deterministic cache key covering every input to tokenized rows."""
+    """Build a deterministic cache key covering every input to tokenized rows.
+
+    Leave ``shuffle_seed=None`` when keying an unshuffled tokenization table
+    whose post-tokenization ``Dataset.shuffle(seed=...)`` permutation is cached
+    separately by seed.
+    """
     identity: dict[str, Any] = {
         "data_path": None if data_path is None else os.fspath(data_path),
         "file_fingerprint": file_fingerprint,

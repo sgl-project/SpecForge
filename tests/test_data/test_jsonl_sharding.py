@@ -16,7 +16,12 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import PreTrainedTokenizerFast
 
 from specforge.data.cache import data_file_fingerprint, tokenized_dataset_cache_key
-from specforge.data.jsonl import iter_json_shard_records, plan_json_shards
+from specforge.data.jsonl import (
+    iter_json_records,
+    iter_json_shard_records,
+    peek_first_json_record,
+    plan_json_shards,
+)
 from specforge.data.preprocessing import (
     build_eagle3_dataset,
     build_eagle3_dataset_from_jsonl,
@@ -140,6 +145,44 @@ class JsonlByteShardingTest(unittest.TestCase):
             for bad_cap in (0, -3, True):
                 with self.assertRaisesRegex(ValueError, "max_records"):
                     plan_json_shards(arr_path, max_records=bad_cap)
+            for param in (
+                "min_shard_bytes",
+                "target_shard_bytes",
+                "base_virtual_shards",
+            ):
+                for bad_val in (0, -1, True):
+                    with self.assertRaisesRegex(ValueError, param):
+                        plan_json_shards(arr_path, **{param: bad_val})
+
+            # Non-ASCII Unicode whitespace-only lines must be skipped identically by
+            # _capped_jsonl_end_offset and iter_json_shard_records.
+            unicode_ws_path = Path(root) / "unicode_ws.jsonl"
+            unicode_ws_path.write_text(
+                "\u3000\n"
+                + json.dumps({"id": 7})
+                + "\n"
+                + json.dumps({"id": 8})
+                + "\n",
+                encoding="utf-8",
+            )
+            capped_shards = plan_json_shards(unicode_ws_path, max_records=1)
+            self.assertEqual(
+                [rec for s in capped_shards for rec in iter_json_shard_records(s)],
+                [{"id": 7}],
+            )
+
+            # Bounded JSON-array peeking & capping must not read corrupt tail past max_records.
+            capped_arr = Path(root) / "capped_arr.json"
+            capped_arr.write_bytes(
+                b'\xef\xbb\xbf[\n  {"id": 1},\n  ' + (b"x" * 131072) + b"BROKEN"
+            )
+            self.assertEqual(peek_first_json_record(capped_arr), {"id": 1})
+            self.assertEqual(
+                list(iter_json_records(capped_arr, max_records=1)),
+                [(f"{capped_arr}:1", {"id": 1})],
+            )
+            with self.assertRaisesRegex(ValueError, "invalid JSON array"):
+                list(iter_json_records(capped_arr))
 
 
 class OneStageShardedTokenizationTest(unittest.TestCase):
@@ -458,6 +501,8 @@ with tempfile.TemporaryDirectory() as root:
         for idx, row in enumerate(rows):
             stream.write(json.dumps({**row, "pad": f"{idx}-" + ("x" * 1800)}) + "\\n")
 
+    import dill
+
     cache_key = tokenized_dataset_cache_key(
         data_path=data_path,
         file_fingerprint=data_file_fingerprint(data_path),
@@ -465,7 +510,6 @@ with tempfile.TemporaryDirectory() as root:
         chat_template="qwen",
         tokenizer=tokenizer,
         max_length=32,
-        shuffle_seed=0,
     )
     cold = build_eagle3_dataset_from_jsonl(
         data_path,
@@ -479,9 +523,16 @@ with tempfile.TemporaryDirectory() as root:
     )
     assert len(cold) == len(rows)
 
-    with mock.patch(
-        "specforge.data.preprocessing.iter_json_shard_records",
-        side_effect=AssertionError("expected warm cache hit under spawn"),
+    with (
+        mock.patch(
+            "specforge.data.preprocessing.iter_json_shard_records",
+            side_effect=AssertionError("expected warm cache hit under spawn"),
+        ),
+        mock.patch.object(
+            dill,
+            "dump",
+            side_effect=AssertionError("dill.dump must not run on warm spawn cache hit"),
+        ),
     ):
         warm = build_eagle3_dataset_from_jsonl(
             data_path,
@@ -489,7 +540,7 @@ with tempfile.TemporaryDirectory() as root:
             chat_template="qwen",
             max_length=32,
             shuffle_seed=None,
-            num_proc=1,
+            num_proc=2,
             cache_dir=cache_dir,
             cache_key=cache_key,
         )
@@ -683,6 +734,222 @@ with tempfile.TemporaryDirectory() as root:
                             num_proc=1,
                         )
                     self.assertIsInstance(ctx.exception.__cause__, ValueError)
+
+    def test_uncached_equal_length_rewrite_never_returns_stale_tokens_or_leaks_hf_cache(
+        self,
+    ):
+        from datasets import config as datasets_config
+
+        tokenizer = _make_word_tokenizer()
+        vocab = tokenizer.get_vocab()
+        with tempfile.TemporaryDirectory() as root:
+            isolated_hf_cache = Path(root) / "isolated_hf_cache"
+            isolated_hf_cache.mkdir()
+            data_path = Path(root) / "uncached.jsonl"
+
+            def write_word(word: str) -> int:
+                payload = (
+                    json.dumps(
+                        {
+                            "conversations": [
+                                {"role": "user", "content": "hi"},
+                                {"role": "assistant", "content": word},
+                            ]
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                data_path.write_bytes(payload)
+                return len(payload)
+
+            with (
+                mock.patch.dict(
+                    os.environ, {"HF_DATASETS_CACHE": str(isolated_hf_cache)}
+                ),
+                mock.patch.object(
+                    datasets_config, "HF_DATASETS_CACHE", isolated_hf_cache
+                ),
+            ):
+                size_first = write_word("world")
+                first = build_eagle3_dataset_from_jsonl(
+                    data_path,
+                    tokenizer=tokenizer,
+                    chat_template="qwen",
+                    max_length=32,
+                    shuffle_seed=None,
+                    num_proc=1,
+                    cache_dir=None,
+                    cache_key=None,
+                )
+                self.assertEqual(first.cache_files, [])
+                first_ids = first[0]["input_ids"].flatten().tolist()
+                self.assertIn(vocab["world"], first_ids)
+                self.assertNotIn(vocab["hello"], first_ids)
+
+                # Rewrite in place with identical byte length ("world" -> "hello", 5 bytes)
+                # while reusing the exact same tokenizer instance.
+                size_second = write_word("hello")
+                self.assertEqual(size_first, size_second)
+                second = build_eagle3_dataset_from_jsonl(
+                    data_path,
+                    tokenizer=tokenizer,
+                    chat_template="qwen",
+                    max_length=32,
+                    shuffle_seed=None,
+                    num_proc=1,
+                    cache_dir=None,
+                    cache_key=None,
+                )
+                self.assertEqual(second.cache_files, [])
+                second_ids = second[0]["input_ids"].flatten().tolist()
+                self.assertIn(vocab["hello"], second_ids)
+                self.assertNotIn(vocab["world"], second_ids)
+                self.assertEqual(list(isolated_hf_cache.iterdir()), [])
+
+    def test_post_filter_shuffle_seed_determinism_cache_reuse_and_thread_safety(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        tokenizer = _make_word_tokenizer()
+        rows = [
+            {
+                "conversations": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ok"},
+                ]
+            },
+            {
+                "conversations": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": "world ok done"},
+                ]
+            },
+            {
+                "conversations": [
+                    {"role": "user", "content": "run"},
+                    {"role": "assistant", "content": "done"},
+                ]
+            },
+            {
+                "conversations": [
+                    {"role": "user", "content": "run"},
+                    {"role": "assistant", "content": "bash edit done"},
+                ]
+            },
+            {
+                "conversations": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "no"},
+                ]
+            },
+            {
+                "conversations": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": "bash world done"},
+                ]
+            },
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            data_path = Path(root) / "six_rows.jsonl"
+            cache_dir = Path(root) / "cache"
+            with open(data_path, "w", encoding="utf-8") as stream:
+                for row in rows:
+                    stream.write(json.dumps(row) + "\n")
+
+            in_mem = build_eagle3_dataset(
+                dataset=datasets.Dataset.from_list(rows),
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=32,
+                shuffle_seed=42,
+                num_proc=1,
+                minimum_valid_tokens=3,
+            )
+            cache_key = tokenized_dataset_cache_key(
+                data_path=data_path,
+                file_fingerprint=data_file_fingerprint(data_path),
+                target_model_path="test/model",
+                chat_template="qwen",
+                tokenizer=tokenizer,
+                max_length=32,
+            )
+            seed_42 = build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=32,
+                shuffle_seed=42,
+                num_proc=2,
+                cache_dir=cache_dir,
+                cache_key=cache_key,
+                minimum_valid_tokens=3,
+            )
+            self.assertEqual(len(seed_42), 3)
+            self.assertEqual(
+                [r["input_ids"].flatten().tolist() for r in seed_42],
+                [r["input_ids"].flatten().tolist() for r in in_mem],
+            )
+            self.assertEqual(
+                [r["loss_mask"].flatten().tolist() for r in seed_42],
+                [r["loss_mask"].flatten().tolist() for r in in_mem],
+            )
+
+            # Changing shuffle_seed must reuse the unshuffled tokenization cache
+            # without re-reading JSON shards, and concurrent callers sharing the
+            # same cache_key/slot_key must remain thread-safe.
+            with mock.patch(
+                "specforge.data.preprocessing.iter_json_shard_records",
+                side_effect=AssertionError(
+                    "expected unshuffled cache hit across seeds"
+                ),
+            ):
+                seed_7 = build_eagle3_dataset_from_jsonl(
+                    data_path,
+                    tokenizer=tokenizer,
+                    chat_template="qwen",
+                    max_length=32,
+                    shuffle_seed=7,
+                    num_proc=2,
+                    cache_dir=cache_dir,
+                    cache_key=cache_key,
+                    minimum_valid_tokens=3,
+                )
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    concurrent = list(
+                        pool.map(
+                            lambda _: [
+                                r["input_ids"].flatten().tolist()
+                                for r in build_eagle3_dataset_from_jsonl(
+                                    data_path,
+                                    tokenizer=tokenizer,
+                                    chat_template="qwen",
+                                    max_length=32,
+                                    shuffle_seed=42,
+                                    num_proc=2,
+                                    cache_dir=cache_dir,
+                                    cache_key=cache_key,
+                                    minimum_valid_tokens=3,
+                                )
+                            ],
+                            range(4),
+                        )
+                    )
+
+            expected_42 = [r["input_ids"].flatten().tolist() for r in seed_42]
+            for res in concurrent:
+                self.assertEqual(res, expected_42)
+            self.assertEqual(
+                sorted(r["input_ids"].flatten().tolist() for r in seed_7),
+                sorted(expected_42),
+            )
+
+            with self.assertRaisesRegex(ValueError, "not found in TEMPLATE_REGISTRY"):
+                build_eagle3_dataset_from_jsonl(
+                    data_path,
+                    tokenizer=tokenizer,
+                    chat_template="nonexistent-template-xyz",
+                    max_length=32,
+                    num_proc=1,
+                )
 
 
 if __name__ == "__main__":

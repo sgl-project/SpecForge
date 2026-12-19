@@ -1,4 +1,4 @@
-"""Byte-range line-aligned JSONL sharding and streaming primitives.
+"""Byte-range line-aligned JSONL sharding and bounded streaming primitives.
 
 Standard ``.jsonl`` files use physical ``0x0A`` (``\n``) bytes exclusively as
 record terminators (embedded newlines inside JSON strings are escaped as two
@@ -16,11 +16,13 @@ when each line is owned by the shard containing its first byte:
   at most once to finish the last line that started inside ``[start, end)``.
 
 Top-level JSON array files (``[ {...}, ... ]``) are also recognized by their
-leading non-whitespace byte and emitted as a single logical shard.
+leading non-whitespace byte and streamed incrementally in bounded chunks so
+peeking or ``max_records`` capping never parses the entire file upfront.
 """
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 from collections.abc import Iterator
@@ -31,12 +33,22 @@ MIN_SHARD_BYTES = 64 * 1024
 TARGET_SHARD_BYTES = 16 * 1024 * 1024
 BASE_VIRTUAL_SHARDS = 64
 
+JSON_STREAM_INITIAL_CHUNK_BYTES = 64 * 1024
+JSON_STREAM_MAX_CHUNK_BYTES = 8 * 1024 * 1024
+
 UTF8_BOM = b"\xef\xbb\xbf"
 ASCII_WHITESPACE = frozenset(b" \t\r\n")
+JSON_WHITESPACE = frozenset(" \t\r\n")
 
 # Plain primitive tuple so Dataset.from_generator hashes gen_kwargs deterministically:
 # (file_path, start_byte, end_byte, is_json_array, max_records)
 JsonShard = tuple[str, int, int, bool, int | None]
+
+
+def _require_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return int(value)
 
 
 def _virtual_shard_count(
@@ -72,14 +84,13 @@ def _capped_jsonl_end_offset(stream, max_records: int) -> int:
     """Return the byte offset immediately after the ``max_records``-th non-empty line."""
     stream.seek(0)
     found = 0
-    first_line = True
-    while raw_line := stream.readline():
-        candidate = raw_line
-        if first_line:
-            first_line = False
-            if candidate.startswith(UTF8_BOM):
-                candidate = candidate[len(UTF8_BOM) :]
-        if candidate.strip():
+    while True:
+        line_offset = stream.tell()
+        raw_line = stream.readline()
+        if not raw_line:
+            break
+        encoding = "utf-8-sig" if line_offset == 0 else "utf-8"
+        if raw_line.decode(encoding).strip():
             found += 1
             if found == max_records:
                 return stream.tell()
@@ -101,19 +112,17 @@ def plan_json_shards(
     downstream workers never read or parse beyond the cap.
     """
     if max_records is not None:
-        if (
-            isinstance(max_records, bool)
-            or not isinstance(max_records, Integral)
-            or max_records <= 0
-        ):
-            raise ValueError(
-                f"max_records must be a positive integer or None, got {max_records!r}"
-            )
-        max_records = int(max_records)
+        max_records = _require_positive_int(max_records, "max_records")
+    min_shard_bytes = _require_positive_int(min_shard_bytes, "min_shard_bytes")
+    target_shard_bytes = _require_positive_int(target_shard_bytes, "target_shard_bytes")
+    base_virtual_shards = _require_positive_int(
+        base_virtual_shards, "base_virtual_shards"
+    )
 
     file_path = os.fspath(path)
     with open(file_path, "rb") as stream:
-        file_size = os.fstat(stream.fileno()).st_size
+        stream.seek(0, os.SEEK_END)
+        file_size = stream.tell()
         if file_size == 0:
             return []
 
@@ -150,25 +159,168 @@ def plan_json_shards(
     ]
 
 
+def _iter_json_array_records(
+    file_path: str,
+    *,
+    max_records: int | None = None,
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Stream object elements from a top-level JSON array in bounded chunks."""
+    utf8_decoder = codecs.getincrementaldecoder("utf-8-sig")()
+    json_decoder = json.JSONDecoder()
+    buffer = ""
+    pos = 0
+    eof = False
+    chunk_bytes = JSON_STREAM_INITIAL_CHUNK_BYTES
+
+    with open(file_path, "rb") as stream:
+
+        def fill() -> bool:
+            nonlocal buffer, pos, eof
+            if eof:
+                return False
+            raw = stream.read(chunk_bytes)
+            if raw:
+                decoded = utf8_decoder.decode(raw, final=False)
+                buffer = buffer[pos:] + decoded if pos else buffer + decoded
+                pos = 0
+                return True
+            tail = utf8_decoder.decode(b"", final=True)
+            buffer = buffer[pos:] + tail if pos else buffer + tail
+            pos = 0
+            eof = True
+            return bool(tail)
+
+        def skip_whitespace() -> None:
+            nonlocal pos
+            while True:
+                while pos < len(buffer) and buffer[pos] in JSON_WHITESPACE:
+                    pos += 1
+                if pos < len(buffer) or eof:
+                    return
+                fill()
+
+        skip_whitespace()
+        if pos >= len(buffer):
+            return
+        if buffer[pos] != "[":
+            raise ValueError(f"JSON data in {file_path!r} must be an array of objects")
+        pos += 1
+
+        skip_whitespace()
+        if pos >= len(buffer):
+            raise ValueError(f"invalid JSON array in {file_path!r}")
+        if buffer[pos] == "]":
+            pos += 1
+            skip_whitespace()
+            if pos < len(buffer):
+                raise ValueError(f"invalid JSON array in {file_path!r}")
+            return
+
+        index = 0
+        while True:
+            skip_whitespace()
+            if pos >= len(buffer):
+                raise ValueError(f"invalid JSON array in {file_path!r}")
+
+            chunk_bytes = JSON_STREAM_INITIAL_CHUNK_BYTES
+            while True:
+                try:
+                    record, end_pos = json_decoder.raw_decode(buffer, pos)
+                except json.JSONDecodeError as exc:
+                    if not eof:
+                        chunk_bytes = min(JSON_STREAM_MAX_CHUNK_BYTES, chunk_bytes * 2)
+                        fill()
+                        continue
+                    raise ValueError(f"invalid JSON array in {file_path!r}") from exc
+                if end_pos == len(buffer) and not eof:
+                    chunk_bytes = min(JSON_STREAM_MAX_CHUNK_BYTES, chunk_bytes * 2)
+                    fill()
+                    continue
+                pos = end_pos
+                break
+
+            index += 1
+            if not isinstance(record, dict):
+                raise ValueError(
+                    f"JSON record {index} in {file_path!r} must be an object"
+                )
+
+            skip_whitespace()
+            if pos >= len(buffer):
+                raise ValueError(f"invalid JSON array in {file_path!r}")
+            delimiter = buffer[pos]
+            if delimiter == ",":
+                pos += 1
+                yield index, record
+                if max_records is not None and index >= max_records:
+                    return
+            elif delimiter == "]":
+                pos += 1
+                skip_whitespace()
+                if pos < len(buffer):
+                    raise ValueError(f"invalid JSON array in {file_path!r}")
+                yield index, record
+                return
+            else:
+                raise ValueError(f"invalid JSON array in {file_path!r}")
+
+
+def iter_json_records(
+    path: str | os.PathLike[str],
+    *,
+    max_records: int | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Stream ``(source_label, record)`` pairs from a JSONL or JSON-array file."""
+    if max_records is not None:
+        max_records = _require_positive_int(max_records, "max_records")
+
+    file_path = os.fspath(path)
+    with open(file_path, "rb") as probe:
+        first_byte = _first_non_whitespace_byte(probe)
+    if first_byte is None:
+        return
+
+    if first_byte == ord("["):
+        for index, record in _iter_json_array_records(
+            file_path, max_records=max_records
+        ):
+            yield f"{file_path}:{index}", record
+        return
+
+    yielded = 0
+    with open(file_path, encoding="utf-8-sig") as stream:
+        for line_number, raw_line in enumerate(stream, start=1):
+            text = raw_line.strip()
+            if not text:
+                continue
+            try:
+                record = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"invalid JSON in {file_path!r} at line {line_number}"
+                ) from exc
+            if not isinstance(record, dict):
+                raise ValueError(
+                    f"JSON record in {file_path!r} at line {line_number} must be an object"
+                )
+            yield f"{file_path}:{line_number}", record
+            yielded += 1
+            if max_records is not None and yielded >= max_records:
+                return
+
+
+def peek_first_json_record(path: str | os.PathLike[str]) -> dict[str, Any] | None:
+    """Read and validate only the first JSON object in ``path`` with bounded I/O."""
+    first = next(iter_json_records(path, max_records=1), None)
+    return None if first is None else first[1]
+
+
 def iter_json_shard_records(shard: JsonShard) -> Iterator[dict[str, Any]]:
     """Yield parsed JSON object dicts owned by ``shard``."""
     file_path, start, end, is_json_array, max_records = shard
 
     if is_json_array:
-        with open(file_path, "rb") as stream:
-            try:
-                records = json.loads(stream.read().decode("utf-8-sig"))
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"invalid JSON array in {file_path!r}") from exc
-        if not isinstance(records, list):
-            raise ValueError(f"JSON data in {file_path!r} must be an array of objects")
-        if max_records is not None:
-            records = records[:max_records]
-        for index, record in enumerate(records, start=1):
-            if not isinstance(record, dict):
-                raise ValueError(
-                    f"JSON record {index} in {file_path!r} must be an object"
-                )
+        for _, record in _iter_json_array_records(file_path, max_records=max_records):
             yield record
         return
 
@@ -202,6 +354,8 @@ __all__ = [
     "JsonShard",
     "MIN_SHARD_BYTES",
     "TARGET_SHARD_BYTES",
+    "iter_json_records",
     "iter_json_shard_records",
+    "peek_first_json_record",
     "plan_json_shards",
 ]

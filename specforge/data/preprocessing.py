@@ -24,11 +24,14 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
+import threading
 import uuid
 import warnings
 from collections import Counter
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from numbers import Integral
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -102,9 +105,11 @@ def _resolve_dataset_template(
         raise TypeError("loss_mask_filter must be callable or None")
     if chat_template is None:
         raise ValueError("chat_template must be provided for all dataset types")
-    assert (
-        chat_template in TEMPLATE_REGISTRY.get_all_template_names()
-    ), f"Chat template {chat_template} not found in TEMPLATE_REGISTRY, you may need to register it first"
+    if chat_template not in TEMPLATE_REGISTRY.get_all_template_names():
+        raise ValueError(
+            f"Chat template {chat_template} not found in TEMPLATE_REGISTRY, "
+            "you may need to register it first"
+        )
     template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template)
     return template, _accepted_dataset_columns(template)
 
@@ -285,7 +290,16 @@ def _tokenize_record(
     )
 
 
+@dataclass
+class _TokenizerSlotEntry:
+    tokenizer: Any
+    refcount: int = 0
+    payload_path: Optional[str] = None
+
+
 _FORK_TOKENIZER_STORE: Dict[str, Any] = {}
+_TOKENIZER_SLOT_REGISTRY: Dict[str, _TokenizerSlotEntry] = {}
+_TOKENIZER_BIND_LOCK = threading.Lock()
 _SPAWN_TOKENIZER_ENV_PREFIX = "SPECFORGE_WORKER_TOKENIZER_"
 
 
@@ -317,52 +331,64 @@ def _tokenizer_slot_digest(
 def _bind_worker_tokenizer(
     tokenizer: PreTrainedTokenizer,
     *,
-    effective_num_proc: Optional[int],
-    cache_key: Optional[str],
-    use_disk_cache: bool,
+    slot_key: str,
+    needs_spawn_file: bool,
 ):
     """Share ``tokenizer`` with workers without embedding multi-MiB blobs in ``gen_kwargs``.
 
     On ``fork`` (or single-process execution), workers read the live instance directly
     from ``_FORK_TOKENIZER_STORE`` via copy-on-write memory. On ``spawn`` / ``forkserver``
-    with ``effective_num_proc > 1``, the tokenizer is serialized once to a temporary file
-    referenced via environment variable so ``gen_kwargs`` always carries only the
-    deterministic ``slot_key`` string—preserving identical cache fingerprints across
-    ``num_proc`` values and start methods.
+    cold misses with ``effective_num_proc > 1``, the tokenizer is serialized once to a
+    temporary file referenced via environment variable so ``gen_kwargs`` always carries
+    only the deterministic ``slot_key`` string—preserving identical cache fingerprints
+    across ``num_proc`` values and start methods while skipping ``dill.dump`` on warm
+    cache hits. Reference counting under ``_TOKENIZER_BIND_LOCK`` keeps concurrent
+    in-process callers sharing ``slot_key`` thread-safe.
     """
-    slot_key = _tokenizer_slot_digest(
-        tokenizer, cache_key=cache_key, deterministic=use_disk_cache
-    )
-    needs_spawn_file = (
-        effective_num_proc is not None
-        and effective_num_proc > 1
-        and not _uses_fork_multiprocessing()
-    )
     env_key = f"{_SPAWN_TOKENIZER_ENV_PREFIX}{slot_key}"
-    payload_path: Optional[str] = None
-    if needs_spawn_file:
-        import tempfile
-
-        import dill
-
-        fd, payload_path = tempfile.mkstemp(prefix="specforge_tok_", suffix=".dill")
+    with _TOKENIZER_BIND_LOCK:
+        entry = _TOKENIZER_SLOT_REGISTRY.get(slot_key)
+        if entry is None:
+            entry = _TokenizerSlotEntry(tokenizer=tokenizer)
+            _TOKENIZER_SLOT_REGISTRY[slot_key] = entry
+            _FORK_TOKENIZER_STORE[slot_key] = tokenizer
+        entry.refcount += 1
         try:
-            with os.fdopen(fd, "wb") as handle:
-                dill.dump(tokenizer, handle)
-        except BaseException:
-            if os.path.exists(payload_path):
-                os.unlink(payload_path)
-            raise
-        os.environ[env_key] = payload_path
+            if needs_spawn_file and entry.payload_path is None:
+                import dill
 
-    _FORK_TOKENIZER_STORE[slot_key] = tokenizer
+                fd, payload_path = tempfile.mkstemp(
+                    prefix="specforge_tok_", suffix=".dill"
+                )
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        dill.dump(tokenizer, handle)
+                except BaseException:
+                    if os.path.exists(payload_path):
+                        os.unlink(payload_path)
+                    raise
+                entry.payload_path = payload_path
+                os.environ[env_key] = payload_path
+        except BaseException:
+            entry.refcount -= 1
+            if entry.refcount == 0:
+                _TOKENIZER_SLOT_REGISTRY.pop(slot_key, None)
+                _FORK_TOKENIZER_STORE.pop(slot_key, None)
+            raise
+
     try:
         yield slot_key
     finally:
-        _FORK_TOKENIZER_STORE.pop(slot_key, None)
-        os.environ.pop(env_key, None)
-        if payload_path is not None and os.path.exists(payload_path):
-            os.unlink(payload_path)
+        with _TOKENIZER_BIND_LOCK:
+            entry.refcount -= 1
+            if entry.refcount == 0:
+                _TOKENIZER_SLOT_REGISTRY.pop(slot_key, None)
+                _FORK_TOKENIZER_STORE.pop(slot_key, None)
+                os.environ.pop(env_key, None)
+                if entry.payload_path is not None and os.path.exists(
+                    entry.payload_path
+                ):
+                    os.unlink(entry.payload_path)
 
 
 def _tokenize_json_shards_generator(
@@ -441,7 +467,35 @@ def build_eagle3_dataset_from_jsonl(
     are never materialized as an intermediate Arrow struct table, avoiding both
     PyArrow cross-chunk schema conflicts on heterogeneous ``tools`` / ``tool_calls``
     and redundant intermediate disk writes.
+
+    Per-record filtering is fused into shard generation before
+    ``Dataset.shuffle(seed=shuffle_seed)`` runs on the surviving table, matching
+    the post-filter shuffle ordering of :func:`build_eagle3_dataset`.
+
+    Args:
+        data_path: Path to a ``.jsonl`` or top-level JSON-array file.
+        tokenizer: The tokenizer to use for tokenization.
+        chat_template: Registered chat template name used for formatting and
+            assistant loss-mask span detection.
+        max_length: Maximum tokenized sequence length.
+        shuffle_seed: Optional seed applied after filtering via ``Dataset.shuffle``.
+        num_proc: Number of worker processes used across byte-range shards.
+        cache_dir: Optional directory for persistent Arrow caching (requires ``cache_key``).
+        cache_key: Optional deterministic cache key covering data fingerprint and options.
+        is_preformatted: If True, reads ready-to-tokenize ``"text"`` strings rather than
+            ShareGPT ``"conversations"`` lists.
+        train_only_last_turn: If True, supervises only the final assistant turn.
+        minimum_valid_tokens: If set, drops samples with fewer trainable tokens.
+        loss_mask_filter: Optional algorithm-owned predicate applied after truncation.
+        max_records: Optional cap on raw input records read from ``data_path``.
+
+    Returns:
+        The tokenized HuggingFace ``Dataset`` formatted as PyTorch tensors.
     """
+    from datasets import config as datasets_config
+    from datasets import is_caching_enabled
+    from datasets.io.generator import GeneratorDatasetInputStream
+
     _resolve_dataset_template(
         tokenizer, chat_template, minimum_valid_tokens, loss_mask_filter
     )
@@ -468,32 +522,71 @@ def build_eagle3_dataset_from_jsonl(
     else:
         print("dataset is not cached")
 
-    with _bind_worker_tokenizer(
+    tokenizer_slot = _tokenizer_slot_digest(
         tokenizer,
-        effective_num_proc=effective_num_proc,
         cache_key=cache_key if use_disk_cache else None,
-        use_disk_cache=use_disk_cache,
-    ) as tokenizer_slot:
-        dataset = HFDataset.from_generator(
+        deterministic=use_disk_cache,
+    )
+    gen_kwargs = {
+        "shards": shards,
+        "tokenizer_slot": tokenizer_slot,
+        "chat_template_name": chat_template,
+        "max_length": max_length,
+        "is_preformatted": bool(is_preformatted),
+        "train_only_last_turn": bool(train_only_last_turn),
+        "minimum_valid_tokens": minimum_valid_tokens,
+        "loss_mask_filter": loss_mask_filter,
+        "cache_key": cache_key if use_disk_cache else None,
+    }
+
+    with ExitStack() as stack:
+        if use_disk_cache:
+            resolved_cache_dir = os.fspath(cache_dir)
+        else:
+            # Isolate uncached builds in a disposable directory so HF datasets
+            # neither leaks Arrow tables into ~/.cache/huggingface/datasets nor
+            # serves stale cached rows after equal-length in-place file rewrites.
+            resolved_cache_dir = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="specforge_hf_gen_")
+            )
+
+        stream = GeneratorDatasetInputStream(
             generator=_tokenize_json_shards_generator,
-            gen_kwargs={
-                "shards": shards,
-                "tokenizer_slot": tokenizer_slot,
-                "chat_template_name": chat_template,
-                "max_length": max_length,
-                "is_preformatted": bool(is_preformatted),
-                "train_only_last_turn": bool(train_only_last_turn),
-                "minimum_valid_tokens": minimum_valid_tokens,
-                "loss_mask_filter": loss_mask_filter,
-                "cache_key": cache_key if use_disk_cache else None,
-            },
+            gen_kwargs=gen_kwargs,
             features=TOKENIZED_DATASET_FEATURES,
-            cache_dir=os.fspath(cache_dir) if use_disk_cache else None,
+            cache_dir=resolved_cache_dir,
             keep_in_memory=not use_disk_cache,
             num_proc=effective_num_proc,
         )
-    if shuffle_seed is not None and len(dataset) > 1:
-        dataset = dataset.shuffle(seed=shuffle_seed)
+        warm_cache_hit = (
+            use_disk_cache
+            and is_caching_enabled()
+            and os.path.isfile(
+                os.path.join(
+                    stream.builder.cache_dir, datasets_config.DATASET_INFO_FILENAME
+                )
+            )
+        )
+        needs_spawn_file = (
+            not warm_cache_hit
+            and effective_num_proc is not None
+            and effective_num_proc > 1
+            and not _uses_fork_multiprocessing()
+        )
+        stack.enter_context(
+            _bind_worker_tokenizer(
+                tokenizer,
+                slot_key=tokenizer_slot,
+                needs_spawn_file=needs_spawn_file,
+            )
+        )
+        dataset = stream.read()
+        if shuffle_seed is not None and len(dataset) > 1:
+            dataset = dataset.shuffle(
+                seed=shuffle_seed,
+                keep_in_memory=not use_disk_cache,
+            )
+
     dataset.set_format(type="torch")
     return dataset
 
@@ -513,14 +606,39 @@ def build_eagle3_dataset(
     loss_mask_filter: Optional[Callable[[Sequence[int]], bool]] = None,
 ) -> HFDataset:
     """
-    build eagle3 dataset from an in-memory or pre-loaded HuggingFace Dataset.
+    Build eagle3 dataset from an in-memory or pre-loaded HuggingFace Dataset.
+
+    Args:
+        dataset: HF dataset to process.
+        tokenizer: The tokenizer to use for tokenization.
+        chat_template: The chat template to use for formatting conversations.
+                        This includes the system prompt and user/assistant tokens
+                        required to delineate different parts of the conversation
+                        for loss mask generation.
+        max_length: The maximum length of the tokenized input.
+        shuffle_seed: The seed for shuffling the dataset.
+        num_proc: The number of processes to use for multiprocessing.
+        cache_dir: The directory to use for caching the processed dataset.
+        cache_key: The key to use for caching the processed dataset.
+        is_preformatted: Whether the dataset contains preformatted text of the conversation
+                        (e.g. includes system prompt, user and assistant start and end tokens)
+                        and doesn't need to have the chat template applied.
+                        Note that the chat_template still needs to be specified to determine
+                        the assistant spans for loss mask generation.
+                        If True, expects "text" column with ready-to-train text.
+                        If False, expects "conversations" column with ShareGPT format.
+        train_only_last_turn: If True, only the last assistant turn contributes to the loss.
+                             Useful for thinking models where history may not contain thoughts.
+        minimum_valid_tokens: If set, drops samples with fewer trainable tokens.
+        loss_mask_filter: Optional algorithm-owned predicate applied after
+                          tokenization and truncation.
+
+    Returns:
+        The processed HF dataset.
     """
     template, accepted_columns = _resolve_dataset_template(
         tokenizer, chat_template, minimum_valid_tokens, loss_mask_filter
     )
-
-    if shuffle_seed is not None:
-        dataset = dataset.shuffle(seed=shuffle_seed)
     original_cols = dataset.column_names
 
     def preprocess_function(examples):
@@ -627,6 +745,12 @@ def build_eagle3_dataset(
         )
         print(
             f"Filtered dataset by loss-mask eligibility: {before_filter} -> {len(dataset)}"
+        )
+
+    if shuffle_seed is not None and len(dataset) > 1:
+        dataset = dataset.shuffle(
+            seed=shuffle_seed,
+            keep_in_memory=not use_disk_cache,
         )
 
     dataset.set_format(type="torch")

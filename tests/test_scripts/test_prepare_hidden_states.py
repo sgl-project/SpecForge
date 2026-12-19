@@ -614,6 +614,149 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
                 script._resolve_shared_data_fingerprint("missing.jsonl")
             fp_mock.assert_not_called()
 
+    def test_persisted_ckpt_preserves_int64_loss_mask_for_resumed_offline_validation(
+        self,
+    ):
+        import json
+        from contextlib import contextmanager
+
+        import scripts.prepare_hidden_states as script
+        from specforge.data.preprocessing import build_eagle3_dataset_from_jsonl
+        from specforge.runtime.data_plane.feature_dataloader import FeatureDataLoader
+        from specforge.runtime.data_plane.feature_store import LocalFeatureStore
+        from specforge.runtime.data_plane.offline_reader import OfflineManifestReader
+        from specforge.training.canonical_data import build_collator, build_normalizer
+
+        tokenizer = self._tokenizer()
+        with tempfile.TemporaryDirectory() as root:
+            data_path = Path(root) / "resume.jsonl"
+            output_dir = Path(root) / "out"
+            rows = [
+                {
+                    "conversations": [
+                        {"role": "user", "content": "Q1"},
+                        {"role": "assistant", "content": "Answer one"},
+                    ]
+                },
+                {
+                    "conversations": [
+                        {"role": "user", "content": "Q2"},
+                        {"role": "assistant", "content": "Answer two"},
+                    ]
+                },
+            ]
+            data_path.write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+
+            ds = build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=64,
+                shuffle_seed=None,
+                num_proc=1,
+            )
+            self.assertEqual(ds.features["loss_mask"].feature.feature.dtype, "int8")
+            direct = script._capture_input(
+                {
+                    "input_ids": torch.tensor([11, 12], dtype=torch.int32),
+                    "attention_mask": torch.tensor([1, 1], dtype=torch.int8),
+                    "loss_mask": torch.tensor([0, 1], dtype=torch.int8),
+                }
+            )
+            self.assertEqual(direct["input_ids"].dtype, torch.long)
+            self.assertEqual(direct["loss_mask"].dtype, torch.long)
+
+            # Simulate an existing pre-PR checkpoint with int64 loss_mask at index 0.
+            seq_len_0 = int(ds[0]["input_ids"].numel())
+            preexisting = output_dir / "rows_0-2000" / "data_0.ckpt"
+            preexisting.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "input_ids": torch.ones(seq_len_0, dtype=torch.long),
+                    "loss_mask": torch.ones(seq_len_0, dtype=torch.long),
+                    "hidden_state": torch.zeros(1, seq_len_0, 8, dtype=torch.float32),
+                    "aux_hidden_state": torch.zeros(
+                        1, seq_len_0, 24, dtype=torch.float32
+                    ),
+                },
+                preexisting,
+            )
+
+            class FakeCaptureClient:
+                @contextmanager
+                def capture_rows(self, token_rows, sample_ids=None):
+                    yield [
+                        {
+                            "aux_hidden_states": torch.zeros(
+                                1, len(ids), 24, dtype=torch.float32
+                            ),
+                            "last_hidden_states": torch.zeros(
+                                1, len(ids), 8, dtype=torch.float32
+                            ),
+                        }
+                        for ids in token_rows
+                    ]
+
+            data_loader = torch.utils.data.DataLoader(
+                ds, batch_size=2, shuffle=False, collate_fn=script._collate_rows
+            )
+            with script.HiddenStatesGenerator(
+                FakeCaptureClient(), num_io_threads=1
+            ) as gen:
+                gen.generate(data_loader, output_path=str(output_dir), start_idx=0)
+
+            resumed_ckpt = output_dir / "rows_0-2000" / "data_1.ckpt"
+            self.assertTrue(resumed_ckpt.is_file())
+            saved = torch.load(resumed_ckpt, weights_only=True)
+            self.assertEqual(saved["input_ids"].dtype, torch.long)
+            self.assertEqual(saved["loss_mask"].dtype, torch.long)
+
+            # Strict offline feature validation across mixed pre-PR + post-PR batch.
+            reader = OfflineManifestReader(
+                str(output_dir), strategy="eagle3", validate_files=True
+            )
+            refs = reader.read()
+            self.assertEqual(len(refs), 2)
+            keys = ("input_ids", "loss_mask", "hidden_state", "aux_hidden_state")
+            loader = FeatureDataLoader(
+                LocalFeatureStore(),
+                refs=refs,
+                strategy="eagle3",
+                batch_size=2,
+                per_sample_transform=build_normalizer(64, keys=keys),
+                collate_fn=build_collator(keys=keys),
+            )
+            batches = list(loader)
+            self.assertEqual(len(batches), 1)
+            self.assertEqual(batches[0].tensors["loss_mask"].dtype, torch.long)
+
+    def test_rejects_non_positive_num_samples(self):
+        import scripts.prepare_hidden_states as script
+
+        for bad in ("0", "-3"):
+            with (
+                mock.patch(
+                    "sys.argv",
+                    [
+                        "prepare_hidden_states.py",
+                        "--target-model-path",
+                        "target",
+                        "--draft",
+                        "qwen3-8b-eagle3",
+                        "--data-path",
+                        "train.jsonl",
+                        "--server-urls",
+                        "http://127.0.0.1:30000",
+                        "--num-samples",
+                        bad,
+                    ],
+                ),
+                self.assertRaises(SystemExit),
+            ):
+                script.parse_args()
+
 
 if __name__ == "__main__":
     unittest.main()

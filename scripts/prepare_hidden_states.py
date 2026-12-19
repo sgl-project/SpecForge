@@ -177,6 +177,8 @@ def parse_args():
     for name in ("batch_size", "io_queue_size", "file_group_size", "capture_timeout"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.num_samples is not None and args.num_samples <= 0:
+        parser.error("--num-samples must be positive")
     if args.config:
         from specforge.config.schema import load_config
 
@@ -455,7 +457,10 @@ def _capture_input(row):
         raise ValueError(
             "offline capture requires a nonempty prompt with right padding only"
         )
-    return {"input_ids": ids[:length].clone(), "loss_mask": loss[:length].clone()}
+    return {
+        "input_ids": ids[:length].to(dtype=torch.long).clone(),
+        "loss_mask": loss[:length].to(dtype=torch.long).clone(),
+    }
 
 
 class HiddenStatesGenerator:
@@ -608,6 +613,8 @@ class HiddenStatesGenerator:
 
 def main():
     args = parse_args()
+    if args.num_samples is not None and args.num_samples <= 0:
+        raise ValueError("--num-samples must be positive")
     if args.num_io_threads is None:
         cpu_cores = os.cpu_count() or 1
         args.num_io_threads = max(1, cpu_cores)

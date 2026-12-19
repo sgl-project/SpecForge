@@ -457,6 +457,136 @@ class TestPreparePromptTasks(unittest.TestCase):
                     num_proc=1,
                 )
 
+    def test_utf8_bom_and_bounded_json_array_warm_cache_startup(self):
+        from specforge.data.cache import (
+            data_file_fingerprint,
+            tokenized_dataset_cache_key,
+        )
+        from tests.test_data.test_jsonl_sharding import _make_word_tokenizer
+
+        tokenizer = _make_word_tokenizer()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # 1. Pre-tokenized UTF-8 BOM JSONL
+            bom_pre = os.path.join(tmp_dir, "bom_pre.jsonl")
+            with open(bom_pre, "wb") as stream:
+                stream.write(
+                    b"\xef\xbb\xbf"
+                    + json.dumps({"input_ids": [1, 2], "loss_mask": [0, 1]}).encode(
+                        "utf-8"
+                    )
+                    + b"\n"
+                )
+            pre_tasks = prepare_prompt_tasks(
+                bom_pre,
+                tokenizer=None,
+                chat_template=None,
+                max_length=8,
+                is_preformatted=False,
+                train_only_last_turn=False,
+                cache_dir=None,
+                cache_key=None,
+                num_proc=1,
+            )
+            self.assertEqual(len(pre_tasks), 1)
+
+            # 2. Multi-chunk UTF-8 BOM top-level JSON array of raw conversations:
+            # warm cache hit must peek only the first chunk without full-file json.load.
+            bom_arr = os.path.join(tmp_dir, "bom_raw_array.json")
+            cache_dir = os.path.join(tmp_dir, "cache")
+            raw_items = [
+                {
+                    "conversations": [
+                        {"role": "user", "content": "hello"},
+                        {"role": "assistant", "content": "world ok"},
+                    ],
+                    "pad": "x" * 2048,
+                }
+                for _ in range(160)
+            ]
+            with open(bom_arr, "wb") as stream:
+                stream.write(
+                    b"\xef\xbb\xbf" + json.dumps(raw_items, indent=2).encode("utf-8")
+                )
+            file_size = os.path.getsize(bom_arr)
+            self.assertGreater(file_size, 256 * 1024)
+
+            cache_key = tokenized_dataset_cache_key(
+                data_path=bom_arr,
+                file_fingerprint=data_file_fingerprint(bom_arr),
+                target_model_path="test/model",
+                chat_template="qwen",
+                tokenizer=tokenizer,
+                max_length=32,
+            )
+            cold = prepare_prompt_tasks(
+                bom_arr,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=32,
+                is_preformatted=False,
+                train_only_last_turn=False,
+                cache_dir=cache_dir,
+                cache_key=cache_key,
+                num_proc=1,
+            )
+            self.assertEqual(len(cold), 160)
+
+            bytes_read = 0
+            real_open = open
+
+            class CountingReader:
+                def __init__(self, wrapped):
+                    self._wrapped = wrapped
+
+                def read(self, size=-1):
+                    nonlocal bytes_read
+                    data = self._wrapped.read(size)
+                    bytes_read += len(data)
+                    return data
+
+                def __getattr__(self, name):
+                    return getattr(self._wrapped, name)
+
+                def __enter__(self):
+                    self._wrapped.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._wrapped.__exit__(*exc)
+
+            def tracking_open(file, *args, **kwargs):
+                handle = real_open(file, *args, **kwargs)
+                if os.fspath(file) == bom_arr:
+                    return CountingReader(handle)
+                return handle
+
+            real_json_load = json.load
+
+            def guarded_json_load(fp, *args, **kwargs):
+                if getattr(fp, "name", None) == bom_arr:
+                    raise AssertionError("warm startup must not json.load data file")
+                return real_json_load(fp, *args, **kwargs)
+
+            with (
+                patch("builtins.open", side_effect=tracking_open),
+                patch("json.load", side_effect=guarded_json_load),
+            ):
+                warm = prepare_prompt_tasks(
+                    bom_arr,
+                    tokenizer=tokenizer,
+                    chat_template="qwen",
+                    max_length=32,
+                    is_preformatted=False,
+                    train_only_last_turn=False,
+                    cache_dir=cache_dir,
+                    cache_key=cache_key,
+                    num_proc=1,
+                )
+            self.assertEqual(len(warm), 160)
+            # Two 4 KiB header probes + one 64 KiB streaming chunk << full >350 KiB file.
+            self.assertLessEqual(bytes_read, 80 * 1024)
+            self.assertLess(bytes_read, file_size // 3)
+
 
 if __name__ == "__main__":
     unittest.main()
