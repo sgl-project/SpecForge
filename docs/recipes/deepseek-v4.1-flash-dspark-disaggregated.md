@@ -82,7 +82,7 @@ python scripts/regenerate_train_data.py \
   --server-address localhost:31000 \
   --concurrency 192 --max-tokens 16384 --temperature 1.0 --reasoning save \
   --input-file-path prompts.jsonl \
-  --output-path cache/dataset/deepseek-v4.1-flash-thinking-regen \
+  --output-file-path cache/dataset/deepseek-v4.1-flash-thinking-regen.jsonl \
   --resume
 ```
 

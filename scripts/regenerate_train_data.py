@@ -1,9 +1,9 @@
 """
 Regenerate assistant turns in a JSONL dataset using one or more SGLang servers.
 
-Use a separate output directory for each dataset. The script writes successful
-rows to <input_stem>_regenerated.jsonl and routes other rows to error.jsonl or
-skipped.jsonl. One checkpoint.sqlite3 database holds results awaiting earlier rows.
+For an output path of train.jsonl, errors and skipped rows go to train_error.jsonl
+and train_skipped.jsonl. The sibling train_checkpoint.sqlite3 database holds
+completed results awaiting earlier rows.
 
 Resume with the same input order and generation settings. Checkpoints identify
 rows by zero-based line number. A fresh run overwrites the outputs and clears
@@ -32,7 +32,7 @@ python scripts/regenerate_train_data.py \
     --server-address localhost:30000 localhost:30010 localhost:30020 localhost:30030 localhost:30040 localhost:30050 localhost:30060 localhost:30070 \
     --temperature 0.8 \
     --input-file-path /data/jiapingW/pr/SpecForge/cache/dataset/opc_train_first_turn.jsonl \
-    --output-path ./cache/dataset \
+    --output-file-path ./cache/dataset/opc_train_regen_first_turn.jsonl \
     --resume \
     --reasoning save
 """
@@ -83,14 +83,16 @@ def set_skipped(data: Any, error: str) -> Dict[str, Any]:
     return data
 
 
-def resolve_output_paths(source: Path, directory: Path):
-    """Create the directory and check the result, error, skipped, and checkpoint paths for conflicts."""
-    directory.mkdir(parents=True, exist_ok=True)
+def resolve_output_paths(source: Path, output: Path):
+    """Derive sibling files from the output stem and check for path conflicts."""
+    if output.suffix != ".jsonl":
+        raise ValueError(f"--output-file-path must end with '.jsonl', got {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
     paths = (
-        directory / f"{source.stem}_regenerated.jsonl",
-        directory / "error.jsonl",
-        directory / "skipped.jsonl",
-        directory / "checkpoint.sqlite3",
+        output,
+        output.with_name(f"{output.stem}_error.jsonl"),
+        output.with_name(f"{output.stem}_skipped.jsonl"),
+        output.with_name(f"{output.stem}_checkpoint.sqlite3"),
     )
 
     # samefile detects hard links, while resolve also handles symlinks to
@@ -100,7 +102,7 @@ def resolve_output_paths(source: Path, directory: Path):
         if path.exists() and path.samefile(src_path):
             raise ValueError(
                 f"Cannot write output '{path}' because it points to the same file "
-                f"as source '{src_path}'. Choose a different --output-path."
+                f"as source '{src_path}'. Choose a different --output-file-path."
             )
         for other in paths[:index]:
             if path.resolve() == other.resolve() or (
@@ -108,7 +110,7 @@ def resolve_output_paths(source: Path, directory: Path):
             ):
                 raise ValueError(
                     f"Cannot write output '{path}' because it points to the same file "
-                    f"as another output '{other}'. Choose a different --output-path."
+                    f"as another output '{other}'. Choose a different --output-file-path."
                 )
     return paths
 
@@ -200,10 +202,10 @@ def parse_arguments():
         "--input-file-path", type=Path, required=True, help="Path to the input file"
     )
     data_group.add_argument(
-        "--output-path",
+        "--output-file-path",
         type=Path,
         required=True,
-        help="Output directory for one dataset and its SQLite checkpoint",
+        help="Path to the regenerated .jsonl file",
     )
     data_group.add_argument(
         "--num-samples",
@@ -606,7 +608,7 @@ def main():
     if args.repetition_penalty is not None and args.repetition_penalty <= 0:
         raise ValueError("Repetition penalty must be greater than 0 (1.0 = none)")
 
-    paths = resolve_output_paths(args.input_file_path, args.output_path)
+    paths = resolve_output_paths(args.input_file_path, args.output_file_path)
     output_file_path, error_file_path, skipped_file_path, checkpoint = paths
 
     print(f"Configuration:")

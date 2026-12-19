@@ -38,7 +38,7 @@ class TestValidateRegeneratedData(TestCase):
             root = Path(tmpdir)
             source = root / "input.jsonl"
             output = root / "input_regenerated.jsonl"
-            staged = root / "checkpoint.sqlite3"
+            staged = root / "input_regenerated_checkpoint.sqlite3"
             rows = [make_row(str(i)) for i in range(14)]
             source.write_text("".join(json.dumps(row) + "\n" for row in rows))
             output.write_text(json.dumps(rows[0]) + "\n")
@@ -77,8 +77,8 @@ class TestValidateRegeneratedData(TestCase):
                 "1",
                 "--input-file-path",
                 str(source),
-                "--output-path",
-                str(root),
+                "--output-file-path",
+                str(output),
                 "--resume",
             ]
             with (
@@ -226,7 +226,7 @@ class TestRegenerationGuards(TestCase):
             "Qwen/Qwen3-8B",
             "--input-file-path",
             "in.jsonl",
-            "--output-path",
+            "--output-file-path",
             "out.jsonl",
         ]
         messages = [{"role": "user", "content": "question"}]
@@ -250,7 +250,7 @@ class TestRegenerationGuards(TestCase):
             "Qwen/Qwen3-8B",
             "--input-file-path",
             "in.jsonl",
-            "--output-path",
+            "--output-file-path",
             "out.jsonl",
             "--repetition-penalty",
             "0",
@@ -448,8 +448,8 @@ class TestRegenerationGuards(TestCase):
                 "localhost:30000",
                 "--input-file-path",
                 str(input_path),
-                "--output-path",
-                str(output_path.parent),
+                "--output-file-path",
+                str(output_path),
                 "--num-samples",
                 "2",
                 "--concurrency",
@@ -461,7 +461,7 @@ class TestRegenerationGuards(TestCase):
             ):
                 regenerate_main()
 
-            skipped_path = output_path.with_name("skipped.jsonl")
+            skipped_path = output_path.with_name(output_path.stem + "_skipped.jsonl")
             self.assertEqual(submitted, 2)
             self.assertEqual(len(output_path.read_text().splitlines()), 2)
             self.assertEqual(len(skipped_path.read_text().splitlines()), 1)
@@ -528,8 +528,8 @@ class TestRegenerationGuards(TestCase):
                 "localhost:30000",
                 "--input-file-path",
                 str(input_path),
-                "--output-path",
-                str(output_path.parent),
+                "--output-file-path",
+                str(output_path),
                 "--concurrency",
                 "2",
             ]
@@ -544,7 +544,9 @@ class TestRegenerationGuards(TestCase):
                 finally:
                     first_row_released.set()
 
-                skipped_path = output_path.with_name("skipped.jsonl")
+                skipped_path = output_path.with_name(
+                    output_path.stem + "_skipped.jsonl"
+                )
                 # Invalid row 2 must not be written ahead of in-flight row 0.
                 self.assertEqual(skipped_path.read_text().splitlines(), [])
 
@@ -584,7 +586,7 @@ class TestRegenerationGuards(TestCase):
             "localhost:30000",
             "--input-file-path",
             str(input_path),
-            "--output-path",
+            "--output-file-path",
             str(output_path),
             "--concurrency",
             "1",
@@ -622,23 +624,31 @@ class TestRegenerationGuards(TestCase):
             source = Path(tmpdir) / "train.v1.jsonl"
             self._write_rows(source, ["0"])
             directory = Path(tmpdir) / "runs" / "new"
-            self._run_regeneration(source, directory)
-            self.assertEqual(self._ids(directory / "train.v1_regenerated.jsonl"), ["0"])
-            self.assertTrue((directory / "checkpoint.sqlite3").exists())
+            self._run_regeneration(source, directory / "result.v2.jsonl")
+            self.assertEqual(self._ids(directory / "result.v2.jsonl"), ["0"])
+            self.assertTrue((directory / "result.v2_checkpoint.sqlite3").exists())
+
+    def test_rejects_output_without_jsonl_suffix(self):
+        with TemporaryDirectory() as tmpdir:
+            input_path = Path(tmpdir) / "input.jsonl"
+            self._write_rows(input_path, ["0"])
+            for name in ("regen.json", "qwen3.6-27b-regen", ".jsonl"):
+                with self.assertRaisesRegex(ValueError, "must end with '.jsonl'"):
+                    self._run_regeneration(input_path, Path(tmpdir) / name)
 
     def test_jsonl_in_a_directory_name_keeps_logs_next_to_the_output(self):
         with TemporaryDirectory() as tmpdir:
             input_path = Path(tmpdir) / "input.jsonl"
             run_dir = Path(tmpdir) / "sharegpt.jsonl.runs"
             run_dir.mkdir()
-            output_path = run_dir / "input_regenerated.jsonl"
+            output_path = run_dir / "regen.jsonl"
             self._write_rows(input_path, ["0", "skip", "error"])
 
-            self._run_regeneration(input_path, run_dir)
+            self._run_regeneration(input_path, output_path)
 
             self.assertEqual(self._ids(output_path), ["0"])
-            self.assertEqual(self._ids(run_dir / "error.jsonl"), ["error"])
-            self.assertEqual(self._ids(run_dir / "skipped.jsonl"), ["skip"])
+            self.assertEqual(self._ids(run_dir / "regen_error.jsonl"), ["error"])
+            self.assertEqual(self._ids(run_dir / "regen_skipped.jsonl"), ["skip"])
 
     def test_refuses_to_write_over_the_input_file(self):
         with TemporaryDirectory() as tmpdir:
@@ -649,7 +659,7 @@ class TestRegenerationGuards(TestCase):
             alias = Path(tmpdir) / "data_error_regenerated.jsonl"
             alias.symlink_to(input_path)
             with self.assertRaisesRegex(ValueError, "same file as source") as error:
-                self._run_regeneration(input_path, Path(tmpdir))
+                self._run_regeneration(input_path, alias)
             self.assertIn(str(alias), str(error.exception))
             self.assertIn(str(input_path), str(error.exception))
             self.assertEqual(input_path.read_text(encoding="utf-8"), original)
@@ -659,11 +669,13 @@ class TestRegenerationGuards(TestCase):
             directory = Path(tmpdir)
             source = directory / "train.jsonl"
             self._write_rows(source, ["0"])
-            (directory / "skipped.jsonl").symlink_to(directory / "error.jsonl")
+            (directory / "result.v2_skipped.jsonl").symlink_to(
+                directory / "result.v2_error.jsonl"
+            )
             with self.assertRaisesRegex(
                 ValueError, "same file as another output"
             ) as error:
-                self._run_regeneration(source, directory)
+                self._run_regeneration(source, directory / "result.v2.jsonl")
             self.assertIn("skipped.jsonl", str(error.exception))
             self.assertIn("error.jsonl", str(error.exception))
 
@@ -684,7 +696,7 @@ if args and args[0].endswith("regenerate_train_data.py"):
         return args[args.index(flag) + 1]
 
     input_path = Path(value("--input-file-path"))
-    output_path = Path(value("--output-path")) / "input_regenerated.jsonl"
+    output_path = Path(value("--output-file-path"))
     rows = [json.loads(line) for line in input_path.read_text().splitlines() if line]
     error_rows = int(os.environ.get("FAKE_ERROR_ROWS", "0"))
     drop_rows = int(os.environ.get("FAKE_DROP_ROWS", "0"))
@@ -705,10 +717,10 @@ if args and args[0].endswith("regenerate_train_data.py"):
             ],
         }}) + "\\n" for row in successes
     ))
-    output_path.with_name("error.jsonl").write_text(
+    output_path.with_name(output_path.stem + "_error.jsonl").write_text(
         "".join(json.dumps({{"status": "error"}}) + "\\n" for _ in rows[:error_rows])
     )
-    output_path.with_name("skipped.jsonl").write_text("")
+    output_path.with_name(output_path.stem + "_skipped.jsonl").write_text("")
     Path(os.environ["CAPTURE_ARGS"]).write_text(json.dumps(args))
     raise SystemExit(0)
 
@@ -751,7 +763,7 @@ os.execv(sys.executable, [sys.executable, *args])
             "MODEL_PROFILE": model_profile,
             "PYTHON": str(self._make_fake_python(directory)),
             "INPUT_FILE": str(input_path),
-            "OUTPUT_PATH": str(directory),
+            "OUTPUT_FILE": str(output_path),
             "CAPTURE_ARGS": str(capture_path),
             "FAKE_ERROR_ROWS": str(error_rows),
             "FAKE_DROP_ROWS": str(drop_rows),

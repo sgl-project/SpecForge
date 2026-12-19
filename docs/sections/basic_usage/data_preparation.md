@@ -85,10 +85,10 @@ python scripts/regenerate_train_data.py \
     --server-address localhost:30000 \
     --temperature 0.8 \
     --input-file-path ./cache/dataset/sharegpt_train.jsonl \
-    --output-path ./cache/dataset
+    --output-file-path ./cache/dataset/sharegpt_train_regen.jsonl
 ```
 
-Use a separate output directory for each dataset because the logs and checkpoint have fixed names. The script creates the output directory and writes `sharegpt_train_regenerated.jsonl` there. A single `checkpoint.sqlite3` database holds completed rows waiting for earlier requests. Use `--resume` with the same input and settings to reuse these rows. A fresh run overwrites the corresponding outputs and clears pending rows.
+For an output file named `train.jsonl`, the script writes `train_error.jsonl`, `train_skipped.jsonl`, and `train_checkpoint.sqlite3` in the same directory. Use `--resume` with the same input order, generation settings, and output filename to reuse pending results. A fresh run overwrites these outputs and clears the checkpoint.
 
 For reasoning models, add `--reasoning save` to store `reasoning_content` in the regenerated dataset (forwarding `chat_template_kwargs={"enable_thinking": true, "thinking": true}`). To use a reasoning model with thinking disabled, add `--reasoning disable`, which forwards `chat_template_kwargs={"enable_thinking": false, "thinking": false}` to the SGLang server and does not save `reasoning_content`.
 
@@ -143,7 +143,7 @@ the SpecForge repository root:
 ```bash
 MODEL_PROFILE=qwen3-8b \
 INPUT_FILE=./cache/dataset/sharegpt_train.jsonl \
-OUTPUT_PATH=./cache/dataset/sharegpt_train_regen_qwen3_8b_temperature0_non_reasoning \
+OUTPUT_FILE=./cache/dataset/sharegpt_train_regen_qwen3_8b_temperature0_non_reasoning.jsonl \
 SERVER_ADDRESSES="localhost:30000" \
 bash examples/data_regeneration/run_qwen_sharegpt_regeneration.sh
 ```
@@ -172,7 +172,7 @@ After `curl --fail http://127.0.0.1:30000/health` succeeds, run:
 ```bash
 MODEL_PROFILE=qwen3.6-27b \
 INPUT_FILE=./cache/dataset/sharegpt_train.jsonl \
-OUTPUT_PATH=./cache/dataset/sharegpt_train_regen_qwen3.6-27b_temperature0_reasoning \
+OUTPUT_FILE=./cache/dataset/sharegpt_train_regen_qwen3.6-27b_temperature0_reasoning.jsonl \
 SERVER_ADDRESSES="localhost:30000" \
 bash examples/data_regeneration/run_qwen_sharegpt_regeneration.sh
 ```
@@ -185,14 +185,14 @@ server context.
 `INPUT_FILE` may point to another dataset without changing the recipe as long
 as it is JSONL in the conversation format documented below, with a non-empty
 string `id` and alternating `user`/`assistant` messages. Always choose a fresh
-`OUTPUT_PATH`: the recipe deliberately refuses to overwrite or resume an
+`OUTPUT_FILE`: the recipe deliberately refuses to overwrite or resume an
 existing run.
 
-For an output such as `dataset_regenerated.jsonl`, the recipe produces:
+For an output such as `dataset_regen.jsonl`, the recipe produces:
 
-- `dataset_regenerated.jsonl`: successful regenerated training rows;
-- `error.jsonl`: request or generation errors;
-- `skipped.jsonl`: schema-invalid inputs and outputs excluded by the
+- `dataset_regen.jsonl`: successful regenerated training rows;
+- `dataset_regen_error.jsonl`: request or generation errors;
+- `dataset_regen_skipped.jsonl`: schema-invalid inputs and outputs excluded by the
   selected reasoning contract.
 
 The run passes accounting only when

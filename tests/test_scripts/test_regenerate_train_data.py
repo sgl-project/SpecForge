@@ -48,7 +48,7 @@ class TestRegenerateTrainData(unittest.TestCase):
     --server-address localhost:{port} \
     --temperature 0.8 \
     --input-file-path ./cache/dataset/sharegpt_train.jsonl \
-    --output-path ./cache/dataset \
+    --output-file-path ./cache/dataset/sharegpt_train_regen.jsonl \
     --num-samples 10
         """,
                 disable_proxy=True,
@@ -57,7 +57,7 @@ class TestRegenerateTrainData(unittest.TestCase):
             regeneration_process.wait()
             self.assertEqual(regeneration_process.returncode, 0)
             self.assertTrue(
-                CACHE_DIR.joinpath("dataset", "sharegpt_train_regenerated.jsonl").exists()
+                CACHE_DIR.joinpath("dataset", "sharegpt_train_regen.jsonl").exists()
             )
         finally:
             terminate_process_trees(sglang_process, grace_s=30)
