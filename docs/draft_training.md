@@ -465,9 +465,9 @@ Thus requesting chunking does not promise bounded loss memory for those paths.
 
 `model.use_fused_conv` selects the Triton kernel of the grouped convolution.
 Unset (auto) uses it when the draft has grouped convolutions and all of them
-support it: CUDA/ROCm FP16/BF16/FP32 weights, a power-of-two group size up to
-1024, and Triton installed. `true` fails during setup without a grouped
-convolution or where the kernel cannot run; `false` keeps the eager one.
+support it: CUDA/ROCm/Ascend NPU FP16/BF16/FP32 weights, a power-of-two group
+size up to 1024, and Triton installed. `true` fails during setup without a
+grouped convolution or where the kernel cannot run; `false` keeps the eager one.
 Incompatible runtime input dtypes and compiled execution raise while the kernel
 is selected. The selected path is logged during setup and recorded for resume.
 

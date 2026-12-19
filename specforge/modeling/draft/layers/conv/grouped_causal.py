@@ -87,13 +87,13 @@ class GroupedCausalConv(nn.Module):
             if torch.compiler.is_compiling():
                 raise ValueError("use_fused_conv does not support torch.compile")
             if (
-                not hidden.is_cuda
+                hidden.device.type not in ("cuda", "npu")
                 or hidden.dtype not in (torch.float16, torch.bfloat16, torch.float32)
                 or hidden.dtype != delta.dtype
                 or hidden.dtype != self.base_kernel.dtype
             ):
                 raise ValueError(
-                    "use_fused_conv requires matching CUDA/ROCm FP16/BF16/FP32 inputs and weights"
+                    "use_fused_conv requires matching CUDA/ROCm/Ascend NPU FP16/BF16/FP32 inputs and weights"
                 )
             from .triton import dflash2_grouped_conv_fused
 
