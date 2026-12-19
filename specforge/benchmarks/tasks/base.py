@@ -8,10 +8,10 @@
 #     http://www.apache.org/licenses/LICENSE-2.0
 """Task contract and registry for ``specforge benchmark``.
 
-A *task* pairs a dataset with a prompt format and, optionally, a scorer.  Adding
-one means subclassing :class:`BenchmarkTask`, implementing :meth:`load`, and
-decorating the class with ``@TASKS.register``.  The runner handles requests,
-timing, concurrency, and metrics; tasks never talk to the server.
+A *task* pairs a dataset with a prompt format.  Adding one means subclassing
+:class:`BenchmarkTask`, implementing :meth:`load`, and decorating the class
+with ``@TASKS.register``.  The runner handles requests, timing, concurrency,
+and speculative-decoding telemetry; tasks never talk to the server.
 """
 
 from __future__ import annotations
@@ -34,9 +34,9 @@ from typing import (
 
 @dataclass
 class Sample:
-    """One conversation to run: user turns (or message prefixes) plus optional label."""
+    """One conversation workload to run: user turns or pre-built message prefixes."""
 
-    #: User messages for interactive multi-turn generation.
+    #: User messages for interactive single-turn or multi-turn generation.
     turns: List[str] = field(default_factory=list)
     #: Optional per-sample system prompt; overrides ``BenchmarkTask.system_prompt``.
     system_prompt: Optional[str] = None
@@ -44,9 +44,6 @@ class Sample:
     #: for recorded multi-turn / tool-use conversations where prior assistant and
     #: tool turns come from the dataset rather than live replies.
     request_messages: Optional[List[List[Dict[str, Any]]]] = None
-    #: Ground truth passed back to :meth:`BenchmarkTask.score`; ``None`` when
-    #: the task is not scored.
-    label: Any = None
     #: Local image path for multimodal tasks (paired with ``{"type": "image"}``
     #: content parts in ``request_messages``).
     image: Optional[str] = None
@@ -69,7 +66,7 @@ class Sample:
 
 
 class BenchmarkTask(ABC):
-    """A dataset, a prompt format, and an optional scorer.
+    """A dataset and a prompt format for serving throughput and acceptance benchmarks.
 
     Class attributes describe the task; subclasses override the ones that
     differ from the defaults.
@@ -91,7 +88,7 @@ class BenchmarkTask(ABC):
     #: Whether a local ``path`` argument is accepted (e.g. file-backed tasks).
     supports_path: ClassVar[bool] = False
     #: Allowed keys in ``options``.  Subclasses that accept task-specific
-    #: options declare their supported keys here so typos fail fast.
+    #: options declare their supported option names here.
     valid_options: ClassVar[FrozenSet[str]] = frozenset()
 
     def __init__(
@@ -129,14 +126,6 @@ class BenchmarkTask(ABC):
         per-row preparation stop early when ``num_samples`` is set.
         """
 
-    def score(self, output: str, label: Any) -> Optional[bool]:
-        """Return whether the final-turn output is correct.
-
-        ``None`` marks the sample as unscored; a task that never scores keeps
-        the default.
-        """
-        return None
-
     def cleanup(self) -> None:
         """Release resources created by :meth:`load` (temp files, caches)."""
 
@@ -152,11 +141,6 @@ class BenchmarkTask(ABC):
 
     def limit(self, rows: Iterable[Any]) -> Iterator[Any]:
         return itertools.islice(rows, self.num_samples)
-
-    @property
-    def scored(self) -> bool:
-        """True when the subclass overrides :meth:`score`."""
-        return type(self).score is not BenchmarkTask.score
 
 
 class TaskRegistry:

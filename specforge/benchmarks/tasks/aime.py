@@ -6,24 +6,20 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""AIME 2024: olympiad problems with integer answers and long reasoning."""
+"""AIME 2024: olympiad math prompts with long reasoning generations."""
 
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from typing import Iterable
 
-from specforge.benchmarks.tasks.answers import (
-    REASON_STEP_BY_STEP,
-    extract_final_number,
-    numbers_equal,
-)
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
+from specforge.benchmarks.tasks.gsm8k import REASON_STEP_BY_STEP
 
 
 @TASKS.register
 class AIMETask(BenchmarkTask):
     name = "aime"
-    description = "AIME 2024; accuracy on the integer answer, long generations"
+    description = "AIME 2024; olympiad math prompts with 32k generation cap"
     max_new_tokens = 32768
 
     def load(self) -> Iterable[Sample]:
@@ -31,10 +27,4 @@ class AIMETask(BenchmarkTask):
 
         rows = load_dataset("Maxwell-Jia/AIME_2024", split="train")
         for row in self.limit(rows):
-            yield Sample(
-                turns=[row["Problem"] + REASON_STEP_BY_STEP],
-                label=str(row["Answer"]).strip(),
-            )
-
-    def score(self, output: str, label: Optional[str]) -> Optional[bool]:
-        return numbers_equal(extract_final_number(output), label)
+            yield Sample(turns=[row["Problem"] + REASON_STEP_BY_STEP])

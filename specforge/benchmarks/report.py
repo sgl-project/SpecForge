@@ -35,10 +35,7 @@ class TaskMetrics:
     accept_length_micro: Optional[float] = None
     spec_verify_count: Optional[int] = None
     num_requests_with_acceptance_stats: int = 0
-    #: Fraction of scored samples that were correct; ``None`` for unscored tasks.
-    accuracy: Optional[float] = None
-    num_scored: int = 0
-    #: Samples that failed due to an HTTP/request error and were excluded from scoring.
+    #: Samples that failed due to an HTTP/request error and were excluded from totals.
     num_failed: int = 0
 
 
@@ -89,7 +86,6 @@ _COLUMNS = (
     ("tok/s", ">", 9),
     ("accept_macro", ">", 12),
     ("accept_micro", ">", 12),
-    ("accuracy", ">", 9),
 )
 
 
@@ -117,11 +113,6 @@ def format_summary(report: BenchmarkReport) -> str:
             _fmt(metrics.throughput_tokens_per_second, 1),
             _fmt(metrics.accept_length_macro, 3),
             _fmt(metrics.accept_length_micro, 3),
-            (
-                _fmt(metrics.accuracy * 100, 1) + "%"
-                if metrics.accuracy is not None
-                else "-"
-            ),
         )
         lines.append(
             "  ".join(

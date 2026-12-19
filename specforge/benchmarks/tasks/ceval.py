@@ -6,13 +6,12 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""C-Eval: Chinese multiple-choice exams across 52 subjects."""
+"""C-Eval: Chinese multiple-choice exam prompts across 52 subjects."""
 
 from __future__ import annotations
 
-from typing import Iterable, List, Optional
+from typing import Iterable, List
 
-from specforge.benchmarks.tasks.answers import extract_choice
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
 
 SUBJECTS = (
@@ -45,7 +44,7 @@ def format_question(question: str, options: List[str]) -> str:
 @TASKS.register
 class CEvalTask(BenchmarkTask):
     name = "ceval"
-    description = "C-Eval test split; multiple-choice accuracy per subject subset"
+    description = "C-Eval test split; multiple-choice prompts per subject subset"
     supports_subsets = True
 
     def __init__(self, *args, **kwargs):
@@ -67,10 +66,4 @@ class CEvalTask(BenchmarkTask):
 
         for row in self.limit(rows()):
             options = [row[letter] for letter in "ABCD"]
-            yield Sample(
-                turns=[format_question(row["question"], options)],
-                label=str(row["answer"]).strip().upper(),
-            )
-
-    def score(self, output: str, label: Optional[str]) -> Optional[bool]:
-        return extract_choice(output) == label
+            yield Sample(turns=[format_question(row["question"], options)])
