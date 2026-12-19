@@ -250,6 +250,104 @@ class CIRunSuiteTest(unittest.TestCase):
                 )
             self.assertEqual(rc, 1)
 
+    def test_run_shard_executes_mixed_unittest_and_pytest_with_exact_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            root = repo / "tests"
+            pkg = root / "pkg"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").touch()
+
+            u_file = pkg / "test_unit_style.py"
+            u_file.write_text(
+                "import unittest\n"
+                "class UnitCases(unittest.TestCase):\n"
+                "    def test_ok(self): self.assertEqual(2 * 3, 6)\n"
+                "    @unittest.skip('unit skip')\n"
+                "    def test_skip(self): pass\n"
+                "    @unittest.expectedFailure\n"
+                "    def test_xfail(self): self.assertEqual(1, 2)\n"
+            )
+            p_file = pkg / "test_pytest_style.py"
+            p_file.write_text(
+                "import pytest\n"
+                "@pytest.mark.parametrize('val', [10, 20])\n"
+                "def test_param_and_fixture(val, tmp_path):\n"
+                "    p = tmp_path / f'{val}.txt'\n"
+                "    p.write_text(str(val))\n"
+                "    assert int(p.read_text()) == val\n"
+                "@pytest.mark.skip(reason='pytest skip')\n"
+                "def test_p_skip(): pass\n"
+                "@pytest.mark.xfail(reason='pytest xfail')\n"
+                "def test_p_xfail(): assert False\n"
+            )
+
+            modules = rs.discover_modules(root)
+            res = rs._run_shard(
+                "shard-mixed",
+                modules,
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=True,
+            )
+            self.assertEqual(res.returncode, 0, res.output)
+            self.assertEqual(res.ran, 7)
+            self.assertEqual(res.skipped, 2)
+            self.assertEqual(res.expected_failures, 2)
+
+    def test_run_shard_allows_empty_module_and_fails_on_import_or_pytest_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            root = repo / "tests"
+            pkg = root / "pkg"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").touch()
+
+            empty = pkg / "test_empty.py"
+            empty.write_text("import unittest\nclass Empty(unittest.TestCase): pass\n")
+            empty_res = rs._run_shard(
+                "shard-empty",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertEqual(empty_res.returncode, 0, empty_res.output)
+            self.assertEqual(
+                (empty_res.ran, empty_res.skipped, empty_res.expected_failures),
+                (0, 0, 0),
+            )
+
+            # Bare pytest assertion failure must fail the shard.
+            p_fail = pkg / "test_bare_fail.py"
+            p_fail.write_text("def test_bad():\n    assert 1 == 2\n")
+            fail_res = rs._run_shard(
+                "shard-fail",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertNotEqual(fail_res.returncode, 0)
+            self.assertEqual(fail_res.ran, 1)
+            p_fail.unlink()
+
+            # Collection ImportError (pytest exit code 2) must fail the shard.
+            broken = pkg / "test_broken_import.py"
+            broken.write_text("import missing_module_for_ci_test_xyz\n")
+            err_res = rs._run_shard(
+                "shard-import-error",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertNotEqual(err_res.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
