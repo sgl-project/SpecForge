@@ -13,7 +13,6 @@ from unittest import mock
 
 from specforge.data.cache import (
     data_file_fingerprint,
-    load_cached_conversations_dataset,
     tokenized_dataset_cache_key,
     tokenizer_chat_template_hash,
 )
@@ -165,6 +164,7 @@ class TokenizedCacheKeyAndGeneratorTest(unittest.TestCase):
             {"train_only_last_turn": True},
             {"preselected_samples": 100},
             {"shuffle_seed": 7},
+            {"shuffle_seed": None},
             {"extra": {"strategy": "dflash"}},
         ]
         for update in mutations:
@@ -182,12 +182,47 @@ class TokenizedCacheKeyAndGeneratorTest(unittest.TestCase):
             tokenizer_chat_template_hash(map_tok_2),
         )
 
-    def test_load_cached_conversations_dataset_reloads_when_fingerprint_changes(self):
+    def test_build_eagle3_dataset_from_jsonl_reloads_when_fingerprint_changes(self):
+        from tokenizers import AddedToken, Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import WhitespaceSplit
+        from transformers import PreTrainedTokenizerFast
+
+        from specforge.data.preprocessing import build_eagle3_dataset_from_jsonl
+
+        vocab = {
+            "<unk>": 0,
+            "<|im_start|>": 1,
+            "<|im_end|>": 2,
+            "system": 3,
+            "user": 4,
+            "assistant": 5,
+            "Capital?": 6,
+            "Paris": 7,
+            "Berlin": 8,
+            "\n": 9,
+        }
+        tok_obj = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+        tok_obj.pre_tokenizer = WhitespaceSplit()
+        tok_obj.add_special_tokens(
+            [AddedToken("<|im_start|>"), AddedToken("<|im_end|>")]
+        )
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=tok_obj,
+            unk_token="<unk>",
+            eos_token="<|im_end|>",
+            pad_token="<|im_end|>",
+        )
+        tokenizer.chat_template = (
+            "{% for m in messages %}<|im_start|>{{ m['role'] }}\n"
+            "{{ m['content'] }}<|im_end|>\n{% endfor %}"
+        )
+
         with tempfile.TemporaryDirectory() as root:
             data_path = Path(root) / "conversations.jsonl"
-            cache_dir = Path(root) / "hf_cache"
+            cache_dir = Path(root) / "processed_cache"
 
-            def write_city(city: str):
+            def write_city(city: str) -> str:
                 row = {
                     "id": "0",
                     "conversations": [
@@ -196,29 +231,45 @@ class TokenizedCacheKeyAndGeneratorTest(unittest.TestCase):
                     ],
                 }
                 data_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
-
-            write_city("Paris")
-            ds_first = load_cached_conversations_dataset(
-                data_path,
-                cache_dir=cache_dir,
-                file_fingerprint=data_file_fingerprint(data_path),
-                num_proc=1,
-            )
-            self.assertEqual(ds_first[0]["conversations"][1]["content"], "Paris")
-
-            write_city("Berlin")
-            ds_second = load_cached_conversations_dataset(
-                data_path,
-                cache_dir=cache_dir,
-                file_fingerprint=data_file_fingerprint(data_path),
-                num_proc=1,
-            )
-            self.assertEqual(ds_second[0]["conversations"][1]["content"], "Berlin")
-
-            with self.assertRaisesRegex(ValueError, "file_fingerprint"):
-                load_cached_conversations_dataset(
-                    data_path, cache_dir=cache_dir, file_fingerprint=""
+                return tokenized_dataset_cache_key(
+                    data_path=data_path,
+                    file_fingerprint=data_file_fingerprint(data_path),
+                    target_model_path="test/model",
+                    chat_template="qwen",
+                    tokenizer=tokenizer,
+                    max_length=64,
                 )
+
+            key_first = write_city("Paris")
+            ds_first = build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=64,
+                num_proc=1,
+                cache_dir=cache_dir,
+                cache_key=key_first,
+            )
+            self.assertIn(vocab["Paris"], ds_first[0]["input_ids"].flatten().tolist())
+            self.assertNotIn(
+                vocab["Berlin"], ds_first[0]["input_ids"].flatten().tolist()
+            )
+
+            key_second = write_city("Berlin")
+            self.assertNotEqual(key_first, key_second)
+            ds_second = build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=64,
+                num_proc=1,
+                cache_dir=cache_dir,
+                cache_key=key_second,
+            )
+            self.assertIn(vocab["Berlin"], ds_second[0]["input_ids"].flatten().tolist())
+            self.assertNotIn(
+                vocab["Paris"], ds_second[0]["input_ids"].flatten().tolist()
+            )
 
     def test_build_eagle3_dataset_fingerprint_is_deterministic_across_hash_seeds(self):
         import subprocess
@@ -283,6 +334,108 @@ print(json.dumps({"fingerprint": processed._fingerprint, "cols": cols}, sort_key
         for cols in outputs[0]["cols"].values():
             self.assertEqual(cols, sorted(cols))
             self.assertGreater(len(cols), 1)
+
+    def test_jsonl_cache_reused_across_pythonhashseed_with_partial_loss_mask_filter(
+        self,
+    ):
+        import subprocess
+        import sys
+
+        repo_root = str(Path(__file__).resolve().parents[2])
+        script = r"""
+import functools
+import json
+import sys
+from pathlib import Path
+from unittest import mock
+
+from specforge.data.cache import data_file_fingerprint, tokenized_dataset_cache_key
+from specforge.data.loss_mask import has_valid_anchor
+from specforge.data.preprocessing import build_eagle3_dataset_from_jsonl
+from tests.test_data.test_jsonl_sharding import _make_word_tokenizer
+
+mode = sys.argv[1]
+root = Path(sys.argv[2])
+data_path = root / "rank_shared.jsonl"
+cache_dir = root / "processed_dataset"
+tokenizer = _make_word_tokenizer()
+
+if mode == "build":
+    rows = [
+        {
+            "conversations": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "world ok done"},
+            ]
+        },
+        {
+            "conversations": [
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "content": "bash edit done"},
+            ]
+        },
+        {
+            "conversations": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "no"},
+            ]
+        },
+    ] * 30
+    with open(data_path, "w", encoding="utf-8") as stream:
+        for idx, row in enumerate(rows):
+            stream.write(json.dumps({**row, "pad": f"{idx}-" + ("x" * 1200)}) + "\n")
+
+loss_filter = functools.partial(has_valid_anchor, min_anchor=1, anchor_span=3)
+cache_key = tokenized_dataset_cache_key(
+    data_path=data_path,
+    file_fingerprint=data_file_fingerprint(data_path),
+    target_model_path="test/model",
+    chat_template="qwen",
+    tokenizer=tokenizer,
+    max_length=32,
+    extra={"strategy": "dflash"},
+)
+
+ctx = (
+    mock.patch(
+        "specforge.data.preprocessing.iter_json_shard_records",
+        side_effect=AssertionError("peer rank missed rank-0 cache across PYTHONHASHSEED"),
+    )
+    if mode == "reuse"
+    else mock.MagicMock()
+)
+with ctx:
+    ds = build_eagle3_dataset_from_jsonl(
+        data_path,
+        tokenizer=tokenizer,
+        chat_template="qwen",
+        max_length=32,
+        shuffle_seed=42,
+        num_proc=2,
+        cache_dir=cache_dir,
+        cache_key=cache_key,
+        loss_mask_filter=loss_filter,
+    )
+print(json.dumps([row["input_ids"].flatten().tolist() for row in ds]))
+"""
+        with tempfile.TemporaryDirectory() as root:
+            env_rank0 = {**os.environ, "PYTHONHASHSEED": "111", "PYTHONPATH": repo_root}
+            out_rank0 = subprocess.check_output(
+                [sys.executable, "-c", script, "build", root],
+                env=env_rank0,
+                text=True,
+            ).strip()
+            rows_rank0 = json.loads(out_rank0.splitlines()[-1])
+            self.assertEqual(len(rows_rank0), 60)
+
+            env_rank1 = {**os.environ, "PYTHONHASHSEED": "999", "PYTHONPATH": repo_root}
+            out_rank1 = subprocess.check_output(
+                [sys.executable, "-c", script, "reuse", root],
+                env=env_rank1,
+                text=True,
+            ).strip()
+            rows_rank1 = json.loads(out_rank1.splitlines()[-1])
+            self.assertEqual(rows_rank0, rows_rank1)
 
 
 if __name__ == "__main__":

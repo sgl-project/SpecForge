@@ -43,13 +43,9 @@ from specforge.algorithms.common.providers import OfflineCaptureLayout
 from specforge.application import resolve_offline_capture
 from specforge.config import Config
 from specforge.config.draft.architecture.features import TargetFeatureSpec
-from specforge.data.cache import (
-    data_file_fingerprint,
-    load_cached_conversations_dataset,
-    tokenized_dataset_cache_key,
-)
+from specforge.data.cache import data_file_fingerprint, tokenized_dataset_cache_key
 from specforge.data.preprocessing import (
-    build_eagle3_dataset,
+    build_eagle3_dataset_from_jsonl,
     generate_vocab_mapping_file,
 )
 from specforge.offline_capture import (
@@ -181,6 +177,8 @@ def parse_args():
     for name in ("batch_size", "io_queue_size", "file_group_size", "capture_timeout"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
+    if args.num_samples is not None and args.num_samples <= 0:
+        parser.error("--num-samples must be positive")
     if args.config:
         from specforge.config.schema import load_config
 
@@ -459,7 +457,10 @@ def _capture_input(row):
         raise ValueError(
             "offline capture requires a nonempty prompt with right padding only"
         )
-    return {"input_ids": ids[:length].clone(), "loss_mask": loss[:length].clone()}
+    return {
+        "input_ids": ids[:length].to(dtype=torch.long).clone(),
+        "loss_mask": loss[:length].to(dtype=torch.long).clone(),
+    }
 
 
 class HiddenStatesGenerator:
@@ -612,6 +613,8 @@ class HiddenStatesGenerator:
 
 def main():
     args = parse_args()
+    if args.num_samples is not None and args.num_samples <= 0:
+        raise ValueError("--num-samples must be positive")
     if args.num_io_threads is None:
         cpu_cores = os.cpu_count() or 1
         args.num_io_threads = max(1, cpu_cores)
@@ -674,22 +677,11 @@ def main():
         # Fingerprint once on rank 0 so every worker uses identical cache keys
         file_fingerprint = _resolve_shared_data_fingerprint(args.data_path)
 
-        with rank_0_priority():
-            print_with_rank("Loading/building dataset cache...")
-            dataset = load_cached_conversations_dataset(
-                args.data_path,
-                cache_dir=os.path.join(args.cache_dir, "hf_dataset"),
-                file_fingerprint=file_fingerprint,
-                num_proc=min(args.build_dataset_num_proc, 32),
-            )
         preselected_samples = (
             args.num_samples
             if args.num_samples is not None and capture_plan.loss_mask_filter is None
             else None
         )
-        if preselected_samples is not None:
-            dataset = dataset.select(range(min(preselected_samples, len(dataset))))
-        # Tokenizer and cache key
         tokenizer = load_tokenizer(
             args.target_model_path, trust_remote_code=args.trust_remote_code
         )
@@ -702,13 +694,14 @@ def main():
             max_length=args.max_length,
             is_preformatted=args.is_preformatted,
             preselected_samples=preselected_samples,
+            extra={"strategy": capture_plan.strategy},
         )
 
-        # Preprocess on complete, un-sharded dataset
+        # Build or load the tokenized Arrow cache once on rank 0, then memory-map on peers
         with rank_0_priority():
-            print_with_rank("Main process is building the dataset cache...")
-            eagle3_dataset = build_eagle3_dataset(
-                dataset=dataset,
+            print_with_rank("Building/loading tokenized dataset cache...")
+            eagle3_dataset = build_eagle3_dataset_from_jsonl(
+                args.data_path,
                 tokenizer=tokenizer,
                 chat_template=args.chat_template,
                 max_length=args.max_length,
@@ -717,6 +710,7 @@ def main():
                 is_preformatted=args.is_preformatted,
                 num_proc=args.build_dataset_num_proc,
                 loss_mask_filter=capture_plan.loss_mask_filter,
+                max_records=preselected_samples,
             )
         if capture_plan.loss_mask_filter is not None and args.num_samples is not None:
             eagle3_dataset = eagle3_dataset.select(

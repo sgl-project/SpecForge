@@ -8,12 +8,12 @@ Other modalities own prompt preparation through ``ServerInputAdapter``.
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from itertools import islice
 from numbers import Integral
 from typing import Any, Callable
+
+from .jsonl import iter_json_records, peek_first_json_record
 
 PromptTaskDict = dict[str, Any]
 
@@ -39,7 +39,7 @@ def prepare_prompt_tasks(
     ``{"payload": {"input_ids": [...], "loss_mask": [...]}}`` and contains no
     tensors. Files whose first record contains ``input_ids`` and ``loss_mask``
     are treated as pre-tokenized. Other files are treated as raw conversation
-    data and processed through :func:`build_eagle3_dataset`, then exposed as a
+    data and processed through :func:`build_eagle3_dataset_from_jsonl`, then exposed as a
     lazy random-access sequence so large Arrow datasets are not expanded into
     Python token lists before rollout starts.
 
@@ -57,11 +57,10 @@ def prepare_prompt_tasks(
         loss_mask_filter=loss_mask_filter,
     )
     path_string = os.fspath(path)
-    first_record = next(_iter_records(path_string), None)
-    if first_record is None:
+    record = peek_first_json_record(path_string)
+    if record is None:
         return []
 
-    _, record = first_record
     has_input_ids = "input_ids" in record
     has_loss_mask = "loss_mask" in record
     if has_input_ids != has_loss_mask:
@@ -74,11 +73,9 @@ def prepare_prompt_tasks(
     limit = None if max_prompts in (None, 0) else max_prompts
     if has_input_ids:
         rows = (
-            (record, f"{path_string}:{line_number}")
-            for line_number, record in _iter_records(path_string)
+            (item, source)
+            for source, item in iter_json_records(path_string, max_records=limit)
         )
-        if limit is not None:
-            rows = islice(rows, limit)
         return _materialize_prompt_tasks(
             rows,
             max_length=max_length,
@@ -118,20 +115,16 @@ def _prepare_raw_prompts(
     loss_mask_filter: Callable[[Sequence[int]], bool] | None,
 ) -> Sequence[PromptTaskDict]:
     try:
-        from datasets import load_dataset
+        import datasets  # noqa: F401
     except ImportError as exc:  # pragma: no cover - package dependency in production
         raise ImportError(
             "preparing raw conversation prompts requires the 'datasets' package"
         ) from exc
 
-    from .preprocessing import build_eagle3_dataset
+    from .preprocessing import build_eagle3_dataset_from_jsonl
 
-    dataset = load_dataset("json", data_files=path, split="train")
-    if limit is not None and limit < len(dataset):
-        dataset = dataset.select(range(limit))
-
-    processed_dataset = build_eagle3_dataset(
-        dataset=dataset,
+    processed_dataset = build_eagle3_dataset_from_jsonl(
+        path,
         tokenizer=tokenizer,
         chat_template=chat_template,
         max_length=max_length,
@@ -142,6 +135,7 @@ def _prepare_raw_prompts(
         train_only_last_turn=train_only_last_turn,
         minimum_valid_tokens=min_loss_tokens,
         loss_mask_filter=loss_mask_filter,
+        max_records=limit,
     )
     return _ProcessedPromptSequence(
         processed_dataset,
@@ -287,48 +281,6 @@ def _normalize_integer_sequence(
 
 def _is_sequence(value: Any) -> bool:
     return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
-
-
-def _iter_records(path: str) -> Iterator[tuple[int, dict[str, Any]]]:
-    """Yield objects from a JSON array or newline-delimited JSON file."""
-    with open(path, encoding="utf-8") as stream:
-        first_character = ""
-        while True:
-            character = stream.read(1)
-            if not character or not character.isspace():
-                first_character = character
-                break
-        stream.seek(0)
-        if first_character == "[":
-            try:
-                records = json.load(stream)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"invalid JSON array in {path!r}") from exc
-            if not isinstance(records, list):
-                raise ValueError(f"JSON data in {path!r} must be an array of objects")
-            for index, record in enumerate(records, start=1):
-                if not isinstance(record, dict):
-                    raise ValueError(
-                        f"JSON record {index} in {path!r} must be an object"
-                    )
-                yield index, record
-            return
-
-        for line_number, line in enumerate(stream, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"invalid JSON in {path!r} at line {line_number}"
-                ) from exc
-            if not isinstance(record, dict):
-                raise ValueError(
-                    f"JSON record in {path!r} at line {line_number} must be an object"
-                )
-            yield line_number, record
 
 
 def _validate_options(

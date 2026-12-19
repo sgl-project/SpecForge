@@ -99,10 +99,15 @@ def tokenized_dataset_cache_key(
     is_preformatted: bool = False,
     train_only_last_turn: bool = False,
     preselected_samples: int | None = None,
-    shuffle_seed: int = 42,
+    shuffle_seed: int | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> str:
-    """Build a deterministic cache key covering every input to tokenized rows."""
+    """Build a deterministic cache key covering every input to tokenized rows.
+
+    Leave ``shuffle_seed=None`` when keying an unshuffled tokenization table
+    whose post-tokenization ``Dataset.shuffle(seed=...)`` permutation is cached
+    separately by seed.
+    """
     identity: dict[str, Any] = {
         "data_path": None if data_path is None else os.fspath(data_path),
         "file_fingerprint": file_fingerprint,
@@ -122,32 +127,9 @@ def tokenized_dataset_cache_key(
     ).hexdigest()
 
 
-def _fingerprinted_conversations_generator(file_path: str, file_fingerprint: str):
-    """Bind ``Dataset.from_generator`` fingerprinting to ``file_fingerprint``."""
-    from specforge.utils import safe_conversations_generator
-
-    del file_fingerprint
-    yield from safe_conversations_generator(file_path)
-
-
-def load_cached_conversations_dataset(
-    data_path: str | os.PathLike[str],
-    *,
-    cache_dir: str | os.PathLike[str],
-    file_fingerprint: str,
-    num_proc: int | None = None,
-):
-    """Load a conversation JSONL via ``Dataset.from_generator`` keyed by ``file_fingerprint``."""
-    if not isinstance(file_fingerprint, str) or not file_fingerprint:
-        raise ValueError("file_fingerprint must be a non-empty string")
-    from datasets import Dataset
-
-    return Dataset.from_generator(
-        generator=_fingerprinted_conversations_generator,
-        gen_kwargs={
-            "file_path": os.fspath(data_path),
-            "file_fingerprint": file_fingerprint,
-        },
-        cache_dir=os.fspath(cache_dir),
-        num_proc=num_proc,
-    )
+__all__ = [
+    "DEFAULT_FINGERPRINT_WINDOW_BYTES",
+    "data_file_fingerprint",
+    "tokenized_dataset_cache_key",
+    "tokenizer_chat_template_hash",
+]
