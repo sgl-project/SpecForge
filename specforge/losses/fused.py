@@ -97,10 +97,11 @@ _OP_TV = 3
 _OP_SOFT_CE = 4
 _OP_RENYI_HALF = 5
 _OP_NEG_LOG_OVERLAP = 6
+_OP_OVERLAP = 7
 
 # stats [_N_STATS, n_rows]: [0]/[1] draft row max / sum-exp, [2]/[3] same for
 # targets, [4] per-OP -- kl_div/rkl/soft_ce: row loss L | jsd: KL(dp||mix) |
-# tv: s_s | renyi_half: log sum sqrt(pq) | neg_log_overlap: log sum min(p,q),
+# tv/overlap: s_s | renyi_half: log sum sqrt(pq) | neg_log_overlap: log sum min(p,q),
 # [5] neg_log_overlap: draft-side share of overlap mass.
 _N_STATS = 6
 
@@ -221,7 +222,7 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
             lmp = _log_mix(ldp, ltp)
             acc += tl.sum(tl.where(mask, dp * (ldp - lmp), 0.0))
             extra += tl.sum(tl.where(mask, tp * (ltp - lmp), 0.0))
-        elif OP == _OP_TV:
+        elif OP == _OP_TV or OP == _OP_OVERLAP:
             acc += tl.sum(tl.where(mask, tl.minimum(dp, tp), 0.0))
             extra += tl.sum(tl.where(mask & (dp <= tp), dp, 0.0))
         elif OP == _OP_RENYI_HALF:
@@ -252,8 +253,8 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
     elif OP == _OP_JSD:
         tl.store(loss_ptr + pid, 0.5 * (acc + extra))
         tl.store(stats_ptr + 4 * stats_row + pid, acc)
-    elif OP == _OP_TV:
-        tl.store(loss_ptr + pid, 1.0 - acc)
+    elif OP == _OP_TV or OP == _OP_OVERLAP:
+        tl.store(loss_ptr + pid, 1.0 - acc if OP == _OP_TV else acc)
         tl.store(stats_ptr + 4 * stats_row + pid, extra)
     elif OP == _OP_RENYI_HALF:
         log_bc = acc + tl.log(extra)
@@ -320,6 +321,8 @@ def loss_backward_kernel(
             grad = 0.5 * dp * (ldp - _log_mix(ldp, ltp) - extra)
         elif OP == _OP_TV:
             grad = -dp * ((dp <= tp).to(tl.float32) - extra)
+        elif OP == _OP_OVERLAP:
+            grad = dp * ((dp <= tp).to(tl.float32) - extra)
         elif OP == _OP_RENYI_HALF:
             grad = dp - tl.exp(0.5 * (ldp + ltp) - extra)
         elif OP == _OP_NEG_LOG_OVERLAP:
@@ -359,6 +362,7 @@ def _require_triton():
     module_globals["_OP_RKL"] = tl.constexpr(_OP_RKL)
     module_globals["_OP_JSD"] = tl.constexpr(_OP_JSD)
     module_globals["_OP_TV"] = tl.constexpr(_OP_TV)
+    module_globals["_OP_OVERLAP"] = tl.constexpr(_OP_OVERLAP)
     module_globals["_OP_SOFT_CE"] = tl.constexpr(_OP_SOFT_CE)
     module_globals["_OP_RENYI_HALF"] = tl.constexpr(_OP_RENYI_HALF)
     module_globals["_OP_NEG_LOG_OVERLAP"] = tl.constexpr(_OP_NEG_LOG_OVERLAP)
@@ -469,8 +473,12 @@ def fused_tv_loss(logits, targets):
 
 
 def fused_nla_loss(logits, targets):
-    """Per-position negative-log-acceptance ``[1, T] = -log(alpha)``; composes on TV."""
-    return -torch.log((1.0 - fused_tv_loss(logits, targets)).clamp_min(_NLA_EPS))
+    """Per-position negative-log-acceptance ``[1, T] = -log(alpha)``; uses the overlap directly."""
+    _require_triton()
+    # Rounding 1 - alpha to fp32 and subtracting again can cross the clamp
+    # threshold and give a nonzero gradient on a clamped row.
+    overlap = _FusedLoss.apply(logits, targets, _OP_OVERLAP.value)
+    return -torch.log(overlap.clamp_min(_NLA_EPS))
 
 
 def fused_renyi_half_loss(logits, targets):

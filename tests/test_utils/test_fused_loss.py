@@ -164,6 +164,21 @@ class TestFusedLoss(unittest.TestCase):
                     )
 
     @requires_fused
+    def test_fused_nla_near_clamp(self):
+        # Swapping the two probabilities gives overlap 2*p. Reconstructing
+        # it from TV rounds both rows to the same value above the clamp.
+        p = torch.tensor([9.99e-6, 1.002e-5], device=DEVICE) / 2
+        logits = torch.stack((p, 1 - p), dim=-1).log().unsqueeze(0)
+        targets = logits.flip(-1)
+        logits.requires_grad_()
+        eager = fused_loss.neg_log_acceptance_loss(logits, targets)
+        fused = fused_loss.fused_nla_loss(logits, targets)
+        (expected,) = torch.autograd.grad(eager.sum(), logits)
+        (actual,) = torch.autograd.grad(fused.sum(), logits)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(fused, eager)
+
+    @requires_fused
     def test_fused_matches_eager(self):
         """Fused == eager (value + gradient) across the three failure-mode regimes."""
         for name, eager_name, fused_name in CASES:
