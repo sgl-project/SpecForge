@@ -879,6 +879,38 @@ class ConfigSchemaTest(unittest.TestCase):
         # original untouched
         self.assertIsNone(cfg.training.max_steps)
 
+    def test_strict_pack_budget_from_cli(self):
+        payload = copy.deepcopy(MINIMAL)
+        payload["draft"] = "specforge/config/draft/presets/qwen3-8b-dspark.yaml"
+        payload["model"].pop("vocab_mapping_path")
+        payload["training"] = dict(attention_backend="sdpa", anchor_sampling="host")
+        for initial in ({}, {"batching": "multipack", "pack_max_tokens": 4096}):
+            with self.subTest(initial=initial):
+                path = _write(
+                    {**payload, "training": {**payload["training"], **initial}}, ".yaml"
+                )
+                self.addCleanup(os.unlink, path)
+                cfg = load_config(
+                    path,
+                    [
+                        "training.batching=multipack",
+                        "training.pack_max_tokens=32768",
+                        "run_id=0001",
+                    ],
+                )
+                self.assertIs(type(cfg.training.pack_max_tokens), int)
+                self.assertEqual(cfg.training.pack_max_tokens, 32768)
+                self.assertEqual(cfg.run_id, "0001")
+                resolve_run(cfg)
+                for bad in ("0", "-3", "2.0", "true", "large"):
+                    with self.assertRaisesRegex(
+                        ValidationError, "training.pack_max_tokens"
+                    ):
+                        apply_overrides(cfg, [f"training.pack_max_tokens={bad}"])
+        payload["training"].update(batching="multipack", pack_max_tokens="32768")
+        with self.assertRaisesRegex(ValidationError, "training.pack_max_tokens"):
+            Config.model_validate(payload)
+
     def test_override_bad_path_or_form_raises(self):
         cfg = Config.model_validate(MINIMAL)
         with self.assertRaises(ValueError):

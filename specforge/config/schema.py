@@ -22,7 +22,15 @@ import re
 from typing import Dict, List, Literal, Mapping, Optional
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    Strict,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 from specforge.runtime.contracts import consumer_dispatch_quantum
 
@@ -1689,7 +1697,18 @@ def apply_overrides(config: Config, overrides: List[str]) -> Config:
                 raise ValueError(
                     f"override {path!r} contains an invalid structured value"
                 ) from exc
-        node[keys[-1]] = value  # pydantic coerces scalars on re-validation
+        elif isinstance(owner, BaseModel) and re.fullmatch(
+            r"[+-]?[0-9]+", value.strip()
+        ):
+            # Model validation normally coerces CLI strings. A strict integer
+            # needs a decimal literal decoded first, even if its default is None.
+            field = type(owner).model_fields[keys[-1]]
+            if field.annotation == Optional[StrictInt] or (
+                field.annotation in (int, Optional[int])
+                and any(isinstance(m, Strict) and m.strict for m in field.metadata)
+            ):
+                value = int(value, 10)
+        node[keys[-1]] = value
     return Config.model_validate(raw)
 
 
