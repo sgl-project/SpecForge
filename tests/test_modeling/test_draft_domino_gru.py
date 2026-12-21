@@ -223,10 +223,6 @@ class DominoGRUTest(unittest.TestCase):
             allocate.assert_not_called()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ManualLoopGRUTest(unittest.TestCase):
     """Device-agnostic checks for the manual-loop NPU GRU path.
 
@@ -234,8 +230,8 @@ class ManualLoopGRUTest(unittest.TestCase):
     hits a tiling bug on Ascend, so ``_run_gru`` runs the single-layer prefix
     GRU as an explicit FP32 recurrent loop on NPU. These tests pin that the
     manual loop is numerically identical to ``nn.GRU`` (with an FP32 reference
-    to avoid BF16 rounding across recurrent steps) and that gradients still
-    reach the parameters, without requiring an NPU.
+    to avoid BF16 rounding across recurrent steps) and that input and parameter
+    gradients match the reference, without requiring an NPU.
     """
 
     def _assert_matches_nn_gru(self, input_size, hidden_size, seq_len, batch, bias):
@@ -284,27 +280,38 @@ class ManualLoopGRUTest(unittest.TestCase):
         actual = _run_gru(gru, inputs, device_type="npu")
         torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
 
-    def test_manual_loop_backpropagates_to_parameters(self):
+    def test_manual_loop_matches_nn_gru_gradients(self):
         import copy
 
         from specforge.modeling.draft.heads.domino_gru import _run_gru
 
-        gru = torch.nn.GRU(16, 32, num_layers=1, bias=True, batch_first=True).to(
-            torch.bfloat16
-        )
-        inputs = torch.randn(4, 8, 16, dtype=torch.bfloat16)
-        actual = _run_gru(gru, inputs, device_type="npu")
-        actual.sum().backward()
-        for name, param in gru.named_parameters():
-            self.assertIsNotNone(
-                param.grad, f"parameter {name} received no gradient from manual loop"
-            )
-            self.assertFalse(torch.isnan(param.grad).any())
+        for dtype in (torch.bfloat16, torch.float16):
+            for bias in (False, True):
+                with self.subTest(dtype=dtype, bias=bias):
+                    gru = torch.nn.GRU(16, 32, bias=bias, batch_first=True).to(dtype)
+                    reference = copy.deepcopy(gru).float()
+                    inputs = torch.randn(4, 8, 16, dtype=dtype, requires_grad=True)
+                    ref_inputs = inputs.detach().float().requires_grad_()
 
-        # Gradient parity against the FP32 nn.GRU reference.
-        reference = copy.deepcopy(gru).float()
-        ref_inputs = inputs.float().requires_grad_(True)
-        ref_actual = reference(ref_inputs)[0].to(inputs.dtype)
-        ref_actual.sum().backward()
-        self.assertIsNotNone(ref_inputs.grad)
-        self.assertFalse(torch.isnan(ref_inputs.grad).any())
+                    actual = _run_gru(gru, inputs, device_type="npu")
+                    expected = reference(ref_inputs)[0]
+                    upstream = torch.randn_like(actual)
+                    actual.backward(upstream)
+                    expected.backward(upstream.float())
+
+                    torch.testing.assert_close(
+                        inputs.grad, ref_inputs.grad.to(dtype), rtol=1e-2, atol=1e-4
+                    )
+                    ref_params = dict(reference.named_parameters())
+                    for name, param in gru.named_parameters():
+                        torch.testing.assert_close(
+                            param.grad,
+                            ref_params[name].grad.to(dtype),
+                            rtol=1e-2,
+                            atol=1e-4,
+                            msg=lambda msg: f"{name}: {msg}",
+                        )
+
+
+if __name__ == "__main__":
+    unittest.main()
