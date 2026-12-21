@@ -179,6 +179,27 @@ class TestFusedLoss(unittest.TestCase):
         torch.testing.assert_close(fused, eager)
 
     @requires_fused
+    def test_fused_overlap_partial_ties(self):
+        # Swapping the first two tokens leaves two tied probabilities.
+        # The first row is just above the NLA clamp, the second exercises TV
+        # at a larger overlap. torch.minimum splits the gradient at each tie.
+        p = torch.tensor([1.002e-5, 0.25], device=DEVICE) / 4
+        logits = torch.stack((1 - 3 * p, p, p, p), dim=-1).log().unsqueeze(0)
+        targets = logits[..., [1, 0, 2, 3]]
+        logits.requires_grad_()
+        for eager_fn, fused_fn in (
+            (fused_loss.neg_log_acceptance_loss, fused_loss.fused_nla_loss),
+            (fused_loss.tv_loss, fused_loss.fused_tv_loss),
+        ):
+            with self.subTest(loss=fused_fn.__name__):
+                eager = eager_fn(logits, targets)
+                fused = fused_fn(logits, targets)
+                (expected,) = torch.autograd.grad(eager.sum(), logits)
+                (actual,) = torch.autograd.grad(fused.sum(), logits)
+                torch.testing.assert_close(fused, eager)
+                torch.testing.assert_close(actual, expected)
+
+    @requires_fused
     def test_fused_matches_eager(self):
         """Fused == eager (value + gradient) across the three failure-mode regimes."""
         for name, eager_name, fused_name in CASES:
