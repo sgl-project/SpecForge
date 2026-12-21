@@ -78,7 +78,7 @@ must use the same values. Record them for resume.
 
 | Owner | Produces | Boundary |
 | --- | --- | --- |
-| Dataset reader | Ordered messages with text parts and typed media parts | Assign a stable slot ID per occurrence, including repeated references. Online and offline readers must both keep list content as a list. Today the offline `safe_conversations_generator` turns it into a JSON string, which would render as literal text. |
+| Dataset reader | Ordered messages with text parts and typed media parts | Assign a stable slot ID per occurrence, including repeated references. Online and offline preparation share one reader and must keep list content as a list. Never drop a media part: today its placeholder is rendered and trained on without the media. |
 | [Text parser](../data/parse.py) | Rendered text, `input_ids[N]`, `loss_mask[N]` | Render the complete conversation once. Keep role, tool, ignored-token and last-turn rules here. Stay unaware of media kinds. Tokenize media rows without truncation. |
 | Media binding | Ordered `(slot_id, kind, ref, span)` | Locate placeholders in `input_ids` and match them to references one-to-one by kind and order. Require loss zero on each span. Never rewrite text, tokenize, choose supervision, estimate feature lengths or emit SGLang request fields. |
 | [Prompt builder](../data/prompt_builder.py) | `PreparedPrompt` carried in the existing `PromptTask.payload` | Reject missing, extra or mismatched bindings before dispatch. This includes a literal placeholder string in user or assistant text, which would otherwise take a slot. |
