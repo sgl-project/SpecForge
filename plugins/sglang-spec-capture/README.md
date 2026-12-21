@@ -151,6 +151,54 @@ The response's `meta_info["spec_capture"]` holds `[result]`, where `result` is
 or `{sample_id, error}`. Objects are stored at
 `{store_id}/{sample_id}/g{gen}/{name}`.
 
+### Media prompts
+
+SGLang expands an audio, image or video placeholder after the request leaves
+the client, so the client cannot size `passthrough` tensors. It sends the
+rendered `text` with the media, and `expand_mask` instead of `passthrough`:
+
+```json
+{
+  "unexpanded_input_ids": [1, 900, 50, 51],
+  "unexpanded_loss_mask": [0, 0, 1, 1],
+  "slots": [
+    {
+      "kind": "image",
+      "span": [1, 2],
+      "rule": {"placeholder_ids": [900], "prefix": [], "between": null, "suffix": []}
+    }
+  ],
+  "max_length": 4096,
+  "min_loss_tokens": 1,
+  "min_anchor": 0,
+  "anchor_span": 2,
+  "features": {"input_ids": "input_ids", "loss_mask": "loss_mask"}
+}
+```
+
+Each slot is a half-open span of the unexpanded prompt, and expands to one
+region that matches `prefix run (between run)* suffix`. A run is a media
+interval filled with one of `placeholder_ids`, and every listed ID must appear.
+In a pattern, an integer matches that ID and a list matches one or more IDs
+from it. `between: null` allows exactly one run. `features` may also name
+`attention_mask`.
+
+The plugin requires an exact ID match outside the regions, gives every region
+loss zero, and writes the expanded IDs and mask with the hidden states. The
+result then adds `num_tokens` and `valid_anchor_count`. Two other results write
+nothing:
+
+- `{sample_id, error, retryable: false}`: the request and the expanded prompt
+  disagree, or the request is not supported. `mtp_hidden` is not supported.
+- `{sample_id, skipped}`: the expanded sample is longer than `max_length`, has
+  fewer than `min_loss_tokens`, or has no anchor with `anchor_span` consecutive
+  supervised tokens from `min_anchor` on.
+
+Servers with this support report `spec_capture_expand_mask: true` in
+`/server_info`. Launch them without `--skip-tokenizer-init`, which SGLang needs
+to accept `text`. Send each media prompt in its own request: SGLang fails a
+whole batch when it cannot load one input or the prompt exceeds the context.
+
 ## Prefix reuse
 
 For a fixed text target with unchunked prefill,

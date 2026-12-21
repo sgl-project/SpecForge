@@ -76,6 +76,7 @@ def _capture_internal_state(result, scheduler, *args, **kwargs):
         result.internal_state["spec_capture_backend"] = "plugin"
         result.internal_state["spec_capture_method"] = runtime.capture_method
         result.internal_state["spec_capture_aux_layer_ids"] = runtime.sink.aux_layer_ids
+        result.internal_state["spec_capture_expand_mask"] = True
         if runtime.prefix_capacity_tokens:
             result.internal_state["spec_capture_prefix_page_size"] = (
                 runtime.prefix_cache.page_size
