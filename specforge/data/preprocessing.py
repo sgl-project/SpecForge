@@ -136,6 +136,39 @@ def _parse_tools_field(tool_item) -> List[Dict]:
     )
 
 
+# A tuple: set order would change the dataset cache fingerprint between processes.
+_MEDIA_PART_KEYS = (
+    "audio",
+    "audio_url",
+    "image",
+    "image_url",
+    "input_audio",
+    "input_image",
+    "video",
+    "video_url",
+)
+
+
+def _reject_media_parts(conversation: Conversation) -> None:
+    """Refuse media that a chat template would reduce to a bare placeholder."""
+    for index, message in enumerate(conversation):
+        content = message.get("content") or message.get("value")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            for key in _MEDIA_PART_KEYS:
+                # Arrow fills keys that only other rows set with None
+                if part.get("type") == key or part.get(key) is not None:
+                    raise ValueError(
+                        f"message {index} contains {key!r} content, but prompt "
+                        "preparation is text-only and would train on its placeholder "
+                        "without the media. Remove rows with media from the dataset. "
+                        f"Content part: {str(part)[:100]}"
+                    )
+
+
 def _resolve_cache_config(
     cache_dir: Optional[Union[str, os.PathLike[str]]],
     cache_key: Optional[str],
@@ -221,6 +254,8 @@ def preprocess_conversations(
     for source, tool, kwargs_item in zip(conversations, tools, kwargs_list):
         if not source:
             continue
+        if not is_preformatted:
+            _reject_media_parts(source)
         parsed = parser.parse(
             source,
             max_length,
@@ -274,6 +309,7 @@ def _tokenize_record(
         raise ValueError(
             f"'conversations' must be a list of message dicts, got {type(source).__name__}"
         )
+    _reject_media_parts(source)
     tool = _parse_tools_field(record.get("tools"))
     template_kwargs = {
         key: record[key]
