@@ -202,6 +202,10 @@ def host_anchor_inputs(
     supervised = valid_tokens(batch)
     row = packed_row(batch)
     if row is not None:
+        if row.document_ids.device.type != "cpu" or "position_ids" not in batch:
+            raise ValueError(
+                "packed anchors require a host row with local position_ids"
+            )
         if (
             row.num_samples != len(row.document_host)
             or len(sample_ids) != row.num_samples

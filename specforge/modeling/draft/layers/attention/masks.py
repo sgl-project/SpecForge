@@ -109,6 +109,8 @@ class ContextBlocks:
         return self.context_window
 
     def __call__(self, b, h, q, k):
+        if self.documents is not None:
+            raise ValueError("packed blocks require document-local SDPA")
         block_id = q // self.block_size
         b_blocks = b % self.context_lengths.shape[0]
         num_context = self.num_context_rows
@@ -164,6 +166,8 @@ class ContextBlocks:
         quadrant; intra-block attention is merged afterwards by
         :func:`merge_context_and_block_attention`.
         """
+        if self.documents is not None:
+            raise ValueError("packed blocks require document-local SDPA")
         num_queries = self.num_queries
         num_context = self.num_context_rows
         block_size = self.block_size

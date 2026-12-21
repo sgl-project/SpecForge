@@ -180,7 +180,8 @@ class Trainer:
                 f"dataset_size={dataset_size} does not match the "
                 f"{inferred_dataset_size} supplied refs"
             )
-        if dataset_size is not None:
+        pack_plan = ref_source.get("pack_plan")
+        if dataset_size is not None and pack_plan is None:
             from specforge.training.schedule import validate_fixed_accumulation_plan
 
             validate_fixed_accumulation_plan(
@@ -556,7 +557,16 @@ class Trainer:
                     f"checkpoint {resume_from} is complete at epoch={saved_epoch} "
                     f"but still records epoch_samples={samples}"
                 )
-            if "refs" in ref_source or data_prepositioned:
+            if pack_plan is not None:
+                start_batch, start_samples = int(state["epoch_batch"]), samples
+                pack_plan.validate_cursor(
+                    saved_epoch,
+                    start_batch,
+                    samples,
+                    int(state["global_step"]),
+                    accumulation_steps,
+                )
+            elif "refs" in ref_source or data_prepositioned:
                 if samples % batch_size:
                     raise ValueError(
                         f"checkpoint {resume_from} stopped mid-epoch after "

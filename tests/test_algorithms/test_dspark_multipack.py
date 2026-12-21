@@ -22,11 +22,16 @@ from tests.test_algorithms.test_objectives import dspark_config, training_batch
 KEYS = ("input_ids", "hidden_states", "target_last_hidden_states", "loss_mask")
 
 
-def runtime(cap=7, window=None):
+def runtime(cap=7, window=None, slots=4):
     torch.manual_seed(3)
     config = dspark_config(kind="vanilla")
     config = replace(
-        config, spec_config=replace(config.spec_config, context_window=window)
+        config,
+        spec_config=replace(
+            config.spec_config,
+            context_window=window,
+            block=replace(config.spec_config.block, block_size=slots),
+        ),
     )
     return build_objective_model(
         build_draft_model(config, backend="sdpa"),
@@ -129,10 +134,23 @@ class SharedAnchorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one sample id"):
             draw(0, ("one",))
 
+    def test_zero_draw_with_valid_candidates(self):
+        model = runtime(cap=1)
+        samples = documents(model.draft_model.config.draft)[::2]
+        batch = packed(model, samples)
+        self.assertEqual(sorted(batch["document_blocks"][:, 1].tolist()), [0, 1])
+        self.assertEqual(batch["pack_coverage"].tolist(), [1, 2, 1, 2])
+        result = model(batch, step=0, total_steps=1)
+        expected = model(next(separate(samples, batch)), step=0, total_steps=1)
+        torch.testing.assert_close(result.loss, expected.loss)
+        model.anchor_sampling = "device"
+        with self.assertRaisesRegex(ValueError, "host"):
+            model(batch, step=0, total_steps=1)
+
     def test_independent_forwards(self):
-        for window in (None, 2):
-            with self.subTest(window=window):
-                model = runtime(window=window)
+        for window, slots in ((None, 4), (2, 16)):
+            with self.subTest(window=window, slots=slots):
+                model = runtime(window=window, slots=slots)
                 ref = copy.deepcopy(model)
                 samples = documents(model.draft_model.config.draft)
                 batch = packed(model, samples)
@@ -171,10 +189,13 @@ class SharedAnchorTest(unittest.TestCase):
                     for b in separate(samples, batch)
                 ]
                 valid = pred.mask.bool()
-                close(
-                    pred.project()["logits"][valid],
-                    torch.cat([p.project()["logits"] for p in refs])[valid],
-                )
+                outputs = pred.project()
+                separate_outputs = [p.project() for p in refs]
+                for key in ("logits", "confidence_scores"):
+                    close(
+                        outputs[key][valid],
+                        torch.cat([p[key] for p in separate_outputs])[valid],
+                    )
                 close(
                     pred.teacher.logits()[valid],
                     torch.cat([p.teacher.logits() for p in refs])[valid],
@@ -191,21 +212,31 @@ class SharedAnchorTest(unittest.TestCase):
     def test_neighbor_perturbation(self):
         model = runtime(cap=832)
         samples = documents(model.draft_model.config.draft)
-        batch = packed(model, samples)
 
-        def first():
+        def inspect(batch, span):
             pred = model.objective(
                 model, batch, collect_detailed_metrics=False
             ).predictions[0]
-            local = pred.select(slice(0, 4))
-            scores = local.project()["logits"]
+            local = pred.select(span)
+            output = local.project()
+            scores = output["logits"]
+            confidence = output["confidence_scores"]
+            teacher = local.teacher.logits()
+            loss = (
+                (scores - teacher).square().sum(-1) + confidence.square()
+            ) * local.mask
             grads = torch.autograd.grad(
-                scores.sum(), tuple(model.draft_model.fusion.parameters())
+                loss.sum(), tuple(model.draft_model.fusion.parameters())
             )
-            return scores, local.teacher.logits(), grads
+            return scores, confidence, teacher, grads
 
-        before = first()
-        for k in KEYS:
-            if k != "loss_mask":
-                batch[k][:, 7:] = 0
-        torch.testing.assert_close(before, first(), rtol=0, atol=0)
+        for span, neighbor in (
+            (slice(0, 4), slice(7, None)),
+            (slice(4, None), slice(None, 10)),
+        ):
+            batch = packed(model, samples)
+            before = inspect(batch, span)
+            for k in KEYS:
+                if k != "loss_mask":
+                    batch[k][:, neighbor] = 0
+            torch.testing.assert_close(before, inspect(batch, span), rtol=0, atol=0)

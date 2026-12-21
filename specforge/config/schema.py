@@ -1154,7 +1154,9 @@ class TrainingConfig(StrictConfigModel):
     max_steps: Optional[int] = Field(default=None, gt=0)
     total_steps: Optional[int] = Field(default=None, gt=0)
     batch_size: int = Field(default=1, gt=0)
-    batching: Literal["padded", "varlen"] = "padded"
+    batching: Literal["padded", "varlen", "multipack"] = "padded"
+    #: Offline DSpark context budget, separate from single-record truncation.
+    pack_max_tokens: Optional[int] = Field(default=None, gt=0, strict=True)
     accumulation_steps: int = Field(default=1, gt=0)
     fsdp_sharding: Literal["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"] = "SHARD_GRAD_OP"
     #: The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which
@@ -1242,6 +1244,21 @@ class TrainingConfig(StrictConfigModel):
 
     @model_validator(mode="after")
     def _validate_training_shape(self):
+        if self.batching == "multipack":
+            if (
+                self.batch_size != 1
+                or self.attention_backend != "sdpa"
+                or self.anchor_sampling != "host"
+            ):
+                raise ValueError(
+                    "multipack requires batch_size=1, attention_backend=sdpa and anchor_sampling=host"
+                )
+            if self.seed < 0:
+                raise ValueError("multipack requires a nonnegative seed")
+            if self.pack_max_tokens is None:
+                self.pack_max_tokens = 65536
+        elif self.pack_max_tokens is not None:
+            raise ValueError("pack_max_tokens requires training.batching=multipack")
         sp_size = self.sp_ulysses_size * self.sp_ring_size
         if self.attention_backend == "usp":
             if self.batching == "varlen":

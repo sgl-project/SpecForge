@@ -62,13 +62,9 @@ batches are packed (see [varlen batching](#variable-length-varlen-batching)).
 EAGLE/P-EAGLE return each microbatch mean with denominator one, or for a
 packed row the sum of its per-sample means with the sample count. Other objectives
 return token-weighted sums. Pooling these pairs preserves each method's existing
-accumulation semantics. DSpark is the exception in training: its microbatch mean
-normalizes each loss term over all ranks, so a training call also returns
-`ObjectiveResult.terms` (coefficient, numerator, this rank's denominator: a token
-count, or a sum of weights under D-PACE) and the step runner pools the
-denominators before the backward; the numerator and denominator of that result
-hold the loss normalized on this rank alone, which is the training loss only on
-one rank and is what evaluation reports. No objective issues a collective across
+accumulation semantics. DSpark uses the `window` reduction. The runner
+pools the numerator and denominator over all ranks and accumulation rounds.
+No objective issues a collective across
 samples. Ranks may have unequal evaluation batch counts unless the wrapper's
 forward is itself a collective (FSDP) or the objective runs sequence-parallel.
 All objectives expose accuracy under the `acc` ratio key; EAGLE uses rollout depth
@@ -78,7 +74,7 @@ alignment multiplier uses the global backbone CE for the optimizer window; with
 accumulation, a graph-free prepass followed by RNG-preserving replay supplies that
 multiplier. Its transfer space must be initialized or restored before the first
 forward. Callers pass `step` and `total_steps` explicitly (`None` when no total-step
-schedule is used). Block objectives reject packed sequences; EAGLE
+schedule is used). Block objectives reject packed sequences except for DSpark in multipack mode; EAGLE
 accepts only varlen rows of single-document samples. P-EAGLE supports packed
 documents and excludes shifted labels crossing document ends.
 
@@ -277,9 +273,8 @@ both off (`0`) by default and both issuing no objective collectives:
   routers normalize identically. Works with or without `expert_bias` and
   composes with `bias_update_rate`. Folded once per forward at the tail of
   `execute_batch` so chunking, trimming, and D-PACE stay intact: under `window`
-  reduction (DFlash) each micro-batch's scalar is weighted by the batch
-  denominator; under `microbatch` reduction (DSpark) it joins `result.terms`
-  with denominator 1. Logged as `moe_balance`.
+  reduction (DFlash and DSpark) each micro-batch's scalar is weighted by
+  the batch denominator. Logged as `moe_balance`.
 
 While either balancer is enabled, `moe/step_balance` reports the dispatch's
 pooled balance (1 when uniform, `E / K` when collapsed). Each knob joins the
@@ -750,6 +745,63 @@ of `batch_size * max_length`, and configuration warns about them. To bound
 memory, lower `batch_size` and raise `accumulation_steps` by the same factor:
 under varlen the two train identically. `perf/global_tokens_per_second` and
 `perf/padding_fraction` in the training log show the effect of either layout.
+
+### DSpark token-budget batching
+
+Experimental `multipack` changes both the number of documents per update and
+the distribution of supervision. It supports colocated offline text with a
+full-vocabulary, dense GQA DSpark draft, without convolution, MTP or sequence
+parallelism. Keep evaluation features separate. For a compatible draft with
+`spec_config.block.block_size` set to 16, merge these settings into the run YAML.
+
+```yaml
+data:
+  max_length: 65536
+  dataloader_num_workers: 1
+training:
+  batching: multipack
+  batch_size: 1
+  pack_max_tokens: 65536
+  anchor_sampling: host
+  attention_backend: sdpa
+  accumulation_steps: 2
+  objective_options:
+    num_anchors: 832
+    loss_decay_gamma: 6.0
+  loss:
+    execution:
+      chunk_size: 32
+```
+
+Each file must contain one unshifted document without explicit positions.
+Rank zero indexes lengths after truncation and removal of contiguous right
+padding. The cache under `data.cache_dir/multipack` uses the ordered files,
+sample IDs, sizes, modification times, protocol and truncation limit.
+Regenerate features with fresh modification times when changing their content.
+A document exceeding the pack budget after truncation is an error.
+
+Each round assigns the largest fitting prefix of the epoch shuffle to ranks
+by longest processing time first, rotating the bins across ranks. Fewer
+remaining documents than ranks are dropped and their indices are recorded
+in the checkpoint. No samples are repeated to fill a round. Accumulation
+continues across epochs. Use `max_steps` to stop at a complete update if the
+total round count leaves a partial window. Unless explicitly set, the
+scheduler horizon is the number of available updates capped by `max_steps`.
+Resume uses the saved epoch and round and checks the plan against its digest.
+
+Within a pack, the host draws up to `num_anchors` adjacent supervised pairs
+uniformly without replacement. The seed, epoch and ordered sample IDs identify
+the draw. A document can receive zero anchors, even when it has eligible
+positions. An entire pack with no eligible pairs is rejected. Evaluation
+keeps one document per batch and uses the usual fixed evaluation epoch.
+RoPE positions restart per document. SDPA runs on local context and query
+slices, so one long document can still dominate memory use.
+
+On detailed logging steps, `pack/document_coverage` reports the fraction of
+documents with an anchor and `pack/short_coverage` restricts that fraction to
+documents with at most 128 eligible pairs. Compare `pack/anchors` and
+`pack/supervised_slots` as well as throughput and held-out quality. An increase
+in documents per second can come from processing fewer supervised slots.
 
 ### Checkpoint and configuration boundary
 
