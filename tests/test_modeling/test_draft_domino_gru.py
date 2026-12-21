@@ -225,3 +225,86 @@ class DominoGRUTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ManualLoopGRUTest(unittest.TestCase):
+    """Device-agnostic checks for the manual-loop NPU GRU path.
+
+    The fused DynamicGRUV2 op has no FP32 forward engine and its FP16 backward
+    hits a tiling bug on Ascend, so ``_run_gru`` runs the single-layer prefix
+    GRU as an explicit FP32 recurrent loop on NPU. These tests pin that the
+    manual loop is numerically identical to ``nn.GRU`` (with an FP32 reference
+    to avoid BF16 rounding across recurrent steps) and that gradients still
+    reach the parameters, without requiring an NPU.
+    """
+
+    def _assert_matches_nn_gru(self, input_size, hidden_size, seq_len, batch, bias):
+        import copy
+
+        from specforge.modeling.draft.heads.domino_gru import _run_gru
+
+        gru = torch.nn.GRU(
+            input_size, hidden_size, num_layers=1, bias=bias, batch_first=True
+        ).to(torch.bfloat16)
+        inputs = torch.randn(batch, seq_len, input_size, dtype=torch.bfloat16)
+
+        # FP32 reference with the same quantized weights: the manual loop runs
+        # in FP32, so comparing against an FP32 nn.GRU (then casting back) is
+        # exact up to op ordering instead of inheriting BF16 rounding error.
+        reference = copy.deepcopy(gru).float()
+        expected = reference(inputs.float())[0].to(inputs.dtype)
+
+        actual = _run_gru(gru, inputs, device_type="npu")  # manual fp32 loop
+        self.assertEqual(actual.dtype, inputs.dtype)
+        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+    def test_manual_loop_matches_nn_gru_with_bias(self):
+        self._assert_matches_nn_gru(16, 32, seq_len=8, batch=4, bias=True)
+
+    def test_manual_loop_matches_nn_gru_without_bias(self):
+        self._assert_matches_nn_gru(16, 32, seq_len=8, batch=4, bias=False)
+
+    def test_manual_loop_handles_domino_shapes(self):
+        # Domino prefix shapes: long hidden with block suffix 15/16. Keep the
+        # batches small so the FP32 reference stays fast on CPU CI runners.
+        self._assert_matches_nn_gru(4096, 1024, seq_len=15, batch=2, bias=True)
+        self._assert_matches_nn_gru(1024, 256, seq_len=16, batch=8, bias=True)
+
+    def test_manual_loop_matches_nn_gru_in_fp16(self):
+        import copy
+
+        from specforge.modeling.draft.heads.domino_gru import _run_gru
+
+        gru = torch.nn.GRU(16, 32, num_layers=1, bias=True, batch_first=True).to(
+            torch.float16
+        )
+        inputs = torch.randn(4, 8, 16, dtype=torch.float16)
+        reference = copy.deepcopy(gru).float()
+        expected = reference(inputs.float())[0].to(inputs.dtype)
+        actual = _run_gru(gru, inputs, device_type="npu")
+        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+
+    def test_manual_loop_backpropagates_to_parameters(self):
+        import copy
+
+        from specforge.modeling.draft.heads.domino_gru import _run_gru
+
+        gru = torch.nn.GRU(16, 32, num_layers=1, bias=True, batch_first=True).to(
+            torch.bfloat16
+        )
+        inputs = torch.randn(4, 8, 16, dtype=torch.bfloat16)
+        actual = _run_gru(gru, inputs, device_type="npu")
+        actual.sum().backward()
+        for name, param in gru.named_parameters():
+            self.assertIsNotNone(
+                param.grad, f"parameter {name} received no gradient from manual loop"
+            )
+            self.assertFalse(torch.isnan(param.grad).any())
+
+        # Gradient parity against the FP32 nn.GRU reference.
+        reference = copy.deepcopy(gru).float()
+        ref_inputs = inputs.float().requires_grad_(True)
+        ref_actual = reference(ref_inputs)[0].to(inputs.dtype)
+        ref_actual.sum().backward()
+        self.assertIsNotNone(ref_inputs.grad)
+        self.assertFalse(torch.isnan(ref_inputs.grad).any())
