@@ -307,7 +307,13 @@ class DataParallelRunner:
                 }
             inputs = {**inputs, **prepared}
         tensors = {
-            key: value.to(device, non_blocking=True) for key, value in inputs.items()
+            # The SDPA loop needs only the segment sizes on the host.
+            key: (
+                value
+                if key == "document_blocks"
+                else value.to(device, non_blocking=True)
+            )
+            for key, value in inputs.items()
         }
         return self.program(
             tensors,
