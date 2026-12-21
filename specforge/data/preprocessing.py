@@ -20,20 +20,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import os
+import sys
+import tempfile
+import threading
 import uuid
 import warnings
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from numbers import Integral
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 from datasets import Dataset as HFDataset
+from datasets import Features
+from datasets import Sequence as HFSequence
+from datasets import Value
 from tqdm import tqdm
 from transformers import PreTrainedTokenizer
 
+from .cache import tokenizer_chat_template_hash
+from .jsonl import JsonShard, iter_json_shard_records, plan_json_shards
 from .loss_mask import normalize_loss_mask_1d
 from .parse import (
     DeepSeekV4Parser,
@@ -49,6 +60,14 @@ from .template import TEMPLATE_REGISTRY, ChatTemplate
 
 # define a type called conversation
 Conversation = List[Dict[str, str]]
+
+TOKENIZED_DATASET_FEATURES = Features(
+    {
+        "input_ids": HFSequence(HFSequence(Value("int64"))),
+        "loss_mask": HFSequence(HFSequence(Value("int8"))),
+        "attention_mask": HFSequence(HFSequence(Value("int8"))),
+    }
+)
 
 _PARSER_CLASSES = {
     "general": GeneralParser,
@@ -71,6 +90,65 @@ def _resolve_parser_class(chat_template: ChatTemplate):
 def _accepted_dataset_columns(chat_template: ChatTemplate) -> Tuple[str, ...]:
     """Return accepted extra columns as a sorted tuple for deterministic HF closure hashing."""
     return tuple(sorted(_resolve_parser_class(chat_template).accepted_dataset_columns))
+
+
+def _resolve_dataset_template(
+    tokenizer: PreTrainedTokenizer,
+    chat_template: Optional[str],
+    minimum_valid_tokens: Optional[int],
+    loss_mask_filter: Optional[Callable[[Sequence[int]], bool]],
+) -> Tuple[ChatTemplate, Tuple[str, ...]]:
+    require_right_truncation(tokenizer)
+    if minimum_valid_tokens is not None and minimum_valid_tokens < 0:
+        raise ValueError("minimum_valid_tokens must be >= 0")
+    if loss_mask_filter is not None and not callable(loss_mask_filter):
+        raise TypeError("loss_mask_filter must be callable or None")
+    if chat_template is None:
+        raise ValueError("chat_template must be provided for all dataset types")
+    if chat_template not in TEMPLATE_REGISTRY.get_all_template_names():
+        raise ValueError(
+            f"Chat template {chat_template} not found in TEMPLATE_REGISTRY, "
+            "you may need to register it first"
+        )
+    template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template)
+    return template, _accepted_dataset_columns(template)
+
+
+def _parse_tools_field(tool_item) -> List[Dict]:
+    if tool_item is None:
+        return []
+    if isinstance(tool_item, list):
+        return tool_item
+    if isinstance(tool_item, str):
+        try:
+            parsed = json.loads(tool_item)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid JSON in 'tools' field: {tool_item[:100]!r}"
+            ) from exc
+        if not isinstance(parsed, list):
+            raise ValueError(
+                f"'tools' JSON must decode to a list, got {type(parsed).__name__}"
+            )
+        return parsed
+    raise ValueError(
+        f"'tools' must be a list or JSON-encoded list, got {type(tool_item).__name__}"
+    )
+
+
+def _resolve_cache_config(
+    cache_dir: Optional[Union[str, os.PathLike[str]]],
+    cache_key: Optional[str],
+) -> bool:
+    if cache_dir and cache_key:
+        os.makedirs(cache_dir, exist_ok=True)
+        return True
+    if cache_dir is None and cache_key is None:
+        return False
+    warnings.warn(
+        "cache_dir and cache_key must be provided together to make caching work"
+    )
+    return False
 
 
 def _require_int(
@@ -121,7 +199,6 @@ def preprocess_conversations(
             - loss_mask: List of loss masks indicating which tokens should contribute to the loss.
             - attention_mask: List of attention masks.
     """
-    # prepare result
     results = {"input_ids": [], "loss_mask": [], "attention_mask": []}
     parser = _resolve_parser_class(chat_template)(tokenizer, chat_template)
     if tools is None:
@@ -143,7 +220,6 @@ def preprocess_conversations(
                 kwargs_list[i][key] = value
     for source, tool, kwargs_item in zip(conversations, tools, kwargs_list):
         if not source:
-            # if the source is None, skip it
             continue
         parsed = parser.parse(
             source,
@@ -154,13 +230,365 @@ def preprocess_conversations(
             **kwargs_item,
         )
         if parsed is None:
-            # the parser found nothing to render (e.g. no 'user' turn), skip it
             continue
         input_ids, loss_mask = parsed
         results["input_ids"].append(input_ids[None, :])
         results["loss_mask"].append(loss_mask[None, :])
         results["attention_mask"].append(torch.ones_like(loss_mask)[None, :])
     return results
+
+
+def _tokenize_record(
+    record: dict,
+    parser,
+    *,
+    accepted_columns: Tuple[str, ...],
+    max_length: int,
+    is_preformatted: bool,
+    train_only_last_turn: bool,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    if is_preformatted:
+        if "text" not in record:
+            raise ValueError(
+                f"Expected 'text' column for is_preformatted=True, but found columns: {list(record.keys())}"
+            )
+        source = record["text"]
+        if not source:
+            return None
+        return parser.parse(
+            source,
+            max_length,
+            preformatted=True,
+            train_only_last_turn=train_only_last_turn,
+            tool=[],
+        )
+
+    if "conversations" not in record:
+        raise ValueError(
+            f"Expected 'conversations' column for is_preformatted=False, but found columns: {list(record.keys())}"
+        )
+    source = record["conversations"]
+    if not source:
+        return None
+    if not isinstance(source, list):
+        raise ValueError(
+            f"'conversations' must be a list of message dicts, got {type(source).__name__}"
+        )
+    tool = _parse_tools_field(record.get("tools"))
+    template_kwargs = {
+        key: record[key]
+        for key in accepted_columns
+        if key in record and record[key] is not None
+    }
+    return parser.parse(
+        source,
+        max_length,
+        preformatted=False,
+        train_only_last_turn=train_only_last_turn,
+        tool=tool,
+        **template_kwargs,
+    )
+
+
+@dataclass
+class _TokenizerSlotEntry:
+    tokenizer: Any
+    refcount: int = 0
+    payload_path: Optional[str] = None
+
+
+_FORK_TOKENIZER_STORE: Dict[str, Any] = {}
+_TOKENIZER_SLOT_REGISTRY: Dict[str, _TokenizerSlotEntry] = {}
+_TOKENIZER_BIND_LOCK = threading.Lock()
+_SPAWN_TOKENIZER_ENV_PREFIX = "SPECFORGE_WORKER_TOKENIZER_"
+
+
+def _uses_fork_multiprocessing() -> bool:
+    import multiprocess
+
+    return multiprocess.get_context().get_start_method() == "fork"
+
+
+def _tokenizer_slot_digest(
+    tokenizer: Any, *, cache_key: Optional[str], deterministic: bool
+) -> str:
+    vocab_size = getattr(tokenizer, "vocab_size", None)
+    identity: Dict[str, Any] = {
+        "cache_key": cache_key,
+        "class": f"{type(tokenizer).__module__}.{type(tokenizer).__qualname__}",
+        "name_or_path": getattr(tokenizer, "name_or_path", None),
+        "vocab_size": vocab_size if isinstance(vocab_size, int) else None,
+        "chat_template_hash": tokenizer_chat_template_hash(tokenizer),
+    }
+    if not deterministic:
+        identity["instance_id"] = id(tokenizer)
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+@contextmanager
+def _bind_worker_tokenizer(
+    tokenizer: PreTrainedTokenizer,
+    *,
+    slot_key: str,
+    needs_spawn_file: bool,
+):
+    """Share ``tokenizer`` with workers without embedding multi-MiB blobs in ``gen_kwargs``.
+
+    On ``fork`` (or single-process execution), workers read the live instance directly
+    from ``_FORK_TOKENIZER_STORE`` via copy-on-write memory. On ``spawn`` / ``forkserver``
+    cold misses with ``effective_num_proc > 1``, the tokenizer is serialized once to a
+    temporary file referenced via environment variable so ``gen_kwargs`` always carries
+    only the deterministic ``slot_key`` string—preserving identical cache fingerprints
+    across ``num_proc`` values and start methods while skipping ``dill.dump`` on warm
+    cache hits. Reference counting under ``_TOKENIZER_BIND_LOCK`` keeps concurrent
+    in-process callers sharing ``slot_key`` thread-safe.
+    """
+    env_key = f"{_SPAWN_TOKENIZER_ENV_PREFIX}{slot_key}"
+    with _TOKENIZER_BIND_LOCK:
+        entry = _TOKENIZER_SLOT_REGISTRY.get(slot_key)
+        if entry is None:
+            entry = _TokenizerSlotEntry(tokenizer=tokenizer)
+            _TOKENIZER_SLOT_REGISTRY[slot_key] = entry
+            _FORK_TOKENIZER_STORE[slot_key] = tokenizer
+        entry.refcount += 1
+        try:
+            if needs_spawn_file and entry.payload_path is None:
+                import dill
+
+                fd, payload_path = tempfile.mkstemp(
+                    prefix="specforge_tok_", suffix=".dill"
+                )
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        dill.dump(tokenizer, handle)
+                except BaseException:
+                    if os.path.exists(payload_path):
+                        os.unlink(payload_path)
+                    raise
+                entry.payload_path = payload_path
+                os.environ[env_key] = payload_path
+        except BaseException:
+            entry.refcount -= 1
+            if entry.refcount == 0:
+                _TOKENIZER_SLOT_REGISTRY.pop(slot_key, None)
+                _FORK_TOKENIZER_STORE.pop(slot_key, None)
+            raise
+
+    try:
+        yield slot_key
+    finally:
+        with _TOKENIZER_BIND_LOCK:
+            entry.refcount -= 1
+            if entry.refcount == 0:
+                _TOKENIZER_SLOT_REGISTRY.pop(slot_key, None)
+                _FORK_TOKENIZER_STORE.pop(slot_key, None)
+                os.environ.pop(env_key, None)
+                if entry.payload_path is not None and os.path.exists(
+                    entry.payload_path
+                ):
+                    os.unlink(entry.payload_path)
+
+
+def _tokenize_json_shards_generator(
+    shards: List[JsonShard],
+    tokenizer_slot: str,
+    chat_template_name: str,
+    max_length: int,
+    is_preformatted: bool,
+    train_only_last_turn: bool,
+    minimum_valid_tokens: Optional[int],
+    loss_mask_filter: Optional[Callable[[Sequence[int]], bool]],
+    cache_key: Optional[str],
+):
+    del cache_key
+    store = sys.modules[__name__].__dict__["_FORK_TOKENIZER_STORE"]
+    tokenizer = store.get(tokenizer_slot)
+    if tokenizer is None:
+        import dill
+
+        payload_path = os.environ[f"{_SPAWN_TOKENIZER_ENV_PREFIX}{tokenizer_slot}"]
+        with open(payload_path, "rb") as handle:
+            tokenizer = dill.load(handle)
+        store[tokenizer_slot] = tokenizer
+
+    template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template_name)
+    accepted_columns = _accepted_dataset_columns(template)
+    parser = _resolve_parser_class(template)(tokenizer, template)
+
+    for shard in shards:
+        for record in iter_json_shard_records(shard):
+            parsed = _tokenize_record(
+                record,
+                parser,
+                accepted_columns=accepted_columns,
+                max_length=max_length,
+                is_preformatted=is_preformatted,
+                train_only_last_turn=train_only_last_turn,
+            )
+            if parsed is None:
+                continue
+            input_ids, loss_mask = parsed
+            mask_list = loss_mask.tolist()
+            if (
+                minimum_valid_tokens is not None
+                and sum(mask_list) < minimum_valid_tokens
+            ):
+                continue
+            if loss_mask_filter is not None and not loss_mask_filter(mask_list):
+                continue
+            ids_list = input_ids.tolist()
+            yield {
+                "input_ids": [ids_list],
+                "loss_mask": [mask_list],
+                "attention_mask": [[1] * len(mask_list)],
+            }
+
+
+def build_eagle3_dataset_from_jsonl(
+    data_path: Union[str, os.PathLike[str]],
+    tokenizer: PreTrainedTokenizer,
+    chat_template: Optional[str] = None,
+    max_length: int = 2048,
+    shuffle_seed: Optional[int] = 42,
+    num_proc: Optional[int] = 8,
+    cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
+    cache_key: Optional[str] = None,
+    is_preformatted: bool = False,
+    train_only_last_turn: bool = False,
+    minimum_valid_tokens: Optional[int] = None,
+    loss_mask_filter: Optional[Callable[[Sequence[int]], bool]] = None,
+    max_records: Optional[int] = None,
+) -> HFDataset:
+    """Read, parse, tokenize, and filter a conversation JSONL/JSON file in one sharded pass.
+
+    Raw JSON records stay as native Python dicts inside each worker process and
+    are never materialized as an intermediate Arrow struct table, avoiding both
+    PyArrow cross-chunk schema conflicts on heterogeneous ``tools`` / ``tool_calls``
+    and redundant intermediate disk writes.
+
+    Per-record filtering is fused into shard generation before
+    ``Dataset.shuffle(seed=shuffle_seed)`` runs on the surviving table, matching
+    the post-filter shuffle ordering of :func:`build_eagle3_dataset`.
+
+    Args:
+        data_path: Path to a ``.jsonl`` or top-level JSON-array file.
+        tokenizer: The tokenizer to use for tokenization.
+        chat_template: Registered chat template name used for formatting and
+            assistant loss-mask span detection.
+        max_length: Maximum tokenized sequence length.
+        shuffle_seed: Optional seed applied after filtering via ``Dataset.shuffle``.
+        num_proc: Number of worker processes used across byte-range shards.
+        cache_dir: Optional directory for persistent Arrow caching (requires ``cache_key``).
+        cache_key: Optional deterministic cache key covering data fingerprint and options.
+        is_preformatted: If True, reads ready-to-tokenize ``"text"`` strings rather than
+            ShareGPT ``"conversations"`` lists.
+        train_only_last_turn: If True, supervises only the final assistant turn.
+        minimum_valid_tokens: If set, drops samples with fewer trainable tokens.
+        loss_mask_filter: Optional algorithm-owned predicate applied after truncation.
+        max_records: Optional cap on raw input records read from ``data_path``.
+
+    Returns:
+        The tokenized HuggingFace ``Dataset`` formatted as PyTorch tensors.
+    """
+    from datasets import config as datasets_config
+    from datasets import is_caching_enabled
+    from datasets.io.generator import GeneratorDatasetInputStream
+
+    _resolve_dataset_template(
+        tokenizer, chat_template, minimum_valid_tokens, loss_mask_filter
+    )
+    use_disk_cache = _resolve_cache_config(cache_dir, cache_key)
+    shards = plan_json_shards(data_path, max_records=max_records)
+    if not shards:
+        empty = HFDataset.from_dict(
+            {"input_ids": [], "loss_mask": [], "attention_mask": []},
+            features=TOKENIZED_DATASET_FEATURES,
+        )
+        empty.set_format(type="torch")
+        return empty
+
+    effective_num_proc = (
+        min(num_proc, len(shards))
+        if (num_proc is not None and num_proc > 1 and len(shards) > 1)
+        else None
+    )
+    if effective_num_proc is not None and effective_num_proc > 1:
+        os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+    if use_disk_cache:
+        print(f"dataset is cached at {os.fspath(cache_dir)} (key={cache_key})")
+    else:
+        print("dataset is not cached")
+
+    tokenizer_slot = _tokenizer_slot_digest(
+        tokenizer,
+        cache_key=cache_key if use_disk_cache else None,
+        deterministic=use_disk_cache,
+    )
+    gen_kwargs = {
+        "shards": shards,
+        "tokenizer_slot": tokenizer_slot,
+        "chat_template_name": chat_template,
+        "max_length": max_length,
+        "is_preformatted": bool(is_preformatted),
+        "train_only_last_turn": bool(train_only_last_turn),
+        "minimum_valid_tokens": minimum_valid_tokens,
+        "loss_mask_filter": loss_mask_filter,
+        "cache_key": cache_key if use_disk_cache else None,
+    }
+
+    with ExitStack() as stack:
+        if use_disk_cache:
+            resolved_cache_dir = os.fspath(cache_dir)
+        else:
+            # Isolate uncached builds in a disposable directory so HF datasets
+            # neither leaks Arrow tables into ~/.cache/huggingface/datasets nor
+            # serves stale cached rows after equal-length in-place file rewrites.
+            resolved_cache_dir = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="specforge_hf_gen_")
+            )
+
+        stream = GeneratorDatasetInputStream(
+            generator=_tokenize_json_shards_generator,
+            gen_kwargs=gen_kwargs,
+            features=TOKENIZED_DATASET_FEATURES,
+            cache_dir=resolved_cache_dir,
+            keep_in_memory=not use_disk_cache,
+            num_proc=effective_num_proc,
+        )
+        warm_cache_hit = (
+            use_disk_cache
+            and is_caching_enabled()
+            and os.path.isfile(
+                os.path.join(
+                    stream.builder.cache_dir, datasets_config.DATASET_INFO_FILENAME
+                )
+            )
+        )
+        needs_spawn_file = (
+            not warm_cache_hit
+            and effective_num_proc is not None
+            and effective_num_proc > 1
+            and not _uses_fork_multiprocessing()
+        )
+        stack.enter_context(
+            _bind_worker_tokenizer(
+                tokenizer,
+                slot_key=tokenizer_slot,
+                needs_spawn_file=needs_spawn_file,
+            )
+        )
+        dataset = stream.read()
+        if shuffle_seed is not None and len(dataset) > 1:
+            dataset = dataset.shuffle(
+                seed=shuffle_seed,
+                keep_in_memory=not use_disk_cache,
+            )
+
+    dataset.set_format(type="torch")
+    return dataset
 
 
 def build_eagle3_dataset(
@@ -178,7 +606,7 @@ def build_eagle3_dataset(
     loss_mask_filter: Optional[Callable[[Sequence[int]], bool]] = None,
 ) -> HFDataset:
     """
-    build eagle3 dataset
+    Build eagle3 dataset from an in-memory or pre-loaded HuggingFace Dataset.
 
     Args:
         dataset: HF dataset to process.
@@ -208,31 +636,13 @@ def build_eagle3_dataset(
     Returns:
         The processed HF dataset.
     """
-    # A cached map skips parser construction.
-    require_right_truncation(tokenizer)
-    if minimum_valid_tokens is not None and minimum_valid_tokens < 0:
-        raise ValueError("minimum_valid_tokens must be >= 0")
-    if loss_mask_filter is not None and not callable(loss_mask_filter):
-        raise TypeError("loss_mask_filter must be callable or None")
-
-    # Validate chat_template requirement
-    if chat_template is None:
-        raise ValueError("chat_template must be provided for all dataset types")
-
-    assert (
-        chat_template in TEMPLATE_REGISTRY.get_all_template_names()
-    ), f"Chat template {chat_template} not found in TEMPLATE_REGISTRY, you may need to register it first"
-
-    template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template)
-    accepted_columns = _accepted_dataset_columns(template)
-
-    dataset = dataset.shuffle(seed=shuffle_seed)
+    template, accepted_columns = _resolve_dataset_template(
+        tokenizer, chat_template, minimum_valid_tokens, loss_mask_filter
+    )
     original_cols = dataset.column_names
 
     def preprocess_function(examples):
-        # Handle different dataset formats
         if is_preformatted:
-            # Handle pre-formatted text (should be in "text" column)
             if "text" not in examples:
                 raise ValueError(
                     f"Expected 'text' column for is_preformatted=True, but found columns: {list(examples.keys())}"
@@ -247,34 +657,13 @@ def build_eagle3_dataset(
                 tools=[[] for _ in range(len(examples["text"]))],
             )
         else:
-            # Handle ShareGPT conversations
             if "conversations" not in examples:
                 raise ValueError(
                     f"Expected 'conversations' column for is_preformatted=False, but found columns: {list(examples.keys())}"
                 )
             conversations = examples["conversations"]
             if "tools" in examples:
-                tools_raw = examples["tools"]
-                # Parse tools: handle JSON strings from safe_conversations_generator
-                tools = []
-                for tool_item in tools_raw:
-                    if isinstance(tool_item, str):
-                        try:
-                            tools.append(json.loads(tool_item))
-                        except json.JSONDecodeError:
-                            warnings.warn(
-                                f"Failed to parse tools JSON string: {tool_item[:100]}..."
-                            )
-                            tools.append([])
-                    elif isinstance(tool_item, list):
-                        tools.append(tool_item)
-                    elif tool_item is None:
-                        tools.append([])
-                    else:
-                        warnings.warn(
-                            f"Unexpected tools type: {type(tool_item)}, using empty list"
-                        )
-                        tools.append([])
+                tools = [_parse_tools_field(item) for item in examples["tools"]]
             else:
                 tools = [[] for _ in range(len(conversations))]
             # Probe accepted keys before indexing so HF lazy batches never decode
@@ -295,25 +684,17 @@ def build_eagle3_dataset(
 
         return processed
 
-    # Process dataset only once
-    if cache_dir and cache_key:
+    use_disk_cache = _resolve_cache_config(cache_dir, cache_key)
+    if use_disk_cache:
         load_from_cache_file = True
-        os.makedirs(cache_dir, exist_ok=True)
         cache_file_name = os.path.join(cache_dir, f"{cache_key}.pkl")
         print(f"dataset is cached at {cache_file_name}")
-    elif cache_dir is None and cache_key is None:
-        load_from_cache_file = False
-        cache_file_name = None
-        print("dataset is not cached")
     else:
         load_from_cache_file = False
         cache_file_name = None
-        warnings.warn(
-            "cache_dir and cache_key must be provided together to make caching work"
-        )
+        if cache_dir is None and cache_key is None:
+            print("dataset is not cached")
 
-    # Disable tokenizers internal parallelism when using multiprocessing to avoid
-    # deadlocks caused by forked Rust threads (see huggingface/tokenizers#1391).
     if num_proc is not None and num_proc > 1:
         os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -323,7 +704,6 @@ def build_eagle3_dataset(
         num_proc=num_proc,
         batch_size=1000,
         remove_columns=original_cols,
-        # keep_in_memory=True,
         load_from_cache_file=load_from_cache_file,
         cache_file_name=cache_file_name,
     )
@@ -356,7 +736,6 @@ def build_eagle3_dataset(
         before_filter = len(dataset)
 
         def has_eligible_loss_mask(example):
-            # preprocess_conversations stores batch-1 rows; loss_mask_filter expects 1D
             return bool(loss_mask_filter(normalize_loss_mask_1d(example["loss_mask"])))
 
         dataset = dataset.filter(
@@ -366,6 +745,12 @@ def build_eagle3_dataset(
         )
         print(
             f"Filtered dataset by loss-mask eligibility: {before_filter} -> {len(dataset)}"
+        )
+
+    if shuffle_seed is not None and len(dataset) > 1:
+        dataset = dataset.shuffle(
+            seed=shuffle_seed,
+            keep_in_memory=not use_disk_cache,
         )
 
     dataset.set_format(type="torch")
