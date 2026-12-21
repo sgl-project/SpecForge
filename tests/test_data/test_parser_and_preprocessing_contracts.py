@@ -481,7 +481,13 @@ class PreprocessingTest(unittest.TestCase):
         self.assertTrue(has_consecutive_supervised_tokens([[0, 1, 1]]))
         self.assertTrue(has_consecutive_supervised_tokens(torch.tensor([[0, 1, 1]])))
         self.assertFalse(has_consecutive_supervised_tokens(torch.tensor([1, 0, 1])))
-        for bad in ([[0, 1], [1, 1]], torch.tensor([[0, 1], [1, 1]]), [[[1, 1]]]):
+        for bad in (
+            [[0, 1], [1, 1]],
+            torch.tensor([[0, 1], [1, 1]]),
+            [[[1, 1]]],
+            [1, [0]],
+            [[1, [0]]],
+        ):
             with self.assertRaises(ValueError):
                 has_consecutive_supervised_tokens(bad)
 
