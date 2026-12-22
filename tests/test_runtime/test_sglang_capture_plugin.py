@@ -550,7 +550,7 @@ class TestExpandMask(unittest.TestCase):
             runtime.results["too_long"],
             {
                 "sample_id": "too_long",
-                "skipped": "expanded length 9 exceeds max_length 8",
+                "skipped": "too long: expanded length 9 exceeds max_length 8",
             },
         )
 
