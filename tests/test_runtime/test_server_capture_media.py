@@ -259,13 +259,18 @@ class TestMediaCapture(unittest.TestCase):
         self.assertIsInstance(text, SampleRef)
         self.assertIsInstance(ok, SampleRef)
         self.assertEqual(
-            missing, ServerCaptureSkipped("missing", "HTTP 400: cannot load")
+            missing,
+            ServerCaptureSkipped(
+                "missing", "rejected by the server: HTTP 400: cannot load"
+            ),
         )
         self.assertIsInstance(crash, ServerCaptureFailure)
         self.assertTrue(crash.retryable)
         self.assertEqual(
             huge,
-            ServerCaptureSkipped("huge", "expanded length 53 exceeds max_length 12"),
+            ServerCaptureSkipped(
+                "huge", "too long: expanded length 53 exceeds max_length 12"
+            ),
         )
 
     def test_prompts_skipped_by_preparation_are_not_sent(self):
@@ -411,7 +416,9 @@ class TestSkippedPrompts(unittest.TestCase):
 
     def test_a_run_that_skips_most_prompts_stops(self):
         """A small max_length would otherwise drop all long media unnoticed."""
-        with self.assertRaisesRegex(RuntimeError, "were skipped.*exceeds max_length"):
+        with self.assertRaisesRegex(
+            RuntimeError, r"were skipped.*\{'too long': \d+\}.*exceeds max_length"
+        ):
             self._drive(["/huge.png"] * 60 + ["/a.png"] * 20)
 
     def test_a_run_whose_media_is_unreadable_stops(self):

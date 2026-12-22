@@ -192,7 +192,8 @@ nothing:
   disagree, or the request is not supported. `mtp_hidden` is not supported.
 - `{sample_id, skipped}`: the expanded sample is longer than `max_length`, has
   fewer than `min_loss_tokens`, or has no anchor with `anchor_span` consecutive
-  supervised tokens from `min_anchor` on.
+  supervised tokens from `min_anchor` on. The text before the first colon is a
+  category, `too long` or `too little supervision`, that clients count by.
 
 Servers with this support report `spec_capture_expand_mask: true` in
 `/server_info`. Launch them without `--skip-tokenizer-init`, which SGLang needs

@@ -30,7 +30,10 @@ class ExpandMaskError(ValueError):
 
 
 class IneligibleSampleError(ValueError):
-    """A correctly aligned sample that training would not use."""
+    """A correctly aligned sample that training would not use.
+
+    The text before the message's first colon is a category; clients count by it.
+    """
 
 
 def _parse_fields(
@@ -351,19 +354,22 @@ def expand_prompt(
     num_tokens = len(input_ids)
     if num_tokens > spec.max_length:
         raise IneligibleSampleError(
-            f"expanded length {num_tokens} exceeds max_length {spec.max_length}"
+            f"too long: expanded length {num_tokens} exceeds max_length "
+            f"{spec.max_length}"
         )
     num_loss_tokens = sum(loss_mask)
     if num_loss_tokens < spec.min_loss_tokens:
         raise IneligibleSampleError(
-            f"{num_loss_tokens} supervised tokens, fewer than {spec.min_loss_tokens}"
+            f"too little supervision: {num_loss_tokens} supervised tokens, fewer "
+            f"than {spec.min_loss_tokens}"
         )
     valid_anchor_count = count_valid_anchors(
         loss_mask, min_anchor=spec.min_anchor, anchor_span=spec.anchor_span
     )
     if valid_anchor_count == 0:
         raise IneligibleSampleError(
-            f"no anchor has {spec.anchor_span} consecutive supervised tokens"
+            f"too little supervision: no anchor has {spec.anchor_span} consecutive "
+            "supervised tokens"
         )
     tensors = {
         "input_ids": input_ids,
