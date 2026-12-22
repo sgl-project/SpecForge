@@ -490,14 +490,17 @@ def _tokenize_json_shards_generator(
             if parsed is None:
                 continue
             mask_list = parsed.loss_mask.tolist()
-            if parsed.skip_reason is None:
-                if (
+            if parsed.skip_reason is None and (
+                (
                     minimum_valid_tokens is not None
                     and sum(mask_list) < minimum_valid_tokens
-                ):
+                )
+                or (loss_mask_filter is not None and not loss_mask_filter(mask_list))
+            ):
+                if not parsed.slots:
                     continue
-                if loss_mask_filter is not None and not loss_mask_filter(mask_list):
-                    continue
+                parsed = _skipped_record("the reply has too few supervised tokens")
+                mask_list = []
             row = {
                 "input_ids": [parsed.input_ids.tolist()],
                 "loss_mask": [mask_list],

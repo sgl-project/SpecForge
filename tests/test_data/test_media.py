@@ -213,7 +213,9 @@ class TestPreparedPrompts(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "data.jsonl"
 
-    def _prepare(self, *conversations, media_support, max_length=256):
+    def _prepare(
+        self, *conversations, media_support, max_length=256, min_loss_tokens=1
+    ):
         self.path.write_text(
             "".join(json.dumps({"conversations": c}) + "\n" for c in conversations),
             encoding="utf-8",
@@ -228,6 +230,7 @@ class TestPreparedPrompts(unittest.TestCase):
             cache_dir=None,
             cache_key=None,
             num_proc=1,
+            min_loss_tokens=min_loss_tokens,
             media_support=media_support,
         )
         return [prompt["payload"] for prompt in prompts]
@@ -265,6 +268,15 @@ class TestPreparedPrompts(unittest.TestCase):
         [payload] = self._prepare([_user(_IMAGE), _REPLY], media_support=self.support)
         self.assertEqual(len(payload["slots"]), 1)
         self.assertGreater(sum(payload["loss_mask"]), 0)
+
+    def test_a_media_row_with_too_little_to_supervise_is_counted(self):
+        """A speech dataset of empty transcripts must not vanish unnoticed."""
+        [payload] = self._prepare(
+            [_user(_IMAGE), {"role": "assistant", "content": ""}],
+            media_support=self.support,
+            min_loss_tokens=50,
+        )
+        self.assertRegex(payload["skip_reason"], "too few supervised tokens")
 
     def test_a_literal_placeholder_skips_only_its_own_row(self):
         """One bad row must not stop a run, and must be counted."""
