@@ -3,8 +3,9 @@
 The inference plane is an external-server transport boundary. Online training
 does not load or execute a target model in a trainer or producer process.
 
-For the proposed extension to audio, image and video inputs, see
-[Shared text preparation and multimodal capture in SGLang](multimodal_capture.md).
+For the proposed extension to audio, image and video inputs across SGLang and
+SGLang-Omni autoregressive stages, see
+[Shared text preparation and multimodal capture](multimodal_capture.md).
 That proposal moves input selection into the transport and removes the
 `ServerInputAdapter` described below.
 

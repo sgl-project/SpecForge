@@ -30,8 +30,9 @@ Mooncake, then returns metadata in `meta_info["spec_capture"]`. Algorithm
 providers map these generic artifacts to their training feature names.
 The client boundary is [server_capture.py](adapters/server_capture.py).
 
-The built-in prompt preparation supports text only. See the
-[multimodal capture proposal](multimodal_capture.md) for audio, images and video.
+The built-in prompt preparation supports text only. See
+[Shared text preparation and multimodal capture](multimodal_capture.md)
+for audio, images and video across SGLang and SGLang-Omni autoregressive stages.
 
 Every attempt uses a fresh `extra_key` so radix-cache hits cannot omit tokens.
 Publication runs on a background thread, bounded by
