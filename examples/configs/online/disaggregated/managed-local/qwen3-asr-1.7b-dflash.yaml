@@ -31,6 +31,10 @@ training:
   log_interval: 50
   dist_timeout: 30
   seed: 42
+runtime:
+  # Clips captured at once are producer_concurrency * producer_lease. Each one
+  # waits for the server to transcribe it.
+  producer_concurrency: 4
 tracking:
   report_to: "none"
 run_id: "qwen3-asr-1.7b-dflash"
