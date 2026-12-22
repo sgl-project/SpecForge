@@ -393,6 +393,7 @@ training:
 - **The reply** is the target's own greedy transcript, and the server generates it on every epoch. With `data.speech_reply_source: dataset`, the row's `transcript` or `text` is used instead, exactly as the target would write it. Qwen3-ASR starts with `language English<asr_text>` unless `language` is set.
 - **Clips** follow the same rules as [images and video](#images-and-video): paths must exist on the server's machine, and `data.max_length` counts audio tokens. The server skips clips longer than it transcribes in one piece, 30 seconds for Qwen3-ASR. Cut them first.
 - **The server** runs in SGLang-Omni's Python environment with the capture plugin installed. Name it in `capture_servers[].python_executable`, or start the server yourself and set `server_urls`. See the [plugin README](https://github.com/sgl-project/SpecForge/blob/main/plugins/sglang-spec-capture/README.md#sglang-omni).
+- **Serving**: export with [`--converter sglang_omni`](/draft_export.md#sglang-omni). SGLang-Omni does not load a `--converter sglang` directory.
 
 ### Option 2: Pre-formatted Text Format
 

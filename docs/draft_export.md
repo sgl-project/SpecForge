@@ -32,7 +32,7 @@ tensors and links unaffected shards. `--copy-target` copies unaffected shards fo
 a self-contained directory. Embedding/head copies are written under native names;
 The target is not modified.
 
-`--converter sglang` converts a standalone draft into a serving format. Native
+`--converter sglang` and [`--converter sglang_omni`](#sglang-omni) convert a standalone draft into a serving format. Native
 export already writes the target format, so explicit native mode takes no
 `--converter`. Serving compatibility is separate from these publication modes.
 
@@ -148,6 +148,26 @@ SPECFORGE_SGLANG_EXPORT_TESTS=1 TORCHDYNAMO_DISABLE=1 \
   python -m unittest tests.test_checkpoint.test_sglang_export \
   tests.test_checkpoint.test_sglang_compatibility -v
 ```
+
+## SGLang-Omni
+
+[SGLang-Omni](https://github.com/sgl-project/sglang-omni) loads drafts in the `speculators` layout, not in the one above:
+
+```bash
+specforge export --converter sglang_omni --checkpoint CHECKPOINT_PATH \
+  --target-model Qwen/Qwen3-ASR-1.7B --output-dir SERVING
+
+sgl-omni serve --model-path Qwen/Qwen3-ASR-1.7B \
+  --asr.engine.speculative_algorithm DFLASH \
+  --asr.engine.speculative_draft_model_path "$PWD/SERVING"
+```
+
+| Architecture | What is written |
+|---|---|
+| DFlash | The draft, the target's output head read from `--target-model`, and an identity vocabulary mapping. SGLang-Omni gives a DFlash draft its own head. |
+| DFlash2 | The draft only. SGLang-Omni applies the served model's head, and `--target-model` is optional. |
+
+Other architectures are rejected. So are settings that SGLang-Omni would ignore: convolutions, MLA or a narrower width in a DFlash draft, and a DFlash2 `output_multiplier` or `final_logit_softcapping`.
 
 ## Adding family adapters
 
