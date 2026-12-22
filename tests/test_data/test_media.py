@@ -276,7 +276,7 @@ class TestPreparedPrompts(unittest.TestCase):
             media_support=self.support,
             min_loss_tokens=50,
         )
-        self.assertRegex(payload["skip_reason"], "too few supervised tokens")
+        self.assertRegex(payload["skip_reason"], "^too little supervision: ")
 
     def test_a_literal_placeholder_skips_only_its_own_row(self):
         """One bad row must not stop a run, and must be counted."""

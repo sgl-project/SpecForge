@@ -268,6 +268,7 @@ class _TokenizedRecord(NamedTuple):
 
 
 def _skipped_record(reason: str) -> _TokenizedRecord:
+    """``reason`` starts with a category and a colon; the producer counts by it."""
     no_tokens = torch.empty(0, dtype=torch.long)
     return _TokenizedRecord(no_tokens, no_tokens, skip_reason=reason)
 
@@ -338,13 +339,13 @@ def _tokenize_record(
     )
     if len(input_ids) > max_length:
         return _skipped_record(
-            f"{len(input_ids)} tokens before media expansion exceed max_length "
+            f"too long: {len(input_ids)} tokens before media expansion exceed max_length "
             f"{max_length}"
         )
     try:
         slots = bind_media(input_ids.tolist(), loss_mask.tolist(), media, media_support)
     except PlaceholderMismatchError as exc:
-        return _skipped_record(str(exc))
+        return _skipped_record(f"mismatched placeholders: {exc}")
     return _TokenizedRecord(input_ids, loss_mask, text, slots)
 
 
@@ -499,7 +500,10 @@ def _tokenize_json_shards_generator(
             ):
                 if not parsed.slots:
                     continue
-                parsed = _skipped_record("the reply has too few supervised tokens")
+                parsed = _skipped_record(
+                    f"too little supervision: the reply has {sum(mask_list)} "
+                    "supervised tokens"
+                )
                 mask_list = []
             row = {
                 "input_ids": [parsed.input_ids.tolist()],
