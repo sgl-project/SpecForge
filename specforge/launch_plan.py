@@ -702,6 +702,38 @@ def _capture_flags(server_capture: str, contract) -> tuple[str, ...]:
     return tuple(flags)
 
 
+def _omni_server_argv(cfg: Config, server, contract) -> list[str]:
+    """Arguments of an SGLang-Omni server that captures through the plugin."""
+    if contract is None:
+        raise ValueError("an SGLang-Omni capture server needs a capture contract")
+    mem_fraction_static = (
+        server.mem_fraction_static
+        if server.mem_fraction_static is not None
+        else cfg.model.sglang_mem_fraction_static
+    )
+    return [
+        server.python_executable or sys.executable,
+        "-m",
+        _OMNI_SERVER_MODULE,
+        "--layer-ids",
+        ",".join(str(layer) for layer in contract.aux_layer_ids),
+        "--method",
+        contract.method.upper(),
+        "serve",
+        "--model-path",
+        cfg.model.target_model_path,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(server.port),
+        "--mem-fraction-static",
+        str(mem_fraction_static),
+        # several replicas would share one GPU through CUDA MPS
+        "--mps",
+        "off",
+    ]
+
+
 def _managed_local_services(
     cfg: Config,
     *,
@@ -843,6 +875,8 @@ def _managed_local_services(
                 },
             )
         )
+        if cfg.model.target_backend == "sglang_omni":
+            argv = _omni_server_argv(cfg, server, contract)
         # The schema rejects passthrough flags that repeat any flag above.
         argv.extend(cfg.model.sglang_extra_args)
         argv.extend(server.extra_args)
@@ -1100,10 +1134,6 @@ def build_launch_plan(
             raise ValueError(
                 "online launch planning requires disaggregated producer/consumer "
                 "mode; colocated online training is no longer supported"
-            )
-        if cfg.model.target_backend != "sglang":
-            raise ValueError(
-                "online launch planning requires an external SGLang capture server"
             )
     base_env = os.environ if env is None else env
     distributed = _distributed_state(base_env)
@@ -1413,6 +1443,7 @@ _SERVER_CAPTURE_REQUIREMENTS = {
         "sglang.srt.managers.deferred_output:ResponseCompletion",
     ),
 }
+_OMNI_SERVER_MODULE = "specforge_sglang_capture.omni_server"
 _MTP_CAPTURE_REQUIREMENTS = ("sglang.srt.state_capturer.mtp_hidden:MTPHiddenCapturer",)
 _SERVER_CAPTURE_INSTALL = {
     "plugin": (
@@ -1423,8 +1454,12 @@ _SERVER_CAPTURE_INSTALL = {
 }
 
 
-def _capture_requirements(backend: str, *, mtp_hidden: bool = False) -> tuple[str, ...]:
+def _capture_requirements(
+    backend: str, command: CommandSpec, *, mtp_hidden: bool = False
+) -> tuple[str, ...]:
     requirements = _SERVER_CAPTURE_REQUIREMENTS[backend]
+    if _OMNI_SERVER_MODULE in command.argv:
+        return (*requirements, _OMNI_SERVER_MODULE, "sglang_omni")
     if mtp_hidden:
         return (*requirements, *_MTP_CAPTURE_REQUIREMENTS)
     return requirements
@@ -1530,12 +1565,12 @@ def _detect_server_capture(
     mtp_hidden: bool = False,
 ) -> tuple[str, Optional[str]]:
     """Resolve ``auto`` only when every capture server supports the plugin."""
-    requirements = _capture_requirements("plugin", mtp_hidden=mtp_hidden)
     detected = False
     for service in services:
         command = service.command
         if not command.label.startswith("capture-server-"):
             continue
+        requirements = _capture_requirements("plugin", command, mtp_hidden=mtp_hidden)
         try:
             missing = probe(command, requirements)
         except RuntimeError as exc:
@@ -1649,7 +1684,9 @@ def _managed_preflight(plan: LaunchPlan) -> None:
         mtp_hidden = "--enable-return-mtp-hidden-states" in service.command.argv
         missing = _missing_capture_modules(
             service.command,
-            _capture_requirements(plan.server_capture, mtp_hidden=mtp_hidden),
+            _capture_requirements(
+                plan.server_capture, service.command, mtp_hidden=mtp_hidden
+            ),
         )
         if missing:
             raise RuntimeError(

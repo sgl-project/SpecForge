@@ -73,10 +73,11 @@ model:
   lm_head_key: lm_head.weight
 ```
 
-Every online run uses `model.target_backend: sglang`. Add target-model support
-to the SGLang capture server instead of adding an HF/custom target loader to
-the trainer. Target TP/EP and model-specific inference stay on that server;
-the SpecForge consumer receives only the algorithm's versioned feature schema.
+Every online run uses `model.target_backend: sglang`, or `sglang_omni` for speech
+recognition targets. Add target-model support to the capture server instead of
+adding an HF/custom target loader to the trainer. Target TP/EP and model-specific
+inference stay on that server; the SpecForge consumer receives only the
+algorithm's versioned feature schema.
 Offline feature training performs no target inference.
 
 EAGLE3 offline sequence parallelism is selected with

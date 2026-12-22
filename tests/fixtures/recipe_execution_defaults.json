@@ -738,6 +738,15 @@
    "loss_checkpoint": true,
    "loss_chunk": 256
   },
+  "online/disaggregated/managed-local/qwen3-asr-1.7b-dflash.yaml": {
+   "attention_backend": "flex_attention",
+   "dataloader_workers": 8,
+   "fused_conv": false,
+   "fused_loss": true,
+   "liger": true,
+   "loss_checkpoint": true,
+   "loss_chunk": 1024
+  },
   "online/disaggregated/managed-local/qwen3.5-4b-dflash-image-video.yaml": {
    "attention_backend": "flex_attention",
    "dataloader_workers": 8,
