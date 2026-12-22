@@ -40,14 +40,18 @@ Both serving runtimes converge on one `SpecCaptureSink` write and one
 [#1406](https://github.com/sgl-project/SpecForge/pull/1406),
 [#1408](https://github.com/sgl-project/SpecForge/pull/1408),
 [#1409](https://github.com/sgl-project/SpecForge/pull/1409) and
-[#1410](https://github.com/sgl-project/SpecForge/pull/1410). Path B is a
-follow-up and has not been prototyped.
+[#1410](https://github.com/sgl-project/SpecForge/pull/1410). Path B is
+implemented for speech recognition in
+[#1414](https://github.com/sgl-project/SpecForge/pull/1414),
+[#1415](https://github.com/sgl-project/SpecForge/pull/1415),
+[#1416](https://github.com/sgl-project/SpecForge/pull/1416) and
+[#1417](https://github.com/sgl-project/SpecForge/pull/1417).
+Omni conversations on Path B are a follow-up.
 
 - **Path A (Native SGLang `/generate`)** serves targets whose processor and
   multimodal encoders execute inside upstream SGLang (`Qwen3.5`, `Qwen3-VL`,
-  `Qwen3-ASR`, `Qwen3-Omni` Thinker, `Cosmos3-Nano`, `MiniCPM-o`,
-  `Bailing-MM-V3`). Today [server_capture.py](adapters/server_capture.py) checks
-  captured length against submitted IDs. Because one media slot expands to a
+  `Qwen3-Omni` Thinker, `Cosmos3-Nano`, `MiniCPM-o`, `Bailing-MM-V3`). Today
+  [server_capture.py](adapters/server_capture.py) checks captured length against submitted IDs. Because one media slot expands to a
   multi-token *region* on the server, text-only rows keep batched `passthrough`
   with client length checks, while media rows send rendered `text` plus
   `expand_mask` (one row per concurrent request) and align `loss_mask` inside
@@ -55,10 +59,10 @@ follow-up and has not been prototyped.
 - **Path B (SGLang-Omni text-output AR stage)** serves targets whose audio or
   vision preprocessing, VAD segmentation (`Index-Echo-S2TT`), `mm_aggregate`
   fusion (`Ming-Omni`) or model-specific transcription prompt builders
-  (`Fun-ASR-Nano`, `ARK-ASR-3B`, `MOSS-Transcribe-Diarize`, `Hy-SimulMT`,
-  `Nemotron Transcribe`, `Ming-3.0-asr-tiny`, `Ming-3.0-audio-flash`,
-  `Sophon-Realtime`) live in `SGLang-Omni` stages ahead of an
-  `OmniScheduler`-wrapped SGLang AR decoder (`Qwen2`, `Qwen3`, `Qwen3.5`,
+  (`Qwen3-ASR`, `Fun-ASR-Nano`, `ARK-ASR-3B`, `MOSS-Transcribe-Diarize`,
+  `Hy-SimulMT`, `Nemotron Transcribe`, `Ming-3.0-asr-tiny`,
+  `Ming-3.0-audio-flash`, `Sophon-Realtime`) live in `SGLang-Omni` stages ahead
+  of an `OmniScheduler`-wrapped SGLang AR decoder (`Qwen2`, `Qwen3`, `Qwen3.5`,
   `LingV3`, `HunyuanV3`, `NemotronH`). Upstream stages already construct the
   exact expanded prompt `input_ids[L_prompt]` and precomputed `input_embeds`.
   The AR stage appends supervised reply tokens `[L_prompt, L)`, assigns
@@ -133,12 +137,13 @@ media bytes and guarantee deterministic server preprocessing, JSON records carry
      `images`, `audios` or `videos` lists. The reader replaces those tags with
      typed media parts before text parsing; extra or missing sidecar entries
      are rejected.
-   - **Flat single-audio ASR / translation** (needed by phase 1c) —
+   - **Flat single-audio ASR / translation** (Path B) —
      `{"audio": <ref>, "transcript" (or "text")?: <reply>, "language"?: <hint>, "prompt"?: <context>}`,
      normalized into a canonical single-turn record.
    [#1408](https://github.com/sgl-project/SpecForge/pull/1408) reads typed parts
-   with absolute references. Sidecar columns, flat ASR rows and relative
-   references are follow-ups.
+   with absolute references, and
+   [#1415](https://github.com/sgl-project/SpecForge/pull/1415) reads flat ASR
+   rows. Sidecar columns and relative references are follow-ups.
 2. **External reference resolution (`data.media_root`)**:
    - Every `ref` must be an `http://`, `https://` or `file://` URL, an absolute
      path `/...`, or a relative path resolved once against `data.media_root`
@@ -234,7 +239,9 @@ the audio positions. The reply must supply every supervised token:
   It falls below `min_loss_tokens` and is counted as a skip.
 
 Chat/Omni targets and dedicated ASR/translation targets differ in three prompt
-invariants that the parser must preserve:
+invariants. On Path B the stage's request builder already applies them, and the
+client sends only `language` and `prompt`. On Path A the parser must preserve
+them:
 
 1. **System-turn isolation (persona vs. ASR hotword biasing):**
    - Chat and Omni models (`Qwen3-Omni`, `MiniCPM-o`, `Ming-Omni`) use a
@@ -361,10 +368,10 @@ Expanded IDs             U   [   t   [   m   m   ]   t   [   m   m   ]   ]   A  
 Aligned loss_mask        0   0   0   0   0   0   0   0   0   0   0   0   0   0   1
 ```
 
-### Path B: SGLang-Omni AR-stage capture (follow-up)
+### Path B: SGLang-Omni AR-stage capture
 
-Most Family 1 and Family 2 checkpoints (`Fun-ASR-Nano`, `ARK-ASR-3B`,
-`MOSS-Transcribe-Diarize`, `Hy-SimulMT`, `Nemotron Transcribe`,
+Most Family 1 and Family 2 checkpoints (`Qwen3-ASR`, `Fun-ASR-Nano`,
+`ARK-ASR-3B`, `MOSS-Transcribe-Diarize`, `Hy-SimulMT`, `Nemotron Transcribe`,
 `Ming-3.0-asr-tiny`, `Ming-3.0-audio-flash`, `Ming-Omni`,
 `Index-Translate Omni / Echo-S2TT`, `Sophon-Realtime`) run media preprocessing
 and encoders in `SGLang-Omni` stages (`SimpleScheduler`) and execute their LLM
@@ -379,11 +386,10 @@ preprocessor on the SpecForge client, Path B captures directly at the
    `Qwen3-Omni`, `Ming-Omni` and `Sophon-Realtime`, launch with
    `sgl-omni serve --text-only`, so `Talker` and `Code2Wav` are never
    instantiated. The flag selects the pipeline's `text` variant. The ASR
-   pipelines have none and reject it, so launch them without it. Set
-   `--disable-radix-cache` on the AR engine (required by SGLang whenever
-   precomputed `input_embeds` are supplied, and mandatory for models such as
-   `Index-Translate` or `MOSS-Transcribe-Diarize` where distinct recordings
-   share identical `<|audio_pad|>` token IDs).
+   pipelines have none and reject it, so launch them without it. The capture
+   server turns off the prefix cache, because a prefix hit would leave the
+   reused rows out of the capture. It also removes the draft that SGLang-Omni
+   serves by default for several ASR models.
 2. **Stage-authoritative prompt & span masks:** Upstream `SGLang-Omni` stages
    encode the media and build the exact expanded prompt `input_ids[L_prompt]`
    (including any forced `language` / `assistant_prefix` tokens) alongside
@@ -400,18 +406,32 @@ preprocessor on the SpecForge client, Path B captures directly at the
    - For multi-turn Omni conversations with `train_only_last_turn = False`, the
      request builder records exact `(start, end)` supervised assistant spans as
      it assembles turn segments around expanded media chunks.
-3. **Shared `ForwardObserver` and `SpecCaptureSink`:** The capture plugin does not
-   run in SGLang-Omni today. Its stages never call `load_plugins()`,
-   `OmniScheduler` borrows methods from SGLang's `Scheduler` without running the
-   `__init__` that the plugin hooks, and its `ModelWorker` calls
-   `ModelRunner.forward` without the `TpModelWorker` step that publishes observer
-   output. SGLang-Omni needs its own installation point for all three. With it,
-   the stage runs the same layer hooks, validates
-   `L <= max_length` and anchor eligibility (`has_valid_anchor` /
-   `eligible_anchors`), writes `{aux, last_hidden, input_ids, loss_mask}`
-   atomically through `SpecCaptureSink`, and returns the identical capture
-   metadata in `sglext["spec_capture"]` (mapped by an `OmniServerCaptureAdapter`
-   implementing the same `RefSource` protocol as `SGLangServerCaptureAdapter`).
+3. **Shared `ForwardObserver` and `SpecCaptureSink`, with no SGLang-Omni
+   change:** SGLang-Omni never calls `load_plugins()`, its `ModelWorker` skips
+   the `TpModelWorker` step that publishes observer output, and `OmniScheduler`
+   never polls deferred responses. The capture server is therefore started
+   through the plugin:
+
+   ```bash
+   python -m specforge_sglang_capture.omni_server --layer-ids 2,8,14,20,25 \
+     serve --model-path Qwen/Qwen3-ASR-1.7B
+   ```
+
+   This module wraps `sgl-omni` and adds the missing steps in each stage
+   process. SGLang-Omni starts stages with `spawn`, which imports the module
+   again there. Startup fails if a method that it wraps no longer exists. The
+   stage then runs the same layer hooks, validates `L <= max_length` and anchor
+   eligibility, and writes `{aux, last_hidden, input_ids, loss_mask}` through
+   `SpecCaptureSink`.
+4. **One request per clip:** `POST /spec_capture` takes `{audio, language?,
+   prompt?, reply?}` and the capture fields, with `reply_mask` in place of
+   `expand_mask`. Without `reply`, the server transcribes the clip greedily and
+   then captures those exact token IDs, so replies are on-policy by default. The
+   response has the same metadata as Path A. `OmniServerCaptureAdapter` is a
+   subclass of `SGLangServerCaptureAdapter` that changes only the request.
+5. **Stored IDs:** Stages put content hashes at the media positions of
+   `origin_input_ids` for the prefix cache. The capture restores the placeholder
+   IDs, so `input_ids` holds vocabulary IDs only.
 
 In both paths, the resulting training sample has `input_ids[1, L]`,
 `loss_mask[1, L]` and `hidden_states[1, L, K*D]`. Media positions have
@@ -496,8 +516,9 @@ model-name-specific branches in training code:
   in `/server_info` that `skip_tokenizer_init` is false,
   `spec_capture_expand_mask` is true on every scheduler and all servers report
   identical `mm_process_config`. Planning rejects
-  `server_capture_prefix_cache: true`. On Path B, verify `--disable-radix-cache`
-  and `spec_capture` support on the AR stage.
+  `server_capture_prefix_cache: true`. On Path B, verify that the AR stage
+  reports `spec_capture_reply_mask: true` in `/model_info`. Only the capture
+  launcher sets it, and the launcher also turns off the prefix cache.
 - **Pre-training greedy-agreement & draft-position parity:** On a held-out
   slice, verify that `argmax(lm_head(captured_last_hidden))` matches the
   target's greedy token at supervised positions (a 1-token mask or prefix shift
@@ -512,9 +533,9 @@ model-name-specific branches in training code:
 | --- | --- | --- | --- |
 | **1a** | `Qwen3.5` | Path A · `image`, `video` | None in SGLang. 4B validated end-to-end (capture, training, serving) in [#1410](https://github.com/sgl-project/SpecForge/pull/1410). |
 | **1b** | `Qwen3-VL` (dense & MoE), `Cosmos3-Nano` (Reasoner) | Path A · `image`, `video` | Fix dense `Qwen3VLForConditionalGeneration.set_dflash_layers_to_capture` in SGLang (`Qwen3LLMModel` lacks the inner setter), as [sglang#60437](https://github.com/sgl-project/sglang/pull/60437) does; with that change `Qwen3-VL-2B` passes live capture; add the `Cosmos3` rules described [above](#expansion-rules) and a layer-capture setter for `Cosmos3Edge`, which has none. |
-| **1c** | `Qwen3-ASR` (`0.6B`, `1.7B`) | Path A (or Path B) · `audio` | Forward `set_dflash_layers_to_capture` on `Qwen3ASRForConditionalGeneration` in SGLang; add the `audio` kind and its expansion rule; render from the generation prompt; wire flat ASR reader, `system` hotword isolation (`system_prompt = None`) and `language <Name><asr_text>` `assistant_prefix` masking. |
-| **1d** | `Qwen3-Omni` (`30B-A3B` Thinker), `MiniCPM-o 4.5` | Path A · `audio`, `image`, `video`, `video_with_audio` | Forward capture hooks from outer wrappers (`Qwen3OmniMoeForConditionalGeneration`, `MiniCPMO`) to the Thinker/LLM; resolve `thinker_config.text_config` & `thinker.*` weights; honor `use_audio_in_video` in SGLang's `qwen_vl.py` (`use_audio_in_video=False` is currently hardcoded at the pinned commit). |
-| **2a** | Family 1 stage-encoded ASR & translation: `Fun-ASR-Nano`, `ARK-ASR-3B`, `MOSS-Transcribe-Diarize`, `Ming-3.0-asr-tiny`, `Hy-SimulMT`, `Nemotron Transcribe` | Path B · `audio` | Install `ForwardObserver` + `SpecCaptureSink` in the `OmniScheduler` AR stage with `--disable-radix-cache`; add `set_dflash_layers_to_capture` to `Qwen2` (`ARK-ASR-3B`) and `HunyuanV3` (`Hy-SimulMT`). `Qwen3` and `NemotronH` have the DFlash hook and `bailing_moe_v3` has only the DSpark one. |
+| **1c** | `Qwen3-ASR` | Path B · `audio` | None in SGLang or SGLang-Omni. 1.7B validated end-to-end (capture, training, serving) in [#1416](https://github.com/sgl-project/SpecForge/pull/1416) and [#1417](https://github.com/sgl-project/SpecForge/pull/1417). |
+| **1d** | `Qwen3-Omni` (`30B-A3B` Thinker), `MiniCPM-o 4.5` | Path A · `audio`, `image`, `video`, `video_with_audio` | Forward capture hooks from outer wrappers (`Qwen3OmniMoeForConditionalGeneration`, `MiniCPMO`) to the Thinker/LLM; resolve `thinker_config.text_config` & `thinker.*` weights; honor `use_audio_in_video` in SGLang's `qwen_vl.py` (`use_audio_in_video=False` is currently hardcoded at the pinned commit). Path B is an alternative: SGLang-Omni's wrappers for both already have the hook, but its capture takes audio only so far. |
+| **2a** | Family 1 stage-encoded ASR & translation: `Fun-ASR-Nano`, `ARK-ASR-3B`, `MOSS-Transcribe-Diarize`, `Ming-3.0-asr-tiny`, `Hy-SimulMT`, `Nemotron Transcribe` | Path B · `audio` | `Fun-ASR-Nano` and `ARK-ASR-3B` pass live capture in [#1414](https://github.com/sgl-project/SpecForge/pull/1414) and need a draft preset. SGLang-Omni's wrapper for `MOSS-Transcribe-Diarize` also has `set_dflash_layers_to_capture`, and capture from it is untested. The other three have no such method in their SGLang-Omni model code. |
 | **2b** | Family 2 stage-encoded Omni: `Ming-3.0-audio-flash`, `Ming-Omni`, `Index-Translate Omni / Echo-S2TT`, `Sophon-Realtime` | Path B · `audio`, `image`, `video` | Combine Path B AR-stage capture with composite checkpoint resolution (`target_subdir="thinker"` for `Sophon-Realtime` / `Index-Translate`, `tokenizer_path` fallback for `Ming-Omni`) and multi-turn segment `loss_mask` propagation. |
 
 ## Acceptance tests
