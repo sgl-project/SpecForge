@@ -81,5 +81,59 @@ class MediaTrainingTest(unittest.TestCase):
                     Config.model_validate(_payload(data=data))
 
 
+class SpeechTrainingTest(unittest.TestCase):
+    """``model.target_backend: sglang_omni``."""
+
+    def _resolve(
+        self, *, backend="sglang_omni", kinds=("audio",), data=None, **managed
+    ):
+        payload = _payload("qwen3-asr-1.7b-dflash.yaml", data=data)
+        payload["data"]["media_kinds"] = list(kinds)
+        payload["model"] = {"target_model_path": "target", "target_backend": backend}
+        if managed:
+            transport = payload["deployment"]["disaggregated"]
+            for name in ("server_urls", "mooncake_metadata_server"):
+                del transport[name]
+            del transport["mooncake_master_server_addr"]
+            transport["managed_local"] = {
+                "trainer_cuda_visible_devices": ["1"],
+                "capture_servers": [
+                    {"port": 30000, "cuda_visible_devices": ["0"], **managed["server"]}
+                ],
+            }
+        return resolve_run(Config.model_validate(payload))
+
+    def test_audio_and_the_omni_backend_require_each_other(self):
+        self._resolve()
+        for backend, kinds in (
+            ("sglang", ["audio"]),
+            ("sglang_omni", []),
+            ("sglang_omni", ["image"]),
+        ):
+            with self.subTest(backend=backend, kinds=kinds):
+                with self.assertRaisesRegex(ValueError, "require each other"):
+                    self._resolve(backend=backend, kinds=kinds)
+        with self.assertRaisesRegex(ValueError, "audio only"):
+            self._resolve(kinds=["audio", "image"])
+
+    def test_the_reply_source_applies_to_speech_only(self):
+        self._resolve(data={"speech_reply_source": "dataset"})
+        config = Config.model_validate(
+            _payload(data={"speech_reply_source": "dataset"})
+        )
+        with self.assertRaisesRegex(ValueError, "speech_reply_source applies to"):
+            resolve_run(config)
+
+    def test_sglang_settings_the_omni_server_would_ignore_are_rejected(self):
+        self._resolve(server={"mem_fraction_static": 0.5})
+        for setting in (
+            {"tp_size": 2, "cuda_visible_devices": ["0", "2"]},
+            {"attention_backend": "fa3"},
+        ):
+            with self.subTest(setting):
+                with self.assertRaisesRegex(ValueError, "ignored by SGLang-Omni"):
+                    self._resolve(server=setting)
+
+
 if __name__ == "__main__":
     unittest.main()

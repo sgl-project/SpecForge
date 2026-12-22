@@ -737,26 +737,36 @@ def _build_online(
                 resolve_dispatch_watermarks(cfg)
             )
             input_adapter = streaming.create_input_adapter(cfg)
-            input_tools = _load_input_tools(
-                cfg,
-                algorithm,
-                input_adapter=input_adapter,
-            )
+            is_omni = cfg.model.target_backend == "sglang_omni"
             draft_config = resolve_draft_config(cfg)
             media_options = None
-            if input_adapter is None:
+
+            def build_media_options(expansion_rules) -> MediaCaptureOptions:
+                protocol = draft_config.spec_config.protocol
+                return MediaCaptureOptions(
+                    expansion_rules=expansion_rules,
+                    max_length=cfg.data.max_length,
+                    min_loss_tokens=algorithm.providers.model.minimum_loss_tokens(
+                        cfg, draft_config
+                    ),
+                    min_anchor=protocol.min_anchor,
+                    anchor_span=protocol.anchor_span,
+                )
+
+            if is_omni:
+                from specforge.data.speech import read_speech_prompts
+
+                media_options = build_media_options({})
+                prompts = read_speech_prompts(
+                    cfg.data.train_data_path,
+                    reply_source=cfg.data.speech_reply_source,
+                    max_prompts=cfg.data.max_prompts,
+                )
+            elif input_adapter is None:
+                input_tools = _load_input_tools(cfg, algorithm, input_adapter=None)
                 media_support, expansion_rules = resolve_run_media(cfg, input_tools)
                 if media_support is not None:
-                    protocol = draft_config.spec_config.protocol
-                    media_options = MediaCaptureOptions(
-                        expansion_rules=expansion_rules,
-                        max_length=cfg.data.max_length,
-                        min_loss_tokens=algorithm.providers.model.minimum_loss_tokens(
-                            cfg, draft_config
-                        ),
-                        min_anchor=protocol.min_anchor,
-                        anchor_span=protocol.anchor_span,
-                    )
+                    media_options = build_media_options(expansion_rules)
                 prompts = prepare_prompts(
                     cfg,
                     input_tools,
@@ -764,6 +774,9 @@ def _build_online(
                     media_support=media_support,
                 )
             else:
+                input_tools = _load_input_tools(
+                    cfg, algorithm, input_adapter=input_adapter
+                )
                 prompts = input_adapter.prepare_prompts(
                     cfg,
                     input_tools,
@@ -797,7 +810,7 @@ def _build_online(
             )
             deployment = cfg.deployment.disaggregated
             server_urls = _server_urls(cfg)
-            if media_options is not None:
+            if media_options is not None and not is_omni:
                 assert_same_media_processing(server_urls)
             prompt_seed = _online_prompt_seed(cfg)
             prefix_mode = (
@@ -842,8 +855,15 @@ def _build_online(
                         )
                         for endpoint in range(len(server_urls))
                     ]
+            adapter_class = SGLangServerCaptureAdapter
+            if is_omni:
+                from specforge.inference.adapters.omni_capture import (
+                    OmniServerCaptureAdapter,
+                )
+
+                adapter_class = OmniServerCaptureAdapter
             adapters = [
-                SGLangServerCaptureAdapter(
+                adapter_class(
                     url,
                     store,
                     run_id=cfg.run_id,

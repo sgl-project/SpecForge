@@ -280,7 +280,9 @@ class ModelConfig(StrictConfigModel):
     #: Online capture always runs on an external SGLang server; the in-process
     #: HF/custom target backends were removed with the server-only cutover, so
     #: configs naming them fail at load instead of being silently ignored.
-    target_backend: Literal["sglang"] = "sglang"
+    #: ``sglang_omni`` captures a speech recognition model from an SGLang-Omni
+    #: server, which builds the prompts itself.
+    target_backend: Literal["sglang", "sglang_omni"] = "sglang"
     #: Retained for offline/config migration only. The server-only online path
     #: transports complete feature records and does not shard target outputs in
     #: the trainer.
@@ -458,7 +460,11 @@ class DataConfig(StrictConfigModel):
     max_prompts: Optional[int] = Field(default=None, ge=0)
     #: Media that conversations in ``train_data_path`` may contain. A row with
     #: any other media is an error. Capture servers then run with a tokenizer.
-    media_kinds: list[Literal["image", "video"]] = Field(default_factory=list)
+    #: ``audio`` requires ``model.target_backend: sglang_omni`` and speech rows.
+    media_kinds: list[Literal["audio", "image", "video"]] = Field(default_factory=list)
+    #: Speech rows only. ``target`` trains on what the target itself transcribes;
+    #: ``dataset`` uses each row's transcript as the target's literal reply.
+    speech_reply_source: Literal["target", "dataset"] = "target"
     #: Stop when the server skips more than this fraction of prompts, for example
     #: because their media expands past ``max_length``.
     max_skipped_fraction: float = Field(default=0.5, ge=0, le=1)
@@ -1368,11 +1374,6 @@ class Config(StrictConfigModel):
             raise ValueError(
                 "online training requires deployment.mode=disaggregated; "
                 "colocated online training is no longer supported"
-            )
-        if mode == "online" and self.model.target_backend != "sglang":
-            raise ValueError(
-                "online training uses an external SGLang capture server and "
-                "requires model.target_backend=sglang"
             )
         if role != "all" and deployment != "disaggregated":
             raise ValueError(

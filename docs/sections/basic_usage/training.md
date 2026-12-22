@@ -383,6 +383,7 @@ The checked-in examples are the canonical starting points:
 | DFlash | Online disaggregated, external | [`qwen3-8b-dflash.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/external/qwen3-8b-dflash.yaml) |
 | DFlash | Online disaggregated, managed-local | [`qwen3-8b-dflash-1server-dp7.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3-8b-dflash-1server-dp7.yaml) |
 | DFlash, images and video | Online disaggregated, managed-local | [`qwen3.5-4b-dflash-image-video.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3.5-4b-dflash-image-video.yaml) |
+| DFlash, speech recognition | Online disaggregated, managed-local, SGLang-Omni | [`qwen3-asr-1.7b-dflash.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3-asr-1.7b-dflash.yaml) |
 | DFlash | Offline colocated | [`qwen3-8b-dflash.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/offline/colocated/qwen3-8b-dflash.yaml) |
 | DFlash2 | Online disaggregated, managed-local | [`qwen3.6-27b-dflash2.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3.6-27b-dflash2.yaml) |
 | Domino | Online disaggregated, external | [`qwen3-8b-domino.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/external/qwen3-8b-domino.yaml) |
@@ -438,7 +439,8 @@ assembly. In particular:
   schema;
 - offline feature training supports EAGLE3, DFlash, DFlash2, Domino,
   DSpark, and MTP;
-- every online run is disaggregated and uses `model.target_backend=sglang`;
+- every online run is disaggregated and uses `model.target_backend=sglang`, or
+  `sglang_omni` for speech recognition targets;
   finite runs may omit both step fields so the producer can publish the exact
   optimizer horizon derived from the prepared prompt plan;
 - EAGLE3 offline colocated runs derive and cache a deterministic vocabulary mapping

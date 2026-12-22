@@ -3412,6 +3412,31 @@ raise SystemExit(run_commands(plan))
                 argv = _build_managed(raw).services[1].command.argv
                 self.assertEqual("--skip-tokenizer-init" in argv, skips_tokenizer)
 
+    def test_speech_targets_are_captured_from_an_omni_server(self):
+        raw = _managed_raw()
+        raw["model"]["target_backend"] = "sglang_omni"
+        raw["data"].update(
+            prompts_path="", train_data_path="speech.jsonl", media_kinds=["audio"]
+        )
+        server = raw["deployment"]["disaggregated"]["managed_local"]["capture_servers"]
+        server[0].update(python_executable="/omni/bin/python", extra_args=["--x", "1"])
+        probed = []
+
+        def probe(command, modules):
+            probed.extend(modules)
+            return []
+
+        argv = _build_managed(raw, capture_module_probe=probe).services[1].command.argv
+        self.assertEqual(
+            argv[:3], ("/omni/bin/python", "-m", "specforge_sglang_capture.omni_server")
+        )
+        layers = ",".join(map(str, CAPTURE_CONTRACT.aux_layer_ids))
+        self.assertEqual(argv[argv.index("--layer-ids") + 1], layers)
+        self.assertLess(argv.index("--layer-ids"), argv.index("serve"))
+        self.assertEqual(argv[-2:], ("--x", "1"))
+        self.assertNotIn("--skip-tokenizer-init", argv)
+        self.assertIn("sglang_omni", probed)
+
     def test_managed_capture_prefix_cache_bytes_rendering_and_validation(self):
         raw_default = _managed_raw()
         plan_default = _build_managed(raw_default)
