@@ -120,7 +120,10 @@ class ServerCaptureFailure:
 
 @dataclass(frozen=True)
 class ServerCaptureSkipped:
-    """A prompt no retry can make usable. Nothing was written for it."""
+    """A prompt no retry can make usable. Nothing was written for it.
+
+    ``reason`` starts with a category and a colon; the producer counts by it.
+    """
 
     task_id: str
     reason: str
@@ -749,7 +752,9 @@ class SGLangServerCaptureAdapter:
             reason = f"HTTP {response.status_code}: {response.text[:500]}"
             if response.status_code == 400:
                 # Unreadable media, or a prompt that expands past the context.
-                return ServerCaptureSkipped(task_id=task.task_id, reason=reason)
+                return ServerCaptureSkipped(
+                    task_id=task.task_id, reason=f"rejected by the server: {reason}"
+                )
             return ServerCaptureFailure(
                 task_id=task.task_id, reason=f"server_capture: {reason}"
             )
