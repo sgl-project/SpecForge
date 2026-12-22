@@ -354,11 +354,14 @@ training:
 ```
 
 - **References** are absolute paths, `file://` URLs or `http(s)` URLs, not inline base64. The capture server opens them, so a path must exist on the server's machine.
+- **Settings for one input**, such as `fps`, `max_pixels` or `detail`, are an error. SGLang samples frames and resizes images with one server-wide configuration.
+- **Text is optional.** A user message may contain only media.
 - **Replies** are text. Media in an assistant message is an error.
-- **`data.max_length`** counts tokens after media expands. Longer prompts are skipped, and so are prompts whose media the server cannot read. The producer logs the first reason, and stops the run once more than `data.max_skipped_fraction` of the prompts are skipped.
+- **`data.max_length`** counts tokens after media expands. Longer prompts are skipped. So are prompts whose media the server cannot read, or whose text contains a literal placeholder such as `<|image_pad|>`. The producer logs the first reason, and stops the run once more than `data.max_skipped_fraction` of the prompts are skipped.
 - **`training.max_steps` or `training.total_steps`** is required, because skipped prompts make the number of samples unknown in advance.
 - **Drafts**: DFlash, DFlash2, DSpark and Domino, without `spec_config.mtp`.
-- **Targets**: Qwen3.5 with `chat_template: qwen3.5`. Qwen3-VL uses `chat_template: qwen3-vl`, but the pinned SGLang cannot start its dense models as capture servers: `Qwen3VLForConditionalGeneration.set_dflash_layers_to_capture` calls a method that their language model lacks.
+- **Targets**: Qwen3.5 with `chat_template: qwen3.5`. Qwen3-VL uses `chat_template: qwen3-vl`, but the pinned SGLang cannot start its dense models as capture servers: `Qwen3VLForConditionalGeneration.set_dflash_layers_to_capture` calls a method that their language model lacks. [sgl-project/sglang#60437](https://github.com/sgl-project/sglang/pull/60437) fixes it.
+- **Audio** is not supported yet.
 
 A managed capture server needs no extra setting. Start an external one without `--skip-tokenizer-init`, and give every server the same `--mm-process-config`, which controls image resizing and video frame sampling.
 
