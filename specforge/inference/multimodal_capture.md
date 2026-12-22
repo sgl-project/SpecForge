@@ -243,8 +243,8 @@ and the offline client raises on any failure.
 | Result | When | Handling |
 | --- | --- | --- |
 | `SampleRef` | Capture, alignment and write all succeeded | Commit it with the server's `num_tokens` and `valid_anchor_count`. |
-| `ServerCaptureSkipped(task_id, reason)` | The plugin found the row over the length limit, short of supervision or without an eligible anchor | Write nothing and do not retry. Count it apart from failures. Offline preparation continues. |
-| `ServerCaptureFailure(task_id, reason, retryable)` | Any other error | Retry only transient transport or server errors. ID, slot, interval and shape mismatches and HTTP 400 responses are not retryable. |
+| `ServerCaptureSkipped(task_id, reason)` | The plugin found the row over the length limit, short of supervision or without an eligible anchor. Or SGLang returned HTTP 400 for the row, because its media is unreadable or expands past the context length. | Write nothing and do not retry. Count it apart from failures. Offline preparation continues. |
+| `ServerCaptureFailure(task_id, reason, retryable)` | Any other error | Retry only transient transport or server errors. ID, slot, interval and shape mismatches are not retryable. |
 
 - **Online** — Commit only validated `SampleRef` metadata. Use the server's
   expanded counts for scheduling. Set `training.max_steps` or
@@ -253,9 +253,9 @@ and the offline client raises on any failure.
 - **Offline** — Pass the same prepared records to the [capture client](../offline_capture/client.py).
   Persist the aligned tensors in the existing file layout, then release the
   temporary objects. Retain the ID-only entry point for existing callers.
-- **Skips** — Report counts by reason, media kind and expanded length, and stop
-  the run when their share passes a configured limit. Otherwise a small
-  `data.max_length` silently removes long audio and video from training.
+- **Skips** — Count them, log a reason, and stop the run when their share passes
+  a configured limit. Otherwise a small `data.max_length` or a wrong media
+  directory silently leaves only the text rows in training.
 - **Truncation** — Never truncate through a media region. Keep SGLang's
   automatic input truncation off on capture servers.
 - **Cleanup** — A rejected or lost response must release any uncommitted
@@ -268,15 +268,16 @@ about 10 KB per position, or 100 MB for 10,000 positions.
 
 ## Before enabling a target
 
-- Replace the `(mode, modality)` key in feature contracts and
-  [providers](../algorithms/common/providers.py), and remove
-  `ServerInputAdapter`. [Planning](../application/planning.py) should select a
-  feature contract by mode and check capabilities separately. Algorithms
-  declare required tensors and whether placeholder IDs are safe. Check that
-  against the resolved draft config, not just the algorithm name: DMTP is DFlash2
-  or a sibling with `spec_config.mtp` set, and must be rejected for media. Its
-  text-only runs are unaffected. Adding a media kind should require no new
-  algorithm provider. Keep existing text configurations valid.
+- Algorithms declare required tensors and whether placeholder IDs are safe.
+  [Planning](../application/planning.py) checks that against the resolved draft
+  config, not just the algorithm name: DMTP is DFlash2 or a sibling with
+  `spec_config.mtp` set, and must be rejected for media. Its text-only runs are
+  unaffected. Adding a media kind should require no new algorithm provider.
+- Media runs keep `input_modality: text` and use its provider, so the
+  `(mode, modality)` key in feature contracts and
+  [providers](../algorithms/common/providers.py) and `ServerInputAdapter` have no
+  role in them. Remove both in a separate change. Keep existing text
+  configurations valid.
 - Keep media binding and media libraries out of `algorithms/`, `training/`,
   `modeling/` and `losses/`. Enforce this with an import rule in
   `tests/test_runtime/test_training_boundaries.py`.
@@ -287,10 +288,11 @@ about 10 KB per position, or 100 MB for 10,000 positions.
   decoder, including the Thinker in a composite model. Record that choice for
   resume. [#1379](https://github.com/sgl-project/SpecForge/pull/1379) covers
   the layout details.
-- For media runs, omit `--skip-tokenizer-init` in the [launcher](../launch_plan.py).
-  For managed and external servers, check in `/server_info` that the tokenizer
-  is loaded, that `mm_process_config` matches the run and that the plugin
-  advertises expansion support.
+- `data.media_kinds` names the media a run accepts. Empty, the default, keeps
+  preparation text-only. When it is set, omit `--skip-tokenizer-init` in the
+  [launcher](../launch_plan.py). For managed and external servers, check in
+  `/server_info` that the tokenizer is loaded, that all servers share one
+  `mm_process_config` and that the plugin advertises expansion support.
 - Before training, measure on a held-out slice how often the target's greedy
   choice at each supervised position equals the label. A low rate means that
   the captured input differs from the one that produced the reply.
@@ -303,9 +305,9 @@ Enable targets in this order:
 
 | Target | Kind | Work needed first |
 | --- | --- | --- |
-| Qwen3-VL | Image | No known SGLang model change. It already exposes DFlash layer capture, which still needs a live check with images. |
+| Qwen3.5 | Image and video | Nothing in SGLang. The 4B model passes live capture, training and serving in [#1410](https://github.com/sgl-project/SpecForge/pull/1410). |
+| Qwen3-VL | Image and video | Fix `set_dflash_layers_to_capture` for the dense models in SGLang. It calls a setter that their language model lacks, so a capture server cannot start. The MoE models have the setter but have not been run. |
 | Qwen3-ASR | Audio | Add `set_dflash_layers_to_capture` to the SGLang wrapper. Render from the generation prompt, as described [above](#supervised-text). |
-| Qwen3-VL | Video | No further SGLang model change known. Needs the timestamp rule and a live check. |
 | Qwen3-Omni | Audio, image and video | Forward the capture hooks from the outer SGLang wrapper to the Thinker. Load the Thinker's embeddings and output head. |
 | Qwen3-Omni | `video_with_audio` | Make SGLang's Qwen processor honor `use_audio_in_video`. At the pinned commit it accepts the field, ignores it and computes positions as if it were false. |
 
@@ -323,7 +325,7 @@ Enable targets in this order:
 | Literal placeholder string in user or assistant text | Rejected on the client. No request is sent. |
 | Media with DFlash2 and `spec_config.mtp` set | Setup fails. The same draft without `spec_config.mtp` is accepted. |
 | Kind without a rule, media with a parser that builds no rendered string, different media settings between servers, or a server without expansion support | Setup fails before any capture. |
-| Unreadable media or a context overflow next to a valid row | Only the bad row fails. The valid row is captured without a retry. |
+| Unreadable media or a context overflow next to a valid row | Only the bad row is skipped. The valid row is captured without a retry. |
 | Missing binding, changed text ID or incomplete prefill | A non-retryable failure and no published reference. |
 | Media prompt split across prefill chunks | Same IDs, mask and tensor shapes as a single-forward capture. |
 | Expanded length exceeds the limit or the final mask has no valid anchor | A counted skip reaches neither the trainer nor an offline file. |
