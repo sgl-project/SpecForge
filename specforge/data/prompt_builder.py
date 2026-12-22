@@ -49,7 +49,9 @@ def prepare_prompt_tasks(
 
     With ``media_support``, the payload of a conversation with media also has
     ``text``, the exact string its IDs came from, and ``slots``, one
-    ``{"kind", "ref", "span"}`` per media input. Other payloads are unchanged.
+    ``{"kind", "ref", "span"}`` per media input. A conversation whose media
+    cannot be used becomes ``{"skip_reason": ...}``, so that the producer counts
+    it. Other payloads are unchanged.
 
     ``max_prompts`` caps input records before preprocessing and filtering on
     both paths. Rejected records count toward the cap and are not replaced,
@@ -226,6 +228,8 @@ def _prompt_from_record(
     max_length: int,
     min_loss_tokens: int,
 ) -> PromptTaskDict | None:
+    if record.get("skip_reason"):
+        return {"payload": {"skip_reason": record["skip_reason"]}}
     if "input_ids" not in record or "loss_mask" not in record:
         raise ValueError(f"{source} must contain both input_ids and loss_mask")
 

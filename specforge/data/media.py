@@ -26,10 +26,30 @@ _KIND_BY_PART_KEY = {
 _REF_PREFIXES = ("/", "file://", "http://", "https://")
 #: Inline base64 would put media bytes on the control plane.
 _MAX_REF_CHARS = 4096
+#: SGLang samples and resizes media with server-wide settings and ignores these.
+_PER_INPUT_SETTINGS = (
+    "audio_end",
+    "audio_start",
+    "detail",
+    "fps",
+    "max_frames",
+    "max_pixels",
+    "min_pixels",
+    "nframes",
+    "resized_height",
+    "resized_width",
+    "total_pixels",
+    "video_end",
+    "video_start",
+)
 
 #: ``{"placeholder_ids", "prefix", "between", "suffix"}``, the wire format of
 #: the capture plugin's ``ExpansionRule``.
 ExpansionRule = dict[str, Any]
+
+
+class PlaceholderMismatchError(ValueError):
+    """A prompt's placeholders and its conversation's media do not pair up."""
 
 
 @dataclass(frozen=True)
@@ -61,8 +81,20 @@ def _read_ref(part: Mapping[str, Any], key: str, *, where: str) -> str:
         (part[name] for name in (key, "url", "path") if part.get(name) is not None),
         None,
     )
-    if isinstance(value, Mapping):
-        value = value.get("url")
+    nested = value if isinstance(value, Mapping) else {}
+    settings = [
+        name
+        for name in _PER_INPUT_SETTINGS
+        if part.get(name) is not None or nested.get(name) is not None
+    ]
+    if settings:
+        raise ValueError(
+            f"{where} sets {settings}, which the capture server would ignore. Set "
+            "sampling and resizing for all inputs with SGLang's --mm-process-config, "
+            "cut clips beforehand, and remove these keys from the dataset."
+        )
+    if nested:
+        value = nested.get("url")
     if (
         not isinstance(value, str)
         or not value.startswith(_REF_PREFIXES)
@@ -125,7 +157,7 @@ def bind_media(
         if token_id in kind_by_placeholder_id
     ]
     if [kind for _, kind in placeholders] != [kind for kind, _ in media]:
-        raise ValueError(
+        raise PlaceholderMismatchError(
             f"the rendered prompt has placeholders for "
             f"{[kind for _, kind in placeholders]}, but the conversation has media "
             f"{[kind for kind, _ in media]}. Text must not contain a literal media "
@@ -253,6 +285,7 @@ def check_media_rendering(
 __all__ = [
     "ExpansionRule",
     "MediaSupport",
+    "PlaceholderMismatchError",
     "bind_media",
     "check_media_rendering",
     "resolve_media_support",
