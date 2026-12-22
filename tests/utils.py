@@ -7,23 +7,11 @@ import requests
 from sglang.utils import print_highlight
 
 
-def is_port_in_use(port: int) -> bool:
-    """Check if a port is in use"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        try:
-            s.bind(("localhost", port))
-            return False
-        except OSError:
-            return True
-
-
 def get_available_port():
-    # get a random available port
-    # and try to find a port that is not in use
-    for port in range(10000, 65535):
-        if not is_port_in_use(port):
-            return port
-    raise RuntimeError("No available port found")
+    # a scan from a fixed port gives parallel test shards the same one
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("localhost", 0))
+        return s.getsockname()[1]
 
 
 def execute_shell_command(

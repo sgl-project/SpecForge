@@ -46,7 +46,7 @@ from transformers import PreTrainedTokenizer
 from .cache import tokenizer_chat_template_hash
 from .jsonl import JsonShard, iter_json_shard_records, plan_json_shards
 from .loss_mask import normalize_loss_mask_1d
-from .media import MediaSupport, bind_media, take_media
+from .media import MediaSupport, PlaceholderMismatchError, bind_media, take_media
 from .parse import (
     DeepSeekV4Parser,
     GeneralParser,
@@ -70,7 +70,8 @@ TOKENIZED_DATASET_FEATURES = Features(
     }
 )
 #: Runs that accept media also keep the rendered text and the bound slots.
-#: Text-only rows of such a run have ``text=None`` and no slots.
+#: Text-only rows of such a run have ``text=None`` and no slots. A row with a
+#: ``skip_reason`` has no tokens and is kept only to be counted as skipped.
 MEDIA_DATASET_FEATURES = Features(
     {
         **TOKENIZED_DATASET_FEATURES,
@@ -83,6 +84,7 @@ MEDIA_DATASET_FEATURES = Features(
                 "end": Value("int64"),
             }
         ],
+        "skip_reason": Value("string"),
     }
 )
 
@@ -268,6 +270,12 @@ class _TokenizedRecord(NamedTuple):
     loss_mask: torch.Tensor
     text: Optional[str] = None
     slots: Sequence[Dict] = ()
+    skip_reason: Optional[str] = None
+
+
+def _skipped_record(reason: str) -> _TokenizedRecord:
+    no_tokens = torch.empty(0, dtype=torch.long)
+    return _TokenizedRecord(no_tokens, no_tokens, skip_reason=reason)
 
 
 def _tokenize_record(
@@ -335,8 +343,14 @@ def _tokenize_record(
         text, None, preformatted=True, train_only_last_turn=train_only_last_turn
     )
     if len(input_ids) > max_length:
-        return None
-    slots = bind_media(input_ids.tolist(), loss_mask.tolist(), media, media_support)
+        return _skipped_record(
+            f"{len(input_ids)} tokens before media expansion exceed max_length "
+            f"{max_length}"
+        )
+    try:
+        slots = bind_media(input_ids.tolist(), loss_mask.tolist(), media, media_support)
+    except PlaceholderMismatchError as exc:
+        return _skipped_record(str(exc))
     return _TokenizedRecord(input_ids, loss_mask, text, slots)
 
 
@@ -483,20 +497,25 @@ def _tokenize_json_shards_generator(
             if parsed is None:
                 continue
             mask_list = parsed.loss_mask.tolist()
-            if (
-                minimum_valid_tokens is not None
-                and sum(mask_list) < minimum_valid_tokens
-            ):
-                continue
-            if loss_mask_filter is not None and not loss_mask_filter(mask_list):
-                continue
+            if parsed.skip_reason is None:
+                if (
+                    minimum_valid_tokens is not None
+                    and sum(mask_list) < minimum_valid_tokens
+                ):
+                    continue
+                if loss_mask_filter is not None and not loss_mask_filter(mask_list):
+                    continue
             row = {
                 "input_ids": [parsed.input_ids.tolist()],
                 "loss_mask": [mask_list],
                 "attention_mask": [[1] * len(mask_list)],
             }
             if media_support is not None:
-                row.update(text=parsed.text, slots=list(parsed.slots))
+                row.update(
+                    text=parsed.text,
+                    slots=list(parsed.slots),
+                    skip_reason=parsed.skip_reason,
+                )
             yield row
 
 
@@ -543,9 +562,9 @@ def build_eagle3_dataset_from_jsonl(
         minimum_valid_tokens: If set, drops samples with fewer trainable tokens.
         loss_mask_filter: Optional algorithm-owned predicate applied after truncation.
         max_records: Optional cap on raw input records read from ``data_path``.
-        media_support: Media kinds to accept. Rows then also carry ``text`` and
-            ``slots``. A media row longer than ``max_length`` is dropped, not
-            truncated. ``None`` rejects rows with media.
+        media_support: Media kinds to accept. Rows then also carry ``text``,
+            ``slots`` and ``skip_reason``. A media row longer than ``max_length``
+            is skipped, not truncated. ``None`` rejects rows with media.
 
     Returns:
         The tokenized HuggingFace ``Dataset`` formatted as PyTorch tensors.

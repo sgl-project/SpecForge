@@ -123,6 +123,23 @@ class TestTakeMedia(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "absolute path or an http"):
                     take_media([_user({"type": "image", "image": ref})], ("image",))
 
+    def test_settings_of_a_single_input_are_rejected(self):
+        """SGLang would ignore them and expand the media differently."""
+        for part in (
+            {"type": "video", "video": "/a.mp4", "fps": 2.0},
+            {"type": "image_url", "image_url": {"url": "/a.png", "detail": "low"}},
+        ):
+            with self.subTest(part=part):
+                with self.assertRaisesRegex(ValueError, "--mm-process-config"):
+                    take_media([_user(part)], ("image", "video"))
+
+    def test_keys_that_only_other_rows_set_are_ignored(self):
+        """Arrow fills them with None."""
+        part = {"type": "image", "image": "/a.png", "fps": None, "text": None}
+        self.assertEqual(
+            take_media([_user(part)], ("image",))[1], [("image", "/a.png")]
+        )
+
 
 class TestBindMedia(unittest.TestCase):
     SUPPORT = MediaSupport(
@@ -243,7 +260,25 @@ class TestPreparedPrompts(unittest.TestCase):
             ["<|image_pad|>", "<|video_pad|>"],
         )
 
-    def test_overlong_media_row_is_dropped_and_text_row_is_truncated(self):
+    def test_a_message_may_have_media_and_no_text(self):
+        """Speech recognition prompts usually look like this."""
+        [payload] = self._prepare([_user(_IMAGE), _REPLY], media_support=self.support)
+        self.assertEqual(len(payload["slots"]), 1)
+        self.assertGreater(sum(payload["loss_mask"]), 0)
+
+    def test_a_literal_placeholder_skips_only_its_own_row(self):
+        """One bad row must not stop a run, and must be counted."""
+        payloads = self._prepare(
+            [_user(_IMAGE, _text("what is <|image_pad|>?")), _REPLY],
+            [_user(_IMAGE), _REPLY],
+            media_support=self.support,
+        )
+        good, bad = sorted(payloads, key=lambda payload: "skip_reason" in payload)
+        self.assertEqual(set(bad), {"skip_reason"})
+        self.assertIn("literal media placeholder", bad["skip_reason"])
+        self.assertIn("slots", good)
+
+    def test_overlong_media_row_is_skipped_and_text_row_is_truncated(self):
         """Truncated IDs would no longer match the text the server receives."""
         prefix = len(
             self._prepare([_user(_text("")), _REPLY], media_support=None)[0][
@@ -256,9 +291,10 @@ class TestPreparedPrompts(unittest.TestCase):
             media_support=self.support,
             max_length=prefix + 10,
         )
-        self.assertEqual(len(payloads), 1)
-        self.assertNotIn("slots", payloads[0])
-        self.assertEqual(len(payloads[0]["input_ids"]), prefix + 10)
+        text, overlong = sorted(payloads, key=lambda payload: "skip_reason" in payload)
+        self.assertRegex(overlong["skip_reason"], "exceed max_length")
+        self.assertNotIn("slots", text)
+        self.assertEqual(len(text["input_ids"]), prefix + 10)
 
     def test_preformatted_text_cannot_carry_media(self):
         with self.assertRaisesRegex(ValueError, "preformatted"):
