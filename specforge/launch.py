@@ -1361,8 +1361,8 @@ def build_disagg_online_producer(
             ):
                 raise RuntimeError(
                     f"{skipped} of {captured} captured prompts were skipped, more "
-                    f"than the allowed fraction {max_skipped_fraction}. Last "
-                    f"reason: {st['last_skip_reason']}"
+                    f"than the allowed fraction {max_skipped_fraction}: "
+                    f"{st['skips_by_category']}. Last reason: {st['last_skip_reason']}"
                 )
 
         def abort_unpublished(futures) -> None:
@@ -1551,7 +1551,7 @@ def build_disagg_online_producer(
                     f"epoch={epoch + 1}/{prompt_epochs} "
                     f"produced={state['produced']} "
                     f"prompts_failed={status['prompts_failed']} "
-                    f"prompts_skipped={status['prompts_skipped']} "
+                    f"prompts_skipped={status['skips_by_category'] or 0} "
                     f"pending={status['prompts_pending']} "
                     f"leased={status['prompts_leased']} "
                     f"elapsed={elapsed(drive_start)}"
