@@ -104,6 +104,12 @@ def _resolve_parser_class(chat_template: ChatTemplate):
     return parser_cls
 
 
+def build_parser(tokenizer: PreTrainedTokenizer, chat_template: str):
+    """Build the parser of a registered chat template."""
+    template = TEMPLATE_REGISTRY.get(chat_template)
+    return _resolve_parser_class(template)(tokenizer, template)
+
+
 def _accepted_dataset_columns(chat_template: ChatTemplate) -> Tuple[str, ...]:
     """Return accepted extra columns as a sorted tuple for deterministic HF closure hashing."""
     return tuple(sorted(_resolve_parser_class(chat_template).accepted_dataset_columns))
@@ -458,9 +464,10 @@ def _tokenize_json_shards_generator(
             tokenizer = dill.load(handle)
         store[tokenizer_slot] = tokenizer
 
-    template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template_name)
-    accepted_columns = _accepted_dataset_columns(template)
-    parser = _resolve_parser_class(template)(tokenizer, template)
+    accepted_columns = _accepted_dataset_columns(
+        TEMPLATE_REGISTRY.get(chat_template_name)
+    )
+    parser = build_parser(tokenizer, chat_template_name)
 
     for shard in shards:
         for record in iter_json_shard_records(shard):

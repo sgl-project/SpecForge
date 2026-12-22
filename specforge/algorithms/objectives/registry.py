@@ -70,6 +70,9 @@ class TrainingRequirements:
     #: CUDA/ROCm trainer with a silu/swish draft. Only set where that
     #: combination was validated.
     liger_by_default: bool = False
+    #: Whether the draft embeds only supervised tokens, which makes prompts with
+    #: media safe. ``spec_config.mtp`` turns this off for a single draft.
+    supports_media: bool = False
     #: Whether evaluation runs the objective's diagnostics, for an objective
     #: whose evaluation reports them.
     evaluation_diagnostics: bool = False

@@ -91,6 +91,30 @@ def _get_server_info(url: str, timeout: float) -> Mapping[str, Any]:
     return response.json()
 
 
+def assert_same_media_processing(
+    server_urls: List[str],
+    *,
+    server_info_fn: Callable[[str, float], Mapping[str, Any]] = _get_server_info,
+) -> None:
+    """Fail unless every server samples frames and resizes media the same way.
+
+    ``mm_process_config`` decides how many tokens an input becomes, so servers
+    that differ would train one draft on two versions of the same prompt.
+    """
+    config_by_url = {
+        url: server_info_fn(f"{url}/server_info", _SERVER_INFO_TIMEOUT_S).get(
+            "mm_process_config"
+        )
+        or {}
+        for url in server_urls
+    }
+    if len({json.dumps(c, sort_keys=True) for c in config_by_url.values()}) > 1:
+        raise ValueError(
+            "capture servers must share --mm-process-config for data.media_kinds, "
+            f"got {config_by_url}"
+        )
+
+
 @dataclass(frozen=True)
 class ServerCaptureSchema:
     """Maps a strategy's feature names onto the server's capture artifacts.
@@ -983,5 +1007,6 @@ __all__ = [
     "ServerCaptureFailure",
     "ServerCaptureSkipped",
     "SGLangServerCaptureAdapter",
+    "assert_same_media_processing",
     "detect_server_capture",
 ]

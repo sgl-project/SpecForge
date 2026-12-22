@@ -298,6 +298,26 @@ def _tokenizer_chat_template_hash(tokenizer) -> Optional[str]:
     return tokenizer_chat_template_hash(tokenizer)
 
 
+def resolve_run_media(cfg: Config, tokenizer):
+    """Return the run's ``(MediaSupport, expansion rules)``, or ``(None, {})``."""
+    if not cfg.data.media_kinds:
+        return None, {}
+    from specforge.checkpoint.resolve import read_json, resolve_directory
+    from specforge.data.media import check_media_rendering, resolve_media_support
+    from specforge.data.preprocessing import build_parser
+
+    target = resolve_directory(
+        cfg.model.target_model_path, cache_dir=cfg.model.cache_dir, config_only=True
+    )
+    support, rules = resolve_media_support(
+        read_json(target / "config.json")["model_type"], tokenizer, cfg.data.media_kinds
+    )
+    check_media_rendering(
+        build_parser(tokenizer, cfg.data.chat_template), support, rules
+    )
+    return support, rules
+
+
 def _prompt_cache_key(
     cfg: Config, *, tokenizer=None, path: Optional[str] = None
 ) -> str:
@@ -321,6 +341,8 @@ def _prompt_cache_key(
             "draft_config": cfg.draft,
             "strategy": cfg.training.objective,
             "input_modality": cfg.model.input_modality,
+            # left out for text-only runs, so their existing caches stay valid
+            **({"media_kinds": cfg.data.media_kinds} if cfg.data.media_kinds else {}),
         },
     )
 
@@ -333,6 +355,7 @@ def _prepare_prompts(
     draft_config,
     path: Optional[str] = None,
     cache_key: Optional[str] = None,
+    media_support=None,
 ) -> Sequence[dict]:
     """Prepare one prompt source with an optional path/cache namespace override.
 
@@ -371,6 +394,7 @@ def _prepare_prompts(
         min_loss_tokens=min_loss_tokens,
         max_prompts=cfg.data.max_prompts,
         loss_mask_filter=algorithm.providers.model.loss_mask_filter,
+        media_support=media_support,
     )
 
 
