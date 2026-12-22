@@ -9,7 +9,7 @@ def check_export_options(
     """Validate mode/flag combinations without reading checkpoint files."""
     if export_mode not in (None, "standalone", "native"):
         raise ValueError(f"unknown export mode: {export_mode}")
-    if converter not in (None, "sglang"):
+    if converter not in (None, "sglang", "sglang_omni"):
         raise ValueError(f"unknown export converter: {converter}")
     if export_mode == "native" and converter is not None:
         raise ValueError("native export keeps the target format; omit --converter")
@@ -55,6 +55,10 @@ def export_draft(
             from .to_hf import write_hf
 
             write_hf(checkpoint, state, model_class, output_dir)
+        elif converter == "sglang_omni":
+            from .to_sglang_omni import write_sglang_omni
+
+            write_sglang_omni(checkpoint, state, output_dir, target_model=target_model)
         else:
             from .to_sglang import write_sglang
 
