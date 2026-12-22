@@ -16,7 +16,9 @@ A capture request carries its spec as a JSON string in
      "passthrough": [{"name", "data", "shape", "dtype"}]}
 
 A request with media sends ``expand_mask`` instead of ``passthrough``, because
-only SGLang knows the expanded prompt. ``expansion.py`` defines its fields.
+only SGLang knows the expanded prompt. A request to an SGLang-Omni stage sends
+``reply_mask``, because the stage builds the prompt (``omni_server.py``).
+``expansion.py`` defines the fields of both.
 
 Per scheduler process, on the attention-TP writer rank:
 
@@ -69,6 +71,7 @@ from specforge_sglang_capture.expansion import (
     ExpandMaskError,
     IneligibleSampleError,
     expand_prompt,
+    mask_reply,
 )
 from specforge_sglang_capture.sink import (
     ARTIFACT_AUX,
@@ -168,6 +171,18 @@ def error_result(spec: Dict[str, Any], error: str) -> Dict[str, Any]:
     if error == PREFIX_CACHE_MISS:
         result["error_code"] = "prefix_cache_miss"
     return result
+
+
+def resolve_reply_mask(
+    req, spec: Dict[str, Any]
+) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """Return ``spec`` with ``passthrough`` for a prompt the server built itself."""
+    if ARTIFACT_MTP_HIDDEN in (spec.get("features") or {}):
+        raise ExpandMaskError("mtp_hidden capture does not support media prompts")
+    passthrough, prompt_counts = mask_reply(
+        spec["reply_mask"], input_ids=req.origin_input_ids_unpadded
+    )
+    return {**spec, "passthrough": passthrough}, prompt_counts
 
 
 def resolve_expand_mask(
@@ -756,7 +771,12 @@ class CaptureHostOutput:
             if sample is None:
                 continue
             try:
-                spec, prompt_counts = resolve_expand_mask(req, item.spec)
+                resolve = (
+                    resolve_reply_mask
+                    if "reply_mask" in item.spec
+                    else resolve_expand_mask
+                )
+                spec, prompt_counts = resolve(req, item.spec)
             except ExpandMaskError as exc:
                 self.runtime.results[req.rid] = {
                     **error_result(item.spec, f"expand_mask: {exc}"),

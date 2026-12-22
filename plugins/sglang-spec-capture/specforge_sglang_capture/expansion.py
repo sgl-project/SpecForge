@@ -176,12 +176,52 @@ class ExpandMaskSpec:
                     f"{slot.kind} slot [{slot.start}, {slot.end}) is supervised"
                 )
             previous_end = slot.end
-        required = {"input_ids", "loss_mask"}
-        if not required <= set(self.features) <= required | {"attention_mask"}:
-            raise ExpandMaskError(
-                "expand_mask features must name input_ids and loss_mask, and may "
-                f"name attention_mask; got {sorted(self.features)}"
+        _validate_features(self.features)
+
+
+@dataclasses.dataclass(frozen=True)
+class ReplyMaskSpec:
+    """The ``reply_mask`` object of a capture request whose server built the prompt.
+
+    SGLang-Omni stages build the prompt themselves and append the reply, so only
+    the reply's length is needed to place the loss mask.
+    """
+
+    num_reply_tokens: int
+    max_length: int
+    min_loss_tokens: int
+    min_anchor: int
+    anchor_span: int
+    # as in ExpandMaskSpec
+    features: Dict[str, str]
+
+    @classmethod
+    def from_payload(cls, payload: Any) -> ReplyMaskSpec:
+        fields = dict(
+            _parse_fields(
+                payload,
+                (field.name for field in dataclasses.fields(cls)),
+                where="reply_mask",
             )
+        )
+        try:
+            features = {k: str(v) for k, v in fields.pop("features").items()}
+            spec = cls(**{k: int(v) for k, v in fields.items()}, features=features)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ExpandMaskError(f"invalid reply_mask: {exc}") from exc
+        if spec.num_reply_tokens < 1 or spec.min_anchor < 0 or spec.anchor_span < 1:
+            raise ExpandMaskError(f"invalid reply_mask: {spec}")
+        _validate_features(features)
+        return spec
+
+
+def _validate_features(features: Mapping[str, str]) -> None:
+    required = {"input_ids", "loss_mask"}
+    if not required <= set(features) <= required | {"attention_mask"}:
+        raise ExpandMaskError(
+            "features must name input_ids and loss_mask, and may name "
+            f"attention_mask; got {sorted(features)}"
+        )
 
 
 def read_media_runs(mm_items: Iterable[Any]) -> Dict[int, int]:
@@ -351,6 +391,32 @@ def expand_prompt(
     spec = ExpandMaskSpec.from_payload(payload)
     input_ids = list(expanded_input_ids)
     loss_mask = align_loss_mask(spec, input_ids, read_media_runs(mm_items))
+    return _build_passthrough(spec, input_ids, loss_mask)
+
+
+def mask_reply(
+    payload: Any, *, input_ids: Sequence[int]
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Resolve a ``reply_mask`` payload: supervise only the reply ending ``input_ids``.
+
+    Returns and raises like :func:`expand_prompt`.
+    """
+    spec = ReplyMaskSpec.from_payload(payload)
+    num_prompt_tokens = len(input_ids) - spec.num_reply_tokens
+    if num_prompt_tokens < 1:
+        raise ExpandMaskError(
+            f"a reply of {spec.num_reply_tokens} tokens leaves no prompt in "
+            f"{len(input_ids)} tokens"
+        )
+    loss_mask = [0] * num_prompt_tokens + [1] * spec.num_reply_tokens
+    return _build_passthrough(spec, list(input_ids), loss_mask)
+
+
+def _build_passthrough(
+    spec: Union[ExpandMaskSpec, ReplyMaskSpec],
+    input_ids: List[int],
+    loss_mask: List[int],
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     num_tokens = len(input_ids)
     if num_tokens > spec.max_length:
         raise IneligibleSampleError(
@@ -397,8 +463,10 @@ __all__ = [
     "ExpansionRule",
     "IneligibleSampleError",
     "MediaSlot",
+    "ReplyMaskSpec",
     "align_loss_mask",
     "count_valid_anchors",
     "expand_prompt",
+    "mask_reply",
     "read_media_runs",
 ]
