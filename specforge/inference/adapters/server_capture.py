@@ -120,7 +120,7 @@ class ServerCaptureFailure:
 
 @dataclass(frozen=True)
 class ServerCaptureSkipped:
-    """A prompt no retry can make usable; the server wrote nothing."""
+    """A prompt no retry can make usable. Nothing was written for it."""
 
     task_id: str
     reason: str
@@ -787,10 +787,22 @@ class SGLangServerCaptureAdapter:
 
         Order-aligned with ``tasks``; a per-task server error becomes a
         :class:`ServerCaptureFailure` (the worker fails just that lease), and a
-        sample the run cannot use a :class:`ServerCaptureSkipped`. Any
+        sample the run cannot use a :class:`ServerCaptureSkipped`. A task that
+        preparation already marked with a ``skip_reason`` is not sent. Any
         transport-level error raises — the worker fails the whole lease batch
         as retryable.
         """
+        usable = [task for task in tasks if "skip_reason" not in task.payload]
+        if len(usable) < len(tasks):
+            results = iter(self.produce_refs(usable, capture=capture) if usable else ())
+            return [
+                (
+                    ServerCaptureSkipped(task.task_id, task.payload["skip_reason"])
+                    if "skip_reason" in task.payload
+                    else next(results)
+                )
+                for task in tasks
+            ]
         server_capture = self._resolve_server_capture()
         capture_payloads = [self._spec_capture_payload(t) for t in tasks]
         for payload in capture_payloads:
