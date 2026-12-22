@@ -212,8 +212,8 @@ python -m specforge_sglang_capture.omni_server --layer-ids 2,8,14,20,25 \
 ```
 
 Arguments after the capture options go to `sgl-omni`. The normal API keeps
-working. The server runs without a draft, prefix cache or CUDA graphs, and `GET /model_info` reports `spec_capture_reply_mask: true` for
-the stage. Set the same `MOONCAKE_*` variables as for an SGLang capture server.
+working. The server runs without a draft, prefix cache or CUDA graphs, and
+`GET /model_info` reports `spec_capture_reply_mask: true` for the stage. Set the same `MOONCAKE_*` variables as for an SGLang capture server.
 
 `POST /spec_capture` captures one clip:
 
@@ -244,7 +244,8 @@ the stage. Set the same `MOONCAKE_*` variables as for an SGLang capture server.
   server would split them.
 
 This works for pipelines whose stage is built by SGLang-Omni's
-`SGLangGenerationEngineBuilder` and takes only audio. It relies on SGLang-Omni's
+`SGLangGenerationEngineBuilder` and takes only audio. Qwen3-ASR-1.7B,
+Fun-ASR-Nano-2512 and ARK-ASR-3B were checked. It relies on SGLang-Omni's
 internals and was tested with commit `cb19f90`. The server refuses to start when
 a method it needs is missing.
 
