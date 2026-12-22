@@ -389,6 +389,10 @@ def resolve_run(cfg, *, target_config=None):
         supports_trim_loss_positions=True,
         supports_compact_teacher=vocab,
         supports_liger_kernel=True,
+        # native MTP states depend on the embeddings of the whole prefix
+        supports_media=(
+            requirements.supports_media and draft.spec_config.mtp_conditioning is None
+        ),
     )
     spec = AlgorithmSpec(
         name=family,

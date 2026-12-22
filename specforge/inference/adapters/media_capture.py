@@ -16,6 +16,7 @@ batched path of :class:`SGLangServerCaptureAdapter`.
 
 from __future__ import annotations
 
+import json
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -23,10 +24,12 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 
 from specforge.inference.adapters.server_capture import (
+    _SERVER_INFO_TIMEOUT_S,
     ServerCaptureFailure,
     ServerCaptureSkipped,
     SGLangServerCaptureAdapter,
     _capture_result_for_task,
+    _get_server_info,
 )
 from specforge.inference.capture import CaptureConfig
 from specforge.runtime.contracts import PromptTask
@@ -71,6 +74,30 @@ class MediaCaptureOptions:
         _require_int_at_least(self.min_loss_tokens, 0, name="min_loss_tokens")
         _require_int_at_least(self.min_anchor, 0, name="min_anchor")
         _require_int_at_least(self.anchor_span, 1, name="anchor_span")
+
+
+def assert_same_media_processing(
+    server_urls: List[str],
+    *,
+    server_info_fn: Callable[[str, float], Mapping[str, Any]] = _get_server_info,
+) -> None:
+    """Fail unless every server samples frames and resizes media the same way.
+
+    ``mm_process_config`` decides how many tokens an input becomes, so servers
+    that differ would train one draft on two versions of the same prompt.
+    """
+    config_by_url = {
+        url: server_info_fn(f"{url}/server_info", _SERVER_INFO_TIMEOUT_S).get(
+            "mm_process_config"
+        )
+        or {}
+        for url in server_urls
+    }
+    if len({json.dumps(c, sort_keys=True) for c in config_by_url.values()}) > 1:
+        raise ValueError(
+            "capture servers must share --mm-process-config for data.media_kinds, "
+            f"got {config_by_url}"
+        )
 
 
 class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
@@ -345,4 +372,8 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
         ]
 
 
-__all__ = ["MediaCaptureOptions", "MediaServerCaptureAdapter"]
+__all__ = [
+    "MediaCaptureOptions",
+    "MediaServerCaptureAdapter",
+    "assert_same_media_processing",
+]

@@ -20,6 +20,7 @@ def _cache_config(path: str):
             is_preformatted=False,
             train_only_last_turn=False,
             max_prompts=None,
+            media_kinds=[],
         ),
         model=SimpleNamespace(
             target_model_path="org/target-model",
@@ -52,6 +53,18 @@ class TestPromptCacheKey(unittest.TestCase):
                 model_dump=lambda: {"checkpoint": "weights"}
             )
             self.assertEqual(_prompt_cache_key(config), started)
+
+    def test_tracks_enabled_media_kinds(self):
+        """Rows cached without a kind would keep no reference to its media."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "prompts.jsonl")
+            path.write_text('{"text":"same"}\n', encoding="utf-8")
+            config = _cache_config(str(path))
+            keys = set()
+            for kinds in ([], ["image"], ["image", "video"]):
+                config.data.media_kinds = kinds
+                keys.add(_prompt_cache_key(config))
+        self.assertEqual(len(keys), 3)
 
     def test_tracks_tokenizer_chat_template(self):
         with tempfile.TemporaryDirectory() as tmp:

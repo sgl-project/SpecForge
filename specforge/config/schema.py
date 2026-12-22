@@ -456,6 +456,23 @@ class DataConfig(StrictConfigModel):
     cache_dir: str = "./cache"
     cache_key: Optional[str] = None
     max_prompts: Optional[int] = Field(default=None, ge=0)
+    #: Media that conversations in ``train_data_path`` may contain. A row with
+    #: any other media is an error. Capture servers then run with a tokenizer.
+    media_kinds: list[Literal["image", "video"]] = Field(default_factory=list)
+    #: Stop when the server skips more than this fraction of prompts, for example
+    #: because their media expands past ``max_length``.
+    max_skipped_fraction: float = Field(default=0.5, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def _media_needs_conversations(self):
+        if len(set(self.media_kinds)) != len(self.media_kinds):
+            raise ValueError(f"data.media_kinds repeats a kind: {self.media_kinds}")
+        if self.media_kinds and (not self.train_data_path or self.is_preformatted):
+            raise ValueError(
+                "data.media_kinds requires conversations in data.train_data_path; "
+                "tokenized and preformatted data cannot carry media references"
+            )
+        return self
 
     @model_validator(mode="after")
     def _exactly_one_source(self):

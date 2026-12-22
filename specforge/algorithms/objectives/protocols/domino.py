@@ -22,6 +22,7 @@ from .dflash import COMMON_MODULES
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
+        supports_media=True,
         supports_sequence_parallel=True,
         attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
         capture_method="dflash",
