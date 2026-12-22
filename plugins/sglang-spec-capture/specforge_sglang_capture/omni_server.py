@@ -72,7 +72,7 @@ def _capture_server_args() -> Dict[str, Any]:
     }
 
 
-def restore_vocabulary_ids(req) -> List[int]:
+def restore_vocabulary_ids(req, vocab_size: int) -> List[int]:
     """Return the prompt with media token IDs where the stage put cache hashes."""
     input_ids = [int(i) for i in req.origin_input_ids]
     media = req.multimodal_inputs
@@ -81,15 +81,15 @@ def restore_vocabulary_ids(req) -> List[int]:
             raise ValueError(f"spec capture supports audio only, got {item.modality}")
         for start, end in item.offsets:
             input_ids[start : end + 1] = [media.audio_token_id] * (end + 1 - start)
-    invalid = [i for i in input_ids if not 0 <= i < req.vocab_size]
+    invalid = [i for i in input_ids if not 0 <= i < vocab_size]
     if invalid:
         raise ValueError(f"prompt token {invalid[0]} is outside the vocabulary")
     return input_ids
 
 
-def append_reply(req, reply_ids: Sequence[int]) -> None:
+def append_reply(req, reply_ids: Sequence[int], vocab_size: int) -> None:
     """Extend a built prompt with its reply, for one prefill without decoding."""
-    prompt_ids = restore_vocabulary_ids(req)
+    prompt_ids = restore_vocabulary_ids(req, vocab_size)
     media = req.multimodal_inputs
     if media is not None and media.mrope_positions is not None:
         start = len(prompt_ids)
@@ -150,7 +150,8 @@ class StageCapture:
                 capture.pop("reply"), add_special_tokens=False
             ).input_ids
             reply_ids = [*reply_ids, self.tokenizer.eos_token_id]
-        append_reply(data.req, reply_ids)
+        # some stages set req.vocab_size without the special tokens
+        append_reply(data.req, reply_ids, self.scheduler.model_config.vocab_size)
         data.max_new_tokens = 0
         input_ids = list(data.req.origin_input_ids_unpadded)
         loss_mask = [0] * (len(input_ids) - len(reply_ids)) + [1] * len(reply_ids)
@@ -272,7 +273,6 @@ def install_in_stage(scheduler, builder, *args, **kwargs):
 def add_capture_route(app, client, *args, **kwargs):
     """Hook on SGLang-Omni's ``create_app``: add ``POST /spec_capture``."""
     from fastapi import HTTPException
-    from sglang_omni.client.types import ClientError
     from sglang_omni.serve import speech_to_text
     from sglang_omni.serve.openai_errors import generation_error_status_code
     from sglang_omni.serve.transcriptions import probe_upload_duration_s
@@ -318,7 +318,7 @@ def add_capture_route(app, client, *args, **kwargs):
             else:
                 reply = {"reply": body["reply"]}
             return await run({**capture, **reply})
-        except (ClientError, ValueError) as exc:
+        except Exception as exc:  # a stage failure arrives as a plain RuntimeError
             raise HTTPException(generation_error_status_code(exc), str(exc)) from exc
 
     return app

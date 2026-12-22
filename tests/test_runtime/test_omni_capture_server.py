@@ -48,7 +48,7 @@ def _request(prompt=(1, AUDIO, AUDIO, 7), *, delta=0):
         rid="r",
         origin_input_ids=[10**9 if token == AUDIO else token for token in prompt],
         origin_input_ids_unpadded=None,
-        vocab_size=VOCAB,
+        vocab_size=AUDIO,  # Fun-ASR leaves its special tokens out of this bound
         sampling_params=SimpleNamespace(max_new_tokens=128, min_new_tokens=0),
         multimodal_inputs=SimpleNamespace(
             mm_items=[
@@ -72,6 +72,7 @@ class _Scheduler:
     log: list = field(default_factory=list)
 
     def __post_init__(self):
+        self.model_config = SimpleNamespace(vocab_size=VOCAB)
         self.model_runner = SimpleNamespace(prepare_and_forward=None, finalize=None)
         self.request_builder = lambda payload: self.built
         self.result_adapter = lambda data: "transcript"
@@ -154,7 +155,7 @@ class TestCaptureRequests(unittest.TestCase):
         req = _request()
         req.multimodal_inputs.mm_items = []
         with self.assertRaisesRegex(ValueError, "outside the vocabulary"):
-            omni_server.append_reply(req, [20])
+            omni_server.append_reply(req, [20], VOCAB)
 
     def test_ordinary_requests_are_untouched(self):
         req = _request()
