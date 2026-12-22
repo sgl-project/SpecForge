@@ -86,15 +86,27 @@ class ApplicationCompositionTest(unittest.TestCase):
             {"deployment_mode", "server_urls", "metadata_db_path"}.isdisjoint(fields)
         )
 
-    def test_muse_dflash2_capture_reads_the_next_layer_input(self):
-        from specforge.training.canonical import capture_layers
+    def test_muse_dflash2_capture_offsets_once_per_backend(self):
+        from specforge.application import resolve_offline_capture
+        from specforge.config.draft.codec import encode_config
+        from specforge.offline_capture.vllm_client import vllm_aux_layer_ids
         from tests.test_config.test_draft_canonical_fixtures import dflash2_config
 
-        draft = dflash2_config()
-        layers = list(draft.spec_config.target_features.target_layer_ids)
-        target = {"model_type": "muse_glimmer_text"}
-        self.assertEqual(capture_layers(None, draft, target), [i + 1 for i in layers])
-        self.assertEqual(capture_layers(None, draft, {}), layers)
+        payload = _payload("dflash2", mode="offline")
+        payload["draft"] = encode_config(dflash2_config())
+        cfg = Config.model_validate(payload)
+        target = dict(
+            model_type="muse_glimmer_text",
+            hidden_size=32,
+            vocab_size=64,
+            num_hidden_layers=8,
+            output_multiplier=1.0,
+        )
+        sglang = resolve_offline_capture(cfg, target_config=target, backend="sglang")
+        vllm = resolve_offline_capture(cfg, target_config=target, backend="vllm")
+        self.assertEqual(sglang.capture_layers, (2, 4))
+        self.assertEqual(vllm.capture_layers, (1, 3))
+        self.assertEqual(vllm_aux_layer_ids(vllm.capture_layers), [2, 4])
 
     def test_unsupported_modality_fails_through_generic_provider_boundary(self):
         config = Config.model_validate(_payload(modality="future_vision_language"))

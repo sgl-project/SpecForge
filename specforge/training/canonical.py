@@ -50,8 +50,9 @@ def resolve_config(cfg, *, target_config=None):
     return supplied
 
 
-def capture_layers(cfg, draft, target_config):
+def capture_layers(cfg, draft, target_config, *, backend=None):
     from specforge.config.draft.codec import parse_draft
+    from specforge.config.draft.codec.target import is_muse_dflash2
 
     if isinstance(draft, dict):
         draft = parse_draft(
@@ -68,10 +69,7 @@ def capture_layers(cfg, draft, target_config):
             )
         # DFLASH capture requires an auxiliary tap; MTP discards this feature.
         return [0]
-    if (
-        target_config.get("model_type") == "muse_glimmer_text"
-        and draft.architecture == "DFlash2DraftModel"
-    ):
+    if backend == "sglang" and is_muse_dflash2(target_config, draft.architecture):
         # Muse's capture-only hook takes layer inputs; DFlash2 stores layer outputs.
         return [layer + 1 for layer in features.target_layer_ids]
     return list(features.target_layer_ids)
@@ -565,7 +563,8 @@ def build_bundle(cfg, algorithm, topology):
     from specforge.config.draft.codec import encode_config
     from specforge.config.draft.codec.target import (
         bound_vocab_size,
-        resolve_target_logits,
+        is_muse_dflash2,
+        resolve_bound_head,
     )
     from specforge.config.schema import ModelConfig
     from specforge.loading import initialize_draft, load_draft
@@ -718,7 +717,7 @@ def build_bundle(cfg, algorithm, topology):
         )
     teacher = None
     if resolved.requires_teacher:
-        transform = resolve_target_logits(target_weights.config)
+        transform = resolve_bound_head(target_weights.config, draft.architecture)
         if isinstance(model.lm_head, BoundLMHead) and model.lm_head.config == transform:
             teacher = model.lm_head
         else:
@@ -730,6 +729,14 @@ def build_bundle(cfg, algorithm, topology):
                 dtype=dtype,
             )
             teacher.load_target_weight(target_weights.resolve("lm_head").read())
+        if is_muse_dflash2(target, draft.architecture):
+            from specforge.modeling.draft.models.dflash2 import MuseTeacherHead
+
+            teacher = MuseTeacherHead(
+                teacher,
+                target["output_multiplier"],
+                target.get("final_logit_softcapping"),
+            )
     if teacher is not None and hasattr(model, "vocabulary"):
         width = bound_vocab_size(target)
         if model.vocabulary.vocab_size != width:

@@ -268,6 +268,42 @@ class CanonicalReviewTest(unittest.TestCase):
                 self.assertEqual(objective_record(name, {**saved, **logged}), saved)
         self.assertEqual(objective_record("dspark", saved), saved)
 
+    def test_muse_dflash2_teacher_transforms_shared_logits_once(self):
+        from specforge.training.assembly import build_model_bundle
+        from tests.test_config.test_draft_canonical_fixtures import dflash2_config
+
+        with TemporaryDirectory() as temp:
+            target = target_directory(Path(temp))
+            path = target / "config.json"
+            settings = {"output_multiplier": 0.25, "final_logit_softcapping": 2.0}
+            config = json.loads(path.read_text())
+            config.update(model_type="muse_glimmer_text", **settings)
+            path.write_text(json.dumps(config))
+            draft = dflash2_config()
+            draft = dataclasses.replace(
+                draft, spec_config=dataclasses.replace(draft.spec_config, **settings)
+            )
+            cfg = run_config(
+                target,
+                draft,
+                training={
+                    "attention_backend": "eager",
+                    "objective_options": {"teacher_metrics": True},
+                },
+            )
+            run = resolve_run(cfg)
+            bundle = build_model_bundle(
+                run.config, algorithm=run.algorithm, topology=Topology()
+            )
+            head = bundle.target_head
+            self.assertIs(head.weight, bundle.draft_model.lm_head.weight)
+            hidden = torch.randn(2, 32, device=head.weight.device)
+            expected = 2 * torch.tanh((hidden @ head.weight.T) * 0.25 / 2)
+            torch.testing.assert_close(head(hidden), expected)
+            torch.testing.assert_close(
+                bundle.draft_model.compute_logits(hidden), expected
+            )
+
     def test_built_resume_contract_is_the_record_written_before_logging_options(self):
         from specforge.training.assembly import build_model_bundle
 

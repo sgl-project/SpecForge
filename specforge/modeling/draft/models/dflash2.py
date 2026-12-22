@@ -17,6 +17,28 @@ from .registry import register_draft_model
 from .token_feature_fusion import apply_mtp_conditioning, build_mtp_conditioner
 
 
+def _scale_and_softcap(logits: Tensor, multiplier: float, cap: float | None) -> Tensor:
+    logits = logits.float() * multiplier
+    return torch.tanh(logits / cap) * cap if cap is not None else logits
+
+
+class MuseTeacherHead(torch.nn.Module):
+    """Apply Muse's output transform without changing the draft's shared linear head."""
+
+    def __init__(self, head, multiplier, cap):
+        super().__init__()
+        self.head = head
+        self.multiplier = multiplier
+        self.cap = cap
+
+    @property
+    def weight(self):
+        return self.head.weight
+
+    def forward(self, hidden: Tensor) -> Tensor:
+        return _scale_and_softcap(self.head(hidden), self.multiplier, self.cap)
+
+
 @dataclass
 class DFlash2Output(ModelOutput):
     hidden_states: Tensor | None = None
@@ -67,11 +89,9 @@ class DFlash2DraftModel(DraftPreTrainedModel):
         spec = self.config.draft.spec_config
         if self.unary_logits_transform_is_identity():
             return logits.float()
-        logits = logits.float() * spec.output_multiplier
-        if spec.final_logit_softcapping is not None:
-            cap = spec.final_logit_softcapping
-            logits = torch.tanh(logits / cap) * cap
-        return logits
+        return _scale_and_softcap(
+            logits, spec.output_multiplier, spec.final_logit_softcapping
+        )
 
     def compute_logits(self, hidden: Tensor) -> Tensor:
         return self.transform_unary_logits(self.lm_head(hidden))
