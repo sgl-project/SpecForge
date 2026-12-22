@@ -237,6 +237,7 @@ In addition to `conversations`, each JSONL row may include optional top-level co
   - For `qwen4` and `qwen4-non-thinking`: `reasoning_effort` (`"off" | "low" | "high" | "xhigh"`), `enable_thinking` (`true | false`), and `preserve_thinking` (`true | false`).
   - Use `data.chat_template: qwen4` as the default template: it leaves `enable_thinking` unset (`None`, defaulting to Qwen4's native `reasoning_effort="high"`) so a single dataset can mix thinking and non-thinking rows via per-row `reasoning_effort` / `enable_thinking`. Use `data.chat_template: qwen4-non-thinking` to force `reasoning_effort="off"` across datasets that do not specify it. Conflicting `enable_thinking` and `reasoning_effort` values on the same row raise `ValueError`.
 - Message fields inside `conversations`: `role` (`system`, `developer`, `user`, `assistant`, `tool`; ShareGPT `from`/`value` keys are also accepted), `content`, `reasoning_content` (alias `reasoning`), `tool_calls`, `name`, and `tool_call_id`.
+- `content` may be a string or a list of text parts. Preparation is text-only and raises an error on image, audio or video parts, so remove rows with media first.
 
 Below are two multi-turn example rows (pretty-printed for readability; store each object on a single line in `.jsonl`) that can live in the same dataset with `data.chat_template: qwen4`:
 

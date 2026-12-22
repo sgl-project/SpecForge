@@ -238,6 +238,26 @@ class PreprocessingTest(unittest.TestCase):
                 DummyTokenizer(), convs[:2], _template(), 128, enable_thinking=[True]
             )
 
+    def test_media_parts_are_rejected_and_text_parts_are_not(self):
+        reply = {"role": "assistant", "content": "ok"}
+
+        def rows(part):
+            return [[{"role": "user", "content": [part]}, reply]]
+
+        # Arrow gives a text part every key that some other row uses.
+        text = {"type": "text", "text": "hi", "image": None, "image_url": None}
+        results = preprocess_conversations(
+            DummyTokenizer(), rows(text), _template(), 128
+        )
+        self.assertEqual(len(results["input_ids"]), 1)
+        with self.assertRaisesRegex(ValueError, "message 0 contains 'image' content"):
+            preprocess_conversations(
+                DummyTokenizer(),
+                rows({"type": "image", "text": None}),
+                _template(),
+                128,
+            )
+
     def test_build_eagle3_dataset_drops_extra_columns_and_forwards_known_kwargs(self):
         tok = DummyTokenizer()
         ds = Dataset.from_list(

@@ -735,6 +735,55 @@ with tempfile.TemporaryDirectory() as root:
                         )
                     self.assertIsInstance(ctx.exception.__cause__, ValueError)
 
+    def test_online_and_offline_preparation_reject_media(self):
+        """The template would keep a placeholder and drop the media silently."""
+        tokenizer = _make_word_tokenizer()
+        reply = {"role": "assistant", "content": "ok done"}
+        text = {"type": "text", "text": "hello"}
+        media_messages = {
+            "typed": {"role": "user", "content": [{"type": "image"}, text]},
+            "openai": {
+                "role": "user",
+                "content": [text, {"type": "image_url", "image_url": {"url": "a.png"}}],
+            },
+            "untyped": {"role": "user", "content": [{"video": "a.mp4"}, text]},
+            "sharegpt": {"from": "human", "value": [{"type": "audio"}, text]},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            for name, message in media_messages.items():
+                path = Path(root) / f"{name}.jsonl"
+                path.write_text(
+                    json.dumps({"conversations": [message, reply]}) + "\n",
+                    encoding="utf-8",
+                )
+                preparations = {
+                    "online": lambda: prepare_prompt_tasks(
+                        path,
+                        tokenizer,
+                        chat_template="qwen",
+                        max_length=64,
+                        is_preformatted=False,
+                        train_only_last_turn=False,
+                        cache_dir=None,
+                        cache_key=None,
+                        num_proc=1,
+                    ),
+                    "offline": lambda: build_eagle3_dataset_from_jsonl(
+                        path,
+                        tokenizer=tokenizer,
+                        chat_template="qwen",
+                        max_length=64,
+                        num_proc=1,
+                    ),
+                }
+                for mode, prepare in preparations.items():
+                    with self.subTest(name=name, mode=mode):
+                        with self.assertRaises(
+                            datasets.exceptions.DatasetGenerationError
+                        ) as ctx:
+                            prepare()
+                        self.assertIn("text-only", str(ctx.exception.__cause__))
+
     def test_uncached_equal_length_rewrite_never_returns_stale_tokens_or_leaks_hf_cache(
         self,
     ):
