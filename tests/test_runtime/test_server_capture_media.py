@@ -267,6 +267,27 @@ class TestMediaCapture(unittest.TestCase):
             ServerCaptureSkipped("huge", "expanded length 53 exceeds max_length 12"),
         )
 
+    def test_prompts_skipped_by_preparation_are_not_sent(self):
+        adapter, server, _ = _make_adapter({"/a.png": 2})
+        skipped = PromptTask(
+            task_id="skipped",
+            run_id="run0",
+            source_id="unit",
+            payload={"skip_reason": "placeholders do not match"},
+            max_length=12,
+        )
+        results = adapter.produce_refs(
+            [_media_task("m", "/a.png"), skipped, _text_task("t")],
+            capture=_dflash_contract(),
+        )
+        self.assertEqual(
+            results[1], ServerCaptureSkipped("skipped", "placeholders do not match")
+        )
+        self.assertEqual(
+            [results[0].source_task_id, results[2].source_task_id], ["m", "t"]
+        )
+        self.assertEqual(len(server.bodies), 2)
+
     def test_an_unreachable_server_fails_the_whole_lease(self):
         """Otherwise a dead server would use up every prompt's attempts."""
         adapter, _, _ = _make_adapter({"/a.png": ConnectionError("refused")})
