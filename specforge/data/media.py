@@ -76,7 +76,8 @@ def _find_media_key(part: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _read_ref(part: Mapping[str, Any], key: str, *, where: str) -> str:
+def read_media_ref(part: Mapping[str, Any], key: str, *, where: str) -> str:
+    """Return the reference under ``key``, which the capture server will open."""
     value = next(
         (part[name] for name in (key, "url", "path") if part.get(name) is not None),
         None,
@@ -137,7 +138,8 @@ def take_media(
                     "media. Enable the kind with data.media_kinds, or remove rows "
                     f"with it from the dataset. Content part: {str(part)[:100]}"
                 )
-            media.append((kind, _read_ref(part, key, where=f"message {index} {kind}")))
+            ref = read_media_ref(part, key, where=f"message {index} {kind}")
+            media.append((kind, ref))
             parts.append({"type": kind})
         messages.append({**message, "content": parts})
     return messages, media
@@ -288,6 +290,7 @@ __all__ = [
     "PlaceholderMismatchError",
     "bind_media",
     "check_media_rendering",
+    "read_media_ref",
     "resolve_media_support",
     "take_media",
 ]

@@ -499,9 +499,12 @@ class SGLangServerCaptureAdapter:
             )
         return dict(request_inputs)
 
-    def _spec_capture_payload(self, task: PromptTask) -> Dict[str, Any]:
-        input_ids = list(task.payload["input_ids"])
-        length = len(input_ids)
+    def _server_sizes_sample(self, task: PromptTask) -> bool:
+        """Whether only the server knows this sample's length and loss mask."""
+        return bool(task.payload.get("slots"))
+
+    def _capture_identity(self, task: PromptTask) -> Dict[str, Any]:
+        """The capture fields that do not depend on how the prompt is sent."""
         features: Dict[str, str] = {}
         if self.schema.aux_feature is not None:
             features["aux"] = self.schema.aux_feature
@@ -514,15 +517,20 @@ class SGLangServerCaptureAdapter:
         # lost after the server write cannot strand gN when the retry writes
         # gN+1.  The server plugin replaces these deterministic keys on a
         # retry (``replace``), bounding the attempt to one namespace.
-        capture_payload = {
+        return {
             "store_id": self.store.store_id,
             "sample_id": self._sample_id(task),
             "gen": 1,
             "replace": int(task.attempt) > 0,
             "features": features,
         }
-        if task.payload.get("slots"):
+
+    def _spec_capture_payload(self, task: PromptTask) -> Dict[str, Any]:
+        capture_payload = self._capture_identity(task)
+        if self._server_sizes_sample(task):
             return {**capture_payload, "expand_mask": self._expand_mask(task)}
+        input_ids = list(task.payload["input_ids"])
+        length = len(input_ids)
         passthrough: List[Dict[str, Any]] = []
         for feature_name, payload_key, trailing in self.schema.passthrough:
             if payload_key == "input_ids":
@@ -566,16 +574,6 @@ class SGLangServerCaptureAdapter:
                 f"task {task.task_id} has media, but this adapter was built without "
                 "MediaCaptureOptions"
             )
-        features = {}
-        for feature_name, payload_key, trailing in self.schema.passthrough:
-            if payload_key not in ("input_ids", "loss_mask") or trailing:
-                raise ValueError(
-                    f"feature {feature_name!r} cannot be expanded to a prompt with "
-                    "media"
-                )
-            features[payload_key] = feature_name
-        if self.schema.attention_mask_feature is not None:
-            features["attention_mask"] = self.schema.attention_mask_feature
         return {
             "unexpanded_input_ids": list(task.payload["input_ids"]),
             "unexpanded_loss_mask": list(task.payload["loss_mask"]),
@@ -587,6 +585,22 @@ class SGLangServerCaptureAdapter:
                 }
                 for slot in task.payload["slots"]
             ],
+            **self._sample_requirements(media),
+        }
+
+    def _sample_requirements(self, media: MediaCaptureOptions) -> Dict[str, Any]:
+        """What the server checks and names once it knows the sample's length."""
+        features = {}
+        for feature_name, payload_key, trailing in self.schema.passthrough:
+            if payload_key not in ("input_ids", "loss_mask") or trailing:
+                raise ValueError(
+                    f"feature {feature_name!r} cannot be expanded to a prompt with "
+                    "media"
+                )
+            features[payload_key] = feature_name
+        if self.schema.attention_mask_feature is not None:
+            features["attention_mask"] = self.schema.attention_mask_feature
+        return {
             "max_length": media.max_length,
             "min_loss_tokens": media.min_loss_tokens,
             "min_anchor": media.min_anchor,
@@ -617,7 +631,7 @@ class SGLangServerCaptureAdapter:
                     }
             specs[name] = FeatureSpec(name=name, shape=shape, dtype=dtype, **extra)
             nbytes += _spec_nbytes(shape, dtype)
-        if task.payload.get("slots"):
+        if self._server_sizes_sample(task):
             num_tokens = int(result["num_tokens"])
             valid_anchor_count = int(result["valid_anchor_count"])
         else:
@@ -766,8 +780,14 @@ class SGLangServerCaptureAdapter:
         for slot in task.payload["slots"]:
             field = _REQUEST_FIELD_BY_KIND[slot["kind"]]
             body.setdefault(field, []).append(slot["ref"])
+        return self._capture_one(task, lambda: self._post_capture(body, 1)[0])
+
+    def _capture_one(
+        self, task: PromptTask, send: Callable[[], Any]
+    ) -> Union[Any, ServerCaptureFailure, ServerCaptureSkipped]:
+        """Return ``send()``, or what its HTTP error means for this prompt alone."""
         try:
-            [row] = self._post_capture(body, 1)
+            return send()
         except Exception as exc:
             response = getattr(exc, "response", None)
             if response is None:
@@ -782,7 +802,6 @@ class SGLangServerCaptureAdapter:
             return ServerCaptureFailure(
                 task_id=task.task_id, reason=f"server_capture: {reason}"
             )
-        return row
 
     def _capture_rows(
         self, tasks: List[PromptTask], capture_payloads: List[Dict[str, Any]]
@@ -836,8 +855,9 @@ class SGLangServerCaptureAdapter:
         capture_payloads = [self._spec_capture_payload(t) for t in tasks]
         for payload in capture_payloads:
             feature_names = list(payload["features"].values())
-            if "expand_mask" in payload:
-                feature_names.extend(payload["expand_mask"]["features"].values())
+            requirements = payload.get("expand_mask") or payload.get("reply_mask")
+            if requirements:
+                feature_names.extend(requirements["features"].values())
             else:
                 feature_names.extend(item["name"] for item in payload["passthrough"])
             self.store.track_external_attempt(
@@ -917,7 +937,7 @@ class SGLangServerCaptureAdapter:
             # request's fresh namespace.
             expected_len = (
                 ref.num_tokens
-                if task.payload.get("slots")
+                if self._server_sizes_sample(task)
                 else len(task.payload["input_ids"])
             )
             short = {
