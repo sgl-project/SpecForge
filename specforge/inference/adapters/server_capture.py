@@ -23,6 +23,10 @@ The server knows only generic artifacts (``aux`` = capture layers
 concatenated, ``last_hidden`` = post-norm final hidden) plus passthrough
 tensors.  The application composition root injects an algorithm-owned
 :class:`ServerCaptureSchema`; this transport never resolves an algorithm name.
+
+A task whose payload has media ``slots`` is sent as rendered text in a request
+of its own. The server expands the media and writes the final ``input_ids`` and
+``loss_mask`` itself.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import json
 import logging
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
 
@@ -48,6 +53,14 @@ SERVER_CAPTURE_BACKENDS = ("plugin",)
 _SERVER_INFO_TIMEOUT_S = 30.0
 _CAPTURE_HINTS = {
     "plugin": "the specforge-sglang-capture plugin with SPECFORGE_SPEC_CAPTURE=1",
+}
+
+
+#: SGLang ``/generate`` field that carries each media kind.
+_REQUEST_FIELD_BY_KIND = {
+    "audio": "audio_data",
+    "image": "image_data",
+    "video": "video_data",
 }
 
 
@@ -103,6 +116,29 @@ class ServerCaptureFailure:
     task_id: str
     reason: str
     retryable: bool = True
+
+
+@dataclass(frozen=True)
+class ServerCaptureSkipped:
+    """A prompt no retry can make usable; the server wrote nothing."""
+
+    task_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class MediaCaptureOptions:
+    """What the server needs to align and check a prompt with media.
+
+    ``expansion_rules`` maps each accepted media kind to its rule. The rest are
+    the run's sample requirements, applied to the expanded prompt.
+    """
+
+    expansion_rules: Mapping[str, Mapping[str, Any]]
+    max_length: int
+    min_loss_tokens: int
+    min_anchor: int
+    anchor_span: int
 
 
 class _SessionPost:
@@ -207,6 +243,7 @@ class SGLangServerCaptureAdapter:
         mtp_verified: bool = False,
         target_hidden_source: Optional[str] = None,
         aux_hidden_source_verified: bool = False,
+        media: Optional[MediaCaptureOptions] = None,
     ) -> None:
         if server_capture not in ("auto", *SERVER_CAPTURE_BACKENDS):
             raise ValueError(
@@ -256,6 +293,10 @@ class SGLangServerCaptureAdapter:
         self._aux_hidden_source_verified = (
             bool(aux_hidden_source_verified) or target_hidden_source is None
         )
+        if media is not None and schema.mtp_hidden_feature is not None:
+            raise ValueError("mtp_hidden capture does not support media prompts")
+        self.media = media
+        self._media_verified = media is None
         if (
             prefix_cache is not False
             and prefix_cache is not True
@@ -302,7 +343,14 @@ class SGLangServerCaptureAdapter:
             needs_mtp = not self._mtp_verified
             needs_hidden_source = not self._aux_hidden_source_verified
             needs_prefix = not self._prefix_verified
-            if needs_backend or needs_mtp or needs_hidden_source or needs_prefix:
+            needs_media = not self._media_verified
+            if (
+                needs_backend
+                or needs_mtp
+                or needs_hidden_source
+                or needs_prefix
+                or needs_media
+            ):
                 try:
                     info = self.server_info_fn(
                         f"{self.base_url}/server_info", _SERVER_INFO_TIMEOUT_S
@@ -345,6 +393,23 @@ class SGLangServerCaptureAdapter:
                             "launch the capture server with "
                             "--return-aux-hidden-state-source to match the draft config"
                         )
+                if needs_media:
+                    if not states or not all(
+                        isinstance(state, Mapping)
+                        and state.get("spec_capture_expand_mask") is True
+                        for state in states
+                    ):
+                        raise RuntimeError(
+                            f"{self.base_url} does not advertise "
+                            "spec_capture_expand_mask in /server_info; install the "
+                            "current capture plugin to capture prompts with media"
+                        )
+                    if info.get("skip_tokenizer_init"):
+                        raise RuntimeError(
+                            f"{self.base_url} runs with --skip-tokenizer-init; "
+                            "relaunch it without the flag to capture prompts with "
+                            "media"
+                        )
                 if needs_prefix:
                     from specforge.inference.prefix_cache import (
                         resolve_auto_prefix_cache,
@@ -371,6 +436,7 @@ class SGLangServerCaptureAdapter:
                 self._mtp_verified = True
                 self._aux_hidden_source_verified = True
                 self._prefix_verified = True
+                self._media_verified = True
                 if needs_backend:
                     logger.info(
                         "%s runs spec capture via the %s",
@@ -416,6 +482,20 @@ class SGLangServerCaptureAdapter:
             features["last_hidden"] = self.schema.last_hidden_feature
         if self.schema.mtp_hidden_feature is not None:
             features["mtp_hidden"] = self.schema.mtp_hidden_feature
+        # A task id is unique within a run, and retries happen only before
+        # its ref is committed.  Keep the generation stable so a response
+        # lost after the server write cannot strand gN when the retry writes
+        # gN+1.  The server plugin replaces these deterministic keys on a
+        # retry (``replace``), bounding the attempt to one namespace.
+        capture_payload = {
+            "store_id": self.store.store_id,
+            "sample_id": self._sample_id(task),
+            "gen": 1,
+            "replace": int(task.attempt) > 0,
+            "features": features,
+        }
+        if task.payload.get("slots"):
+            return {**capture_payload, "expand_mask": self._expand_mask(task)}
         passthrough: List[Dict[str, Any]] = []
         for feature_name, payload_key, trailing in self.schema.passthrough:
             if payload_key == "input_ids":
@@ -449,18 +529,42 @@ class SGLangServerCaptureAdapter:
                     "dtype": "int64",
                 }
             )
+        return {**capture_payload, "passthrough": passthrough}
+
+    def _expand_mask(self, task: PromptTask) -> Dict[str, Any]:
+        """The unexpanded prompt, and how the server may expand its media."""
+        media = self.media
+        if media is None:
+            raise ValueError(
+                f"task {task.task_id} has media, but this adapter was built without "
+                "MediaCaptureOptions"
+            )
+        features = {}
+        for feature_name, payload_key, trailing in self.schema.passthrough:
+            if payload_key not in ("input_ids", "loss_mask") or trailing:
+                raise ValueError(
+                    f"feature {feature_name!r} cannot be expanded to a prompt with "
+                    "media"
+                )
+            features[payload_key] = feature_name
+        if self.schema.attention_mask_feature is not None:
+            features["attention_mask"] = self.schema.attention_mask_feature
         return {
-            "store_id": self.store.store_id,
-            "sample_id": self._sample_id(task),
-            # A task id is unique within a run, and retries happen only before
-            # its ref is committed.  Keep the generation stable so a response
-            # lost after the server write cannot strand gN when the retry writes
-            # gN+1.  The server plugin replaces these deterministic keys on a
-            # retry (``replace``), bounding the attempt to one namespace.
-            "gen": 1,
-            "replace": int(task.attempt) > 0,
+            "unexpanded_input_ids": list(task.payload["input_ids"]),
+            "unexpanded_loss_mask": list(task.payload["loss_mask"]),
+            "slots": [
+                {
+                    "kind": slot["kind"],
+                    "span": list(slot["span"]),
+                    "rule": media.expansion_rules[slot["kind"]],
+                }
+                for slot in task.payload["slots"]
+            ],
+            "max_length": media.max_length,
+            "min_loss_tokens": media.min_loss_tokens,
+            "min_anchor": media.min_anchor,
+            "anchor_span": media.anchor_span,
             "features": features,
-            "passthrough": passthrough,
         }
 
     # -- ref construction ------------------------------------------------------
@@ -486,9 +590,18 @@ class SGLangServerCaptureAdapter:
                     }
             specs[name] = FeatureSpec(name=name, shape=shape, dtype=dtype, **extra)
             nbytes += _spec_nbytes(shape, dtype)
-        num_tokens = int(task.metadata.get("num_tokens", 0)) or len(
-            task.payload["input_ids"]
-        )
+        if task.payload.get("slots"):
+            num_tokens = int(result["num_tokens"])
+            valid_anchor_count = int(result["valid_anchor_count"])
+        else:
+            num_tokens = int(task.metadata.get("num_tokens", 0)) or len(
+                task.payload["input_ids"]
+            )
+            loss_mask = task.payload.get("loss_mask", [])
+            valid_anchor_count = sum(
+                left > 0.5 and right > 0.5
+                for left, right in zip(loss_mask, loss_mask[1:])
+            )
         ref = SampleRef(
             sample_id=sample_id,
             run_id=self.run_id,
@@ -511,13 +624,7 @@ class SGLangServerCaptureAdapter:
                 "transport": "sglang_server_capture",
                 "server": self.base_url,  # which server captured it (provenance)
                 "generation": gen,  # the zero-copy get() locator
-                "valid_anchor_count": sum(
-                    left > 0.5 and right > 0.5
-                    for left, right in zip(
-                        task.payload.get("loss_mask", []),
-                        task.payload.get("loss_mask", [])[1:],
-                    )
-                ),
+                "valid_anchor_count": valid_anchor_count,
             },
         )
         if "arena" in result:
@@ -590,24 +697,16 @@ class SGLangServerCaptureAdapter:
             ):
                 rows[i] = row
 
-    def produce_refs(
-        self, tasks: List[PromptTask], *, capture: CaptureConfig
-    ) -> List[Union["SampleRef", ServerCaptureFailure]]:  # noqa: F821
-        """One batched server call -> one committed-ready ref per task.
-
-        Order-aligned with ``tasks``; a per-task server error becomes a
-        :class:`ServerCaptureFailure` (the worker fails just that lease). Any
-        transport-level error raises — the worker fails the whole lease batch
-        as retryable.
-        """
-        server_capture = self._resolve_server_capture()
+    def _capture_text(
+        self, tasks: List[PromptTask], capture_payloads: List[Dict[str, Any]]
+    ) -> List[Any]:
+        """Send token-id prompts as one batch; return one response row per task."""
         body = self._request_inputs(tasks)
         # A fresh cache namespace forces a full prefill on every attempt while
         # leaving SGLang free to use the radix data structure required by hybrid
         # targets. Retries need a new key because the prior attempt may have
         # populated its namespace before the response was lost.
         body["extra_key"] = [uuid.uuid4().hex for _ in tasks]
-        capture_payloads = [self._spec_capture_payload(t) for t in tasks]
         if self._prefix_namespace and self.request_input_adapter is None:
             for i, (task, payload) in enumerate(
                 zip(tasks, capture_payloads, strict=True)
@@ -618,24 +717,102 @@ class SGLangServerCaptureAdapter:
         body["sampling_params"] = [
             self._capture_sampling_params(payload) for payload in capture_payloads
         ]
+        rows = self._post_capture(body, len(tasks))
+        if self._prefix_namespace is not None:
+            self._retry_prefix_misses(tasks, body, capture_payloads, rows)
+        return rows
+
+    def _capture_media(
+        self, task: PromptTask, capture_payload: Dict[str, Any]
+    ) -> Union[Any, ServerCaptureFailure, ServerCaptureSkipped]:
+        """Send one prompt with media; return its response row.
+
+        SGLang loads media and checks the context length before the capture
+        plugin runs, and fails the whole request if either goes wrong. A batch
+        would lose valid prompts along with a bad one.
+        """
+        body: Dict[str, Any] = {
+            "text": task.payload["text"],
+            "extra_key": uuid.uuid4().hex,
+            "sampling_params": self._capture_sampling_params(capture_payload),
+        }
+        for slot in task.payload["slots"]:
+            field = _REQUEST_FIELD_BY_KIND[slot["kind"]]
+            body.setdefault(field, []).append(slot["ref"])
+        try:
+            [row] = self._post_capture(body, 1)
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            if response is None:
+                # The server is unreachable, so this is not about one prompt.
+                raise
+            reason = f"HTTP {response.status_code}: {response.text[:500]}"
+            if response.status_code == 400:
+                # Unreadable media, or a prompt that expands past the context.
+                return ServerCaptureSkipped(task_id=task.task_id, reason=reason)
+            return ServerCaptureFailure(
+                task_id=task.task_id, reason=f"server_capture: {reason}"
+            )
+        return row
+
+    def _capture_rows(
+        self, tasks: List[PromptTask], capture_payloads: List[Dict[str, Any]]
+    ) -> List[Union[Any, ServerCaptureFailure, ServerCaptureSkipped]]:
+        media = [i for i, task in enumerate(tasks) if task.payload.get("slots")]
+        if not media:
+            return self._capture_text(tasks, capture_payloads)
+        text = [i for i, task in enumerate(tasks) if not task.payload.get("slots")]
+        rows: List[Any] = [None] * len(tasks)
+        with ThreadPoolExecutor(max_workers=len(media) + 1) as executor:
+            media_rows = [
+                executor.submit(self._capture_media, tasks[i], capture_payloads[i])
+                for i in media
+            ]
+            if text:
+                text_rows = self._capture_text(
+                    [tasks[i] for i in text], [capture_payloads[i] for i in text]
+                )
+                for i, row in zip(text, text_rows, strict=True):
+                    rows[i] = row
+            for i, future in zip(media, media_rows, strict=True):
+                rows[i] = future.result()
+        return rows
+
+    def produce_refs(
+        self, tasks: List[PromptTask], *, capture: CaptureConfig
+    ) -> List[
+        Union["SampleRef", ServerCaptureFailure, ServerCaptureSkipped]  # noqa: F821
+    ]:
+        """Capture ``tasks`` -> one committed-ready ref per task.
+
+        Order-aligned with ``tasks``; a per-task server error becomes a
+        :class:`ServerCaptureFailure` (the worker fails just that lease), and a
+        sample the run cannot use a :class:`ServerCaptureSkipped`. Any
+        transport-level error raises — the worker fails the whole lease batch
+        as retryable.
+        """
+        server_capture = self._resolve_server_capture()
+        capture_payloads = [self._spec_capture_payload(t) for t in tasks]
         for payload in capture_payloads:
             feature_names = list(payload["features"].values())
-            feature_names.extend(
-                item["name"] for item in payload.get("passthrough", ())
-            )
+            if "expand_mask" in payload:
+                feature_names.extend(payload["expand_mask"]["features"].values())
+            else:
+                feature_names.extend(item["name"] for item in payload["passthrough"])
             self.store.track_external_attempt(
                 payload["sample_id"],
                 generation=int(payload["gen"]),
                 feature_names=feature_names,
                 server_url=self.base_url,
             )
-        rows = self._post_capture(body, len(tasks))
-        if self._prefix_namespace is not None:
-            self._retry_prefix_misses(tasks, body, capture_payloads, rows)
+        rows = self._capture_rows(tasks, capture_payloads)
         capture_hint = _CAPTURE_HINTS[server_capture]
-        out: List[Union[Any, ServerCaptureFailure]] = []
+        out: List[Union[Any, ServerCaptureFailure, ServerCaptureSkipped]] = []
         successful_refs = []
         for task, row in zip(tasks, rows):
+            if isinstance(row, (ServerCaptureFailure, ServerCaptureSkipped)):
+                out.append(row)
+                continue
             if not isinstance(row, dict):
                 raise RuntimeError(
                     "spec-capture server returned a non-object row for task "
@@ -666,7 +843,14 @@ class SGLangServerCaptureAdapter:
                     ServerCaptureFailure(
                         task_id=task.task_id,
                         reason=f"server_capture:{result['error']}",
-                        retryable=True,
+                        retryable=bool(result.get("retryable", True)),
+                    )
+                )
+                continue
+            if result.get("skipped"):
+                out.append(
+                    ServerCaptureSkipped(
+                        task_id=task.task_id, reason=str(result["skipped"])
                     )
                 )
                 continue
@@ -690,7 +874,11 @@ class SGLangServerCaptureAdapter:
             # A capture shorter than the prompt is corrupt: it means cache
             # isolation or another full-prefill invariant failed despite the
             # request's fresh namespace.
-            expected_len = len(task.payload["input_ids"])
+            expected_len = (
+                ref.num_tokens
+                if task.payload.get("slots")
+                else len(task.payload["input_ids"])
+            )
             short = {
                 name: spec.shape
                 for name, spec in ref.feature_specs.items()
@@ -790,8 +978,10 @@ def _spec_nbytes(shape: Tuple[int, ...], dtype: str) -> int:
 
 __all__ = [
     "SERVER_CAPTURE_BACKENDS",
+    "MediaCaptureOptions",
     "ServerCaptureSchema",
     "ServerCaptureFailure",
+    "ServerCaptureSkipped",
     "SGLangServerCaptureAdapter",
     "detect_server_capture",
 ]
