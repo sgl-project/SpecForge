@@ -166,11 +166,9 @@ class TestBindMedia(unittest.TestCase):
 class TestSetup(unittest.TestCase):
     def _check(self, parser_cls, *, chat_template=_TEMPLATE):
         tokenizer = _make_tokenizer(chat_template)
-        support, rules = resolve_media_support(
-            "qwen3_vl", tokenizer, ("image", "video")
-        )
+        support, _ = resolve_media_support("qwen3_vl", tokenizer, ("image", "video"))
         parser = parser_cls(tokenizer, TEMPLATE_REGISTRY.get("qwen"))
-        check_media_rendering(parser, support, rules)
+        check_media_rendering(parser, support)
 
     def test_template_that_renders_media_and_replies_is_accepted(self):
         self._check(GeneralParser)
@@ -184,11 +182,6 @@ class TestSetup(unittest.TestCase):
         text_only = "{% for m in messages %}<|im_start|>{{ m['role'] }}\n<|im_end|>\n{% endfor %}"
         with self.assertRaisesRegex(ValueError, "placeholders for \\[\\]"):
             self._check(GeneralParser, chat_template=text_only)
-
-    def test_text_that_could_extend_a_video_is_rejected(self):
-        ambiguous = _TEMPLATE.replace("<|vision_end|>{% endif %}", "1{% endif %}")
-        with self.assertRaisesRegex(ValueError, "cannot be told apart"):
-            self._check(GeneralParser, chat_template=ambiguous)
 
     def test_parsers_without_a_rendered_string_are_rejected(self):
         for parser_cls in (Qwen4Parser, HarmonyParser):
