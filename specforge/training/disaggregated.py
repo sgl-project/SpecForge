@@ -22,6 +22,7 @@ import os
 import time
 import uuid
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence
 
 from specforge.algorithms.registry import AlgorithmRegistration
@@ -723,10 +724,8 @@ def _build_online(
                 resolve_server_capture_layout,
             )
             from specforge.inference.adapters.server_capture import (
-                MediaCaptureOptions,
                 ServerCaptureSchema,
                 SGLangServerCaptureAdapter,
-                assert_same_media_processing,
             )
             from specforge.launch import build_disagg_online_producer
             from specforge.training.model_loading import resolve_draft_config
@@ -745,18 +744,9 @@ def _build_online(
             draft_config = resolve_draft_config(cfg)
             media_options = None
             if input_adapter is None:
-                media_support, expansion_rules = resolve_run_media(cfg, input_tools)
-                if media_support is not None:
-                    protocol = draft_config.spec_config.protocol
-                    media_options = MediaCaptureOptions(
-                        expansion_rules=expansion_rules,
-                        max_length=cfg.data.max_length,
-                        min_loss_tokens=algorithm.providers.model.minimum_loss_tokens(
-                            cfg, draft_config
-                        ),
-                        min_anchor=protocol.min_anchor,
-                        anchor_span=protocol.anchor_span,
-                    )
+                media_support, media_options = resolve_run_media(
+                    cfg, algorithm, draft_config, input_tools
+                )
                 prompts = prepare_prompts(
                     cfg,
                     input_tools,
@@ -797,8 +787,15 @@ def _build_online(
             )
             deployment = cfg.deployment.disaggregated
             server_urls = _server_urls(cfg)
+            make_adapter = SGLangServerCaptureAdapter
             if media_options is not None:
+                from specforge.inference.adapters.media_capture import (
+                    MediaServerCaptureAdapter,
+                    assert_same_media_processing,
+                )
+
                 assert_same_media_processing(server_urls)
+                make_adapter = partial(MediaServerCaptureAdapter, media=media_options)
             prompt_seed = _online_prompt_seed(cfg)
             prefix_mode = (
                 deployment.server_capture_prefix_cache if deployment else "auto"
@@ -843,7 +840,7 @@ def _build_online(
                         for endpoint in range(len(server_urls))
                     ]
             adapters = [
-                SGLangServerCaptureAdapter(
+                make_adapter(
                     url,
                     store,
                     run_id=cfg.run_id,
@@ -855,7 +852,6 @@ def _build_online(
                     target_hidden_source=target_hidden_source,
                     prefix_cache=effective_prefix_mode,
                     prefix_auto_plan=auto_plan,
-                    media=media_options,
                 )
                 for url, auto_plan in zip(server_urls, prefix_auto_plans, strict=True)
             ]

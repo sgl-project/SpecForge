@@ -22,14 +22,17 @@ sys.path.insert(
     ),
 )
 
-from specforge_sglang_capture import capture as plugin  # noqa: E402
+from specforge_sglang_capture.expansion import (  # noqa: E402
+    IneligibleSampleError,
+    build_passthrough,
+)
 
 from specforge.data.speech import read_speech_prompts  # noqa: E402
+from specforge.inference.adapters.media_capture import MediaCaptureOptions  # noqa: E402
 from specforge.inference.adapters.omni_capture import (  # noqa: E402
     OmniServerCaptureAdapter,
 )
 from specforge.inference.adapters.server_capture import (  # noqa: E402
-    MediaCaptureOptions,
     ServerCaptureFailure,
     ServerCaptureSchema,
     ServerCaptureSkipped,
@@ -71,13 +74,13 @@ class _OmniServer(_StubCaptureServer):
         if isinstance(reply_ids, Exception):
             raise reply_ids
         spec = dict(json_body["spec_capture"])
-        spec["reply_mask"] = {**spec["reply_mask"], "num_reply_tokens": len(reply_ids)}
         input_ids = [1, AUDIO, AUDIO, AUDIO, 7, *reply_ids]
+        loss_mask = [0] * 5 + [1] * len(reply_ids)
         try:
-            spec, counts = plugin.resolve_reply_mask(
-                SimpleNamespace(origin_input_ids_unpadded=input_ids), spec
+            spec["passthrough"], counts = build_passthrough(
+                input_ids, loss_mask, **spec.pop("reply_mask")
             )
-        except plugin.IneligibleSampleError as exc:
+        except IneligibleSampleError as exc:
             return {"sample_id": spec["sample_id"], "skipped": str(exc)}
         with self._lock:
             [row] = super().__call__(

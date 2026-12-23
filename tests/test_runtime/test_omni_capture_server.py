@@ -115,41 +115,41 @@ def _stage(req, params):
 
 class TestCaptureRequests(unittest.TestCase):
     def _build(self, reply, **request):
+        """Return the built request, its capture spec and any early result."""
         params = {
             "spec_capture": {"sample_id": "s", "reply_mask": _REQUIREMENTS, **reply}
         }
         req = _request(**request)
-        scheduler, _, data = _stage(req, params)
+        scheduler, runtime, data = _stage(req, params)
         scheduler.request_builder(data.stage_payload)
-        return req
+        return req, capture.request_spec(req), runtime.results.get("r")
 
     def test_the_reply_follows_the_prompt_in_one_prefill(self):
-        req = self._build({"reply_ids": [20, 21, EOS]})
+        req, spec, _ = self._build({"reply_ids": [20, 21, EOS]})
         self.assertEqual(list(req.origin_input_ids), [1, 10**9, 10**9, 7, 20, 21, EOS])
         self.assertEqual(req.sampling_params.max_new_tokens, 0)
-        spec, counts = capture.resolve_reply_mask(req, capture.request_spec(req))
         input_ids, loss_mask = (item["data"] for item in spec["passthrough"])
         self.assertEqual(input_ids, [1, AUDIO, AUDIO, 7, 20, 21, EOS])
         self.assertEqual(loss_mask, [0, 0, 0, 0, 1, 1, 1])
-        self.assertEqual(counts, {"num_tokens": 7, "valid_anchor_count": 2})
+        self.assertEqual(
+            spec["prompt_counts"], {"num_tokens": 7, "valid_anchor_count": 2}
+        )
 
     def test_reply_text_gets_the_end_token_the_target_would_generate(self):
-        req = self._build({"reply": "PQ"})
+        req, _, _ = self._build({"reply": "PQ"})
         self.assertEqual(list(req.origin_input_ids[4:]), [20, 21, EOS])
 
     def test_positions_continue_after_the_prompt(self):
         """SGLang reads these for every prefilled token and computes no default."""
-        req = self._build({"reply_ids": [20, EOS]}, delta=-1)
+        req, _, _ = self._build({"reply_ids": [20, EOS]}, delta=-1)
         positions = req.multimodal_inputs.mrope_positions
         self.assertEqual(positions.tolist(), [[0, 1, 2, 3, 3, 4]] * 3)
 
     def test_a_reply_too_short_to_train_on_is_skipped(self):
         """A silent clip with a forced language leaves only the end token."""
-        req = self._build({"reply_ids": [EOS]})
-        with self.assertRaisesRegex(
-            capture.IneligibleSampleError, "^too little supervision: "
-        ):
-            capture.resolve_reply_mask(req, capture.request_spec(req))
+        _, spec, result = self._build({"reply_ids": [EOS]})
+        self.assertIsNone(spec)
+        self.assertRegex(result["skipped"], "^too little supervision: ")
 
     def test_unknown_hashes_do_not_reach_the_stored_ids(self):
         req = _request()

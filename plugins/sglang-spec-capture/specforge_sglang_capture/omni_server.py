@@ -34,10 +34,10 @@ import sys
 import time
 import uuid
 from array import array
-from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import torch
+from specforge_sglang_capture.expansion import IneligibleSampleError, build_passthrough
 
 LAYER_IDS_ENV = "SPECFORGE_OMNI_CAPTURE_LAYER_IDS"
 METHOD_ENV = "SPECFORGE_OMNI_CAPTURE_METHOD"
@@ -152,12 +152,22 @@ class StageCapture:
             reply_ids = [*reply_ids, self.tokenizer.eos_token_id]
         # some stages set req.vocab_size without the special tokens
         append_reply(data.req, reply_ids, self.scheduler.model_config.vocab_size)
-        capture["reply_mask"] = {
-            **capture["reply_mask"],
-            "num_reply_tokens": len(reply_ids),
-        }
-        data.req.sampling_params.custom_params = {REQUEST_KEY: capture}
         data.max_new_tokens = 0
+        input_ids = list(data.req.origin_input_ids_unpadded)
+        loss_mask = [0] * (len(input_ids) - len(reply_ids)) + [1] * len(reply_ids)
+        try:
+            passthrough, prompt_counts = build_passthrough(
+                input_ids, loss_mask, **capture.pop("reply_mask")
+            )
+        except IneligibleSampleError as exc:
+            # the request still runs, without capture, to return this result
+            self.runtime.results[data.req.rid] = {
+                "sample_id": str(capture["sample_id"]),
+                "skipped": str(exc),
+            }
+            return built
+        capture.update(passthrough=passthrough, prompt_counts=prompt_counts)
+        data.req.sampling_params.custom_params = {REQUEST_KEY: capture}
         return built
 
     def adapt_result(self, data):
@@ -233,14 +243,13 @@ class StageCapture:
             self._sleep_during_idle()
 
     def model_info(self):
-        from specforge_sglang_capture import _capture_internal_state
-
-        info = SimpleNamespace(internal_state={})
-        _capture_internal_state(info, self.scheduler)
-        del info.internal_state["spec_capture_expand_mask"]
-        info.internal_state["spec_capture_reply_mask"] = True
         response = self._model_info()
-        response["data"].update(info.internal_state)
+        response["data"].update(
+            spec_capture_backend="plugin",
+            spec_capture_method=self.runtime.capture_method,
+            spec_capture_aux_layer_ids=self.runtime.sink.aux_layer_ids,
+            spec_capture_reply_mask=True,
+        )
         return response
 
 
