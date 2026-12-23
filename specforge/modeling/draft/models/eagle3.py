@@ -174,8 +174,10 @@ class Eagle3DraftModel(DraftPreTrainedModel):
         for start in range(0, flat_hidden.shape[0], 128):
             end = start + 128
             chosen = flat_scores[start:end].topk(k, dim=-1).indices
-            exact = torch.einsum("nh,nkh->nk", flat_hidden[start:end], weight[chosen])
-            out[start:end].scatter_(-1, chosen, exact)
+            exact = torch.einsum(
+                "nh,nkh->nk", flat_hidden[start:end].to(weight.dtype), weight[chosen]
+            )
+            out[start:end].scatter_(-1, chosen, exact.to(out.dtype))
         return out.reshape_as(scores)
 
     @torch.no_grad()

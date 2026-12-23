@@ -267,6 +267,73 @@ class CanonicalEagle3Test(unittest.TestCase):
             if param.requires_grad:
                 self.assertIsNotNone(param.grad, name)
 
+    def test_compute_logits_retrieval_head_handles_mixed_dtypes(self):
+        from types import SimpleNamespace
+
+        from specforge.modeling.draft.models.eagle3 import Eagle3DraftModel
+
+        torch.manual_seed(0)
+        for hidden_dtype, weight_dtype in (
+            (torch.float32, torch.bfloat16),
+            (torch.bfloat16, torch.float32),
+        ):
+            model = Eagle3DraftModel.__new__(Eagle3DraftModel)
+            torch.nn.Module.__init__(model)
+            model.vocabulary = SimpleNamespace(require_ready=lambda: None)
+            model.head_hidden = lambda x: x
+            model.config = SimpleNamespace(
+                draft=SimpleNamespace(
+                    spec_config=SimpleNamespace(
+                        retrieval_head=SimpleNamespace(num_candidates=3)
+                    )
+                )
+            )
+            model.efficient_lm_head_down_proj = torch.nn.Linear(
+                8, 4, bias=False, dtype=hidden_dtype
+            )
+            model.efficient_lm_head = torch.nn.Linear(
+                4, 10, bias=False, dtype=hidden_dtype
+            )
+            weight = torch.randn(10, 8, dtype=weight_dtype)
+            model._dense_head_weight = lambda w=weight: w
+
+            hidden = torch.randn(1, 4, 8, dtype=hidden_dtype)
+            logits = model.compute_logits(hidden)
+            self.assertEqual(logits.shape, (1, 4, 10))
+            self.assertEqual(logits.dtype, hidden_dtype)
+            self.assertTrue(torch.isfinite(logits).all())
+
+            # Verify exact top-k values match dense matmul in weight.dtype cast to out.dtype
+            scores = model.efficient_lm_head(model.efficient_lm_head_down_proj(hidden))
+            chosen = scores.topk(3, dim=-1).indices
+            expected = torch.einsum(
+                "bnh,bnkh->bnk", hidden.to(weight_dtype), weight[chosen]
+            ).to(hidden_dtype)
+            torch.testing.assert_close(logits.gather(-1, chosen), expected)
+
+        # Also verify fp32 weights under bfloat16 autocast
+        model_ac = Eagle3DraftModel.__new__(Eagle3DraftModel)
+        torch.nn.Module.__init__(model_ac)
+        model_ac.vocabulary = SimpleNamespace(require_ready=lambda: None)
+        model_ac.head_hidden = lambda x: x
+        model_ac.config = SimpleNamespace(
+            draft=SimpleNamespace(
+                spec_config=SimpleNamespace(
+                    retrieval_head=SimpleNamespace(num_candidates=3)
+                )
+            )
+        )
+        model_ac.efficient_lm_head_down_proj = torch.nn.Linear(8, 4, bias=False)
+        model_ac.efficient_lm_head = torch.nn.Linear(4, 10, bias=False)
+        weight_fp32 = torch.randn(10, 8, dtype=torch.float32)
+        model_ac._dense_head_weight = lambda: weight_fp32
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            logits_ac = model_ac.compute_logits(
+                torch.randn(1, 4, 8, dtype=torch.float32)
+            )
+        self.assertEqual(logits_ac.shape, (1, 4, 10))
+        self.assertTrue(torch.isfinite(logits_ac).all())
+
 
 if __name__ == "__main__":
     unittest.main()
