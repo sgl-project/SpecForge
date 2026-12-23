@@ -56,8 +56,8 @@ class DataFlowController:
         self._prompt_pending: Deque[str] = deque()
         self._prompt_leased: Dict[str, str] = {}  # task_id -> worker_id
         self._prompt_failed: Dict[str, str] = {}  # task_id -> terminal reason
-        self._prompt_skipped: Dict[str, str] = {}  # task_id -> why it is unusable
         self._skips_by_category: Counter[str] = Counter()
+        self._last_skip_reason: Optional[str] = None
         self._workers: Dict[str, Dict[str, Any]] = {}
         self._trainers: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
@@ -165,8 +165,8 @@ class DataFlowController:
                 return
             del self._prompt_leased[task_id]
             self._prompts.pop(task_id, None)
-            self._prompt_skipped[task_id] = reason
             self._skips_by_category[reason.split(":")[0]] += 1
+            self._last_skip_reason = reason
 
     def commit_samples(self, worker_id: str, refs: List[SampleRef]) -> List[SampleRef]:
         """Commit refs and return the subset newly accepted by the ledger.
@@ -270,9 +270,8 @@ class DataFlowController:
             pending = len(self._prompt_pending)
             leased = len(self._prompt_leased)
             failed = len(self._prompt_failed)
-            skipped = len(self._prompt_skipped)
-            last_skip_reason = next(reversed(self._prompt_skipped.values()), None)
             skips_by_category = dict(self._skips_by_category)
+            last_skip_reason = self._last_skip_reason
             workers = len(self._workers)
             trainers = len(self._trainers)
         marker = self.store.durable_marker()
@@ -284,7 +283,7 @@ class DataFlowController:
             "prompts_pending": pending,
             "prompts_leased": leased,
             "prompts_failed": failed,
-            "prompts_skipped": skipped,
+            "prompts_skipped": sum(skips_by_category.values()),
             "last_skip_reason": last_skip_reason,
             "skips_by_category": skips_by_category,
             "samples_committed": committed,
