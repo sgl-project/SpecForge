@@ -120,11 +120,56 @@ def _validate_algorithm_capabilities(
         )
 
 
+def _validate_omni(cfg: Config) -> None:
+    is_omni = cfg.model.target_backend == "sglang_omni"
+    if is_omni != ("audio" in cfg.data.media_kinds):
+        raise ValueError(
+            "model.target_backend=sglang_omni and data.media_kinds=[audio] require "
+            "each other: audio is captured from SGLang-Omni speech recognition "
+            "models only"
+        )
+    if not is_omni:
+        if cfg.data.speech_reply_source != "target":
+            raise ValueError(
+                "data.speech_reply_source applies to model.target_backend=sglang_omni"
+            )
+        return
+    if cfg.data.media_kinds != ["audio"]:
+        raise ValueError(
+            "model.target_backend=sglang_omni captures audio only, got "
+            f"data.media_kinds={cfg.data.media_kinds}"
+        )
+    disaggregated = cfg.deployment.disaggregated
+    managed = disaggregated.managed_local if disaggregated else None
+    if managed is None:
+        return
+    unused = sorted(
+        f"model.{name}"
+        for name in cfg.model.model_fields_set
+        if name.startswith("sglang_")
+        and name not in ("sglang_mem_fraction_static", "sglang_extra_args")
+    )
+    for index, server in enumerate(managed.capture_servers):
+        unused += [
+            f"capture_servers[{index}].{name}"
+            for name in ("attention_backend", "prefix_cache_bytes")
+            if getattr(server, name) is not None
+        ]
+        if server.tp_size != 1:
+            unused.append(f"capture_servers[{index}].tp_size")
+    if unused:
+        raise ValueError(
+            f"{unused} configure SGLang and would be ignored by SGLang-Omni; pass "
+            "sgl-omni options in capture_servers[].extra_args instead"
+        )
+
+
 def _validate_media(
     cfg: Config,
     algorithm: AlgorithmRegistration,
     mode: FeatureMode,
 ) -> None:
+    _validate_omni(cfg)
     if not cfg.data.media_kinds:
         return
     if mode is not FeatureMode.STREAMING:
@@ -166,11 +211,6 @@ def _validate_training_topology(
             raise ValueError(
                 "online training requires deployment.mode=disaggregated; "
                 "colocated online training is no longer supported"
-            )
-        if cfg.model.target_backend != "sglang":
-            raise ValueError(
-                "online training uses an external SGLang capture server and "
-                "requires model.target_backend=sglang"
             )
         deployment = cfg.deployment.disaggregated
         if deployment is None or deployment.backend != "mooncake":

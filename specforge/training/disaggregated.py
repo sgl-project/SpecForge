@@ -689,6 +689,7 @@ def _build_online(
         _dataloader_num_workers,
         _load_input_tools,
         _profiling_options,
+        build_media_options,
         resolve_run_media,
     )
 
@@ -736,14 +737,26 @@ def _build_online(
                 resolve_dispatch_watermarks(cfg)
             )
             input_adapter = streaming.create_input_adapter(cfg)
-            input_tools = _load_input_tools(
-                cfg,
-                algorithm,
-                input_adapter=input_adapter,
+            is_omni = cfg.model.target_backend == "sglang_omni"
+            input_tools = (
+                None  # the server builds the prompts
+                if is_omni
+                else _load_input_tools(cfg, algorithm, input_adapter=input_adapter)
             )
             draft_config = resolve_draft_config(cfg)
             media_options = None
-            if input_adapter is None:
+            if is_omni:
+                from specforge.data.speech import read_speech_prompts
+
+                media_options = build_media_options(
+                    cfg, algorithm, draft_config, expansion_rules={}
+                )
+                prompts = read_speech_prompts(
+                    cfg.data.train_data_path,
+                    reply_source=cfg.data.speech_reply_source,
+                    max_prompts=cfg.data.max_prompts,
+                )
+            elif input_adapter is None:
                 media_support, media_options = resolve_run_media(
                     cfg, algorithm, draft_config, input_tools
                 )
@@ -788,7 +801,13 @@ def _build_online(
             deployment = cfg.deployment.disaggregated
             server_urls = _server_urls(cfg)
             make_adapter = SGLangServerCaptureAdapter
-            if media_options is not None:
+            if is_omni:
+                from specforge.inference.adapters.omni_capture import (
+                    OmniServerCaptureAdapter,
+                )
+
+                make_adapter = partial(OmniServerCaptureAdapter, media=media_options)
+            elif media_options is not None:
                 from specforge.inference.adapters.media_capture import (
                     MediaServerCaptureAdapter,
                     assert_same_media_processing,

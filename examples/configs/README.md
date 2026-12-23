@@ -54,7 +54,7 @@ the capture server.
 | Field | Default | What to write |
 | --- | --- | --- |
 | `model.target_model_path` | required | Local target directory or Hugging Face repository ID. |
-| `model.target_backend` | `sglang` | `sglang` is the only accepted value; retired `hf`/`custom` names fail at config load. Offline feature consumers do not instantiate a target inference backend. |
+| `model.target_backend` | `sglang` | `sglang`, or `sglang_omni` to capture a speech recognition model from an SGLang-Omni server, which requires `data.media_kinds: [audio]`. Retired `hf`/`custom` names fail at config load. Offline feature consumers do not instantiate a target inference backend. |
 | `model.input_modality` | `text` | The provider modality. The unified runtime supports text only; VLM modalities such as `qwen2_5_vl` are rejected. |
 | `model.shard_target_output` | `false` | Retained for config migration; leave it false on the online disaggregated path. |
 | `model.trust_remote_code` | `false` | Enable only for model repositories that require custom loading code. |
@@ -117,7 +117,8 @@ the capture server.
 | `data.cache_dir` | `./cache` | Prepared dataset and derived vocabulary-mapping cache. |
 | `data.cache_key` | `null` | Optional explicit namespace when multiple preparations share the same source. |
 | `data.max_prompts` | `null` | Optional non-negative prompt cap, useful for smoke tests. |
-| `data.media_kinds` | `[]` | Media that conversations in `data.train_data_path` may contain: `image`, `video`. Online capture with DFlash, DFlash2, DSpark or Domino drafts, without `spec_config.mtp`. Requires `training.max_steps` or `training.total_steps`. See [targets, row format and skipped prompts](../../docs/sections/basic_usage/data_preparation.md#images-and-video). |
+| `data.media_kinds` | `[]` | Media in `data.train_data_path`: `image` and `video` in conversations, or `audio` in [speech rows](../../docs/sections/basic_usage/data_preparation.md#speech-recognition) with `model.target_backend: sglang_omni`. Online capture with DFlash, DFlash2, DSpark or Domino drafts, without `spec_config.mtp`. Requires `training.max_steps` or `training.total_steps`. See [targets, row format and skipped prompts](../../docs/sections/basic_usage/data_preparation.md#images-and-video). |
+| `data.speech_reply_source` | `target` | Speech rows only. `target` trains on what the target itself transcribes. `dataset` uses each row's `transcript` or `text` as the target's literal reply. |
 | `data.max_skipped_fraction` | `0.5` | Stop when capture servers skip more than this fraction of prompts, for example because their media expands past `data.max_length`. |
 
 ### `training`: optimization, strategy, and parallelism

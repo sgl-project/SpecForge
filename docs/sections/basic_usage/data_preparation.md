@@ -361,9 +361,36 @@ training:
 - **`training.max_steps` or `training.total_steps`** is required, because skipped prompts make the number of samples unknown in advance.
 - **Drafts**: DFlash, DFlash2, DSpark and Domino, without `spec_config.mtp`.
 - **Targets**: Qwen3.5 with `chat_template: qwen3.5`. Qwen3-VL uses `chat_template: qwen3-vl`, but the pinned SGLang cannot start its dense models as capture servers: `Qwen3VLForConditionalGeneration.set_dflash_layers_to_capture` calls a method that their language model lacks. [sgl-project/sglang#60437](https://github.com/sgl-project/sglang/pull/60437) fixes it.
-- **Audio** is not supported yet.
+- **Audio** in conversations is not supported. For speech recognition models, see [below](#speech-recognition).
 
 A managed capture server needs no extra setting. Start an external one without `--skip-tokenizer-init`, and give every server the same `--mm-process-config`, which controls image resizing and video frame sampling.
+
+#### Speech recognition
+
+A draft for a speech recognition model trains on audio clips captured from [SGLang-Omni](https://github.com/sgl-project/sglang-omni). Write one clip per line. Only `audio` is required:
+
+```json
+{"audio": "/data/clips/0001.wav"}
+{"audio": "/data/clips/0002.wav", "language": "English", "prompt": "SpecForge, DFlash"}
+```
+
+[`qwen3-asr-1.7b-dflash.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3-asr-1.7b-dflash.yaml) is a complete recipe:
+
+```yaml
+model:
+  target_model_path: Qwen/Qwen3-ASR-1.7B
+  target_backend: sglang_omni
+data:
+  train_data_path: ./cache/dataset/speech_train.jsonl
+  media_kinds: [audio]
+training:
+  max_steps: 20000
+```
+
+- **The prompt** comes from SGLang-Omni, so a draft trains on what it will serve. `language` and `prompt` mean the same as in its transcription API. `data.chat_template` is not used.
+- **The reply** is the target's own greedy transcript, and the server generates it on every epoch. With `data.speech_reply_source: dataset`, the row's `transcript` or `text` is used instead, exactly as the target would write it. Qwen3-ASR starts with `language English<asr_text>` unless `language` is set.
+- **Clips** follow the same rules as [images and video](#images-and-video): paths must exist on the server's machine, and `data.max_length` counts audio tokens. The server skips clips longer than it transcribes in one piece, 30 seconds for Qwen3-ASR. Cut them first.
+- **The server** runs in SGLang-Omni's Python environment with the capture plugin installed. Name it in `capture_servers[].python_executable`, or start the server yourself and set `server_urls`. See the [plugin README](https://github.com/sgl-project/SpecForge/blob/main/plugins/sglang-spec-capture/README.md#sglang-omni).
 
 ### Option 2: Pre-formatted Text Format
 

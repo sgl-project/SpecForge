@@ -148,6 +148,9 @@ def read_target_config(source, *, cache_dir=None):
 
 def target_configuration(directory):
     config = read_json(Path(directory) / "config.json")
+    # Qwen3-ASR and Qwen3-Omni keep the decoder that emits text under the thinker.
+    if isinstance(config.get("thinker_config"), dict):
+        config = config["thinker_config"]
     text_section = config.get("text_config")
     text = dict(text_section) if isinstance(text_section, dict) else dict(config)
     # Composite wrappers (e.g. Qwen3.5 VL) own the top-level lm_head and tie flag.
