@@ -76,7 +76,8 @@ def _find_media_key(part: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _read_ref(part: Mapping[str, Any], key: str, *, where: str) -> str:
+def read_media_ref(part: Mapping[str, Any], key: str, *, where: str) -> str:
+    """Return the reference under ``key``, which the capture server will open."""
     value = next(
         (part[name] for name in (key, "url", "path") if part.get(name) is not None),
         None,
@@ -137,7 +138,8 @@ def take_media(
                     "media. Enable the kind with data.media_kinds, or remove rows "
                     f"with it from the dataset. Content part: {str(part)[:100]}"
                 )
-            media.append((kind, _read_ref(part, key, where=f"message {index} {kind}")))
+            ref = read_media_ref(part, key, where=f"message {index} {kind}")
+            media.append((kind, ref))
             parts.append({"type": kind})
         messages.append({**message, "content": parts})
     return messages, media
@@ -238,9 +240,7 @@ def resolve_media_support(
     return support, {kind: rules[kind] for kind in kinds}
 
 
-def check_media_rendering(
-    parser: Any, support: MediaSupport, rules: Mapping[str, ExpansionRule]
-) -> None:
+def check_media_rendering(parser: Any, support: MediaSupport) -> None:
     """Fail unless the chat template renders media and assistant turns.
 
     Some official templates build only an inference prompt and drop assistant
@@ -263,23 +263,12 @@ def check_media_rendering(
         raise ValueError(f"data.media_kinds is not supported: {exc}") from exc
     input_ids, loss_mask = parser.parse(text, None, preformatted=True)
     input_ids, loss_mask = input_ids.tolist(), loss_mask.tolist()
-    slots = bind_media(input_ids, loss_mask, media, support)
+    bind_media(input_ids, loss_mask, media, support)
     if not any(loss_mask):
         raise ValueError(
             "the chat template does not render assistant turns, so nothing would "
             f"be supervised. Rendered prompt: {text!r}"
         )
-    for slot in slots:
-        rule = rules[slot["kind"]]
-        # after a region's suffix, this element would start another run
-        for element in (rule["between"] or [])[len(rule["suffix"]) :][:1]:
-            ids = element if isinstance(element, list) else [element]
-            if input_ids[slot["end"]] in ids:
-                raise ValueError(
-                    f"the chat template puts token {input_ids[slot['end']]} after a "
-                    f"{slot['kind']} placeholder, which cannot be told apart from "
-                    "the expanded media"
-                )
 
 
 __all__ = [
@@ -288,6 +277,7 @@ __all__ = [
     "PlaceholderMismatchError",
     "bind_media",
     "check_media_rendering",
+    "read_media_ref",
     "resolve_media_support",
     "take_media",
 ]
