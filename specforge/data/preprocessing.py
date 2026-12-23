@@ -479,10 +479,9 @@ def _tokenize_json_shards_generator(
             tokenizer = dill.load(handle)
         store[tokenizer_slot] = tokenizer
 
-    accepted_columns = _accepted_dataset_columns(
-        TEMPLATE_REGISTRY.get(chat_template_name)
-    )
-    parser = build_parser(tokenizer, chat_template_name)
+    template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template_name)
+    accepted_columns = _accepted_dataset_columns(template)
+    parser = _resolve_parser_class(template)(tokenizer, template)
 
     for shard in shards:
         for record in iter_json_shard_records(shard):
