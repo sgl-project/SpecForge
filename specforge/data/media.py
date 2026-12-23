@@ -240,9 +240,7 @@ def resolve_media_support(
     return support, {kind: rules[kind] for kind in kinds}
 
 
-def check_media_rendering(
-    parser: Any, support: MediaSupport, rules: Mapping[str, ExpansionRule]
-) -> None:
+def check_media_rendering(parser: Any, support: MediaSupport) -> None:
     """Fail unless the chat template renders media and assistant turns.
 
     Some official templates build only an inference prompt and drop assistant
@@ -265,23 +263,12 @@ def check_media_rendering(
         raise ValueError(f"data.media_kinds is not supported: {exc}") from exc
     input_ids, loss_mask = parser.parse(text, None, preformatted=True)
     input_ids, loss_mask = input_ids.tolist(), loss_mask.tolist()
-    slots = bind_media(input_ids, loss_mask, media, support)
+    bind_media(input_ids, loss_mask, media, support)
     if not any(loss_mask):
         raise ValueError(
             "the chat template does not render assistant turns, so nothing would "
             f"be supervised. Rendered prompt: {text!r}"
         )
-    for slot in slots:
-        rule = rules[slot["kind"]]
-        # after a region's suffix, this element would start another run
-        for element in (rule["between"] or [])[len(rule["suffix"]) :][:1]:
-            ids = element if isinstance(element, list) else [element]
-            if input_ids[slot["end"]] in ids:
-                raise ValueError(
-                    f"the chat template puts token {input_ids[slot['end']]} after a "
-                    f"{slot['kind']} placeholder, which cannot be told apart from "
-                    "the expanded media"
-                )
 
 
 __all__ = [

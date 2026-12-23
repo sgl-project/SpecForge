@@ -380,8 +380,6 @@ A draft for a speech recognition model trains on audio clips captured from [SGLa
 model:
   target_model_path: Qwen/Qwen3-ASR-1.7B
   target_backend: sglang_omni
-  embedding_key: thinker.model.embed_tokens.weight
-  lm_head_key: thinker.lm_head.weight
 data:
   train_data_path: ./cache/dataset/speech_train.jsonl
   media_kinds: [audio]
