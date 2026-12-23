@@ -288,7 +288,7 @@ def train(
 
 
 @cli.command(short_help="materialize a runtime checkpoint as a model directory")
-@click.option("--converter", type=click.Choice(("sglang",)), default=None)
+@click.option("--converter", type=click.Choice(("sglang", "sglang_omni")), default=None)
 @click.option(
     "--export-mode",
     type=click.Choice(("standalone", "native")),
@@ -305,7 +305,7 @@ def train(
     "--target-model",
     default=None,
     metavar="PATH",
-    help="Target checkpoint for binding validation or native merge-back.",
+    help="Target checkpoint for binding validation, native merge-back, or the output head of an SGLang-Omni DFlash draft.",
 )
 @click.option("--output-dir", required=True, metavar="PATH")
 @click.pass_context
