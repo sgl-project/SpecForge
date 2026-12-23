@@ -4,8 +4,6 @@
 model:
   target_model_path: "Qwen/Qwen3-ASR-1.7B"
   target_backend: sglang_omni
-  embedding_key: "thinker.model.embed_tokens.weight"
-  lm_head_key: "thinker.lm_head.weight"
   torch_dtype: "bfloat16"
 draft: "specforge/config/draft/presets/qwen3-asr-1.7b-dflash.yaml"
 data:

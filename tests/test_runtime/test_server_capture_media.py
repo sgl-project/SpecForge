@@ -1,5 +1,5 @@
 # coding=utf-8
-"""Capturing prompts with media through ``SGLangServerCaptureAdapter``.
+"""Capturing prompts with media through ``MediaServerCaptureAdapter``.
 
 The stub server expands images the way SGLang does and aligns them with the
 capture plugin's own code, so a change to either side's format fails here.
@@ -27,13 +27,15 @@ sys.path.insert(
 
 from specforge_sglang_capture import capture as plugin  # noqa: E402
 
-from specforge.inference.adapters.server_capture import (  # noqa: E402
+from specforge.inference.adapters.media_capture import (  # noqa: E402
     MediaCaptureOptions,
+    MediaServerCaptureAdapter,
+    assert_same_media_processing,
+)
+from specforge.inference.adapters.server_capture import (  # noqa: E402
     ServerCaptureFailure,
     ServerCaptureSchema,
     ServerCaptureSkipped,
-    SGLangServerCaptureAdapter,
-    assert_same_media_processing,
 )
 from specforge.inference.rollout_worker import RolloutWorker  # noqa: E402
 from specforge.launch import build_disagg_online_producer  # noqa: E402
@@ -128,7 +130,7 @@ class _MediaServer(_StubCaptureServer):
         )
         spec = plugin.request_spec(req)
         try:
-            spec, prompt_counts = plugin.resolve_expand_mask(req, spec)
+            spec = plugin.resolve_expand_mask(req, spec)
         except plugin.ExpandMaskError as exc:
             result = {**plugin.error_result(spec, str(exc)), "retryable": False}
             return {"meta_info": {"spec_capture": [result]}}
@@ -150,7 +152,7 @@ class _MediaServer(_StubCaptureServer):
                 },
                 timeout,
             )
-        row["meta_info"]["spec_capture"][0].update(prompt_counts)
+        row["meta_info"]["spec_capture"][0].update(spec["prompt_counts"])
         return row
 
 
@@ -187,7 +189,7 @@ def _make_adapter(image_tokens_by_ref, *, server_info=_SERVER_INFO, **overrides)
     backend = _FakeMooncakeStore()
     server = _MediaServer(backend, image_tokens_by_ref)
     store = MooncakeFeatureStore(store=backend, store_id="run0")
-    adapter = SGLangServerCaptureAdapter(
+    adapter = MediaServerCaptureAdapter(
         "http://server:30000",
         store,
         run_id="run0",

@@ -298,10 +298,26 @@ def _tokenizer_chat_template_hash(tokenizer) -> Optional[str]:
     return tokenizer_chat_template_hash(tokenizer)
 
 
-def resolve_run_media(cfg: Config, tokenizer):
-    """Return the run's ``(MediaSupport, expansion rules)``, or ``(None, {})``."""
+def build_media_options(cfg: Config, algorithm, draft_config, expansion_rules):
+    """What capture servers need to check this run's prompts after expansion."""
+    from specforge.inference.adapters.media_capture import MediaCaptureOptions
+
+    protocol = draft_config.spec_config.protocol
+    return MediaCaptureOptions(
+        expansion_rules=expansion_rules,
+        max_length=cfg.data.max_length,
+        min_loss_tokens=algorithm.providers.model.minimum_loss_tokens(
+            cfg, draft_config
+        ),
+        min_anchor=protocol.min_anchor,
+        anchor_span=protocol.anchor_span,
+    )
+
+
+def resolve_run_media(cfg: Config, algorithm, draft_config, tokenizer):
+    """Return ``(MediaSupport, MediaCaptureOptions)``, or Nones for a text-only run."""
     if not cfg.data.media_kinds:
-        return None, {}
+        return None, None
     from specforge.checkpoint.resolve import read_json, resolve_directory
     from specforge.data.media import check_media_rendering, resolve_media_support
     from specforge.data.preprocessing import build_parser
@@ -312,10 +328,8 @@ def resolve_run_media(cfg: Config, tokenizer):
     support, rules = resolve_media_support(
         read_json(target / "config.json")["model_type"], tokenizer, cfg.data.media_kinds
     )
-    check_media_rendering(
-        build_parser(tokenizer, cfg.data.chat_template), support, rules
-    )
-    return support, rules
+    check_media_rendering(build_parser(tokenizer, cfg.data.chat_template), support)
+    return support, build_media_options(cfg, algorithm, draft_config, rules)
 
 
 def _prompt_cache_key(

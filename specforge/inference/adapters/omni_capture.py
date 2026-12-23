@@ -9,8 +9,7 @@
 """Capture from a speech recognition model that SGLang-Omni serves.
 
 SGLang-Omni's own request builder makes the prompt, so a task carries only the
-audio reference and its options. Everything after the server's response is shared
-with :class:`SGLangServerCaptureAdapter`.
+audio reference and its options.
 """
 
 from __future__ import annotations
@@ -18,16 +17,16 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Union
 
+from specforge.inference.adapters.media_capture import MediaServerCaptureAdapter
 from specforge.inference.adapters.server_capture import (
     _SERVER_INFO_TIMEOUT_S,
     ServerCaptureFailure,
     ServerCaptureSkipped,
-    SGLangServerCaptureAdapter,
 )
 from specforge.runtime.contracts import PromptTask
 
 
-class OmniServerCaptureAdapter(SGLangServerCaptureAdapter):
+class OmniServerCaptureAdapter(MediaServerCaptureAdapter):
     """Client of ``specforge_sglang_capture.omni_server``.
 
     A task's payload is ``{"audio", "language"?, "prompt"?, "reply"?}``. Without
@@ -35,43 +34,26 @@ class OmniServerCaptureAdapter(SGLangServerCaptureAdapter):
     """
 
     def __init__(self, base_url: str, store, **kwargs: Any) -> None:
+        # SGLang-Omni has no /server_info to detect a backend from
+        kwargs["server_capture"] = "plugin"
         super().__init__(base_url, store, **kwargs)
-        if self.media is None:
-            raise ValueError("OmniServerCaptureAdapter needs MediaCaptureOptions")
 
-    def _resolve_server_capture(self) -> str:
-        with self._server_capture_lock:
-            if not self._media_verified:
-                try:
-                    info = self.server_info_fn(
-                        f"{self.base_url}/model_info", _SERVER_INFO_TIMEOUT_S
-                    )
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"cannot read {self.base_url}/model_info to check its spec "
-                        f"capture support: {exc}"
-                    ) from exc
-                if not any(
-                    (stage.get("data") or {}).get("spec_capture_reply_mask") is True
-                    for stage in info.get("stages") or ()
-                ):
-                    raise RuntimeError(
-                        f"{self.base_url} does not advertise spec_capture_reply_mask "
-                        "in /model_info; start SGLang-Omni with "
-                        "python -m specforge_sglang_capture.omni_server"
-                    )
-                self.server_capture = "plugin"
-                self._media_verified = True
-            return self.server_capture
+    def _check_server(self) -> None:
+        info = self.server_info_fn(
+            f"{self.base_url}/model_info", _SERVER_INFO_TIMEOUT_S
+        )
+        if not any(
+            (stage.get("data") or {}).get("spec_capture_reply_mask") is True
+            for stage in info.get("stages") or ()
+        ):
+            raise RuntimeError(
+                f"{self.base_url} does not advertise spec_capture_reply_mask in "
+                "/model_info; start SGLang-Omni with "
+                "python -m specforge_sglang_capture.omni_server"
+            )
 
-    def _server_sizes_sample(self, task: PromptTask) -> bool:
-        return True
-
-    def _spec_capture_payload(self, task: PromptTask) -> Dict[str, Any]:
-        return {
-            **self._capture_identity(task),
-            "reply_mask": self._sample_requirements(self.media),
-        }
+    def _prompt_fields(self, task: PromptTask) -> Dict[str, Any]:
+        return {"reply_mask": self._sample_requirements()}
 
     def _capture_rows(
         self, tasks: List[PromptTask], capture_payloads: List[Dict[str, Any]]

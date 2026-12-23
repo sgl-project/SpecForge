@@ -22,6 +22,7 @@ import os
 import time
 import uuid
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence
 
 from specforge.algorithms.registry import AlgorithmRegistration
@@ -688,6 +689,7 @@ def _build_online(
         _dataloader_num_workers,
         _load_input_tools,
         _profiling_options,
+        build_media_options,
         resolve_run_media,
     )
 
@@ -723,10 +725,8 @@ def _build_online(
                 resolve_server_capture_layout,
             )
             from specforge.inference.adapters.server_capture import (
-                MediaCaptureOptions,
                 ServerCaptureSchema,
                 SGLangServerCaptureAdapter,
-                assert_same_media_processing,
             )
             from specforge.launch import build_disagg_online_producer
             from specforge.training.model_loading import resolve_draft_config
@@ -738,35 +738,28 @@ def _build_online(
             )
             input_adapter = streaming.create_input_adapter(cfg)
             is_omni = cfg.model.target_backend == "sglang_omni"
+            input_tools = (
+                None  # the server builds the prompts
+                if is_omni
+                else _load_input_tools(cfg, algorithm, input_adapter=input_adapter)
+            )
             draft_config = resolve_draft_config(cfg)
             media_options = None
-
-            def build_media_options(expansion_rules) -> MediaCaptureOptions:
-                protocol = draft_config.spec_config.protocol
-                return MediaCaptureOptions(
-                    expansion_rules=expansion_rules,
-                    max_length=cfg.data.max_length,
-                    min_loss_tokens=algorithm.providers.model.minimum_loss_tokens(
-                        cfg, draft_config
-                    ),
-                    min_anchor=protocol.min_anchor,
-                    anchor_span=protocol.anchor_span,
-                )
-
             if is_omni:
                 from specforge.data.speech import read_speech_prompts
 
-                media_options = build_media_options({})
+                media_options = build_media_options(
+                    cfg, algorithm, draft_config, expansion_rules={}
+                )
                 prompts = read_speech_prompts(
                     cfg.data.train_data_path,
                     reply_source=cfg.data.speech_reply_source,
                     max_prompts=cfg.data.max_prompts,
                 )
             elif input_adapter is None:
-                input_tools = _load_input_tools(cfg, algorithm, input_adapter=None)
-                media_support, expansion_rules = resolve_run_media(cfg, input_tools)
-                if media_support is not None:
-                    media_options = build_media_options(expansion_rules)
+                media_support, media_options = resolve_run_media(
+                    cfg, algorithm, draft_config, input_tools
+                )
                 prompts = prepare_prompts(
                     cfg,
                     input_tools,
@@ -774,9 +767,6 @@ def _build_online(
                     media_support=media_support,
                 )
             else:
-                input_tools = _load_input_tools(
-                    cfg, algorithm, input_adapter=input_adapter
-                )
                 prompts = input_adapter.prepare_prompts(
                     cfg,
                     input_tools,
@@ -810,8 +800,21 @@ def _build_online(
             )
             deployment = cfg.deployment.disaggregated
             server_urls = _server_urls(cfg)
-            if media_options is not None and not is_omni:
+            make_adapter = SGLangServerCaptureAdapter
+            if is_omni:
+                from specforge.inference.adapters.omni_capture import (
+                    OmniServerCaptureAdapter,
+                )
+
+                make_adapter = partial(OmniServerCaptureAdapter, media=media_options)
+            elif media_options is not None:
+                from specforge.inference.adapters.media_capture import (
+                    MediaServerCaptureAdapter,
+                    assert_same_media_processing,
+                )
+
                 assert_same_media_processing(server_urls)
+                make_adapter = partial(MediaServerCaptureAdapter, media=media_options)
             prompt_seed = _online_prompt_seed(cfg)
             prefix_mode = (
                 deployment.server_capture_prefix_cache if deployment else "auto"
@@ -855,15 +858,8 @@ def _build_online(
                         )
                         for endpoint in range(len(server_urls))
                     ]
-            adapter_class = SGLangServerCaptureAdapter
-            if is_omni:
-                from specforge.inference.adapters.omni_capture import (
-                    OmniServerCaptureAdapter,
-                )
-
-                adapter_class = OmniServerCaptureAdapter
             adapters = [
-                adapter_class(
+                make_adapter(
                     url,
                     store,
                     run_id=cfg.run_id,
@@ -875,7 +871,6 @@ def _build_online(
                     target_hidden_source=target_hidden_source,
                     prefix_cache=effective_prefix_mode,
                     prefix_auto_plan=auto_plan,
-                    media=media_options,
                 )
                 for url, auto_plan in zip(server_urls, prefix_auto_plans, strict=True)
             ]

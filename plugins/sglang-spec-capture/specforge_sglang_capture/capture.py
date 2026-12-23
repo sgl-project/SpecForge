@@ -16,9 +16,7 @@ A capture request carries its spec as a JSON string in
      "passthrough": [{"name", "data", "shape", "dtype"}]}
 
 A request with media sends ``expand_mask`` instead of ``passthrough``, because
-only SGLang knows the expanded prompt. A request to an SGLang-Omni stage sends
-``reply_mask``, because the stage builds the prompt (``omni_server.py``).
-``expansion.py`` defines the fields of both.
+only SGLang knows the expanded prompt. ``expansion.py`` defines its fields.
 
 Per scheduler process, on the attention-TP writer rank:
 
@@ -71,7 +69,6 @@ from specforge_sglang_capture.expansion import (
     ExpandMaskError,
     IneligibleSampleError,
     expand_prompt,
-    mask_reply,
 )
 from specforge_sglang_capture.sink import (
     ARTIFACT_AUX,
@@ -173,28 +170,14 @@ def error_result(spec: Dict[str, Any], error: str) -> Dict[str, Any]:
     return result
 
 
-def resolve_reply_mask(
-    req, spec: Dict[str, Any]
-) -> Tuple[Dict[str, Any], Dict[str, int]]:
-    """Return ``spec`` with ``passthrough`` for a prompt the server built itself."""
-    if ARTIFACT_MTP_HIDDEN in (spec.get("features") or {}):
-        raise ExpandMaskError("mtp_hidden capture does not support media prompts")
-    passthrough, prompt_counts = mask_reply(
-        spec["reply_mask"], input_ids=req.origin_input_ids_unpadded
-    )
-    return {**spec, "passthrough": passthrough}, prompt_counts
-
-
-def resolve_expand_mask(
-    req, spec: Dict[str, Any]
-) -> Tuple[Dict[str, Any], Dict[str, int]]:
-    """Return ``spec`` with ``passthrough`` for the expanded prompt, and its counts.
+def resolve_expand_mask(req, spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Return ``spec`` with the expanded prompt's ``passthrough`` and ``prompt_counts``.
 
     Reads the request, so it must run on the scheduler thread before SGLang
     releases ``multimodal_inputs``.
     """
     if "expand_mask" not in spec:
-        return spec, {}
+        return spec
     if spec.get("passthrough"):
         raise ExpandMaskError("send either passthrough or expand_mask, not both")
     if ARTIFACT_MTP_HIDDEN in (spec.get("features") or {}):
@@ -213,7 +196,7 @@ def resolve_expand_mask(
         expanded_input_ids=expanded_input_ids,
         mm_items=req.multimodal_inputs.mm_items,
     )
-    return {**spec, "passthrough": passthrough}, prompt_counts
+    return {**spec, "passthrough": passthrough, "prompt_counts": prompt_counts}
 
 
 def prefix_cache_bytes_from_env() -> int:
@@ -756,48 +739,33 @@ class CaptureHostOutput:
                         "spec capture requests must finish at prefill "
                         "(max_new_tokens=0)"
                     )
-                sample = (
-                    item.spec,
-                    self._rows(self.aux, item),
-                    self._rows(self.last_hidden, item),
-                    self._rows(self.mtp_hidden, item),
+                if error is not None:
+                    # Not held: the error result streams with this batch.
+                    self.runtime.results[req.rid] = error_result(item.spec, error)
+                    continue
+                samples.append(
+                    (
+                        item.spec,
+                        self._rows(self.aux, item),
+                        self._rows(self.last_hidden, item),
+                        self._rows(self.mtp_hidden, item),
+                    )
                 )
-            else:
-                sample, error = self._consume_chunk(req, item, copier)
-            if error is not None:
-                # Not held: the error result streams with this batch.
-                self.runtime.results[req.rid] = error_result(item.spec, error)
+                held.append(req)
                 continue
-            if sample is None:
-                continue
-            try:
-                resolve = (
-                    resolve_reply_mask
-                    if "reply_mask" in item.spec
-                    else resolve_expand_mask
-                )
-                spec, prompt_counts = resolve(req, item.spec)
-            except ExpandMaskError as exc:
-                self.runtime.results[req.rid] = {
-                    **error_result(item.spec, f"expand_mask: {exc}"),
-                    "retryable": False,
-                }
-                continue
-            except IneligibleSampleError as exc:
-                self.runtime.results[req.rid] = {
-                    "sample_id": str(item.spec.get("sample_id")),
-                    "skipped": str(exc),
-                }
-                continue
-            samples.append((spec, *sample[1:]))
-            held.append((req, prompt_counts))
 
+            sample, error = self._consume_chunk(req, item, copier)
+            if error is not None:
+                self.runtime.results[req.rid] = error_result(item.spec, error)
+            elif sample is not None:
+                samples.append(sample)
+                held.append(req)
+
+        samples, held = self._resolve_expand_masks(samples, held)
         if not samples:
             return
         future = self.runtime.pending.submit(samples, ready_event=copier.ready_event())
-        for index, ((req, prompt_counts), sample) in enumerate(
-            zip(held, samples, strict=True)
-        ):
+        for index, (req, sample) in enumerate(zip(held, samples, strict=True)):
             spec = sample[0]
             self.runtime.defer_response(
                 req,
@@ -809,9 +777,30 @@ class CaptureHostOutput:
                     spec,
                     self.runtime.results,
                     self.runtime.sink.discard_sample,
-                    prompt_counts,
                 ),
             )
+
+    def _resolve_expand_masks(self, samples: List[Sample], held: List[Any]):
+        """Fill in media prompts, and answer the requests that cannot be stored."""
+        resolved, kept = [], []
+        for sample, req in zip(samples, held, strict=True):
+            spec = sample[0]
+            try:
+                spec = resolve_expand_mask(req, spec)
+            except ExpandMaskError as exc:
+                self.runtime.results[req.rid] = {
+                    **error_result(spec, f"expand_mask: {exc}"),
+                    "retryable": False,
+                }
+            except IneligibleSampleError as exc:
+                self.runtime.results[req.rid] = {
+                    "sample_id": str(spec.get("sample_id")),
+                    "skipped": str(exc),
+                }
+            else:
+                resolved.append((spec, *sample[1:]))
+                kept.append(req)
+        return resolved, kept
 
 
 @dataclasses.dataclass
@@ -831,8 +820,6 @@ class CaptureCompletion:
     spec: Dict[str, Any]
     results: Dict[str, Dict[str, Any]]
     discard_sample: Callable[[Dict[str, Any]], Future]
-    # num_tokens and valid_anchor_count of an expanded prompt, else empty
-    prompt_counts: Dict[str, int] = dataclasses.field(default_factory=dict)
     _cancelled: bool = False
     _resolved: bool = False
 
@@ -849,7 +836,8 @@ class CaptureCompletion:
                     f"spec-capture sink returned {len(results)} results for "
                     f"{self.batch_size} requests"
                 )
-            result = {**results[self.index], **self.prompt_counts}
+            # set only when the server sized the prompt itself
+            result = {**results[self.index], **self.spec.get("prompt_counts", {})}
         except Exception as exc:
             logger.error("spec-capture failed for %s: %s", self.rid, exc)
             result = error_result(self.spec, str(exc))

@@ -702,12 +702,15 @@ def _capture_flags(server_capture: str, contract) -> tuple[str, ...]:
     return tuple(flags)
 
 
-def _omni_server_argv(
-    cfg: Config, server, contract, *, mem_fraction_static: float
-) -> list[str]:
+def _omni_server_argv(cfg: Config, server, contract) -> list[str]:
     """Arguments of an SGLang-Omni server that captures through the plugin."""
     if contract is None:
         raise ValueError("an SGLang-Omni capture server needs a capture contract")
+    mem_fraction_static = (
+        server.mem_fraction_static
+        if server.mem_fraction_static is not None
+        else cfg.model.sglang_mem_fraction_static
+    )
     return [
         server.python_executable or sys.executable,
         "-m",
@@ -816,11 +819,6 @@ def _managed_local_services(
 
     capture_services = []
     for index, server in enumerate(managed.capture_servers):
-        mem_fraction_static = (
-            server.mem_fraction_static
-            if server.mem_fraction_static is not None
-            else cfg.model.sglang_mem_fraction_static
-        )
         argv = [
             server.python_executable or sys.executable,
             "-m",
@@ -868,15 +866,17 @@ def _managed_local_services(
                 cfg.model,
                 overrides={
                     "sglang_context_length": capture_context_length,
-                    "sglang_mem_fraction_static": mem_fraction_static,
+                    "sglang_mem_fraction_static": (
+                        server.mem_fraction_static
+                        if server.mem_fraction_static is not None
+                        else cfg.model.sglang_mem_fraction_static
+                    ),
                     "sglang_attention_backend": attention_backend,
                 },
             )
         )
         if cfg.model.target_backend == "sglang_omni":
-            argv = _omni_server_argv(
-                cfg, server, contract, mem_fraction_static=mem_fraction_static
-            )
+            argv = _omni_server_argv(cfg, server, contract)
         # The schema rejects passthrough flags that repeat any flag above.
         argv.extend(cfg.model.sglang_extra_args)
         argv.extend(server.extra_args)
