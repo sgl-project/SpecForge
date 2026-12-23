@@ -351,24 +351,45 @@ def expand_prompt(
     spec = ExpandMaskSpec.from_payload(payload)
     input_ids = list(expanded_input_ids)
     loss_mask = align_loss_mask(spec, input_ids, read_media_runs(mm_items))
+    return build_passthrough(
+        input_ids,
+        loss_mask,
+        max_length=spec.max_length,
+        min_loss_tokens=spec.min_loss_tokens,
+        min_anchor=spec.min_anchor,
+        anchor_span=spec.anchor_span,
+        features=spec.features,
+    )
+
+
+def build_passthrough(
+    input_ids: List[int],
+    loss_mask: List[int],
+    *,
+    max_length: int,
+    min_loss_tokens: int,
+    min_anchor: int,
+    anchor_span: int,
+    features: Mapping[str, str],
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Check a sample whose length only the server knows; return as ``expand_prompt``."""
     num_tokens = len(input_ids)
-    if num_tokens > spec.max_length:
+    if num_tokens > max_length:
         raise IneligibleSampleError(
-            f"too long: expanded length {num_tokens} exceeds max_length "
-            f"{spec.max_length}"
+            f"too long: expanded length {num_tokens} exceeds max_length {max_length}"
         )
     num_loss_tokens = sum(loss_mask)
-    if num_loss_tokens < spec.min_loss_tokens:
+    if num_loss_tokens < min_loss_tokens:
         raise IneligibleSampleError(
             f"too little supervision: {num_loss_tokens} supervised tokens, fewer "
-            f"than {spec.min_loss_tokens}"
+            f"than {min_loss_tokens}"
         )
     valid_anchor_count = count_valid_anchors(
-        loss_mask, min_anchor=spec.min_anchor, anchor_span=spec.anchor_span
+        loss_mask, min_anchor=min_anchor, anchor_span=anchor_span
     )
     if valid_anchor_count == 0:
         raise IneligibleSampleError(
-            f"too little supervision: no anchor has {spec.anchor_span} consecutive "
+            f"too little supervision: no anchor has {anchor_span} consecutive "
             "supervised tokens"
         )
     tensors = {
@@ -383,7 +404,7 @@ def expand_prompt(
             "shape": [1, num_tokens],
             "dtype": "int64",
         }
-        for tensor_name, feature_name in spec.features.items()
+        for tensor_name, feature_name in features.items()
     ]
     return passthrough, {
         "num_tokens": num_tokens,
@@ -398,6 +419,7 @@ __all__ = [
     "IneligibleSampleError",
     "MediaSlot",
     "align_loss_mask",
+    "build_passthrough",
     "count_valid_anchors",
     "expand_prompt",
     "read_media_runs",
