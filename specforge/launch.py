@@ -929,6 +929,8 @@ def build_disagg_offline_runtime(
 # capped at one prompt_ingest_batch_size (or one round, if larger) so wide
 # lease/concurrency configs keep the ingest batch as their residency bound.
 _ONLINE_PROMPT_REFILL_ROUNDS = 4
+#: Captured prompts needed before the skipped fraction can stop a run.
+_MIN_SKIP_SAMPLE = 64
 
 
 def build_disagg_online_producer(
@@ -960,6 +962,7 @@ def build_disagg_online_producer(
     peer_wait_timeout_s: Optional[float] = None,
     max_worker_failures: int = 3,
     max_prompt_attempts: Optional[int] = 5,
+    max_skipped_fraction: float = 0.5,
     sleep=None,
     prompt_epochs: int = 1,
     prompt_seed: int = 0,
@@ -1008,6 +1011,10 @@ def build_disagg_online_producer(
     dropped while prompts remain, ``drive_producer`` raises instead of silently
     truncating the run. Per-task retryable failures are bounded by
     ``max_prompt_attempts`` (a poisoned prompt goes terminal, not infinite).
+    A prompt the server cannot use, because its media is unreadable or expands
+    past ``max_length``, is retired without a retry. The run stops once more than
+    ``max_skipped_fraction`` of the first ``_MIN_SKIP_SAMPLE`` or more captured
+    prompts were skipped, since training would silently lose that data.
     The pool counts as drained only when no prompt is pending *or leased* —
     an all-failed round no longer reads as end-of-data. With N workers the
     watermark can overshoot by up to N * ``producer_concurrency`` * lease
@@ -1213,6 +1220,7 @@ def build_disagg_online_producer(
         state = {
             "produced": 0,
             "first_ref_logged": False,
+            "first_skip_logged": False,
             "accounted_consumed": channel.consumed_remote(),
             "resident_bytes": 0,
             "published_bytes": 0,
@@ -1339,6 +1347,23 @@ def build_disagg_online_producer(
                     )
                     state["first_ref_logged"] = True
                     last_publish_log["t"] = now
+
+        def check_skipped_fraction() -> None:
+            st = controller.status()
+            skipped = st["prompts_skipped"]
+            if skipped and not state["first_skip_logged"]:
+                state["first_skip_logged"] = True
+                logger.warning("skipped a prompt: %s", st["last_skip_reason"])
+            captured = skipped + state["produced"]
+            if (
+                captured >= _MIN_SKIP_SAMPLE
+                and skipped > max_skipped_fraction * captured
+            ):
+                raise RuntimeError(
+                    f"{skipped} of {captured} captured prompts were skipped, more "
+                    f"than the allowed fraction {max_skipped_fraction}: "
+                    f"{st['skips_by_category']}. Last reason: {st['last_skip_reason']}"
+                )
 
         def abort_unpublished(futures) -> None:
             """Drain active capture calls and free refs after a fatal driver error."""
@@ -1492,6 +1517,7 @@ def build_disagg_online_producer(
                                 continue
                             failures = 0
                             publish_refs(w, refs, request_start)
+                            check_skipped_fraction()
                 except BaseException:
                     abort_unpublished(futures)
                     raise
@@ -1525,6 +1551,7 @@ def build_disagg_online_producer(
                     f"epoch={epoch + 1}/{prompt_epochs} "
                     f"produced={state['produced']} "
                     f"prompts_failed={status['prompts_failed']} "
+                    f"prompts_skipped={status['skips_by_category'] or 0} "
                     f"pending={status['prompts_pending']} "
                     f"leased={status['prompts_leased']} "
                     f"elapsed={elapsed(drive_start)}"

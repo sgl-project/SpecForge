@@ -20,6 +20,7 @@ from __future__ import annotations
 import threading
 from typing import Any, Dict, List, Optional, Protocol
 
+from specforge.inference.adapters.server_capture import ServerCaptureSkipped
 from specforge.inference.capture import CaptureConfig
 from specforge.runtime.contracts import PromptTask, SampleRef
 
@@ -136,6 +137,11 @@ class RolloutWorker:
         for result in results:
             if isinstance(result, SampleRef):
                 refs.append(result)
+                continue
+            if isinstance(result, ServerCaptureSkipped):
+                self.controller.skip_prompt_task(
+                    self.worker_id, result.task_id, reason=result.reason
+                )
                 continue
 
             task_id = getattr(result, "task_id", None)
