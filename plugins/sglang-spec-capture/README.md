@@ -200,6 +200,55 @@ Servers with this support report `spec_capture_expand_mask: true` in
 to accept `text`. Send each media prompt in its own request: SGLang fails a
 whole batch when it cannot load one input or the prompt exceeds the context.
 
+## SGLang-Omni
+
+The plugin also captures from the speech recognition pipelines of
+[SGLang-Omni](https://github.com/sgl-project/sglang-omni), without changes to it.
+Install the plugin into SGLang-Omni's environment and start the server through it:
+
+```bash
+python -m specforge_sglang_capture.omni_server --layer-ids 2,8,14,20,25 \
+  serve --model-path Qwen/Qwen3-ASR-1.7B --port 30000 --mps off
+```
+
+Arguments after the capture options go to `sgl-omni`. The normal API keeps
+working. The server runs without a draft, prefix cache or CUDA graphs, and
+`GET /model_info` reports `spec_capture_reply_mask: true` for the stage. Set the same `MOONCAKE_*` variables as for an SGLang capture server.
+
+`POST /spec_capture` captures one clip:
+
+```json
+{
+  "audio": "/data/clip.wav",
+  "language": "English",
+  "prompt": "SpecForge, DFlash",
+  "reply": "language English<asr_text>Hello.",
+  "spec_capture": {
+    "store_id": "...", "sample_id": "...", "gen": 1, "replace": false,
+    "features": {"aux": "hidden_states"},
+    "reply_mask": {
+      "max_length": 2048, "min_loss_tokens": 2, "min_anchor": 0, "anchor_span": 2,
+      "features": {"input_ids": "input_ids", "loss_mask": "loss_mask"}
+    }
+  }
+}
+```
+
+- `language` and `prompt` mean the same as in `/v1/audio/transcriptions`. The
+  pipeline builds the prompt from them, so capture and serving use the same one.
+- Without `reply`, the server transcribes the clip greedily first and captures
+  those exact tokens. A `reply` is used as is, followed by the end token.
+- The loss mask covers the reply only. The result has the same fields as for a
+  [media prompt](#media-prompts), including `skipped`.
+- Clips longer than the pipeline's `max_audio_clip_s` are skipped, because the
+  server would split them.
+
+This works for pipelines whose stage is built by SGLang-Omni's
+`SGLangGenerationEngineBuilder` and takes only audio. Qwen3-ASR-1.7B,
+Fun-ASR-Nano-2512 and ARK-ASR-3B were checked. It relies on SGLang-Omni's
+internals and was tested with commit `cb19f90`. The server refuses to start when
+a method it needs is missing.
+
 ## Prefix reuse
 
 For a fixed text target with unchunked prefill,
