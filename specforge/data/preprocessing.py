@@ -106,6 +106,12 @@ def _resolve_parser_class(chat_template: ChatTemplate):
     return parser_cls
 
 
+def build_parser(tokenizer: PreTrainedTokenizer, chat_template: str):
+    """Build the parser of a registered chat template."""
+    template = TEMPLATE_REGISTRY.get(chat_template)
+    return _resolve_parser_class(template)(tokenizer, template)
+
+
 def _accepted_dataset_columns(chat_template: ChatTemplate) -> Tuple[str, ...]:
     """Return accepted extra columns as a sorted tuple for deterministic HF closure hashing."""
     return tuple(sorted(_resolve_parser_class(chat_template).accepted_dataset_columns))

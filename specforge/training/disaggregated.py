@@ -22,6 +22,7 @@ import os
 import time
 import uuid
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence
 
 from specforge.algorithms.registry import AlgorithmRegistration
@@ -688,6 +689,7 @@ def _build_online(
         _dataloader_num_workers,
         _load_input_tools,
         _profiling_options,
+        resolve_run_media,
     )
 
     modality = cfg.model.input_modality
@@ -740,11 +742,16 @@ def _build_online(
                 input_adapter=input_adapter,
             )
             draft_config = resolve_draft_config(cfg)
+            media_options = None
             if input_adapter is None:
+                media_support, media_options = resolve_run_media(
+                    cfg, algorithm, draft_config, input_tools
+                )
                 prompts = prepare_prompts(
                     cfg,
                     input_tools,
                     draft_config=draft_config,
+                    media_support=media_support,
                 )
             else:
                 prompts = input_adapter.prepare_prompts(
@@ -780,6 +787,15 @@ def _build_online(
             )
             deployment = cfg.deployment.disaggregated
             server_urls = _server_urls(cfg)
+            make_adapter = SGLangServerCaptureAdapter
+            if media_options is not None:
+                from specforge.inference.adapters.media_capture import (
+                    MediaServerCaptureAdapter,
+                    assert_same_media_processing,
+                )
+
+                assert_same_media_processing(server_urls)
+                make_adapter = partial(MediaServerCaptureAdapter, media=media_options)
             prompt_seed = _online_prompt_seed(cfg)
             prefix_mode = (
                 deployment.server_capture_prefix_cache if deployment else "auto"
@@ -799,7 +815,11 @@ def _build_online(
             effective_prefix_mode: bool | str = prefix_mode
             prefix_auto_plans = [None] * len(server_urls)
             if prefix_mode == "auto":
-                if input_adapter is not None or layout.mtp_hidden_feature is not None:
+                if (
+                    input_adapter is not None
+                    or media_options is not None
+                    or layout.mtp_hidden_feature is not None
+                ):
                     effective_prefix_mode = False
                 else:
                     from specforge.inference.prefix_cache import (
@@ -820,7 +840,7 @@ def _build_online(
                         for endpoint in range(len(server_urls))
                     ]
             adapters = [
-                SGLangServerCaptureAdapter(
+                make_adapter(
                     url,
                     store,
                     run_id=cfg.run_id,
@@ -873,6 +893,7 @@ def _build_online(
                     cfg.runtime.feature_store_max_resident_bytes
                 ),
                 peer_wait_timeout_s=peer_wait_timeout_s,
+                max_skipped_fraction=cfg.data.max_skipped_fraction,
             )
 
             def produce() -> int:

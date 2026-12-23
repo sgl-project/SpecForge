@@ -382,6 +382,7 @@ The checked-in examples are the canonical starting points:
 | P-EAGLE | Online disaggregated, external | [`qwen3-8b-peagle.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/external/qwen3-8b-peagle.yaml) |
 | DFlash | Online disaggregated, external | [`qwen3-8b-dflash.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/external/qwen3-8b-dflash.yaml) |
 | DFlash | Online disaggregated, managed-local | [`qwen3-8b-dflash-1server-dp7.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3-8b-dflash-1server-dp7.yaml) |
+| DFlash, images and video | Online disaggregated, managed-local | [`qwen3.5-4b-dflash-image-video.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3.5-4b-dflash-image-video.yaml) |
 | DFlash | Offline colocated | [`qwen3-8b-dflash.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/offline/colocated/qwen3-8b-dflash.yaml) |
 | DFlash2 | Online disaggregated, managed-local | [`qwen3.6-27b-dflash2.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3.6-27b-dflash2.yaml) |
 | Domino | Online disaggregated, external | [`qwen3-8b-domino.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/external/qwen3-8b-domino.yaml) |

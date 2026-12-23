@@ -30,6 +30,7 @@ from specforge_sglang_capture import capture as plugin  # noqa: E402
 from specforge.inference.adapters.media_capture import (  # noqa: E402
     MediaCaptureOptions,
     MediaServerCaptureAdapter,
+    assert_same_media_processing,
 )
 from specforge.inference.adapters.server_capture import (  # noqa: E402
     ServerCaptureFailure,
@@ -332,6 +333,23 @@ class TestMediaCapture(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     adapter.produce_refs([_text_task("t")], capture=_dflash_contract())
                 self.assertEqual(server.bodies, [])
+
+    def test_servers_that_process_media_differently_are_rejected(self):
+        """One draft would train on two expansions of the same prompt."""
+        info_by_url = {
+            "http://a/server_info": {"mm_process_config": {}},
+            "http://b/server_info": {},
+            "http://c/server_info": {"mm_process_config": {"video": {"fps": 1}}},
+        }
+
+        def get_info(url, timeout):
+            return info_by_url[url]
+
+        assert_same_media_processing(["http://a", "http://b"], server_info_fn=get_info)
+        with self.assertRaisesRegex(ValueError, "--mm-process-config.*'fps': 1"):
+            assert_same_media_processing(
+                ["http://a", "http://c"], server_info_fn=get_info
+            )
 
     def test_mtp_hidden_is_rejected_with_media(self):
         schema = ServerCaptureSchema(

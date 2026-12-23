@@ -3399,6 +3399,19 @@ raise SystemExit(run_commands(plan))
             143,
         )
 
+    def test_managed_capture_servers_keep_a_tokenizer_only_for_media(self):
+        """Prompts with media are sent as text, which such a server must tokenize."""
+        for media_kinds, skips_tokenizer in (([], True), (["image"], False)):
+            with self.subTest(media_kinds=media_kinds):
+                raw = _managed_raw()
+                raw["data"].update(
+                    prompts_path="",
+                    train_data_path="train.jsonl",
+                    media_kinds=media_kinds,
+                )
+                argv = _build_managed(raw).services[1].command.argv
+                self.assertEqual("--skip-tokenizer-init" in argv, skips_tokenizer)
+
     def test_managed_capture_prefix_cache_bytes_rendering_and_validation(self):
         raw_default = _managed_raw()
         plan_default = _build_managed(raw_default)

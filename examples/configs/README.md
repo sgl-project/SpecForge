@@ -117,6 +117,8 @@ the capture server.
 | `data.cache_dir` | `./cache` | Prepared dataset and derived vocabulary-mapping cache. |
 | `data.cache_key` | `null` | Optional explicit namespace when multiple preparations share the same source. |
 | `data.max_prompts` | `null` | Optional non-negative prompt cap, useful for smoke tests. |
+| `data.media_kinds` | `[]` | Media that conversations in `data.train_data_path` may contain: `image`, `video`. Online capture with DFlash, DFlash2, DSpark or Domino drafts, without `spec_config.mtp`. Requires `training.max_steps` or `training.total_steps`. See [targets, row format and skipped prompts](../../docs/sections/basic_usage/data_preparation.md#images-and-video). |
+| `data.max_skipped_fraction` | `0.5` | Stop when capture servers skip more than this fraction of prompts, for example because their media expands past `data.max_length`. |
 
 ### `training`: optimization, strategy, and parallelism
 

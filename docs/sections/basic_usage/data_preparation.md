@@ -237,7 +237,7 @@ In addition to `conversations`, each JSONL row may include optional top-level co
   - For `qwen4` and `qwen4-non-thinking`: `reasoning_effort` (`"off" | "low" | "high" | "xhigh"`), `enable_thinking` (`true | false`), and `preserve_thinking` (`true | false`).
   - Use `data.chat_template: qwen4` as the default template: it leaves `enable_thinking` unset (`None`, defaulting to Qwen4's native `reasoning_effort="high"`) so a single dataset can mix thinking and non-thinking rows via per-row `reasoning_effort` / `enable_thinking`. Use `data.chat_template: qwen4-non-thinking` to force `reasoning_effort="off"` across datasets that do not specify it. Conflicting `enable_thinking` and `reasoning_effort` values on the same row raise `ValueError`.
 - Message fields inside `conversations`: `role` (`system`, `developer`, `user`, `assistant`, `tool`; ShareGPT `from`/`value` keys are also accepted), `content`, `reasoning_content` (alias `reasoning`), `tool_calls`, `name`, and `tool_call_id`.
-- `content` may be a string or a list of text parts. Preparation is text-only and raises an error on image, audio or video parts, so remove rows with media first.
+- `content` may be a string or a list of text parts. Image and video parts need [`data.media_kinds`](#images-and-video). Any other media part is an error.
 
 Below are two multi-turn example rows (pretty-printed for readability; store each object on a single line in `.jsonl`) that can live in the same dataset with `data.chat_template: qwen4`:
 
@@ -319,6 +319,51 @@ Below are two multi-turn example rows (pretty-printed for readability; store eac
   ]
 }
 ```
+
+#### Images and video
+
+A user message may mix text with images and videos. Text-only rows can live in the same dataset:
+
+```json
+{
+  "id": "example-3",
+  "conversations": [
+    {
+      "role": "user",
+      "content": [
+        { "type": "image", "image": "/data/images/chart.png" },
+        { "type": "video", "video": "https://example.com/clip.mp4" },
+        { "type": "text", "text": "Does the clip match the chart?" }
+      ]
+    },
+    { "role": "assistant", "content": "Yes, both show a rising trend." }
+  ]
+}
+```
+
+Name the kinds in `data.media_kinds`. [`qwen3.5-4b-dflash-image-video.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3.5-4b-dflash-image-video.yaml) is a complete recipe:
+
+```yaml
+data:
+  train_data_path: ./cache/dataset/image_video_train.jsonl
+  media_kinds: [image, video]
+  chat_template: qwen3.5
+  max_length: 8192
+training:
+  max_steps: 10000
+```
+
+- **References** are absolute paths, `file://` URLs or `http(s)` URLs, not inline base64. The capture server opens them, so a path must exist on the server's machine.
+- **Settings for one input**, such as `fps`, `max_pixels` or `detail`, are an error. SGLang samples frames and resizes images with one server-wide configuration.
+- **Text is optional.** A user message may contain only media.
+- **Replies** are text. Media in an assistant message is an error.
+- **`data.max_length`** counts tokens after media expands. Longer prompts are skipped. So are prompts whose media the server cannot read, or whose text contains a literal placeholder such as `<|image_pad|>`. The producer logs the first reason, and stops the run once more than `data.max_skipped_fraction` of the prompts are skipped.
+- **`training.max_steps` or `training.total_steps`** is required, because skipped prompts make the number of samples unknown in advance.
+- **Drafts**: DFlash, DFlash2, DSpark and Domino, without `spec_config.mtp`.
+- **Targets**: Qwen3.5 with `chat_template: qwen3.5`. Qwen3-VL uses `chat_template: qwen3-vl`, but the pinned SGLang cannot start its dense models as capture servers: `Qwen3VLForConditionalGeneration.set_dflash_layers_to_capture` calls a method that their language model lacks. [sgl-project/sglang#60437](https://github.com/sgl-project/sglang/pull/60437) fixes it.
+- **Audio** is not supported yet.
+
+A managed capture server needs no extra setting. Start an external one without `--skip-tokenizer-init`, and give every server the same `--mm-process-config`, which controls image resizing and video frame sampling.
 
 ### Option 2: Pre-formatted Text Format
 

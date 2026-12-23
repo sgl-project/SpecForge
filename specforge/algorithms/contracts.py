@@ -242,6 +242,9 @@ class AlgorithmCapabilities:
     supports_vocab_mapping: bool = False
     #: The draft builder wires ``model.use_liger_kernel`` into its modules.
     supports_liger_kernel: bool = False
+    #: The draft embeds only supervised tokens, so media placeholders in the
+    #: prompt never reach its embedding table.
+    supports_media: bool = False
     varlen_attention_backends: FrozenSet[str] = frozenset()
 
     def __post_init__(self) -> None:
@@ -270,6 +273,7 @@ class AlgorithmCapabilities:
             "supports_trim_loss_positions",
             "supports_vocab_mapping",
             "supports_liger_kernel",
+            "supports_media",
         ):
             if not isinstance(getattr(self, field_name), bool):
                 raise TypeError(f"{field_name} must be a bool")
