@@ -500,7 +500,9 @@ profiling:
 ```
 
 The window is expressed in completed optimizer steps, works across gradient
-accumulation and resume, and writes one trace per rank beneath `output_dir`.
+accumulation and resume, and writes one trace per rank beneath `output_dir`
+(recording CUDA activity on CUDA devices and NPU activity via
+`torch_npu.profiler` on Ascend NPU devices).
 An active partial window is finalized when training stops or fails.
 
 ## Evaluation and best checkpoints

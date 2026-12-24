@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import gzip
 import logging
 import os
+import shutil
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -48,6 +50,7 @@ class StepProfiler:
         self.options = options
         self.output_dir = output_dir
         self._profiler: Optional[Any] = None
+        self._using_npu_profiler = False
         self._done = False
         self._trace_path = trace_path
         self.output_path: Optional[str] = None
@@ -66,14 +69,31 @@ class StepProfiler:
         import torch
         import torch.profiler as torch_profiler
 
-        activities = [torch_profiler.ProfilerActivity.CPU]
-        if torch.cuda.is_available():
-            activities.append(torch_profiler.ProfilerActivity.CUDA)
-        self._profiler = torch_profiler.profile(
-            activities=activities,
-            with_stack=True,
-            record_shapes=self.options.record_shapes,
-        )
+        npu = getattr(torch, "npu", None)
+        if npu is not None and npu.is_available():
+            import torch_npu
+
+            npu_profiler = torch_npu.profiler
+            activities = [
+                npu_profiler.ProfilerActivity.CPU,
+                npu_profiler.ProfilerActivity.NPU,
+            ]
+            self._profiler = npu_profiler.profile(
+                activities=activities,
+                with_stack=True,
+                record_shapes=self.options.record_shapes,
+            )
+            self._using_npu_profiler = True
+        else:
+            activities = [torch_profiler.ProfilerActivity.CPU]
+            if torch.cuda.is_available():
+                activities.append(torch_profiler.ProfilerActivity.CUDA)
+            self._profiler = torch_profiler.profile(
+                activities=activities,
+                with_stack=True,
+                record_shapes=self.options.record_shapes,
+            )
+            self._using_npu_profiler = False
         self._profiler.start()
         logger.info("training profiler started at optimizer step %d", completed_steps)
 
@@ -93,6 +113,7 @@ class StepProfiler:
 
     def _stop_and_export(self, completed_steps: int) -> None:
         profiler, self._profiler = self._profiler, None
+        using_npu_profiler, self._using_npu_profiler = self._using_npu_profiler, False
         if profiler is None:
             return
         profiler.stop()
@@ -111,7 +132,23 @@ class StepProfiler:
             self.output_dir, f"profile_rank{rank}_{time.time_ns()}.trace.json.gz"
         )
         os.makedirs(os.path.dirname(os.path.abspath(self.output_path)), exist_ok=True)
-        profiler.export_chrome_trace(self.output_path)
+        if using_npu_profiler and self.output_path.endswith(".gz"):
+            # torch_npu.profiler.export_chrome_trace requires a .json suffix.
+            raw_json_path = self.output_path[:-3]
+            if not raw_json_path.endswith(".json"):
+                raw_json_path = f"{raw_json_path}.json"
+            try:
+                profiler.export_chrome_trace(raw_json_path)
+                with (
+                    open(raw_json_path, "rb") as src,
+                    gzip.open(self.output_path, "wb") as dst,
+                ):
+                    shutil.copyfileobj(src, dst)
+            finally:
+                if os.path.exists(raw_json_path):
+                    os.remove(raw_json_path)
+        else:
+            profiler.export_chrome_trace(self.output_path)
         self._done = True
         logger.info(
             "training profiler stopped at optimizer step %d: %s",
