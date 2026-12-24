@@ -41,16 +41,33 @@ _PREFETCH_JOIN_TIMEOUT_S = float(
 )
 
 
+def _device_stream_module(device: torch.device) -> Any:
+    """Return the torch accelerator module exposing streams/events for ``device``."""
+    if device.type in ("cpu", "meta"):
+        return None
+    module = getattr(torch, device.type, None)
+    if (
+        module is not None
+        and hasattr(module, "Event")
+        and hasattr(module, "current_stream")
+    ):
+        return module
+    return None
+
+
 @dataclass
 class _PreparedBatch:
     batch: TrainBatch
-    ready: Dict[torch.device, torch.cuda.Event]
+    ready: Dict[torch.device, Any]
 
     def consume(self) -> TrainBatch:
-        # Futures synchronize Python threads, not CUDA work. Hand off both
+        # Futures synchronize Python threads, not accelerator work. Hand off both
         # execution ordering and allocator lifetime to the consumer's streams.
         for device, event in self.ready.items():
-            stream = torch.cuda.current_stream(device)
+            module = _device_stream_module(device)
+            if module is None:
+                continue
+            stream = module.current_stream(device)
             stream.wait_event(event)
             for tensor in self.batch.tensors.values():
                 if tensor.device == device:
@@ -239,10 +256,12 @@ class FeatureDataLoader:
         batch = self._timed_make_batch(refs)
         ready = {}
         for tensor in batch.tensors.values():
-            if tensor.is_cuda and tensor.device not in ready:
-                event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream(tensor.device))
-                ready[tensor.device] = event
+            if tensor.device not in ready:
+                module = _device_stream_module(tensor.device)
+                if module is not None:
+                    event = module.Event()
+                    event.record(module.current_stream(tensor.device))
+                    ready[tensor.device] = event
         return _PreparedBatch(batch, ready)
 
     def _maybe_gc(self) -> None:
