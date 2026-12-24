@@ -24,7 +24,9 @@ We have seen many open-source projects for speculative decoding, but most of the
   data, tensor, and sequence parallel topologies
 
 
-Check out [**our documentation**](https://docs.sglang.io/SpecForge/) to get started.
+[**Train your first draft**](https://docs.sglang.io/SpecForge/onboarding.html)
+with Qwen3-8B and DFlash in 50 steps. To choose a different model or dataset,
+open the [Advanced Cookbook](https://docs.sglang.io/SpecForge/advanced.html).
 
 
 ## 🔧 Supported Methods
