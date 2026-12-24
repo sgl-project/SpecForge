@@ -67,10 +67,10 @@ class Evaluator:
         In a pass that mixes per-depth and single accuracy pairs, the batches
         with a single pair feed avg_loss only.
         """
-        # pp rows: [correct, denom, acceptance_rate*w, ploss*w] per TTT
+        # pp rows: [correct, denom, acceptance_rate*w, ploss_num, ploss_den] per TTT
         # position, float64 so counts stay exact past 2**24.
         pp = None
-        # [loss*w, w, scalar_acc*denom, scalar_denom, n_batches, ar_w, pl_w,
+        # [loss*w, w, scalar_acc*denom, scalar_denom, n_batches, ar_w, pl_batches,
         #  accepted draft tokens, chains]
         sums = None
 
@@ -92,31 +92,29 @@ class Evaluator:
 
                 counts = depth_ratios(result.ratios, "acc")
                 if counts:
-                    # Each depth's mean, weighted by the batch's loss tokens,
-                    # which the acceptance pairs carry.
                     acceptance = depth_ratios(result.ratios, "acceptance_rate")
                     losses = depth_ratios(result.ratios, "ploss")
-                    tokens = self._token_count(batch, acceptance, device=sums.device)
                     correct = self._stack(n for n, _ in counts)
                     denom = self._stack(d for _, d in counts)
                     if pp is None:
                         pp = torch.zeros(
-                            4,
+                            5,
                             correct.numel(),
                             dtype=torch.float64,
                             device=correct.device,
                         )
                     pp[0] += correct
                     pp[1] += denom
-                    w = tokens.to(pp.device)
                     if acceptance:
+                        w = self._stack(d for _, d in acceptance).sum()
                         pp[2] += self._stack(n / d for n, d in acceptance) * w
-                        sums[5] += tokens
+                        sums[5] += w.to(sums.device)
                     if losses:
-                        pp[3] += (
-                            self._stack(n / d.where(d > 0, 1) for n, d in losses) * w
-                        )
-                        sums[6] += tokens
+                        # EAGLE4 depth denominators can differ from the loss
+                        # mask count. Pool the pairs before taking any ratio.
+                        pp[3] += self._stack(n for n, _ in losses)
+                        pp[4] += self._stack(d for _, d in losses)
+                        sums[6] += 1
                 elif "acc" in result.ratios:
                     accuracy_numerator, accuracy_denominator = result.ratios["acc"]
                     sums[2] += self._sum64(accuracy_numerator, sums.device)
@@ -138,7 +136,7 @@ class Evaluator:
             runner.reduce_max(torch.tensor([local_len], dtype=torch.int64)).item()
         )
         if global_len > 0:
-            buf = torch.zeros(4, global_len, dtype=torch.float64, device=sums.device)
+            buf = torch.zeros(5, global_len, dtype=torch.float64, device=sums.device)
             if pp is not None:
                 buf[:, : pp.size(1)] = pp.to(sums.device)
             pp = runner.reduce_sum(buf)
@@ -148,7 +146,7 @@ class Evaluator:
             # would poison best-checkpoint tracking.
             return {}
 
-        loss_x_w, loss_w, acc_sum, acc_w, _n, ar_w, pl_w, accepted, chains = (
+        loss_x_w, loss_w, acc_sum, acc_w, _n, ar_w, pl_batches, accepted, chains = (
             sums.tolist()
         )
         avg_loss = loss_x_w / max(loss_w, 1.0)
@@ -166,8 +164,9 @@ class Evaluator:
                 for i, v in enumerate((pp[2] / ar_w).tolist()):
                     metrics[f"eval/acceptance_rate_{i}"] = v
                     metrics[f"eval/expected_acceptance_{i}"] = v
-            if pl_w > 0:
-                for i, v in enumerate((pp[3] / pl_w).tolist()):
+            if pl_batches > 0:
+                ploss = torch.where(pp[4] > 0, pp[3] / pp[4], 0.0)
+                for i, v in enumerate(ploss.tolist()):
                     metrics[f"eval/ploss_{i}"] = v
             return metrics
 
@@ -206,17 +205,6 @@ class Evaluator:
             cumulative *= acc
             total += cumulative
         return total
-
-    @staticmethod
-    def _token_count(batch: TrainBatch, acceptance, device) -> torch.Tensor:
-        """This batch's token weight as a 0-dim float64 tensor (no host sync):
-        the acceptance pairs' denominators, else the loss mask, else 1."""
-        if acceptance:
-            return Evaluator._stack(d for _, d in acceptance).sum().to(device)
-        loss_mask = batch.tensors.get("loss_mask")
-        if isinstance(loss_mask, torch.Tensor):
-            return Evaluator._metric64(loss_mask.sum()).to(device)
-        return torch.ones((), dtype=torch.float64, device=device)
 
 
 __all__ = ["Evaluator"]

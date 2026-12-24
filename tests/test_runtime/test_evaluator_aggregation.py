@@ -333,6 +333,22 @@ class TestEvaluatorAggregation(unittest.TestCase):
         self.assertNotIn("eval/expected_acceptance_0", m2)
         self.assertNotIn("eval/ploss_0", m2)
 
+    def test_ploss_pools_its_own_denominator_before_division(self):
+        # EAGLE4 reports no acceptance pairs. Its depth denominators can
+        # differ from the loss mask, and depth weights can be fractional.
+        first = _per_depth_result(1, [1, 1, 0], [2, 2, 0])
+        second = _per_depth_result(1, [1, 0, 0], [2, 0, 0])
+        packed = _per_depth_result(1, [2, 1, 0], [4, 2, 0])
+        first.ratios.update(_pairs("ploss", [2, 1, 0], [2, 0.5, 0]))
+        second.ratios.update(_pairs("ploss", [18, 0, 0], [6, 0, 0]))
+        packed.ratios.update(_pairs("ploss", [20, 1, 0], [8, 0.5, 0]))
+
+        split = self._run([first, second])
+        self.assertEqual(split, self._run([packed]))
+        self.assertEqual(split["eval/ploss_0"], 2.5)
+        self.assertEqual(split["eval/ploss_1"], 2.0)
+        self.assertEqual(split["eval/ploss_2"], 0.0)
+
     def test_padding_batches_execute_forward_but_are_excluded_from_metrics(self):
         from specforge.eval import Evaluator
         from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
@@ -479,7 +495,14 @@ def _dp_worker(rank, world_size, port, results_dir):
     # Scenario 4 — ranks with different numbers of positions: the buffer every
     # rank pads to is as wide as the widest rank, not as wide as their sum.
     widths = _evaluate(
-        [_per_depth_result(1.0, corrects=[1] * (2 + rank), denoms=[2] * (2 + rank))]
+        [
+            _per_depth_result(
+                1.0,
+                corrects=[1 + rank] * (2 + rank),
+                denoms=[2 + 2 * rank] * (2 + rank),
+                plosses=[1 + 2 * rank] * (2 + rank),
+            )
+        ]
     )
 
     # Scenario 5 — padding batch on rank 1 runs forward for collective parity
@@ -571,6 +594,8 @@ class TestEvaluatorDataParallel(unittest.TestCase):
         self.assertEqual(results[0]["empty"], {})
         # two positions from both ranks, a third from rank 1 alone
         self.assertEqual(results[0]["widths"]["eval/per_position_acc"], [0.5, 0.5, 0.5])
+        self.assertEqual(results[0]["widths"]["eval/ploss_0"], 7 / 3)
+        self.assertEqual(results[0]["widths"]["eval/ploss_2"], 3.0)
         padded = results[0]["padded"]
         self.assertAlmostEqual(padded["eval/avg_loss"], 3.2, places=6)
         self.assertAlmostEqual(padded["eval/avg_acc"], 0.8, places=6)
