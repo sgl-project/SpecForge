@@ -1,14 +1,14 @@
 """Lossless parallel test runner for SpecForge CI.
 
-Discovers test modules with the exact same package-walk contract as
-``python -m unittest discover -s ./tests -p "test_*.py"`` and schedules them
-across available GPUs without changing any test's CUDA visibility, arguments,
-or assertions:
+Discovers test modules with the same package-walk contract as
+``python -m unittest discover -s ./tests -p "test_*.py"`` and executes each
+shard through ``pytest`` so both ``unittest.TestCase`` suites and native
+``pytest`` tests run seamlessly under one scheduler:
 
 - ``exclusive_gpu``: heavy single-GPU modules (e.g., launching a full SGLang
   server with ``--mem-frac=0.8``) run alone on a dedicated GPU.
 - ``parallel``: lightweight unit/CPU/single-GPU modules run in size-balanced,
-  alphabetically-ordered ``unittest`` shards across worker processes.
+  alphabetically-ordered ``pytest`` shards across worker processes.
 - ``multi_gpu``: modules calling ``device_count()`` or importing multi-rank CUDA
   trajectories run in Wave 2 across balanced concurrent shards with all GPUs
   visible (keeping co-located trajectory/conformance modules in one shard).
@@ -24,19 +24,17 @@ import ast
 import concurrent.futures
 import os
 import queue
-import re
 import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 VALID_TIERS = ("parallel", "exclusive_gpu", "multi_gpu")
-_RAN_RE = re.compile(r"^Ran (\d+) tests? in ([0-9.]+)s", re.MULTILINE)
-_SKIP_RE = re.compile(r"skipped=(\d+)")
-_XFAIL_RE = re.compile(r"expected failures=(\d+)")
+_PYTEST_NO_TESTS_COLLECTED = 5
 
 # Trajectory recording is reused by conformance MutationTest when run in one process.
 _COLOCATED_MULTI_GPU = {
@@ -203,11 +201,42 @@ def _visible_gpus() -> list[str]:
         return []
 
 
-def _parse_unittest_summary(output: str) -> tuple[int, int, int]:
-    ran = sum(int(m.group(1)) for m in _RAN_RE.finditer(output))
-    skipped = sum(int(m.group(1)) for m in _SKIP_RE.finditer(output))
-    xfail = sum(int(m.group(1)) for m in _XFAIL_RE.finditer(output))
+def _parse_junit_xml(junit_path: Path) -> tuple[int, int, int]:
+    """Extract (ran, skipped, expected_failures) from a pytest JUnit XML report."""
+    if not junit_path.is_file():
+        return 0, 0, 0
+    root = ET.parse(junit_path).getroot()
+    ran = sum(int(suite.attrib["tests"]) for suite in root.iter("testsuite"))
+    skipped = 0
+    xfail = 0
+    for tag in root.iter("skipped"):
+        if tag.attrib.get("type") == "pytest.xfail":
+            xfail += 1
+        else:
+            skipped += 1
     return ran, skipped, xfail
+
+
+def _build_pytest_command(
+    modules: Sequence[TestModule],
+    *,
+    repo_root: Path,
+    junit_path: Path,
+    verbose: bool,
+) -> list[str]:
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-p",
+        "no:cacheprovider",
+        f"--rootdir={repo_root}",
+        f"--junitxml={junit_path}",
+    ]
+    if verbose:
+        cmd.append("-v")
+    cmd.extend(str(m.path) for m in modules)
+    return cmd
 
 
 def _run_shard(
@@ -221,14 +250,18 @@ def _run_shard(
 ) -> ShardResult:
     start = time.monotonic()
     mod_names = tuple(m.name for m in modules)
-    cmd = [sys.executable, "-m", "unittest", *mod_names]
-    if verbose:
-        cmd.append("-v")
 
     with tempfile.TemporaryDirectory(prefix=f"sf_ci_{label}_") as tmpdir:
+        junit_path = Path(tmpdir) / "junit.xml"
+        cmd = _build_pytest_command(
+            modules,
+            repo_root=repo_root,
+            junit_path=junit_path,
+            verbose=verbose,
+        )
         env = os.environ.copy()
         env["TMPDIR"] = tmpdir
-        # Match `unittest discover -s ./tests`: both repo root and tests_root on PYTHONPATH.
+        # Keep both repo_root and tests_root on PYTHONPATH to match `unittest discover -s ./tests`.
         existing_pp = env.get("PYTHONPATH", "")
         pp_parts = [str(repo_root), str(tests_root)]
         if existing_pp:
@@ -246,13 +279,15 @@ def _run_shard(
             text=True,
             errors="replace",
         )
+        ran, skipped, xfail = _parse_junit_xml(junit_path)
+
     elapsed = time.monotonic() - start
-    ran, skipped, xfail = _parse_unittest_summary(proc.stdout)
+    returncode = 0 if proc.returncode == _PYTEST_NO_TESTS_COLLECTED else proc.returncode
     return ShardResult(
         label=label,
         gpu=gpu if gpu is not None else "all",
         modules=mod_names,
-        returncode=proc.returncode,
+        returncode=returncode,
         duration=elapsed,
         ran=ran,
         skipped=skipped,

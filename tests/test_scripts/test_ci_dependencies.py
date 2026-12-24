@@ -360,7 +360,15 @@ class CIDependencyTest(unittest.TestCase):
             "sglang @ git+https://github.com/sgl-project/sglang.git@"
             f"{self.env['SGLANG_COMMIT']}#subdirectory=python"
         )
-        installs = [args for args in self.calls() if requirement in args]
+        all_calls = self.calls()
+        self.assertTrue(
+            any(
+                "pytest" in args and f"{self.root}/sf/bin/python" in args
+                for args in all_calls
+            ),
+            "Install dependencies must install pytest into the sf CI environment",
+        )
+        installs = [args for args in all_calls if requirement in args]
         self.assertEqual(len(installs), 2)
         self.assertIn(".", installs[0])
         self.assertIn(f"{self.root}/sf-capture/bin/python", installs[1])
