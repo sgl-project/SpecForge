@@ -48,6 +48,7 @@ from specforge.data.preprocessing import (
     build_eagle3_dataset_from_jsonl,
     generate_vocab_mapping_file,
 )
+from specforge.data.template import TEMPLATE_REGISTRY
 from specforge.offline_capture import (
     OfflineCaptureClient,
     VllmOfflineCaptureClient,
@@ -627,6 +628,30 @@ class HiddenStatesGenerator:
                     self._wait_all_saves()
 
 
+def _load_capture_tokenizer(args):
+    tokenizer = load_tokenizer(
+        args.target_model_path, trust_remote_code=args.trust_remote_code
+    )
+    # Check before dataset workers wrap tokenizer errors in DatasetGenerationError.
+    if (
+        not args.is_preformatted
+        and args.chat_template in TEMPLATE_REGISTRY.get_all_template_names()
+        and TEMPLATE_REGISTRY.get(args.chat_template).parser_type == "qwen4"
+        and not callable(getattr(tokenizer, "tokenize_segment", None))
+    ):
+        hint = (
+            "Check the target tokenizer files and dependencies."
+            if args.trust_remote_code
+            else "If you have reviewed and trust the target tokenizer code, "
+            "pass --trust-remote-code explicitly to the capture client."
+        )
+        raise ValueError(
+            f"Structured {args.chat_template} capture requires a Qwen4Tokenizer "
+            f"with tokenize_segment, but loaded {type(tokenizer).__name__}. {hint}"
+        )
+    return tokenizer
+
+
 def main():
     args = parse_args()
     if args.num_samples is not None and args.num_samples <= 0:
@@ -699,9 +724,7 @@ def main():
         )
         filtered = minimum is not None or capture_plan.loss_mask_filter is not None
         preselected_samples = None if filtered else args.num_samples
-        tokenizer = load_tokenizer(
-            args.target_model_path, trust_remote_code=args.trust_remote_code
-        )
+        tokenizer = _load_capture_tokenizer(args)
         cache_options = {"strategy": capture_plan.strategy}
         if minimum is not None:
             cache_options["minimum_valid_tokens"] = minimum

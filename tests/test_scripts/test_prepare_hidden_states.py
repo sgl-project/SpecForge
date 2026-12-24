@@ -451,6 +451,8 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
         num_samples=None,
         loss_mask_filter=None,
         tokenizer=None,
+        chat_template="qwen",
+        is_preformatted=False,
         train_only_last_turn=False,
         return_masks=False,
     ):
@@ -470,10 +472,10 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             build_dataset_num_proc=1,
             num_samples=num_samples,
             trust_remote_code=False,
-            chat_template="qwen",
+            chat_template=chat_template,
             max_length=512,
             train_only_last_turn=train_only_last_turn,
-            is_preformatted=False,
+            is_preformatted=is_preformatted,
             batch_size=1,
             num_workers=0,
             io_queue_size=1,
@@ -526,6 +528,34 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
         if return_masks:
             return [row["loss_mask"].flatten().tolist() for row in captured]
         return [row["input_ids"].flatten().tolist() for row in captured]
+
+    def test_qwen4_requires_segment_tokenizer_only_for_structured_input(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            path.write_text(
+                json.dumps(
+                    {
+                        "conversations": [
+                            {"role": "user", "content": "Q"},
+                            {"role": "assistant", "content": "A"},
+                        ],
+                        "text": "<|im_start|>assistant\n<think>why</think>A<|im_end|>",
+                    }
+                )
+                + "\n"
+            )
+            for template in ("qwen4", "qwen4-non-thinking"):
+                with self.subTest(template=template):
+                    with self.assertRaisesRegex(
+                        ValueError, "tokenize_segment.*--trust-remote-code"
+                    ):
+                        self._run_main_capture(root, str(path), chat_template=template)
+                    rows = self._run_main_capture(
+                        root, str(path), chat_template=template, is_preformatted=True
+                    )
+                    self.assertEqual(len(rows), 1)
 
     def test_last_turn_changes_masks_even_with_a_warm_cache(self):
         import json
