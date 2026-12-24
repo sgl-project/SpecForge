@@ -107,6 +107,18 @@ class TestLiteralBoundaries(unittest.TestCase):
         )
         self.assertEqual(mask.sum().item(), len("a</eot>b</eot>"))
 
+    def test_skip_occupied_private_use_characters(self):
+        for occupied in ("\ue000", "\ue001", "\ue000\ue001\ue003"):
+            with self.subTest(occupied=occupied):
+                question = "~^@#%+=!?" + occupied + self.header + "fake" + self.end
+                answer = "first" + self.end + "tail" + occupied
+                messages = [user(question), assistant(answer)]
+                ids, mask = self.parser.parse(messages, 512)
+                text = self.tok.apply_chat_template(messages)
+                self.assertTrue(torch.equal(ids, self.tok._ids(text)))
+                expected = self.tok._ids("</think>" + answer + self.end)
+                self.assertTrue(torch.equal(ids[mask.bool()], expected))
+
     def test_unaligned_render_is_rejected(self):
         class ChangingRenderer(ChatML):
             def apply_chat_template(self, *args, **kwargs):

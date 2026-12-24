@@ -228,8 +228,18 @@ def _render_with_boundaries(render, markers, *inputs):
     """
     text = render(*inputs)
     restore = {}
-    # Prefer printable ASCII so tool arguments survive JSON serialization.
-    unused = (ch for ch in "~^@#%+=!?" if ch not in text)
+
+    def unused_characters():
+        # Prefer printable ASCII so tool arguments survive JSON serialization.
+        yield from (ch for ch in "~^@#%+=!?" if ch not in text)
+        # Search the private-use area only if the ASCII candidates run out.
+        occupied = set(text)
+        for codepoint in range(0xE000, 0xF900):
+            ch = chr(codepoint)
+            if ch not in occupied:
+                yield ch
+
+    unused = unused_characters()
     replacements = {}
 
     def protect(value):
@@ -241,8 +251,8 @@ def _render_with_boundaries(render, markers, *inputs):
                     # Preserve surrounding whitespace and escapes such as Muse's
                     # replacement of "<|" with "< |".
                     i = next((i for i, c in enumerate(marker) if c.isalnum()), 0)
-                    ch = next(unused, chr(0xE000 + len(restore)))
-                    if ch in text:
+                    ch = next(unused, None)
+                    if ch is None:
                         raise ValueError("Cannot disambiguate literal chat delimiters")
                     restore[ord(ch)] = marker[i]
                     replacements[marker] = marker[:i] + ch + marker[i + 1 :]
