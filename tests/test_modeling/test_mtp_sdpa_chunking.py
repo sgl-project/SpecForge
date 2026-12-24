@@ -41,6 +41,7 @@ class MTPBackendObjectiveTest(unittest.TestCase):
             }
             batch["position_ids"] = torch.arange(9, device=device)[None] + 17
             batch["attention_mask"][0, -2:] = 0
+            batch["loss_mask"][:, 1] = 1
             batch["loss_mask"][:, 3:5] = 0
             selected = prepare_supervised_rows(batch, config)["mtp_supervised_rows"]
             dense_batch = batch | {
@@ -50,8 +51,24 @@ class MTPBackendObjectiveTest(unittest.TestCase):
                 reference, options={"objective_chunk_size": 0}
             )(dense_batch, step=0, total_steps=None)
             expected.loss.backward()
-            for chunk_size in (0, 1, 3, 4096):
-                with self.subTest(device=device, dtype=dtype, chunk_size=chunk_size):
+            left_padded = {
+                key: torch.nn.functional.pad(value, (0, 0) * (value.ndim - 2) + (2, 0))
+                for key, value in batch.items()
+            }
+            left_padded.update(prepare_supervised_rows(left_padded, config))
+            for chunk_size, inputs in (
+                (0, batch),
+                (1, batch),
+                (3, batch),
+                (4096, batch),
+                (3, left_padded),
+            ):
+                with self.subTest(
+                    device=device,
+                    dtype=dtype,
+                    chunk_size=chunk_size,
+                    left_padded=inputs is left_padded,
+                ):
                     model = build_draft_model(
                         config, device=device, dtype=dtype, backend="sdpa"
                     )
@@ -69,7 +86,7 @@ class MTPBackendObjectiveTest(unittest.TestCase):
                             wraps=torch.nn.functional.scaled_dot_product_attention,
                         ) as sdpa,
                     ):
-                        actual = runtime(batch, step=0, total_steps=None)
+                        actual = runtime(inputs, step=0, total_steps=None)
                         self.assertTrue(sdpa.called)
                         self.assertEqual(
                             sum(c.args[0].shape[0] for c in head.call_args_list),

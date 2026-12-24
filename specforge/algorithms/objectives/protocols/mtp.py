@@ -13,22 +13,22 @@ from ..registry import TrainingRequirements, register_protocol
 from .dflash import COMMON_MODULES
 
 
-def supervision_weights(batch, spec):
+def _mtp_layout(batch, spec):
+    valid = valid_tokens(batch)
     ids = batch["input_ids"]
     positions = torch.arange(1, ids.shape[1], device=ids.device).expand_as(ids[:, 1:])
     labels = positions + spec.prediction_token_offset
-    padding = batch.get("attention_mask", torch.ones_like(ids, dtype=torch.bool))
-    return (
-        gather(valid_tokens(batch), labels)
-        & (labels < ids.shape[1])
-        & padding[:, 1:].bool()
-    ).float()
+    padding = batch.get("attention_mask", torch.ones_like(ids, dtype=torch.bool)).bool()
+    # Each decoder row fuses h[t-1] and token[t]. Both must be real context.
+    active = padding[:, :-1] & padding[:, 1:]
+    supervised = active & (labels < ids.shape[1]) & gather(valid, labels)
+    return positions, active, labels, supervised
 
 
 def prepare_supervised_rows(batch, config):
     """Select projection rows before the runner transfers the batch to CUDA."""
-    weights = supervision_weights(batch, config.spec_config)
-    return {"mtp_supervised_rows": weights.flatten().nonzero().flatten()}
+    _, _, _, supervised = _mtp_layout(batch, config.spec_config)
+    return {"mtp_supervised_rows": supervised.flatten().nonzero().flatten()}
 
 
 @register_protocol(
@@ -55,16 +55,11 @@ class MTPObjective:
     def __call__(self, runtime, batch, **context):
         model, spec = runtime.draft_model, runtime.draft_model.config.draft.spec_config
         ids = batch["input_ids"]
-        positions = torch.arange(1, ids.shape[1], device=ids.device).expand(
-            ids.shape[0], -1
-        )
-        padding = batch.get("attention_mask", torch.ones_like(ids, dtype=torch.bool))[
-            :, 1:
-        ].bool()
+        positions, active, label_positions, supervised = _mtp_layout(batch, spec)
         visibility = (
             (positions[:, :, None] >= positions[:, None, :])
-            & padding[:, None, :]
-            & padding[:, :, None]
+            & active[:, None, :]
+            & active[:, :, None]
         )
         if "lengths" in batch and batch["lengths"].numel() > ids.shape[0]:
             raise ValueError("MTP requires unpacked sequences")
@@ -84,16 +79,14 @@ class MTPObjective:
             entries,
             output_logits=False,
         )
-        label_positions = positions + spec.prediction_token_offset
         labels = gather(ids, label_positions)
-        weights = supervision_weights(batch, spec)
         predictions = runtime.predictions(
             output.hidden_states,
             batch,
             label_positions - 1,
             labels=labels,
             projection=LinearProjection(model.project, model.lm_head),
-            mask=weights,
+            mask=supervised.float(),
             # one proposal per position: no depth for position weights to act on
             positions=torch.zeros_like(positions),
             chain_ids=torch.arange(positions.numel(), device=ids.device).reshape(-1, 1),
@@ -101,9 +94,7 @@ class MTPObjective:
         )
         rows = batch.get("mtp_supervised_rows")
         if rows is None:
-            rows = prepare_supervised_rows(batch, model.config.draft)[
-                "mtp_supervised_rows"
-            ]
+            rows = supervised.flatten().nonzero().flatten()
         # An empty selection still projects an empty tensor, preserving the graph
         # through every trained parameter on ranks with no supervised tokens.
         predictions = predictions.select(rows)
