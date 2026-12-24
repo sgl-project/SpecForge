@@ -304,6 +304,7 @@ def _make_offline_eval_data_factory(
             batch_size=batch_size,
             collate_fn=collate_fn,
             per_sample_transform=per_sample_transform,
+            clone_on_fetch=False,
             drop_last=False,
             strategy=algorithm.name,
             num_workers=dataloader_num_workers,
@@ -315,6 +316,7 @@ def _make_offline_eval_data_factory(
                 batch_size=1,
                 collate_fn=collate_fn,
                 per_sample_transform=per_sample_transform,
+                clone_on_fetch=False,
                 drop_last=False,
                 strategy=algorithm.name,
                 num_workers=0,
@@ -749,7 +751,13 @@ def build_offline_runtime(
         algorithm=algorithm,
         controller=controller,
         store=store,
-        ref_source={"refs": refs, "refs_for_epoch": refs_for_epoch},
+        # Each file load owns its tensors. A clone would also read the rows of a
+        # memory-mapped sample that this rank drops.
+        ref_source={
+            "refs": refs,
+            "refs_for_epoch": refs_for_epoch,
+            "clone_on_fetch": False,
+        },
         model=draft_model,
         optimizer_factory=optimizer_factory,
         optimizer_spec=optimizer_spec,
