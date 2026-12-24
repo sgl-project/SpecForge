@@ -47,6 +47,7 @@ from .cache import tokenizer_chat_template_hash
 from .jsonl import JsonShard, iter_json_shard_records, plan_json_shards
 from .loss_mask import normalize_loss_mask_1d
 from .parse import (
+    DeepSeekV32Parser,
     DeepSeekV4Parser,
     GeneralParser,
     GLMParser,
@@ -72,6 +73,7 @@ TOKENIZED_DATASET_FEATURES = Features(
 _PARSER_CLASSES = {
     "general": GeneralParser,
     "thinking": ThinkingParser,
+    "deepseek-v32": DeepSeekV32Parser,
     "deepseek-v4": DeepSeekV4Parser,
     "glm": GLMParser,
     "openai-harmony": HarmonyParser,
