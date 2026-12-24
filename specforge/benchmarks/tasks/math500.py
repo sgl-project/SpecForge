@@ -6,34 +6,24 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""MATH-500: competition math, scored on the boxed final answer."""
+"""MATH-500: competition math reasoning prompts."""
 
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from typing import Iterable
 
-from specforge.benchmarks.tasks.answers import (
-    REASON_STEP_BY_STEP,
-    extract_boxed,
-    math_answers_equal,
-)
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
+from specforge.benchmarks.tasks.gsm8k import REASON_STEP_BY_STEP
 
 
 @TASKS.register
 class Math500Task(BenchmarkTask):
     name = "math500"
-    description = "MATH-500 test split; accuracy on the boxed answer"
+    description = "MATH-500 test split; competition math reasoning prompts"
 
     def load(self) -> Iterable[Sample]:
         from datasets import load_dataset
 
         rows = load_dataset("HuggingFaceH4/MATH-500", split="test")
         for row in self.limit(rows):
-            yield Sample(
-                turns=[row["problem"] + REASON_STEP_BY_STEP],
-                label=str(row["answer"]).strip(),
-            )
-
-    def score(self, output: str, label: Optional[str]) -> Optional[bool]:
-        return math_answers_equal(extract_boxed(output), label)
+            yield Sample(turns=[row["problem"] + REASON_STEP_BY_STEP])

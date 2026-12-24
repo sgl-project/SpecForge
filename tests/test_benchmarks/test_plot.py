@@ -38,7 +38,7 @@ class BenchmarkPlotTest(unittest.TestCase):
                     "num_draft_tokens": tokens,
                     "num_samples": None,
                     "metrics": [
-                        {"accuracy": score, "output_throughput": 10} for score in scores
+                        {"latency": score, "output_throughput": 10} for score in scores
                     ],
                 }
                 for steps, topk, tokens, scores in configs
@@ -68,9 +68,9 @@ class BenchmarkPlotTest(unittest.TestCase):
             ],
         )
 
-    def test_averages_repeated_runs_and_keeps_zero_accuracy(self):
+    def test_averages_repeated_runs_and_keeps_zero_values(self):
         self.assertEqual(
-            metric_rows(self.legacy_result, "gsm8k", "accuracy"),
+            metric_rows(self.legacy_result, "gsm8k", "latency"),
             [
                 ("3 steps, top-k 1, 4 draft tokens, batch 2", 0.25),
                 ("Existing server, batch 2", 0.0),
@@ -78,9 +78,13 @@ class BenchmarkPlotTest(unittest.TestCase):
         )
 
     def test_rejects_malformed_reports_and_missing_datasets_or_matplotlib(self):
+        with self.assertRaisesRegex(ValueError, "unknown metric 'accuracy'"):
+            metric_rows(self.legacy_result, "gsm8k", "accuracy")
         with self.assertRaisesRegex(ValueError, "no benchmark named 'mtbench'"):
-            metric_rows(self.legacy_result, "mtbench", "accuracy")
-        self.assertEqual(metric_rows(self.legacy_result, "gsm8k", "latency"), [])
+            metric_rows(self.legacy_result, "mtbench", "latency")
+        self.assertEqual(
+            metric_rows(self.legacy_result, "gsm8k", "accept_length_micro"), []
+        )
 
         with self.assertRaisesRegex(ValueError, "must be a JSON object"):
             extract_rows([], "gsm8k", "output_throughput")
@@ -168,7 +172,7 @@ class BenchmarkPlotTest(unittest.TestCase):
             },
             concurrency=2,
             runs=[
-                RunRecord(None, task, TaskMetrics(3, 3, 16, 2.0, 8.0, accuracy=0.0)),
+                RunRecord(None, task, TaskMetrics(3, 3, 16, 2.0, 8.0)),
                 RunRecord(
                     {"label": "spec", "batch_size": 4},
                     task,
@@ -201,7 +205,6 @@ class BenchmarkPlotTest(unittest.TestCase):
             ],
         )
         for metric, values in [
-            ("accuracy", [0.0]),
             ("latency", [2.0, 2.0]),
             ("accept_length_macro", [3.0]),
             ("accept_length_micro", [2.5]),
@@ -212,7 +215,7 @@ class BenchmarkPlotTest(unittest.TestCase):
                     [v for _, v in metric_rows(data, "mmlu", metric)], values
                 )
         with self.assertRaisesRegex(ValueError, "no benchmark named"):
-            metric_rows(data, "other", "accuracy")
+            metric_rows(data, "other", "latency")
 
     def test_all_methods_custom_baseline_cross_concurrency_colors_and_sampling(self):
         """Pure-Python layout verification across all methods, custom baselines, and temperatures."""
@@ -378,22 +381,22 @@ class BenchmarkPlotTest(unittest.TestCase):
         self.assertNotIn("\u00d7", mixed_temp_layout.bars[1].annotation)
 
     @unittest.skipUnless(find_spec("matplotlib"), "plotting requires matplotlib")
-    def test_plot_includes_scored_file_and_creates_parent_directory(self):
+    def test_plot_skips_missing_measurements_and_creates_parent_directory(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            scored = root / "scored.jsonl"
-            unscored = root / "unscored.jsonl"
-            plot = root / "nested" / "plots" / "scores.png"
-            scored.write_text(json.dumps(self.legacy_result))
-            unscored.write_text(json.dumps({"gsm8k": self.legacy_result["gsm8k"][:1]}))
+            measured = root / "measured.jsonl"
+            missing = root / "missing.jsonl"
+            plot = root / "nested" / "plots" / "latency.png"
+            measured.write_text(json.dumps(self.legacy_result))
+            missing.write_text(json.dumps({"gsm8k": self.legacy_result["gsm8k"][:1]}))
             argv = [
                 "plot",
-                scored,
-                unscored,
+                measured,
+                missing,
                 "--dataset",
                 "gsm8k",
                 "--metric",
-                "accuracy",
+                "latency",
                 "--output",
                 plot,
             ]

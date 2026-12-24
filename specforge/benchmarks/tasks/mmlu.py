@@ -6,13 +6,12 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""MMLU: multiple-choice questions across academic subjects."""
+"""MMLU: multiple-choice prompts across academic subjects."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable
 
-from specforge.benchmarks.tasks.answers import extract_choice
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
 
 MULTIPLE_CHOICE_PROMPT = """\
@@ -35,7 +34,7 @@ def format_multiple_choice(question: str, choices: Dict[str, Any]) -> str:
 @TASKS.register
 class MMLUTask(BenchmarkTask):
     name = "mmlu"
-    description = "MMLU test split; multiple-choice accuracy, subset = HF config name"
+    description = "MMLU test split; multiple-choice prompts, subset = HF config name"
     supports_subsets = True
 
     def load(self) -> Iterable[Sample]:
@@ -50,10 +49,4 @@ class MMLUTask(BenchmarkTask):
                 letter: str(choice).strip()
                 for letter, choice in zip("ABCD", row["choices"])
             }
-            yield Sample(
-                turns=[format_multiple_choice(row["question"], choices)],
-                label="ABCD"[int(row["answer"])],
-            )
-
-    def score(self, output: str, label: Optional[str]) -> Optional[bool]:
-        return extract_choice(output) == label
+            yield Sample(turns=[format_multiple_choice(row["question"], choices)])

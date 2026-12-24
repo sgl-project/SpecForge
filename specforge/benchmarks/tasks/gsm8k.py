@@ -6,34 +6,27 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""GSM8K: grade-school math word problems, scored on the final number."""
+"""GSM8K: grade-school math word problem prompts."""
 
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from typing import Iterable
 
-from specforge.benchmarks.tasks.answers import (
-    REASON_STEP_BY_STEP,
-    extract_final_number,
-    extract_last_number,
-    numbers_equal,
-)
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
+
+REASON_STEP_BY_STEP = (
+    "\nPlease reason step by step, and put your final answer within \\boxed{}."
+)
 
 
 @TASKS.register
 class GSM8KTask(BenchmarkTask):
     name = "gsm8k"
-    description = "GSM8K test split; accuracy on the final numeric answer"
+    description = "GSM8K test split; grade-school math reasoning prompts"
 
     def load(self) -> Iterable[Sample]:
         from datasets import load_dataset
 
         rows = load_dataset("openai/gsm8k", "main", split="test")
         for row in self.limit(rows):
-            # Reference answers end with ``#### <number>``.
-            label = extract_last_number(row["answer"].split("####")[-1])
-            yield Sample(turns=[row["question"] + REASON_STEP_BY_STEP], label=label)
-
-    def score(self, output: str, label: Optional[str]) -> Optional[bool]:
-        return numbers_equal(extract_final_number(output), label)
+            yield Sample(turns=[row["question"] + REASON_STEP_BY_STEP])

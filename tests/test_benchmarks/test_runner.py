@@ -12,7 +12,6 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Optional
 from unittest import mock
 
 import psutil
@@ -110,11 +109,6 @@ class NumberTask(BenchmarkTask):
     def load(self):
         return self._samples
 
-    def score(self, output: str, label) -> Optional[bool]:
-        if label is None:
-            return None
-        return output.endswith(label)
-
 
 class ChatTask(BenchmarkTask):
     name = "chat"
@@ -138,7 +132,7 @@ def _runner(task, client, concurrency=2, warmup=True):
 
 class TaskRunnerTest(unittest.TestCase):
     def test_warmup_is_excluded_from_totals_and_flushes_cache(self):
-        samples = [Sample(turns=["q"], label="4") for _ in range(3)]
+        samples = [Sample(turns=["q"]) for _ in range(3)]
         client = FakeClient()
         metrics = _runner(NumberTask(samples), client).run()
 
@@ -154,114 +148,47 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(metrics.num_requests_with_acceptance_stats, 3)
         self.assertGreater(metrics.throughput_tokens_per_second, 0)
 
-    def test_accuracy_counts_only_scored_samples(self):
-        samples = [
-            Sample(turns=["q"], label="4"),
-            Sample(turns=["q"], label="5"),
-            Sample(turns=["q"], label=None),
-        ]
-        metrics = _runner(NumberTask(samples), FakeClient(), warmup=False).run()
-        self.assertEqual(metrics.num_scored, 2)
-        self.assertEqual(metrics.accuracy, 0.5)
-
-    def test_scoring_ignores_reasoning_and_unfinished_thoughts(self):
-        samples = [
-            Sample(turns=["closed"], label="4"),
-            Sample(turns=["truncated"], label="4"),
-            Sample(turns=["wrong final"], label="4"),
-        ]
-        client = FakeClient(
-            responses=[
-                Generation(
-                    text="<think>\nmaybe 5\n</think>\n\nso 4", completion_tokens=6
-                ),
-                # max_new_tokens hit mid-thought: no final answer was given.
-                Generation(text="<think>\nthe answer is 4", completion_tokens=6),
-                Generation(text="<think>\nit is 4\n</think>\n\n5", completion_tokens=6),
-            ]
-        )
-        metrics = _runner(
-            NumberTask(samples), client, concurrency=1, warmup=False
-        ).run()
-        self.assertEqual(metrics.num_scored, 3)
-        self.assertAlmostEqual(metrics.accuracy, 1 / 3)
-
-    def test_scoring_treats_reasoning_opened_by_the_prompt_as_unfinished(self):
-        class OpenThinkRenderer(FakeRenderer):
-            # DeepSeek-R1 style templates end the prompt with an open <think>.
-            def render(self, messages):
-                return super().render(messages) + " | assistant:<think>\n"
-
-        for output, expected in (
-            ("thinking 4\n</think>\n\n4", 1.0),
-            ("still thinking about 4", 0.0),
-            ("</think>4", 1.0),
-        ):
-            with self.subTest(output=output):
-                sample = Sample(turns=["a"], label="4")
-                client = FakeClient(reply=output)
-                runner = _runner(NumberTask([sample]), client, warmup=False)
-                runner.renderer = OpenThinkRenderer()
-                metrics = runner.run()
-                self.assertEqual(metrics.num_scored, 1)
-                self.assertEqual(metrics.accuracy, expected)
-
-    def test_scored_multi_turn_uses_server_parsed_reasoning_without_client_render(self):
+    def test_live_multi_turn_skips_client_render_and_preserves_reasoning_history(self):
         class NoLocalChatTemplateRenderer:
             # Models served via SGLang chat_encoding (e.g. DeepSeek-V4) have no
             # HuggingFace tokenizer.chat_template on the client.
             def render(self, messages):
                 raise AssertionError("live multi-turn must not render client-side")
 
-        cases = (
+        client = FakeClient(
+            responses=[
+                Generation(text="step 1", completion_tokens=4, reasoning="r1"),
+                Generation(text="step 2", completion_tokens=6, reasoning="r2"),
+            ]
+        )
+        runner = _runner(
+            NumberTask([Sample(turns=["a", "b"])]),
+            client,
+            concurrency=1,
+            warmup=False,
+        )
+        runner.renderer = NoLocalChatTemplateRenderer()
+        runner.enable_thinking = True
+        metrics = runner.run()
+        self.assertEqual(metrics.num_samples, 1)
+        self.assertEqual(metrics.num_requests, 2)
+        self.assertEqual(metrics.output_tokens, 10)
+        self.assertEqual(
+            client.chat_requests[1],
             (
-                Generation(text="\n\n4", completion_tokens=6, reasoning="thinking 4"),
-                1.0,
-            ),
-            (Generation(text="4", completion_tokens=2, reasoning=""), 1.0),
-            (
-                Generation(
-                    text="", completion_tokens=6, reasoning="still thinking about 4"
-                ),
-                0.0,
-            ),
-            (
-                Generation(
-                    text="XML uses <think> tags; answer 4",
-                    completion_tokens=8,
-                    reasoning="done",
-                ),
-                1.0,
+                [
+                    {"role": "user", "content": "a"},
+                    {
+                        "role": "assistant",
+                        "content": "step 1",
+                        "reasoning_content": "r1",
+                    },
+                    {"role": "user", "content": "b"},
+                ],
+                {"max_new_tokens": 8},
+                True,
             ),
         )
-        for final_reply, expected in cases:
-            with self.subTest(final_reply=final_reply):
-                client = FakeClient(
-                    responses=[
-                        Generation(text="step 1", completion_tokens=4, reasoning="r1"),
-                        final_reply,
-                    ]
-                )
-                runner = _runner(
-                    NumberTask([Sample(turns=["a", "b"], label="4")]),
-                    client,
-                    concurrency=1,
-                    warmup=False,
-                )
-                runner.renderer = NoLocalChatTemplateRenderer()
-                runner.enable_thinking = True
-                metrics = runner.run()
-                self.assertEqual(metrics.num_scored, 1)
-                self.assertEqual(metrics.accuracy, expected)
-                self.assertEqual(
-                    [params for _, params, _ in client.chat_requests],
-                    [{"max_new_tokens": 8}, {"max_new_tokens": 8}],
-                )
-
-    def test_unscored_tasks_report_no_accuracy(self):
-        metrics = _runner(ChatTask(), FakeClient(), warmup=False).run()
-        self.assertIsNone(metrics.accuracy)
-        self.assertEqual(metrics.num_scored, 0)
 
     def test_multi_turn_replays_history_with_system_prompt(self):
         client = FakeClient(reply="ok")
@@ -455,7 +382,7 @@ class TaskRunnerTest(unittest.TestCase):
             _runner(NumberTask([]), FakeClient()).run()
 
     def test_single_request_failure_is_recorded_without_aborting_task(self):
-        samples = [Sample(turns=["q1"], label="4"), Sample(turns=["q2"], label="4")]
+        samples = [Sample(turns=["q1"]), Sample(turns=["q2"])]
         client = FakeClient(
             responses=[
                 requests.ReadTimeout("timed out"),
@@ -469,8 +396,6 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(metrics.num_failed, 1)
         self.assertEqual(metrics.num_requests, 1)
         self.assertEqual(metrics.output_tokens, 5)
-        self.assertEqual(metrics.num_scored, 1)
-        self.assertEqual(metrics.accuracy, 1.0)
 
     def test_interrupt_cancels_queued_samples(self):
         started = threading.Event()
@@ -519,7 +444,8 @@ class TaskRunnerTest(unittest.TestCase):
         with mock.patch("datasets.load_dataset", return_value=rows):
             with MMStarTask(num_samples=1) as task:
                 metrics = _runner(task, client, concurrency=1, warmup=False).run()
-        self.assertEqual(metrics.accuracy, 1.0)
+        self.assertEqual(metrics.num_samples, 1)
+        self.assertEqual(metrics.num_requests, 1)
         self.assertIn("<image>", client.prompts[0])
         self.assertIsNotNone(client.image_paths[0])
 
@@ -763,7 +689,7 @@ class RunBenchmarkTest(unittest.TestCase):
             [run.config_label for run in report.runs], ["baseline", "eagle3-s3-k1-d4"]
         )
         self.assertEqual(report.runs[1].config["steps"], 3)
-        self.assertEqual(report.runs[0].metrics.accuracy, 1.0)
+        self.assertEqual(report.runs[0].metrics.num_samples, 1)
 
 
 def _free_port() -> int:
@@ -1227,8 +1153,6 @@ class ReportTest(unittest.TestCase):
                     accept_length_micro=2.857,
                     spec_verify_count=70,
                     num_requests_with_acceptance_stats=2,
-                    accuracy=0.5,
-                    num_scored=2,
                 ),
             )
         )
@@ -1239,8 +1163,11 @@ class ReportTest(unittest.TestCase):
         self.assertIn("accept_micro", table)
         self.assertIn("3.500", table)
         self.assertIn("2.857", table)
-        self.assertIn("50.0%", table)
-        self.assertEqual(report.to_dict()["runs"][0]["metrics"]["output_tokens"], 10)
+        self.assertNotIn("accuracy", table)
+        metrics_dict = report.to_dict()["runs"][0]["metrics"]
+        self.assertNotIn("accuracy", metrics_dict)
+        self.assertNotIn("num_scored", metrics_dict)
+        self.assertEqual(metrics_dict["output_tokens"], 10)
         self.assertEqual(
             report.to_dict()["runs"][0]["metrics"]["accept_length_macro"], 3.5
         )
