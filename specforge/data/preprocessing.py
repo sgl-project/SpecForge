@@ -136,6 +136,64 @@ def _parse_tools_field(tool_item) -> List[Dict]:
     )
 
 
+# A tuple: set order would change the dataset cache fingerprint between processes.
+_MEDIA_PART_KEYS = (
+    "audio",
+    "audio_url",
+    "image",
+    "image_url",
+    "input_audio",
+    "input_image",
+    "video",
+    "video_url",
+)
+
+
+def _reject_media_parts(conversation: Conversation) -> Conversation:
+    """Refuse media parts and strip Arrow's ``None`` keys from list content.
+
+    Multimodal Jinja templates such as Qwen-VL test ``'image' in content``
+    before ``'text' in content``, so leaving Arrow's ``None``-padded media keys
+    on a text part would drop its text and render a media placeholder.
+    """
+    cleaned_messages: Optional[List[Dict[str, Any]]] = None
+    for index, message in enumerate(conversation):
+        field = "content" if message.get("content") else "value"
+        content = message.get(field)
+        if not isinstance(content, list):
+            if cleaned_messages is not None:
+                cleaned_messages.append(message)
+            continue
+        cleaned_parts: Optional[List[Any]] = None
+        for part_idx, part in enumerate(content):
+            if not isinstance(part, dict):
+                if cleaned_parts is not None:
+                    cleaned_parts.append(part)
+                continue
+            for key in _MEDIA_PART_KEYS:
+                # Arrow fills keys that only other rows set with None
+                if part.get("type") == key or part.get(key) is not None:
+                    raise ValueError(
+                        f"message {index} contains {key!r} content, but prompt "
+                        "preparation is text-only and would train on its placeholder "
+                        "without the media. Remove rows with media from the dataset. "
+                        f"Content part: {str(part)[:100]}"
+                    )
+            if any(value is None for value in part.values()):
+                if cleaned_parts is None:
+                    cleaned_parts = list(content[:part_idx])
+                cleaned_parts.append({k: v for k, v in part.items() if v is not None})
+            elif cleaned_parts is not None:
+                cleaned_parts.append(part)
+        if cleaned_parts is not None:
+            if cleaned_messages is None:
+                cleaned_messages = list(conversation[:index])
+            cleaned_messages.append({**message, field: cleaned_parts})
+        elif cleaned_messages is not None:
+            cleaned_messages.append(message)
+    return conversation if cleaned_messages is None else cleaned_messages
+
+
 def _resolve_cache_config(
     cache_dir: Optional[Union[str, os.PathLike[str]]],
     cache_key: Optional[str],
@@ -221,6 +279,8 @@ def preprocess_conversations(
     for source, tool, kwargs_item in zip(conversations, tools, kwargs_list):
         if not source:
             continue
+        if not is_preformatted:
+            source = _reject_media_parts(source)
         parsed = parser.parse(
             source,
             max_length,
@@ -274,6 +334,7 @@ def _tokenize_record(
         raise ValueError(
             f"'conversations' must be a list of message dicts, got {type(source).__name__}"
         )
+    source = _reject_media_parts(source)
     tool = _parse_tools_field(record.get("tools"))
     template_kwargs = {
         key: record[key]
