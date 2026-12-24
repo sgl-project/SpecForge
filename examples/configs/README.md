@@ -55,7 +55,7 @@ the capture server.
 | --- | --- | --- |
 | `model.target_model_path` | required | Local target directory or Hugging Face repository ID. |
 | `model.target_backend` | `sglang` | `sglang` is the only accepted value; retired `hf`/`custom` names fail at config load. Offline feature consumers do not instantiate a target inference backend. |
-| `model.input_modality` | `text` | The provider modality. The unified runtime supports text only; VLM modalities such as `qwen2_5_vl` are rejected. |
+| `model.input_modality` | `text` | Use `multimodal` for [online image and video capture](#multimodal-inputs). Unknown modalities fail at resolution. |
 | `model.shard_target_output` | `false` | Retained for config migration; leave it false on the online disaggregated path. |
 | `model.trust_remote_code` | `false` | Enable only for model repositories that require custom loading code. |
 | `model.use_fused_conv` | `null` (auto) | Triton kernel for grouped convolutions (DFlash2). Auto uses it on a CUDA/ROCm trainer when the draft's group sizes support it and keeps the eager convolution elsewhere; `true` fails where it cannot run; `false` forces eager. Independent of Liger. |
@@ -117,6 +117,49 @@ the capture server.
 | `data.cache_dir` | `./cache` | Prepared dataset and derived vocabulary-mapping cache. |
 | `data.cache_key` | `null` | Optional explicit namespace when multiple preparations share the same source. |
 | `data.max_prompts` | `null` | Optional non-negative prompt cap, useful for smoke tests. |
+
+### Multimodal inputs
+
+For online capture, set `model.input_modality: multimodal` and choose the
+parser that matches the target's chat template (`data.chat_template: qwen`
+for Qwen3-VL or `muse` for Muse-Glimmer). The target processor renders the
+conversation; the parser selects assistant tokens after media expansion.
+
+`data.train_data_path` accepts JSON or JSONL. For example, these rows use
+OpenAI content blocks and ShareGPT placeholders, respectively:
+
+```jsonl
+{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"images/cat.png"}},{"type":"text","text":"What animal is this?"}]},{"role":"assistant","content":"A cat."}]}
+{"images":["images/cat.png","images/dog.png"],"conversations":[{"from":"human","value":"<image> and <image>\nWhich animal is larger?"},{"from":"gpt","value":"The dog."}]}
+```
+
+Use one placeholder per file, in order. For video, use
+`{"type":"video","video":"clips/cat.mp4"}` or `<video>` and `videos`.
+The target processor and capture server must agree on frame sampling and
+placeholder expansion. Qwen-VL uses SGLang's video preprocessing. Other
+video processors receive the paths and video options directly.
+
+Text-only conversations can share a batch. Local paths are relative to the
+dataset and must be readable at the same absolute paths on all capture
+servers. Inline data URIs require decoder support. HTTP URLs and audio are
+not supported.
+
+- `data.is_preformatted: true`: provide rendered `text` with one placeholder
+  per file, plus `image_data` or `video_data`.
+- `data.prompts_path`: provide **expanded** `input_ids`, a matching `loss_mask`
+  and media. No `text` or chat template is needed. The producer restores one
+  placeholder per file for SGLang using the processor's exact expansion. If
+  you already have the rendered `text`, providing it skips that media work.
+
+Oversized rows are skipped, not truncated. A sample is rejected if the server
+returns different prompt token IDs, even if the lengths match.
+
+Install the same SGLang version on the producer and capture servers. Video
+requires a working SGLang decoder (TorchCodec with FFmpeg on Linux x86-64).
+For external servers, enable tokenizer initialization, match `--mm-process-config`
+on all servers and the producer (`model.sglang_extra_args`), and set
+`SGLANG_USE_CPU_ENGINE=1` on a CPU-only producer. Managed local launches
+configure the tokenizer and producer automatically.
 
 ### `training`: optimization, strategy, and parallelism
 

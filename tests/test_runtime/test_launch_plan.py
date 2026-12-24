@@ -3387,6 +3387,24 @@ raise SystemExit(run_commands(plan))
                     except ProcessLookupError:
                         pass
 
+    def test_managed_capture_server_enables_tokenizer_for_multimodal_modality(self):
+        text_plan = _build_managed(_managed_raw("/unused-text"))
+        mm_raw = _managed_raw("/unused-mm")
+        mm_raw["model"]["input_modality"] = "multimodal"
+        mm_plan = _build_managed(mm_raw)
+
+        text_srv = next(
+            s for s in text_plan.services if s.command.label == "capture-server-0"
+        )
+        mm_srv = next(
+            s for s in mm_plan.services if s.command.label == "capture-server-0"
+        )
+        self.assertIn("--skip-tokenizer-init", text_srv.command.argv)
+        self.assertNotIn("--skip-tokenizer-init", mm_srv.command.argv)
+        producer = next(c for c in mm_plan.commands if c.label == "producer")
+        self.assertEqual(producer.env["SGLANG_USE_CPU_ENGINE"], "1")
+        self.assertNotIn("SGLANG_USE_CPU_ENGINE", mm_srv.command.env)
+
     def test_signal_exit_status_is_normalized(self):
         process = _FakeProcess([-15])
         plan = LaunchPlan(

@@ -800,9 +800,10 @@ def _managed_local_services(
             argv.append("--trust-remote-code")
         if cfg.model.cache_dir:
             argv.extend(("--download-dir", cfg.model.cache_dir))
+        if cfg.model.input_modality != "multimodal":
+            argv.append("--skip-tokenizer-init")
         argv.extend(
             [
-                "--skip-tokenizer-init",
                 "--tp-size",
                 str(server.tp_size),
                 "--chunked-prefill-size",
@@ -1182,6 +1183,9 @@ def build_launch_plan(
             producer_env[device_visibility_env] = _hidden_devices_env_value(
                 device_visibility_env
             )
+            if cfg.model.input_modality == "multimodal":
+                # SGLang's video decoder calls pin_memory(), which fails without a visible GPU.
+                producer_env["SGLANG_USE_CPU_ENGINE"] = "1"
             producer_env[_MANAGED_CHILD_ENV] = "1"
             consumer_env.update(managed_environment)
             consumer_env[device_visibility_env] = ",".join(

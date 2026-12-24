@@ -711,6 +711,19 @@ class SGLangServerCaptureAdapter:
                     )
                 )
                 continue
+            if body.get("return_prompt_token_ids") and row.get(
+                "prompt_token_ids"
+            ) != list(task.payload["input_ids"]):
+                self.store.adopt(ref)
+                self.store.abort(ref.sample_id, reason="prompt-token-mismatch")
+                out.append(
+                    ServerCaptureFailure(
+                        task_id=task.task_id,
+                        reason="server_capture: missing or mismatched prompt token IDs",
+                        retryable=False,
+                    )
+                )
+                continue
             try:
                 recorded_aux_layer_ids = result.get("aux_layer_ids")
                 if (

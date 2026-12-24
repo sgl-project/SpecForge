@@ -214,6 +214,7 @@ def _prompt_from_record(
     source: str,
     max_length: int,
     min_loss_tokens: int,
+    truncate: bool = True,
 ) -> PromptTaskDict | None:
     if "input_ids" not in record or "loss_mask" not in record:
         raise ValueError(f"{source} must contain both input_ids and loss_mask")
@@ -232,8 +233,11 @@ def _prompt_from_record(
     if not input_ids:
         raise ValueError(f"{source} contains an empty token sequence")
 
-    input_ids = input_ids[:max_length]
-    loss_mask = loss_mask[:max_length]
+    if len(input_ids) > max_length:
+        if not truncate:
+            return None
+        input_ids = input_ids[:max_length]
+        loss_mask = loss_mask[:max_length]
     if sum(loss_mask) < min_loss_tokens:
         return None
     return {

@@ -108,6 +108,24 @@ class TargetSettingsTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "concrete frozen dataclass"):
             register_spec("MissingTargetCheck", MissingTargetCheck, lambda _: None)
 
+    def test_muse_dflash2_applies_target_transforms_after_the_bound_head(self):
+        from tests.test_config.test_draft_canonical_fixtures import dflash2_config
+
+        transforms = {"output_multiplier": 0.25, "final_logit_softcapping": 20.0}
+        target = {**TARGET, "model_type": "muse_glimmer_text", **transforms}
+        payload = encode_config(dflash2_config())
+        payload.pop("target_logit_transform")
+        payload["spec_config"].update(transforms)
+        draft = parse_draft(payload, target_config=target)
+        self.assertEqual(draft.target_logit_transform, NoLogitTransformSpec())
+        for field in transforms:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                decode_config(
+                    encode_config(draft), target_config={**target, field: 1.0}
+                )
+        with self.assertRaisesRegex(ValueError, "final_logit_softcapping"):
+            resolve_target_logits(target)
+
     def test_yaml_derives_bound_head_setting_without_mutating_inputs(self):
         payload = encode_config(draft_config())
         payload.pop("target_logit_transform")
