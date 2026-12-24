@@ -437,6 +437,8 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             capture_method="dflash" if loss_mask_filter is not None else "eagle3",
             capture_layers=(1,),
             loss_mask_filter=loss_mask_filter,
+            train_only_last_turn=False,
+            minimum_valid_tokens=None,
             layout=None,
         )
         captured = []

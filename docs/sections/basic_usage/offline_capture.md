@@ -71,6 +71,13 @@ python scripts/prepare_hidden_states.py \
   --chat-template qwen --max-length 3072 --batch-size 32
 ```
 
+For last-turn-only supervision, set `data.train_only_last_turn: true` in the
+run YAML. Replace `--draft <preset>` with `--config run.yaml` and pass the matching
+`--chat-template`. With this setting, capture skips rows where truncation
+leaves fewer supervised tokens than the objective requires. Capture writes
+the loss mask into each record. Use a fresh output directory when changing
+this setting or rebuilding older captures that included historical answers.
+
 Add `--compress` for `.ckpt.gz`. The output retains the existing
 `rows_START-END/data_INDEX.ckpt[.gz]` layout and vocabulary mapping. Algorithms
 own the persisted feature names. Input IDs and loss masks remain client-side;
