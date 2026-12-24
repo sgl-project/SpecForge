@@ -239,24 +239,98 @@ class PreprocessingTest(unittest.TestCase):
             )
 
     def test_media_parts_are_rejected_and_text_parts_are_not(self):
-        reply = {"role": "assistant", "content": "ok"}
+        # Match Qwen-VL / Qwen3.5 templates: key membership ('image' in item) runs
+        # before 'text' in item, so unstripped Arrow None keys would render <img/>.
+        vl_jinja = (
+            "{% for m in messages %}"
+            "<|im_start|>{{ m.role }}\n"
+            "{% if m.content is string %}{{ m.content }}"
+            "{% else %}"
+            "{% for c in m.content %}"
+            "{% if c.type == 'image' or 'image' in c or 'image_url' in c %}<img/>"
+            "{% elif c.type == 'video' or 'video' in c %}<vid/>"
+            "{% elif 'text' in c %}{{ c.text }}"
+            "{% endif %}"
+            "{% endfor %}"
+            "{% endif %}"
+            "<|im_end|>\n"
+            "{% endfor %}"
+        )
+        tok = _offline_hf_tokenizer(chat_template=vl_jinja)
+        qwen_template = TEMPLATE_REGISTRY.get("qwen")
+        reply = {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}
+
+        def decode_chars(ids):
+            return "".join(tok.decode([tid]) for tid in ids.tolist())
 
         def rows(part):
             return [[{"role": "user", "content": [part]}, reply]]
 
         # Arrow gives a text part every key that some other row uses.
         text = {"type": "text", "text": "hi", "image": None, "image_url": None}
-        results = preprocess_conversations(
-            DummyTokenizer(), rows(text), _template(), 128
-        )
+        results = preprocess_conversations(tok, rows(text), qwen_template, 128)
+        self.assertIn("image", text)
         self.assertEqual(len(results["input_ids"]), 1)
+        self.assertEqual(
+            decode_chars(results["input_ids"][0][0]),
+            "<|im_start|>system<unk>You are a helpful assistant.<|im_end|><unk>"
+            "<|im_start|>user<unk>hi<|im_end|><unk><|im_start|>assistant<unk>ok<|im_end|><unk>",
+        )
+        self.assertEqual(
+            _decode_supervised(
+                tok, results["input_ids"][0][0], results["loss_mask"][0][0]
+            ),
+            "ok<|im_end|><unk>",
+        )
+
         with self.assertRaisesRegex(ValueError, "message 0 contains 'image' content"):
             preprocess_conversations(
-                DummyTokenizer(),
+                tok,
                 rows({"type": "image", "text": None}),
-                _template(),
+                qwen_template,
                 128,
             )
+
+        # End-to-end PyArrow schema test: filtering out media rows leaves 'image': None
+        # in the Arrow struct schema of surviving text rows.
+        mixed_ds = Dataset.from_list(
+            [
+                {
+                    "conversations": [
+                        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                        reply,
+                    ]
+                },
+                {
+                    "conversations": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image", "image": "a.png"},
+                                {"type": "text", "text": "bad"},
+                            ],
+                        },
+                        reply,
+                    ]
+                },
+            ]
+        )
+        with self.assertRaises(Exception) as ctx:
+            build_eagle3_dataset(
+                mixed_ds, tok, chat_template="qwen", max_length=128, num_proc=1
+            )
+        self.assertIn("contains 'image' content", str(ctx.exception))
+
+        filtered_ds = mixed_ds.select([0])
+        self.assertIn("image", filtered_ds[0]["conversations"][0]["content"][0])
+        self.assertIsNone(filtered_ds[0]["conversations"][0]["content"][0]["image"])
+        built = build_eagle3_dataset(
+            filtered_ds, tok, chat_template="qwen", max_length=128, num_proc=1
+        )
+        self.assertEqual(len(built), 1)
+        rendered_arrow = decode_chars(built[0]["input_ids"][0])
+        self.assertIn("user<unk>hi<|im_end|>", rendered_arrow)
+        self.assertNotIn("<img/>", rendered_arrow)
 
     def test_build_eagle3_dataset_drops_extra_columns_and_forwards_known_kwargs(self):
         tok = DummyTokenizer()
