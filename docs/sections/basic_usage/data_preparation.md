@@ -331,19 +331,24 @@ If you already have conversations formatted with a specific chat template, you c
 }
 ```
 
-This format is useful when you have pre-formatted prompts that were used during training of the target model and have raw generations from the target model.
+Set `data.is_preformatted: true` and match `data.chat_template` to the
+format of the text. The ChatML example above uses `qwen`.
 
-To use preformatted datasets, set `data.is_preformatted: true` in the run
-config. `data.chat_template` is still required and must match the template used
-to create the text. SpecForge uses it to identify assistant spans and build the
-loss mask.
+Prefer structured `conversations` when messages quote chat markers.
+SpecForge can distinguish a quoted assistant header in a user message from
+the start of a real answer, and keep the text after a literal `<|im_end|>`
+in an answer. A preformatted `text` string loses that distinction.
+
+If you set `data.cache_key` explicitly for online training, change it when
+rebuilding affected samples. SpecForge updates automatic cache keys for
+structured inputs.
 
 ```bash
 # After copying an online disaggregated example YAML, set these data fields:
 # data:
 #   train_data_path: ./your_preformatted_dataset.jsonl
 #   is_preformatted: true
-#   chat_template: llama3
+#   chat_template: qwen
 specforge train --config ./my-eagle3-disaggregated.yaml
 ```
 
@@ -391,16 +396,16 @@ weighting). Capture layers and output feature names are resolved from that
 complete draft. Options that change the required teacher features, such as
 DFlash's `objective_options.teacher_metrics`, are set in the run file.
 
+To capture the preformatted ChatML example with the same Qwen3-8B server,
+override the input format and use a separate directory.
+
 ```bash
 python scripts/prepare_hidden_states.py \
+    -c examples/configs/offline/colocated/qwen3-8b-dflash.yaml \
     --server-urls http://127.0.0.1:30000 \
-    --target-model-path meta-llama/Llama-3.1-8B-Instruct \
-    --draft specforge/config/draft/presets/llama3-8B-eagle3.yaml \
     --data-path ./your_preformatted_dataset.jsonl \
-    --output-path ./cache/hidden_states/llama3.1-8b-eagle3 \
-    --chat-template llama3 \
-    --is-preformatted \
-    --max-length 2048
+    --output-path ./cache/hidden_states/qwen3-8b-dflash-preformatted \
+    --is-preformatted
 ```
 
 The preparation world size only parallelizes capture. The subsequent offline

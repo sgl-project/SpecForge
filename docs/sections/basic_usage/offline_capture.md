@@ -59,17 +59,30 @@ cache options belong to the server command.
 
 ## Capture and resume
 
-From the SpecForge environment:
+Run the CPU client with the same training YAML you plan to use for the
+captured features. This Qwen3-8B recipe sets `data.chat_template: qwen` and
+`data.max_length: 3072`, so you can omit both flags.
 
 ```bash
 python scripts/prepare_hidden_states.py \
+  -c examples/configs/offline/colocated/qwen3-8b-dflash.yaml \
   --server-urls http://127.0.0.1:30000 \
-  --target-model-path Qwen/Qwen3-8B \
-  --draft specforge/config/draft/presets/qwen3-8b-dflash.yaml \
   --data-path ./cache/dataset/sharegpt_train.jsonl \
   --output-path ./cache/hidden_states/qwen3-8b-dflash-sharegpt \
-  --chat-template qwen --max-length 3072 --batch-size 32
+  --batch-size 32
 ```
+
+With `-c` (`--config`), the client reads `chat_template`, `max_length`,
+`is_preformatted`, `train_only_last_turn` and `build_dataset_num_proc` from
+the YAML's `data` section. Explicit CLI flags take precedence. For example,
+`--max-length 4096` overrides only the length, and `--no-train-only-last-turn`
+turns off last-turn filtering even if the YAML enables it.
+
+The client applies defaults independently. If both the YAML and CLI omit
+`chat_template`, it uses `llama3`. If both omit `max_length`, it uses `2048`.
+With `--draft`, only CLI flags can override these defaults.
+A mismatched template can leave the loss mask empty, and a short length limit
+can truncate the input before the assistant answers.
 
 Add `--compress` for `.ckpt.gz`. The output retains the existing
 `rows_START-END/data_INDEX.ckpt[.gz]` layout and vocabulary mapping. Algorithms
@@ -83,8 +96,13 @@ this worker count is independent of server TP size.
 
 Rerun the same command to skip completed files. Changing the batch size or CPU
 worker count preserves sample IDs. Keep dataset contents/order, preprocessing,
-strategy, target, draft config, and file-group size unchanged when resuming;
-use a new output directory for a different dataset or capture configuration.
+strategy, target, draft config, and file-group size unchanged when resuming.
+
+The client skips existing files by sample index. If you change preprocessing
+or need to replace incorrect loss masks, capture into a new, empty
+`--output-path` and set `data.hidden_states_path` to that directory.
+Editing the training YAML or clearing the tokenization cache leaves the
+masks in existing feature files unchanged.
 
 Writes use temporary files and atomic rename. The client waits for writes to
 finish before releasing temporary Mooncake objects, and attempts cleanup on
