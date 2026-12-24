@@ -446,6 +446,190 @@ class TestConsume(unittest.TestCase):
         self.assertEqual(runtime.results["a"]["sample_id"], "a")
 
 
+class TestExpandMask(unittest.TestCase):
+    """Media requests: the plugin supplies the IDs and mask of the expanded prompt."""
+
+    IMAGE = 900
+
+    def _media_req(self, rid, num_image_tokens=3, *, finished=True, **spec_overrides):
+        expanded = [1, *[self.IMAGE] * num_image_tokens, 50, 51]
+        spec = {
+            **_spec(rid),
+            "expand_mask": {
+                "unexpanded_input_ids": [1, self.IMAGE, 50, 51],
+                "unexpanded_loss_mask": [0, 0, 1, 1],
+                "slots": [
+                    {
+                        "kind": "image",
+                        "span": [1, 2],
+                        "rule": {
+                            "placeholder_ids": [self.IMAGE],
+                            "prefix": [],
+                            "between": None,
+                            "suffix": [],
+                        },
+                    }
+                ],
+                "max_length": 8,
+                "min_loss_tokens": 1,
+                "min_anchor": 0,
+                "anchor_span": 2,
+                "features": {"input_ids": "input_ids", "loss_mask": "loss_mask"},
+            },
+            **spec_overrides,
+        }
+        req = _req(rid, len(expanded), spec, finished=finished)
+        # SGLang replaces media tokens with cache hashes far outside the vocabulary.
+        req.origin_input_ids = [
+            10**9 if token == self.IMAGE else token for token in expanded
+        ]
+        req.origin_input_ids_unpadded = expanded
+        req.multimodal_inputs = SimpleNamespace(
+            mm_items=[SimpleNamespace(offsets=[(1, num_image_tokens)])]
+        )
+        return req
+
+    def _run(self, runtime, reqs, *, extend_lens=None, prefix_lens=None):
+        extend_lens = extend_lens or [len(req.origin_input_ids) for req in reqs]
+        batch = SimpleNamespace(reqs=reqs)
+        out = _logits_output(sum(extend_lens))
+        device = runtime.observer.after_forward(
+            batch, _forward_batch(extend_lens, prefix_lens), out, can_run_graph=False
+        )
+        device.copy_to_host(_host_copy).consume(batch, commits=None)
+
+    def test_expanded_ids_and_mask_are_published_with_their_counts(self):
+        runtime = _runtime()
+        self._run(runtime, [self._media_req("a")])
+
+        [(samples, future)] = runtime.sink.submissions
+        spec = samples[0][0]
+        self.assertEqual(
+            {item["name"]: item["data"] for item in spec["passthrough"]},
+            {
+                "input_ids": [1, self.IMAGE, self.IMAGE, self.IMAGE, 50, 51],
+                "loss_mask": [0, 0, 0, 0, 1, 1],
+            },
+        )
+        completion = runtime.defer_response.call_args.args[1]
+        future.set_result([{"sample_id": "a", "features": {}}])
+        completion.result()
+        self.assertEqual(
+            runtime.results["a"],
+            {
+                "sample_id": "a",
+                "features": {},
+                "num_tokens": 6,
+                "valid_anchor_count": 1,
+            },
+        )
+
+    def test_cancelling_reclaims_the_expanded_ids_and_mask(self):
+        runtime = _runtime()
+        self._run(runtime, [self._media_req("a")])
+        runtime.defer_response.call_args.args[1].cancel()
+        discarded = runtime.sink.discard_sample.call_args.args[0]
+        self.assertEqual(
+            [item["name"] for item in discarded["passthrough"]],
+            ["input_ids", "loss_mask"],
+        )
+
+    def test_failed_and_skipped_rows_leave_siblings_untouched(self):
+        runtime = _runtime()
+        mismatched = self._media_req("mismatched")
+        mismatched.origin_input_ids_unpadded[-1] = 7
+        too_long = self._media_req("too_long", num_image_tokens=6)
+        text = _req("text", 2, _spec("text"))
+        self._run(runtime, [mismatched, too_long, text, self._media_req("ok")])
+
+        [(samples, _)] = runtime.sink.submissions
+        self.assertEqual([s[0]["sample_id"] for s in samples], ["text", "ok"])
+        self.assertIn("text differs", runtime.results["mismatched"]["error"])
+        self.assertIs(runtime.results["mismatched"]["retryable"], False)
+        self.assertEqual(
+            runtime.results["too_long"],
+            {
+                "sample_id": "too_long",
+                "skipped": "too long: expanded length 9 exceeds max_length 8",
+            },
+        )
+
+    def test_unsupported_requests_fail_without_a_retry(self):
+        no_media = self._media_req("no_media")
+        no_media.multimodal_inputs = None
+        empty_media = self._media_req("empty_media")
+        empty_media.multimodal_inputs = SimpleNamespace(mm_items=[])
+        # e.g. LLaVA expands only the padded copy
+        unexpanded = self._media_req("unexpanded")
+        unexpanded.origin_input_ids_unpadded = [1, self.IMAGE, 50, 51]
+        both = self._media_req("both", passthrough=[{"name": "input_ids"}])
+        cases = {
+            "no_media": (no_media, "processed no media"),
+            "empty_media": (empty_media, "processed no media"),
+            "unexpanded": (unexpanded, "this model is not supported"),
+            "both": (both, "not both"),
+        }
+        for rid, (req, message) in cases.items():
+            with self.subTest(rid):
+                runtime = _runtime()
+                self._run(runtime, [req])
+                self.assertEqual(runtime.sink.submissions, [])
+                self.assertIn(message, runtime.results[rid]["error"])
+                self.assertIs(runtime.results[rid]["retryable"], False)
+
+    def test_mtp_hidden_is_rejected_for_media(self):
+        """Native MTP states depend on the embeddings of the whole prefix."""
+        req = self._media_req("a")
+        spec = capture.request_spec(req)
+        spec["features"]["mtp_hidden"] = "mtp_hidden_states"
+        with self.assertRaisesRegex(capture.ExpandMaskError, "mtp_hidden"):
+            capture.resolve_expand_mask(req, spec)
+
+    def test_chunked_prefill_aligns_once_the_prompt_is_complete(self):
+        runtime = _runtime()
+        req = self._media_req("a", finished=False)
+        self._run(runtime, [req], extend_lens=[4], prefix_lens=[0])
+        self.assertEqual(runtime.sink.submissions, [])
+        req.finished = lambda: True
+        self._run(runtime, [req], extend_lens=[2], prefix_lens=[4])
+
+        [(samples, _)] = runtime.sink.submissions
+        spec, aux, *_ = samples[0]
+        self.assertEqual(aux.shape[0], 6)
+        self.assertEqual(spec["passthrough"][1]["data"], [0, 0, 0, 0, 1, 1])
+
+    def test_chunked_prefill_rejects_or_skips_on_first_chunk_without_buffers(self):
+        too_long = self._media_req("too_long", num_image_tokens=6, finished=False)
+        mismatched = self._media_req("mismatched", finished=False)
+        mismatched.origin_input_ids_unpadded[-1] = 7
+
+        runtime = _runtime()
+        self._run(
+            runtime, [too_long, mismatched], extend_lens=[4, 3], prefix_lens=[0, 0]
+        )
+        for rid in ("too_long", "mismatched"):
+            self.assertIsNone(runtime._partials[rid].aux)
+            self.assertIsNone(runtime._partials[rid].last_hidden)
+            self.assertNotIn(rid, runtime.results)
+
+        too_long.finished = lambda: True
+        mismatched.finished = lambda: True
+        self._run(
+            runtime, [too_long, mismatched], extend_lens=[5, 3], prefix_lens=[4, 3]
+        )
+        self.assertEqual(runtime.sink.submissions, [])
+        self.assertEqual(runtime._partials, {})
+        self.assertEqual(
+            runtime.results["too_long"],
+            {
+                "sample_id": "too_long",
+                "skipped": "too long: expanded length 9 exceeds max_length 8",
+            },
+        )
+        self.assertIn("text differs", runtime.results["mismatched"]["error"])
+        self.assertIs(runtime.results["mismatched"]["retryable"], False)
+
+
 class TestCaptureCompletion(unittest.TestCase):
     def _batch(self):
         runtime = _runtime()
@@ -1020,6 +1204,7 @@ class TestInstall(unittest.TestCase):
                         "spec_capture_backend": "plugin",
                         "spec_capture_method": "dflash",
                         "spec_capture_aux_layer_ids": [1, 3],
+                        "spec_capture_expand_mask": True,
                     },
                 )
                 self.assertIsNone(runtime.sink._control_listener)
