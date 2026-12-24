@@ -67,6 +67,8 @@ class OfflineCapturePlan:
     capture_layers: tuple[int, ...]
     layout: OfflineCaptureLayout
     loss_mask_filter: Optional[Callable[[object], bool]]
+    train_only_last_turn: bool = False
+    minimum_valid_tokens: Optional[int] = None
 
 
 def parse_args():
@@ -86,7 +88,7 @@ def parse_args():
         "--config",
         help=(
             "Canonical run YAML; capture follows its draft, initialization, "
-            "objective, loss and weighting"
+            "objective, loss, weighting and data.train_only_last_turn"
         ),
     )
     draft_group.add_argument(
@@ -321,7 +323,6 @@ def resolve_offline_capture_plan(
         from specforge.config.schema import load_config
 
         cfg = load_config(args.config)
-        # offline capture mode; the run's other data settings do not shape the plan
         data = cfg.data.model_copy(
             update={"hidden_states_path": args.output_path or "__offline_capture__"}
         )
@@ -335,6 +336,14 @@ def resolve_offline_capture_plan(
             capture_layers=resolved.capture_layers,
             layout=resolved.layout,
             loss_mask_filter=resolved.loss_mask_filter,
+            train_only_last_turn=cfg.data.train_only_last_turn,
+            minimum_valid_tokens=(
+                resolved.run.algorithm.providers.model.minimum_loss_tokens(
+                    resolved.run.config, resolved.draft_config
+                )
+                if cfg.data.train_only_last_turn
+                else None
+            ),
         )
     model = {
         "target_model_path": args.target_model_path,
@@ -693,6 +702,7 @@ def main():
             tokenizer=tokenizer,
             max_length=args.max_length,
             is_preformatted=args.is_preformatted,
+            train_only_last_turn=capture_plan.train_only_last_turn,
             preselected_samples=preselected_samples,
             extra={"strategy": capture_plan.strategy},
         )
@@ -708,6 +718,8 @@ def main():
                 cache_dir=os.path.join(args.cache_dir, "processed_dataset"),
                 cache_key=cache_key,
                 is_preformatted=args.is_preformatted,
+                train_only_last_turn=capture_plan.train_only_last_turn,
+                minimum_valid_tokens=capture_plan.minimum_valid_tokens,
                 num_proc=args.build_dataset_num_proc,
                 loss_mask_filter=capture_plan.loss_mask_filter,
                 max_records=preselected_samples,
