@@ -46,9 +46,10 @@ def tiled_logsumexp_argmax(
             (*lead_shape, len(selected_ids_host)), dtype=torch.float32, device=device
         )
 
+    hidden_proj = hidden.to(weight.dtype)
     for start in range(0, vocab_size, chunk_size):
         end = min(start + chunk_size, vocab_size)
-        chunk_logits = F.linear(hidden, weight[start:end]).float()
+        chunk_logits = F.linear(hidden_proj, weight[start:end]).float()
 
         if selected_ids_host is not None:
             selected_end = bisect_left(selected_ids_host, end, lo=selected_start)
@@ -64,9 +65,19 @@ def tiled_logsumexp_argmax(
 
         chunk_max = chunk_logits.max(dim=-1, keepdim=True).values
         new_max = torch.maximum(running_max, chunk_max)
-        running_sumexp = running_sumexp * torch.exp(running_max - new_max) + torch.exp(
-            chunk_logits - new_max
-        ).sum(dim=-1, keepdim=True)
+        finite = torch.isfinite(new_max)
+        safe_max = torch.where(finite, new_max, torch.zeros_like(new_max))
+        prev_scale = torch.where(
+            finite, torch.exp(running_max - safe_max), torch.zeros_like(running_max)
+        )
+        chunk_exp = torch.where(
+            finite,
+            torch.exp(chunk_logits - safe_max),
+            torch.zeros_like(chunk_logits),
+        )
+        running_sumexp = running_sumexp * prev_scale + chunk_exp.sum(
+            dim=-1, keepdim=True
+        )
         running_max = new_max
 
         # Ascending scan + strict-greater update keeps the lowest global index on ties.
