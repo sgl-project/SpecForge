@@ -323,6 +323,30 @@ def prepare_blocks(
         local_anchors = anchors[:, block_start:block_end]
         local_keep = keep[:, block_start:block_end]
         local_positions = global_positions[:, block_start:block_end]
+    else:
+        local_anchors = anchors
+        local_keep = keep
+        local_positions = global_positions
+
+    raw_pos = batch.get("position_ids")
+    if raw_pos is not None:
+        full_pos = (
+            sequence_parallel.all_gather_sequence(raw_pos, dim=-1)
+            if sp_active
+            else raw_pos
+        )
+        ctx_pos = raw_pos if sp_active else full_pos
+        flat_local_pos = local_positions.flatten(1)
+        seq_len = full_pos.shape[-1]
+        clamped = flat_local_pos.clamp(0, seq_len - 1).long()
+        overflow = (flat_local_pos - clamped).to(full_pos.dtype)
+        if full_pos.ndim == 3:
+            idx = clamped.unsqueeze(0).expand(full_pos.shape[0], -1, -1)
+            blk_pos = full_pos.gather(-1, idx) + overflow.unsqueeze(0)
+        else:
+            blk_pos = full_pos.gather(-1, clamped) + overflow
+        rope_positions = torch.cat((ctx_pos, blk_pos), dim=-1)
+    elif sp_active:
         local_context_pos = torch.arange(
             sp_rank * local_chunk,
             (sp_rank + 1) * local_chunk,
@@ -332,9 +356,6 @@ def prepare_blocks(
             (local_context_pos, local_positions.flatten(1)), dim=1
         )
     else:
-        local_anchors = anchors
-        local_keep = keep
-        local_positions = global_positions
         rope_positions = global_keys
 
     label_positions = local_anchors[..., None] + protocol.label_offset + slots
