@@ -557,12 +557,15 @@ class TestExpandMask(unittest.TestCase):
     def test_unsupported_requests_fail_without_a_retry(self):
         no_media = self._media_req("no_media")
         no_media.multimodal_inputs = None
+        empty_media = self._media_req("empty_media")
+        empty_media.multimodal_inputs = SimpleNamespace(mm_items=[])
         # e.g. LLaVA expands only the padded copy
         unexpanded = self._media_req("unexpanded")
         unexpanded.origin_input_ids_unpadded = [1, self.IMAGE, 50, 51]
         both = self._media_req("both", passthrough=[{"name": "input_ids"}])
         cases = {
             "no_media": (no_media, "processed no media"),
+            "empty_media": (empty_media, "processed no media"),
             "unexpanded": (unexpanded, "this model is not supported"),
             "both": (both, "not both"),
         }
@@ -594,6 +597,37 @@ class TestExpandMask(unittest.TestCase):
         spec, aux, *_ = samples[0]
         self.assertEqual(aux.shape[0], 6)
         self.assertEqual(spec["passthrough"][1]["data"], [0, 0, 0, 0, 1, 1])
+
+    def test_chunked_prefill_rejects_or_skips_on_first_chunk_without_buffers(self):
+        too_long = self._media_req("too_long", num_image_tokens=6, finished=False)
+        mismatched = self._media_req("mismatched", finished=False)
+        mismatched.origin_input_ids_unpadded[-1] = 7
+
+        runtime = _runtime()
+        self._run(
+            runtime, [too_long, mismatched], extend_lens=[4, 3], prefix_lens=[0, 0]
+        )
+        for rid in ("too_long", "mismatched"):
+            self.assertIsNone(runtime._partials[rid].aux)
+            self.assertIsNone(runtime._partials[rid].last_hidden)
+            self.assertNotIn(rid, runtime.results)
+
+        too_long.finished = lambda: True
+        mismatched.finished = lambda: True
+        self._run(
+            runtime, [too_long, mismatched], extend_lens=[5, 3], prefix_lens=[4, 3]
+        )
+        self.assertEqual(runtime.sink.submissions, [])
+        self.assertEqual(runtime._partials, {})
+        self.assertEqual(
+            runtime.results["too_long"],
+            {
+                "sample_id": "too_long",
+                "skipped": "too long: expanded length 9 exceeds max_length 8",
+            },
+        )
+        self.assertIn("text differs", runtime.results["mismatched"]["error"])
+        self.assertIs(runtime.results["mismatched"]["retryable"], False)
 
 
 class TestCaptureCompletion(unittest.TestCase):

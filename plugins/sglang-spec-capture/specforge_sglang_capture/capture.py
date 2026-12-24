@@ -128,7 +128,8 @@ class _PartialCapture:
     aux: Optional[torch.Tensor] = None
     last_hidden: Optional[torch.Tensor] = None
     mtp_hidden: Optional[torch.Tensor] = None
-    error: Optional[str] = None
+    spec: Optional[Dict[str, Any]] = None
+    result: Optional[Dict[str, Any]] = None
     finalizer: Optional[weakref.finalize] = None
 
     def clear_buffers(self) -> None:
@@ -182,7 +183,7 @@ def resolve_expand_mask(req, spec: Dict[str, Any]) -> Dict[str, Any]:
         raise ExpandMaskError("send either passthrough or expand_mask, not both")
     if ARTIFACT_MTP_HIDDEN in (spec.get("features") or {}):
         raise ExpandMaskError("mtp_hidden capture does not support media prompts")
-    if req.multimodal_inputs is None:
+    if req.multimodal_inputs is None or not req.multimodal_inputs.mm_items:
         raise ExpandMaskError("SGLang processed no media for this request")
     # origin_input_ids holds cache hashes in place of media tokens
     expanded_input_ids = req.origin_input_ids_unpadded
@@ -196,7 +197,28 @@ def resolve_expand_mask(req, spec: Dict[str, Any]) -> Dict[str, Any]:
         expanded_input_ids=expanded_input_ids,
         mm_items=req.multimodal_inputs.mm_items,
     )
-    return {**spec, "passthrough": passthrough, "prompt_counts": prompt_counts}
+    resolved = {k: v for k, v in spec.items() if k != "expand_mask"}
+    resolved["passthrough"] = passthrough
+    resolved["prompt_counts"] = prompt_counts
+    return resolved
+
+
+def _resolve_capture_spec(
+    req, spec: Dict[str, Any]
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Resolve ``expand_mask`` if present; return ``(spec, failure_result)``."""
+    try:
+        return resolve_expand_mask(req, spec), None
+    except ExpandMaskError as exc:
+        return None, {
+            **error_result(spec, f"expand_mask: {exc}"),
+            "retryable": False,
+        }
+    except IneligibleSampleError as exc:
+        return None, {
+            "sample_id": str(spec.get("sample_id")),
+            "skipped": str(exc),
+        }
 
 
 def prefix_cache_bytes_from_env() -> int:
@@ -609,31 +631,31 @@ class CaptureHostOutput:
         req,
         rid: str,
         partial: Optional[_PartialCapture],
-        error: str,
+        result: Dict[str, Any],
         *,
         is_final: bool,
-    ) -> Tuple[Optional[Sample], Optional[str]]:
+    ) -> Tuple[Optional[Sample], Optional[Dict[str, Any]]]:
         if is_final:
             self.runtime._clear_partial(rid)
-            return None, error
-        # Middle chunks are not streamed by SGLang; hold the error until the final chunk.
+            return None, result
+        # Middle chunks are not streamed by SGLang; hold the result until the final chunk.
         if partial is None:
-            partial = _PartialCapture(error=error)
+            partial = _PartialCapture(result=result)
             self._attach_finalizer(req, rid, partial)
             self.runtime._partials[rid] = partial
         else:
             partial.clear_buffers()
-            partial.error = error
+            partial.result = result
         return None, None
 
     def _consume_chunk(
         self, req, item: CaptureItem, copier: _ChunkCopier
-    ) -> Tuple[Optional[Sample], Optional[str]]:
+    ) -> Tuple[Optional[Sample], Optional[Dict[str, Any]]]:
         """Accumulate one chunk of a multi-chunk prefill.
 
-        Returns ``(sample, error)``: ``(None, None)`` while waiting for more
+        Returns ``(sample, result)``: ``(None, None)`` while waiting for more
         chunks, ``(sample, None)`` once the full prompt is assembled and
-        finished, or ``(None, error)`` when ready to report a failure.
+        finished, or ``(None, result)`` when ready to report an error or skip.
         """
         rid, prompt_len = item.rid, item.prompt_len
         end = item.prefix_len + item.length
@@ -645,7 +667,16 @@ class CaptureHostOutput:
         else:
             partial = self.runtime._partials.get(rid)
 
-        error = (partial.error if partial is not None else None) or item.error
+        if partial is not None and partial.result is not None:
+            failure = partial.result
+            if is_final and not req.finished() and "skipped" in failure:
+                failure = error_result(
+                    item.spec,
+                    "spec capture requests must finish at prefill (max_new_tokens=0)",
+                )
+            return self._fail_partial(req, rid, partial, failure, is_final=is_final)
+
+        error = item.error
         if error is None and item.prefix_len > 0 and partial is None:
             error = (
                 f"{item.prefix_len} prompt tokens were served from the prefix "
@@ -664,21 +695,34 @@ class CaptureHostOutput:
                 "tokens; spec capture needs a full prefill"
             )
         if error is not None:
-            return self._fail_partial(req, rid, partial, error, is_final=is_final)
+            return self._fail_partial(
+                req, rid, partial, error_result(item.spec, error), is_final=is_final
+            )
 
         if partial is None:
-            partial = _PartialCapture()
+            resolved_spec, failure = _resolve_capture_spec(req, item.spec)
+            if failure is not None:
+                if is_final and not req.finished() and "skipped" in failure:
+                    failure = error_result(
+                        item.spec,
+                        "spec capture requests must finish at prefill (max_new_tokens=0)",
+                    )
+                return self._fail_partial(req, rid, None, failure, is_final=is_final)
+            partial = _PartialCapture(spec=resolved_spec)
             self._attach_finalizer(req, rid, partial)
             self.runtime._partials[rid] = partial
 
-        features = item.spec.get("features") or {}
+        spec = partial.spec
+        features = spec.get("features") or {}
         for attr, artifact in _ARTIFACT_ATTRS:
             if features.get(artifact) is None:
                 continue
             chunk = self._rows(getattr(self, attr), item)
             if chunk is None:
                 err = f"missing {artifact!r} tensor on chunk [{item.prefix_len}:{end}]"
-                return self._fail_partial(req, rid, partial, err, is_final=is_final)
+                return self._fail_partial(
+                    req, rid, partial, error_result(spec, err), is_final=is_final
+                )
             buf = getattr(partial, attr)
             if buf is None:
                 buf = torch.empty(
@@ -696,7 +740,9 @@ class CaptureHostOutput:
                     f"expected {tuple(buf.shape[1:])}/{buf.dtype}, "
                     f"got {tuple(chunk.shape[1:])}/{chunk.dtype}"
                 )
-                return self._fail_partial(req, rid, partial, err, is_final=is_final)
+                return self._fail_partial(
+                    req, rid, partial, error_result(spec, err), is_final=is_final
+                )
             copier.copy(buf, item.prefix_len, end, chunk)
 
         partial.written = end
@@ -706,11 +752,11 @@ class CaptureHostOutput:
         self.runtime._partials.pop(rid, None)
         if not req.finished():
             partial.close()
-            return None, (
-                "spec capture requests must finish at prefill (max_new_tokens=0)"
+            return None, error_result(
+                spec, "spec capture requests must finish at prefill (max_new_tokens=0)"
             )
         sample: Sample = (
-            item.spec,
+            spec,
             partial.aux,
             partial.last_hidden,
             partial.mtp_hidden,
@@ -743,9 +789,13 @@ class CaptureHostOutput:
                     # Not held: the error result streams with this batch.
                     self.runtime.results[req.rid] = error_result(item.spec, error)
                     continue
+                resolved_spec, failure = _resolve_capture_spec(req, item.spec)
+                if failure is not None:
+                    self.runtime.results[req.rid] = failure
+                    continue
                 samples.append(
                     (
-                        item.spec,
+                        resolved_spec,
                         self._rows(self.aux, item),
                         self._rows(self.last_hidden, item),
                         self._rows(self.mtp_hidden, item),
@@ -754,14 +804,13 @@ class CaptureHostOutput:
                 held.append(req)
                 continue
 
-            sample, error = self._consume_chunk(req, item, copier)
-            if error is not None:
-                self.runtime.results[req.rid] = error_result(item.spec, error)
+            sample, failure = self._consume_chunk(req, item, copier)
+            if failure is not None:
+                self.runtime.results[req.rid] = failure
             elif sample is not None:
                 samples.append(sample)
                 held.append(req)
 
-        samples, held = self._resolve_expand_masks(samples, held)
         if not samples:
             return
         future = self.runtime.pending.submit(samples, ready_event=copier.ready_event())
@@ -779,28 +828,6 @@ class CaptureHostOutput:
                     self.runtime.sink.discard_sample,
                 ),
             )
-
-    def _resolve_expand_masks(self, samples: List[Sample], held: List[Any]):
-        """Fill in media prompts, and answer the requests that cannot be stored."""
-        resolved, kept = [], []
-        for sample, req in zip(samples, held, strict=True):
-            spec = sample[0]
-            try:
-                spec = resolve_expand_mask(req, spec)
-            except ExpandMaskError as exc:
-                self.runtime.results[req.rid] = {
-                    **error_result(spec, f"expand_mask: {exc}"),
-                    "retryable": False,
-                }
-            except IneligibleSampleError as exc:
-                self.runtime.results[req.rid] = {
-                    "sample_id": str(spec.get("sample_id")),
-                    "skipped": str(exc),
-                }
-            else:
-                resolved.append((spec, *sample[1:]))
-                kept.append(req)
-        return resolved, kept
 
 
 @dataclasses.dataclass

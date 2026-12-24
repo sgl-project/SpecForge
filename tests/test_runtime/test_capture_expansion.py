@@ -27,6 +27,7 @@ sys.path.insert(
 from specforge_sglang_capture.expansion import (  # noqa: E402
     ExpandMaskError,
     IneligibleSampleError,
+    build_passthrough,
     count_valid_anchors,
     expand_prompt,
     read_media_runs,
@@ -194,6 +195,105 @@ class TestAlignment(unittest.TestCase):
             },
         )
 
+    def test_overlapping_pattern_sets_and_suffix_backtrack_cleanly(self):
+        # Set contains OPEN (delimiter right after the set) and suffix set contains 50 (start of reply).
+        overlap_rule = {
+            "placeholder_ids": [VIDEO],
+            "prefix": [[*TIME, OPEN], OPEN],
+            "between": [CLOSE, [*TIME, OPEN], OPEN],
+            "suffix": [CLOSE, [50, 700]],
+        }
+        payload = _payload(
+            [1, VIDEO, 50, 51, 52],
+            [0, 0, 1, 1, 1],
+            [("video", 1)],
+        )
+        payload["slots"][0]["rule"] = overlap_rule
+        expanded = [
+            1,
+            700,
+            OPEN,
+            OPEN,
+            VIDEO,
+            VIDEO,
+            CLOSE,
+            701,
+            OPEN,
+            VIDEO,
+            CLOSE,
+            50,
+            50,
+            51,
+            52,
+        ]
+        tensors, counts = _expand(payload, expanded)
+        self.assertEqual(tensors["loss_mask"], [0] * 12 + [1, 1, 1])
+        self.assertEqual(counts, {"num_tokens": 15, "valid_anchor_count": 2})
+
+    def test_adjacent_bare_and_wrapperless_multi_run_slots_align(self):
+        # SGLang merges contiguous bare placeholders of adjacent slots into one offset interval.
+        self._assert_aligned(
+            [1, IMAGE, IMAGE, IMAGE, 2],
+            [("image", 1), ("image", 2), ("image", 3)],
+            [1, *[IMAGE] * 6, 2],
+        )
+        # Cosmos3-Edge style: outer vision markers are inside the 3-token slot span, so
+        # adjacent videos meet at CLOSE + timestamp + OPEN, identical to rule.between.
+        cosmos_payload = {
+            "unexpanded_input_ids": [
+                1,
+                OPEN,
+                VIDEO,
+                CLOSE,
+                OPEN,
+                VIDEO,
+                CLOSE,
+                *self.REPLY,
+            ],
+            "unexpanded_loss_mask": [0] * 7 + [1, 1, 1],
+            "slots": [
+                {"kind": "video", "span": [1, 4], "rule": RULES["video"]},
+                {"kind": "video", "span": [4, 7], "rule": RULES["video"]},
+            ],
+            "max_length": 1000,
+            "min_loss_tokens": 1,
+            "min_anchor": 0,
+            "anchor_span": 2,
+            "features": {"input_ids": "input_ids", "loss_mask": "loss_mask"},
+        }
+        expanded_cosmos = [1, *VIDEO_REGION, *VIDEO_REGION, *self.REPLY]
+        tensors, _ = _expand(cosmos_payload, expanded_cosmos)
+        self.assertEqual(
+            tensors["loss_mask"], [0] * (1 + 2 * len(VIDEO_REGION)) + [1, 1, 1]
+        )
+
+        # User text made of timestamp tokens between two wrapperless video slots stays outside both regions.
+        between_text_payload = {
+            **cosmos_payload,
+            "unexpanded_input_ids": [
+                OPEN,
+                VIDEO,
+                CLOSE,
+                700,
+                701,
+                OPEN,
+                VIDEO,
+                CLOSE,
+                *self.REPLY,
+            ],
+            "unexpanded_loss_mask": [0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1],
+            "slots": [
+                {"kind": "video", "span": [0, 3], "rule": RULES["video"]},
+                {"kind": "video", "span": [5, 8], "rule": RULES["video"]},
+            ],
+        }
+        expanded_between = [*VIDEO_REGION, 700, 701, *VIDEO_REGION, *self.REPLY]
+        tensors, _ = _expand(between_text_payload, expanded_between)
+        self.assertEqual(
+            tensors["loss_mask"],
+            [0] * len(VIDEO_REGION) + [1, 1] + [0] * len(VIDEO_REGION) + [1, 1, 1],
+        )
+
 
 class TestMismatch(unittest.TestCase):
     PROMPT = [1, OPEN, VIDEO, CLOSE, 50, 51]
@@ -254,6 +354,37 @@ class TestMismatch(unittest.TestCase):
         payload = _payload([IMAGE, 5, IMAGE, 50, 51], [0, 0, 0, 1, 1], [("image", 0)])
         with self.assertRaisesRegex(ExpandMaskError, "2 media intervals"):
             _expand(payload, [IMAGE, IMAGE, 5, IMAGE, 50, 51])
+        leading = _payload([IMAGE, 5, IMAGE, 50, 51], [0, 0, 0, 1, 1], [("image", 2)])
+        with self.assertRaisesRegex(ExpandMaskError, "2 media intervals"):
+            _expand(leading, [IMAGE, 5, IMAGE, IMAGE, 50, 51])
+
+    def test_fewer_expanded_tokens_than_adjacent_bare_slots_is_rejected(self):
+        payload = _payload(
+            [IMAGE, IMAGE, 50, 51], [0, 0, 1, 1], [("image", 0), ("image", 1)]
+        )
+        with self.assertRaisesRegex(ExpandMaskError, "does not start"):
+            _expand(payload, [IMAGE, 50, 51])
+        bare_track = {
+            "placeholder_ids": [VIDEO, AUDIO],
+            "prefix": [],
+            "between": [],
+            "suffix": [],
+        }
+        two_tracks = {
+            **_payload(
+                [VIDEO, VIDEO, 50, 51], [0, 0, 1, 1], [("video", 0), ("video", 1)]
+            ),
+            "slots": [
+                {"kind": "video_with_audio", "span": [0, 1], "rule": bare_track},
+                {"kind": "video_with_audio", "span": [1, 2], "rule": bare_track},
+            ],
+        }
+        tensors, _ = _expand(two_tracks, [VIDEO, AUDIO, VIDEO, AUDIO, 50, 51])
+        self.assertEqual(tensors["loss_mask"], [0, 0, 0, 0, 1, 1])
+        with self.assertRaisesRegex(
+            ExpandMaskError, f"no placeholder IDs \\[{AUDIO}\\]"
+        ):
+            _expand(two_tracks, [VIDEO, AUDIO, VIDEO, VIDEO, 50, 51])
 
     def test_intervals_are_inclusive_and_must_not_overlap(self):
         items = [SimpleNamespace(offsets=[(4, 6)]), SimpleNamespace(offsets=[(0, 1)])]
@@ -262,6 +393,53 @@ class TestMismatch(unittest.TestCase):
             with self.subTest(offsets=offsets):
                 with self.assertRaises(ExpandMaskError):
                     read_media_runs([SimpleNamespace(offsets=offsets)])
+
+    def test_multi_slot_and_repeated_set_mismatches_stay_linear(self):
+        frames = []
+        for _ in range(120):
+            frames.extend([700, 701, OPEN, VIDEO, VIDEO, CLOSE])
+        tail_payload = {
+            **_payload([VIDEO, 50, 51], [0, 1, 1], [("video", 0)]),
+            "unexpanded_input_ids": [VIDEO] * 8 + [50, 51],
+            "unexpanded_loss_mask": [0] * 8 + [1, 1],
+            "slots": [
+                {"kind": "video", "span": [i, i + 1], "rule": RULES["video"]}
+                for i in range(8)
+            ],
+        }
+        with self.assertRaisesRegex(ExpandMaskError, "text differs"):
+            _expand(tail_payload, [*frames, 50, 99])
+
+        empty_tail = {
+            **tail_payload,
+            "unexpanded_input_ids": [1, 50, 51] + [VIDEO] * 8,
+            "unexpanded_loss_mask": [0, 1, 1] + [0] * 8,
+            "slots": [
+                {"kind": "video", "span": [3 + i, 4 + i], "rule": RULES["video"]}
+                for i in range(8)
+            ],
+        }
+        with self.assertRaisesRegex(ExpandMaskError, "the request accounts for"):
+            _expand(empty_tail, [1, 50, 51, *frames, 99])
+
+        repeated_sets = {
+            **_payload([IMAGE, 50, 51], [0, 1, 1], [("image", 0)]),
+            "slots": [
+                {
+                    "kind": "image",
+                    "span": [0, 1],
+                    "rule": {
+                        "placeholder_ids": [IMAGE],
+                        "prefix": [],
+                        "between": None,
+                        "suffix": [[700, 701]] * 4,
+                    },
+                }
+            ],
+            "max_length": 2000,
+        }
+        with self.assertRaisesRegex(ExpandMaskError, "text differs"):
+            _expand(repeated_sets, [IMAGE, *([700] * 800), 99, 51])
 
 
 class TestPayloadValidation(unittest.TestCase):
@@ -293,11 +471,100 @@ class TestPayloadValidation(unittest.TestCase):
                 **valid,
                 "slots": [{**slot, "rule": {**slot["rule"], "suffix": [None]}}],
             },
+            "rule ids mixed str and int": {
+                **valid,
+                "slots": [
+                    {**slot, "rule": {**slot["rule"], "placeholder_ids": ["900", 901]}}
+                ],
+            },
+            "rule ids bool": {
+                **valid,
+                "slots": [
+                    {**slot, "rule": {**slot["rule"], "placeholder_ids": [True]}}
+                ],
+            },
+            "rule pattern empty set": {
+                **valid,
+                "slots": [{**slot, "rule": {**slot["rule"], "prefix": [[]]}}],
+            },
+            "rule pattern set with str": {
+                **valid,
+                "slots": [{**slot, "rule": {**slot["rule"], "prefix": [["700"]]}}],
+            },
+            "rule pattern string": {
+                **valid,
+                "slots": [{**slot, "rule": {**slot["rule"], "prefix": "12"}}],
+            },
+            "mask non-binary": {**valid, "unexpanded_loss_mask": [0, -1, 2]},
+            "mask bool": {**valid, "unexpanded_loss_mask": [False, True, True]},
+            "ids int64 overflow": {**valid, "unexpanded_input_ids": [1 << 63, 50, 51]},
+            "max_length zero": {**valid, "max_length": 0},
+            "min_loss_tokens negative": {**valid, "min_loss_tokens": -1},
+            "min_anchor negative": {**valid, "min_anchor": -1},
+            "kind empty": {**valid, "slots": [{**slot, "kind": ""}]},
+            "span string": {**valid, "slots": [{**slot, "span": "01"}]},
+            "feature value None": {
+                **valid,
+                "features": {"input_ids": None, "loss_mask": "loss_mask"},
+            },
         }
         for name, payload in malformed.items():
             with self.subTest(name):
                 with self.assertRaises(ExpandMaskError):
                     _expand(payload, [IMAGE, 50, 51])
+
+    def test_build_passthrough_validates_direct_caller_inputs(self):
+        valid_kwargs = {
+            "input_ids": [1, 50, 51],
+            "loss_mask": [0, 1, 1],
+            "max_length": 8,
+            "min_loss_tokens": 1,
+            "min_anchor": 0,
+            "anchor_span": 2,
+            "features": {
+                "input_ids": "ids",
+                "loss_mask": "mask",
+                "attention_mask": "attn",
+            },
+        }
+        passthrough, counts = build_passthrough(**valid_kwargs)
+        self.assertEqual(
+            {item["name"]: item["data"] for item in passthrough},
+            {"ids": [1, 50, 51], "mask": [0, 1, 1], "attn": [1, 1, 1]},
+        )
+        self.assertEqual(counts, {"num_tokens": 3, "valid_anchor_count": 1})
+
+        malformed = {
+            "mask length": {**valid_kwargs, "loss_mask": [0, 1]},
+            "mask non-binary": {**valid_kwargs, "loss_mask": [0, 2, 1]},
+            "mask bool": {**valid_kwargs, "loss_mask": [False, True, True]},
+            "ids bool": {**valid_kwargs, "input_ids": [True, 50, 51]},
+            "ids int64 overflow": {**valid_kwargs, "input_ids": [1 << 63, 50, 51]},
+            "max_length zero": {**valid_kwargs, "max_length": 0},
+            "min_loss_tokens negative": {**valid_kwargs, "min_loss_tokens": -1},
+            "min_anchor negative": {**valid_kwargs, "min_anchor": -1},
+            "anchor_span zero": {**valid_kwargs, "anchor_span": 0},
+            "missing required feature": {
+                **valid_kwargs,
+                "features": {"input_ids": "ids"},
+            },
+            "unknown feature": {
+                **valid_kwargs,
+                "features": {
+                    "input_ids": "ids",
+                    "loss_mask": "mask",
+                    "extra": "extra",
+                },
+            },
+            "empty feature value": {
+                **valid_kwargs,
+                "features": {"input_ids": "", "loss_mask": "mask"},
+            },
+        }
+        for name, kwargs in malformed.items():
+            with self.subTest(name):
+                with self.assertRaises(ExpandMaskError):
+                    build_passthrough(**kwargs)
 
 
 class TestEligibility(unittest.TestCase):
