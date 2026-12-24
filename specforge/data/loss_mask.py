@@ -21,7 +21,7 @@ def _unwrap_1d(loss_mask: Any) -> Sequence[Any]:
         if len(values) != 1:
             raise ValueError("expected one loss-mask row")
         values = values[0]
-    if values and _is_sequence(values[0]):
+    if any(_is_sequence(item) for item in values):
         raise ValueError("expected a 1D or batch-1 2D loss mask")
     return values
 
@@ -29,13 +29,7 @@ def _unwrap_1d(loss_mask: Any) -> Sequence[Any]:
 def normalize_loss_mask_1d(loss_mask: Any) -> list[int]:
     """Unwrap one loss mask (1D or batch-1 2D) to a 1D list of ints."""
 
-    values = _unwrap_1d(loss_mask)
-    normalized: list[int] = []
-    for item in values:
-        if _is_sequence(item):
-            raise ValueError("expected a 1D or batch-1 2D loss mask")
-        normalized.append(int(item))
-    return normalized
+    return [int(item) for item in _unwrap_1d(loss_mask)]
 
 
 def has_consecutive_supervised_tokens(loss_mask: Any) -> bool:
