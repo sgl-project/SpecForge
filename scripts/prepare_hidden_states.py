@@ -317,6 +317,7 @@ def resolve_offline_capture_plan(
 ) -> OfflineCapturePlan:
     """Resolve capture layers and output keys through training composition."""
 
+    backend = getattr(args, "capture_backend", "sglang")
     if getattr(args, "config", None):
         from specforge.config.schema import load_config
 
@@ -326,7 +327,9 @@ def resolve_offline_capture_plan(
             update={"hidden_states_path": args.output_path or "__offline_capture__"}
         )
         resolved = resolve_offline_capture(
-            cfg.model_copy(update={"data": data}), target_config=target_config
+            cfg.model_copy(update={"data": data}),
+            target_config=target_config,
+            backend=backend,
         )
         return OfflineCapturePlan(
             strategy=resolved.run.algorithm.name,
@@ -350,7 +353,9 @@ def resolve_offline_capture_plan(
         draft=getattr(args, "draft", None),
         training={"attention_backend": "eager"},
     )
-    resolved = resolve_offline_capture(cfg, target_config=target_config)
+    resolved = resolve_offline_capture(
+        cfg, target_config=target_config, backend=backend
+    )
     return OfflineCapturePlan(
         strategy=resolved.run.algorithm.name,
         draft_config=resolved.draft_config,

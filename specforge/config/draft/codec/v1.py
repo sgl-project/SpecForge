@@ -19,7 +19,7 @@ from .nodes import (
     fill_absent_component_defaults,
     fill_absent_node_defaults,
 )
-from .target import resolve_target_logits, validate_target
+from .target import resolve_bound_head, validate_target
 
 # Canonical v1 is provisional until the format cutover (design step 6).
 SCHEMA_VERSION = 1
@@ -328,7 +328,13 @@ def parse_draft(payload: Mapping, *, target_config: Mapping | None) -> DraftConf
         and "lm_head" in bindings
         and "target_logit_transform" not in values
     ):
+        architectures = values.get("architectures")
+        architecture = (
+            architectures[0]
+            if isinstance(architectures, (list, tuple)) and architectures
+            else None
+        )
         values["target_logit_transform"] = encode_component(
-            "logits", resolve_target_logits(target_config)
+            "logits", resolve_bound_head(target_config, architecture)
         )
     return decode_config(values, target_config=target_config)

@@ -64,6 +64,7 @@ def resolve_offline_capture(
     cfg: Config,
     *,
     target_config=None,
+    backend: str = "sglang",
     registry: AlgorithmRegistry | None = None,
 ) -> ResolvedOfflineCapture:
     """Resolve the local producer through the same typed composition root.
@@ -90,7 +91,9 @@ def resolve_offline_capture(
     model_provider = resolved.algorithm.providers.model
     draft_config = resolve_draft_config(resolved.config)
     layers = tuple(
-        model_provider.resolve_capture_layers(cfg, draft_config, target_config)
+        model_provider.resolve_capture_layers(
+            cfg, draft_config, target_config, backend=backend
+        )
     )
     if (
         not layers
