@@ -460,15 +460,40 @@ class OneStageShardedTokenizationTest(unittest.TestCase):
             self.assertIn("Current date: 2020-01-01.", last_decoded)
             self.assertIn("Knowledge cutoff: 2019-12-31.", last_decoded)
 
+    def test_tokenizer_payload_cleanup_on_error(self):
+        from specforge.data.preprocessing import _bind_worker_tokenizer
+
+        with (
+            self.assertRaisesRegex(RuntimeError, "read failed"),
+            _bind_worker_tokenizer(
+                _make_word_tokenizer(), slot_key="cleanup", needs_spawn_file=True
+            ) as payload_path,
+        ):
+            self.assertTrue(Path(payload_path).is_file())
+            raise RuntimeError("read failed")
+        self.assertFalse(Path(payload_path).exists())
+
+    def test_forkserver_repeated_cold_builds(self):
+        import multiprocess
+
+        if "forkserver" not in multiprocess.get_all_start_methods():
+            self.skipTest("forkserver is unavailable")
+        self._check_worker_tokenizer("forkserver")
+
     def test_spawn_multiprocessing_tokenizes_and_reuses_cache_across_num_proc(self):
+        self._check_worker_tokenizer("spawn")
+
+    def _check_worker_tokenizer(self, start_method):
+        # Keep one forkserver alive across builds, isolated from the test runner.
         script = """
 import json
+import sys
 import tempfile
 from pathlib import Path
 from unittest import mock
 import multiprocess
 
-multiprocess.set_start_method("spawn", force=True)
+multiprocess.set_start_method(sys.argv[1], force=True)
 
 from specforge.data.cache import data_file_fingerprint, tokenized_dataset_cache_key
 from specforge.data.preprocessing import (
@@ -511,39 +536,42 @@ with tempfile.TemporaryDirectory() as root:
         tokenizer=tokenizer,
         max_length=32,
     )
-    cold = build_eagle3_dataset_from_jsonl(
-        data_path,
-        tokenizer=tokenizer,
-        chat_template="qwen",
-        max_length=32,
-        shuffle_seed=None,
-        num_proc=2,
-        cache_dir=cache_dir,
-        cache_key=cache_key,
-    )
-    assert len(cold) == len(rows)
-
-    with (
-        mock.patch(
-            "specforge.data.preprocessing.iter_json_shard_records",
-            side_effect=AssertionError("expected warm cache hit under spawn"),
-        ),
-        mock.patch.object(
-            dill,
-            "dump",
-            side_effect=AssertionError("dill.dump must not run on warm spawn cache hit"),
-        ),
-    ):
-        warm = build_eagle3_dataset_from_jsonl(
+    def build(key, workers=2):
+        return build_eagle3_dataset_from_jsonl(
             data_path,
             tokenizer=tokenizer,
             chat_template="qwen",
             max_length=32,
             shuffle_seed=None,
-            num_proc=2,
-            cache_dir=cache_dir,
-            cache_key=cache_key,
+            num_proc=workers,
+            cache_dir=cache_dir if key else None,
+            cache_key=key,
         )
+
+    with mock.patch.object(dill, "dump", wraps=dill.dump) as dump:
+        if sys.argv[1] == "forkserver":
+            # Reuse a slot after its file was removed, then switch cache keys.
+            for key in (None, None, "other"):
+                assert len(build(key)) == len(rows)
+            assert dump.call_count == 3
+            dump.reset_mock()
+        cold = build(cache_key)
+        assert len(cold) == len(rows)
+        dump.assert_called_once()
+
+    with (
+        mock.patch(
+            "specforge.data.preprocessing.iter_json_shard_records",
+            side_effect=AssertionError("expected warm cache hit"),
+        ),
+        mock.patch.object(
+            dill,
+            "dump",
+            side_effect=AssertionError("dill.dump must not run on warm cache hit"),
+        ),
+    ):
+        assert len(build(cache_key, workers=1)) == len(cold)
+        warm = build(cache_key)
     assert len(warm) == len(cold)
     for i in range(len(cold)):
         assert warm[i]["input_ids"].tolist() == cold[i]["input_ids"].tolist()
@@ -551,7 +579,10 @@ with tempfile.TemporaryDirectory() as root:
 """
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
         subprocess.run(
-            [sys.executable, "-c", script], cwd=str(REPO_ROOT), env=env, check=True
+            [sys.executable, "-c", script, start_method],
+            cwd=str(REPO_ROOT),
+            env=env,
+            check=True,
         )
 
     def test_preformatted_jsonl_matches_in_memory_and_validates_text_column(self):

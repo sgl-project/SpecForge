@@ -300,7 +300,6 @@ class _TokenizerSlotEntry:
 _FORK_TOKENIZER_STORE: Dict[str, Any] = {}
 _TOKENIZER_SLOT_REGISTRY: Dict[str, _TokenizerSlotEntry] = {}
 _TOKENIZER_BIND_LOCK = threading.Lock()
-_SPAWN_TOKENIZER_ENV_PREFIX = "SPECFORGE_WORKER_TOKENIZER_"
 
 
 def _uses_fork_multiprocessing() -> bool:
@@ -339,13 +338,10 @@ def _bind_worker_tokenizer(
     On ``fork`` (or single-process execution), workers read the live instance directly
     from ``_FORK_TOKENIZER_STORE`` via copy-on-write memory. On ``spawn`` / ``forkserver``
     cold misses with ``effective_num_proc > 1``, the tokenizer is serialized once to a
-    temporary file referenced via environment variable so ``gen_kwargs`` always carries
-    only the deterministic ``slot_key`` string—preserving identical cache fingerprints
-    across ``num_proc`` values and start methods while skipping ``dill.dump`` on warm
-    cache hits. Reference counting under ``_TOKENIZER_BIND_LOCK`` keeps concurrent
-    in-process callers sharing ``slot_key`` thread-safe.
+    temporary file. Yield its path for dispatch to workers, since a persistent
+    forkserver does not inherit later changes to the parent environment.
+    Reference counting keeps the file alive across concurrent callers.
     """
-    env_key = f"{_SPAWN_TOKENIZER_ENV_PREFIX}{slot_key}"
     with _TOKENIZER_BIND_LOCK:
         entry = _TOKENIZER_SLOT_REGISTRY.get(slot_key)
         if entry is None:
@@ -368,7 +364,6 @@ def _bind_worker_tokenizer(
                         os.unlink(payload_path)
                     raise
                 entry.payload_path = payload_path
-                os.environ[env_key] = payload_path
         except BaseException:
             entry.refcount -= 1
             if entry.refcount == 0:
@@ -377,14 +372,13 @@ def _bind_worker_tokenizer(
             raise
 
     try:
-        yield slot_key
+        yield entry.payload_path if needs_spawn_file else None
     finally:
         with _TOKENIZER_BIND_LOCK:
             entry.refcount -= 1
             if entry.refcount == 0:
                 _TOKENIZER_SLOT_REGISTRY.pop(slot_key, None)
                 _FORK_TOKENIZER_STORE.pop(slot_key, None)
-                os.environ.pop(env_key, None)
                 if entry.payload_path is not None and os.path.exists(
                     entry.payload_path
                 ):
@@ -401,6 +395,7 @@ def _tokenize_json_shards_generator(
     minimum_valid_tokens: Optional[int],
     loss_mask_filter: Optional[Callable[[Sequence[int]], bool]],
     cache_key: Optional[str],
+    payload_path: str | None = None,
 ):
     del cache_key
     store = sys.modules[__name__].__dict__["_FORK_TOKENIZER_STORE"]
@@ -408,7 +403,8 @@ def _tokenize_json_shards_generator(
     if tokenizer is None:
         import dill
 
-        payload_path = os.environ[f"{_SPAWN_TOKENIZER_ENV_PREFIX}{tokenizer_slot}"]
+        if payload_path is None:
+            raise RuntimeError(f"Missing tokenizer payload for slot {tokenizer_slot}")
         with open(payload_path, "rb") as handle:
             tokenizer = dill.load(handle)
         store[tokenizer_slot] = tokenizer
@@ -573,13 +569,17 @@ def build_eagle3_dataset_from_jsonl(
             and effective_num_proc > 1
             and not _uses_fork_multiprocessing()
         )
-        stack.enter_context(
+        payload_path = stack.enter_context(
             _bind_worker_tokenizer(
                 tokenizer,
                 slot_key=tokenizer_slot,
                 needs_spawn_file=needs_spawn_file,
             )
         )
+        if payload_path is not None:
+            # The stream fingerprints gen_kwargs at construction. Add the
+            # per-build path only after that, before dispatching the shards.
+            gen_kwargs["payload_path"] = payload_path
         dataset = stream.read()
         if shuffle_seed is not None and len(dataset) > 1:
             dataset = dataset.shuffle(
