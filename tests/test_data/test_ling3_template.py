@@ -34,6 +34,7 @@ class TestLing3TemplateRegistration(unittest.TestCase):
         self.assertEqual(t.user_header, "<role>HUMAN</role>")
         self.assertEqual(t.end_of_turn_token, "<|role_end|>")
         self.assertEqual(t.parser_type, "thinking")
+        self.assertEqual(t.assistant_pattern_type, "think_prefix")
         self.assertFalse(t.enable_thinking)
 
     def test_thinking_header_stops_at_the_opening_tag(self):
@@ -42,6 +43,7 @@ class TestLing3TemplateRegistration(unittest.TestCase):
         # Reasoning is supervised, so only the opening tag is excluded.
         self.assertEqual(t.assistant_header, "<role>ASSISTANT</role>\n<think>")
         self.assertEqual(t.parser_type, "thinking")
+        self.assertEqual(t.assistant_pattern_type, "think_prefix")
         self.assertTrue(t.enable_thinking)
 
     def test_ling_3_0_does_not_reuse_the_ling_2_0_entry(self):
@@ -60,12 +62,13 @@ class TestLing3LossMask(unittest.TestCase):
             MODEL_PATH, trust_remote_code=True
         )
 
-    def _spans(self, template_name, conversation):
+    def _spans(self, template_name, conversation, train_only_last_turn=False):
         results = preprocess_conversations(
             tokenizer=self.tokenizer,
             conversations=[conversation],
             chat_template=TEMPLATE_REGISTRY.get(template_name),
             max_length=512,
+            train_only_last_turn=train_only_last_turn,
         )
         return _loss_spans(
             self.tokenizer,
@@ -110,6 +113,42 @@ class TestLing3LossMask(unittest.TestCase):
             },
         ]
         self.assertEqual(self._spans("ling-3.0", conversation), [])
+
+    def test_thinking_template_skips_empty_think_turns(self):
+        for assistant_msg in (
+            {"role": "assistant", "content": "It is 4."},
+            {"role": "assistant", "reasoning_content": "  ", "content": "It is 4."},
+            {"role": "assistant", "content": "<think> \n </think>It is 4."},
+        ):
+            with self.subTest(assistant_msg=assistant_msg):
+                conversation = [
+                    {"role": "user", "content": "What is 2+2?"},
+                    assistant_msg,
+                ]
+                self.assertEqual(self._spans("ling-3.0-thinking", conversation), [])
+                self.assertEqual(
+                    self._spans("ling-3.0", conversation), ["It is 4.<|role_end|>"]
+                )
+
+    def test_train_only_last_turn_never_falls_back_to_earlier_mode(self):
+        user = {"role": "user", "content": "Question"}
+        plain = {"role": "assistant", "content": "Plain"}
+        thinking = {
+            "role": "assistant",
+            "reasoning_content": "why",
+            "content": "Answer",
+        }
+        for template, first, last, expected in (
+            ("ling-3.0", plain, thinking, "Plain<|role_end|>"),
+            ("ling-3.0-thinking", thinking, plain, "why</think>Answer<|role_end|>"),
+        ):
+            with self.subTest(template=template):
+                conversation = [user, first, user, last]
+                self.assertEqual(self._spans(template, conversation), [expected])
+                self.assertEqual(
+                    self._spans(template, conversation, train_only_last_turn=True),
+                    [],
+                )
 
     def test_thinking_flag_is_passed_explicitly(self):
         # The Bailing V3 template defaults its thinking option to on, so the

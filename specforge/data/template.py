@@ -339,6 +339,7 @@ TEMPLATE_REGISTRY.register(
         system_prompt=None,
         end_of_turn_token="<|role_end|>",
         parser_type="thinking",
+        assistant_pattern_type="think_prefix",
         enable_thinking=False,
     ),
 )
@@ -354,6 +355,7 @@ TEMPLATE_REGISTRY.register(
         system_prompt=None,
         end_of_turn_token="<|role_end|>",
         parser_type="thinking",
+        assistant_pattern_type="think_prefix",
         enable_thinking=True,
     ),
 )
