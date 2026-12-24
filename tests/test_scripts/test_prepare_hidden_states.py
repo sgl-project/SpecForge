@@ -36,7 +36,54 @@ class PrepareHiddenStatesCaptureLayersTest(unittest.TestCase):
         with mock.patch("sys.argv", argv + ["--draft", preset]):
             args = parse_args()
         self.assertEqual(args.draft, preset)
+        self.assertEqual((args.chat_template, args.max_length), ("llama3", 2048))
+        self.assertFalse(args.is_preformatted)
+        self.assertFalse(args.train_only_last_turn)
+        self.assertEqual(args.build_dataset_num_proc, 8)
         self.assertFalse(hasattr(args, "strategy"))
+
+    def test_preprocessing_defaults_and_explicit_overrides(self):
+        import yaml
+
+        recipe = REPO_ROOT / "examples/configs/offline/colocated/qwen3-8b-dflash.yaml"
+        config = yaml.safe_load(recipe.read_text())
+        config["data"].update(
+            is_preformatted=True, train_only_last_turn=True, build_dataset_num_proc=2
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run.yaml"
+            path.write_text(yaml.safe_dump(config))
+            argv = [
+                "prepare_hidden_states.py",
+                "-c",
+                str(path),
+                "--server-urls",
+                "http://localhost:30000",
+                "--data-path",
+                "data.jsonl",
+            ]
+            with mock.patch("sys.argv", argv):
+                args = parse_args()
+            self.assertEqual((args.chat_template, args.max_length), ("qwen", 3072))
+            self.assertTrue(args.is_preformatted)
+            self.assertTrue(args.train_only_last_turn)
+            self.assertEqual(args.build_dataset_num_proc, 2)
+            overrides = [
+                "--chat-template",
+                "llama3",
+                "--max-length",
+                "2048",
+                "--no-is-preformatted",
+                "--no-train-only-last-turn",
+                "--build-dataset-num-proc",
+                "1",
+            ]
+            with mock.patch("sys.argv", argv + overrides):
+                args = parse_args()
+            self.assertEqual((args.chat_template, args.max_length), ("llama3", 2048))
+            self.assertFalse(args.is_preformatted)
+            self.assertFalse(args.train_only_last_turn)
+            self.assertEqual(args.build_dataset_num_proc, 1)
 
     def test_strategy_capture_plans_use_draft_owned_layers_and_schemas(self):
         expected = {
@@ -404,6 +451,8 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
         num_samples=None,
         loss_mask_filter=None,
         tokenizer=None,
+        train_only_last_turn=False,
+        return_masks=False,
     ):
         from contextlib import nullcontext
 
@@ -423,6 +472,7 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             trust_remote_code=False,
             chat_template="qwen",
             max_length=512,
+            train_only_last_turn=train_only_last_turn,
             is_preformatted=False,
             batch_size=1,
             num_workers=0,
@@ -437,6 +487,7 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             capture_method="dflash" if loss_mask_filter is not None else "eagle3",
             capture_layers=(1,),
             loss_mask_filter=loss_mask_filter,
+            minimum_loss_tokens=1,
             layout=None,
         )
         captured = []
@@ -472,7 +523,69 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             mock.patch.dict("os.environ", {"WORLD_SIZE": "1"}),
         ):
             script.main()
+        if return_masks:
+            return [row["loss_mask"].flatten().tolist() for row in captured]
         return [row["input_ids"].flatten().tolist() for row in captured]
+
+    def test_last_turn_changes_masks_even_with_a_warm_cache(self):
+        import json
+
+        tok = self._tokenizer(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+            "{{ m.content }}<|im_end|>\n{% endfor %}"
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            messages = [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "content": "answer one"},
+                {"role": "user", "content": "Q2"},
+                {"role": "assistant", "content": "answer two"},
+            ]
+            path.write_text(json.dumps({"conversations": messages}) + "\n")
+            masks = [
+                self._run_main_capture(
+                    root,
+                    str(path),
+                    tokenizer=tok,
+                    train_only_last_turn=last,
+                    return_masks=True,
+                )[0]
+                for last in (False, True, False)
+            ]
+            self.assertEqual(masks[0], masks[2])
+            self.assertGreater(sum(masks[1]), 0)
+            self.assertEqual(sum(masks[0]), 2 * sum(masks[1]))
+            final_start = masks[1].index(1)
+            self.assertEqual(masks[0][final_start:], masks[1][final_start:])
+
+    def test_skip_truncated_last_answer_before_sample_limit(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            rows = [
+                {
+                    "conversations": [
+                        {"role": "user", "content": "Q"},
+                        {"role": "assistant", "content": "first"},
+                        {"role": "user", "content": question},
+                        {"role": "assistant", "content": "last"},
+                    ]
+                }
+                for question in ("x" * 600, "short")
+            ]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            masks = self._run_main_capture(
+                root,
+                str(path),
+                num_samples=1,
+                train_only_last_turn=True,
+                return_masks=True,
+            )
+            self.assertEqual(len(masks), 1)
+            self.assertGreater(sum(masks[0]), 0)
+            self.assertLess(len(masks[0]), 512)
 
     def test_rewritten_data_file_is_reloaded_and_retokenized(self):
         import json
