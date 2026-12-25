@@ -98,6 +98,37 @@ class E2ETVTest(unittest.TestCase):
         (dpal_la_grad,) = torch.autograd.grad(dpal_la.loss, logits)
         torch.testing.assert_close(dpal_la_grad, direct_grad)
 
+    def test_chain_credit_matches_serial_recurrence(self):
+        torch.manual_seed(41)
+        for size in (1, 3, 8, 17, 65):
+            with self.subTest(size=size):
+                probability = torch.rand(size, 4, dtype=torch.float64).T
+                probability[0, 1::4] = 0
+                probability[1] = 1e-8
+                mask = torch.rand_like(probability) > 0.25
+                mask[2] = False
+                smooth = probability.masked_fill(~mask, 1)
+                current = torch.zeros_like(smooth[:, 0])
+                values = torch.empty_like(smooth)
+                prefix = torch.ones_like(smooth)
+                for j in reversed(range(size)):
+                    values[:, j] = mask[:, j] + current
+                    current = smooth[:, j] * values[:, j]
+                for j in range(1, size):
+                    prefix[:, j] = prefix[:, j - 1] * smooth[:, j - 1]
+                torch.testing.assert_close(
+                    e2e_tv_weights(probability, mask), prefix * values
+                )
+                torch.testing.assert_close(
+                    dpace_weights(
+                        probability,
+                        mask,
+                        alpha=0.0,
+                        mode="dpace-continuation-value-only",
+                    ),
+                    values.masked_fill((smooth == 0).cumsum(-1) > 0, 0),
+                )
+
     def test_zero_acceptance_slot_remains_exact_and_finite(self):
         # Slot 0 has zero overlap; slots 1 and 2 have positive overlap.
         probs = torch.tensor([[0.0, 0.8, 0.5], [0.2, 0.9, 0.9]])

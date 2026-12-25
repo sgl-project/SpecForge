@@ -23,6 +23,22 @@ def _smooth_probabilities(
     return torch.where(mask > 0, smooth, torch.ones_like(smooth))
 
 
+def _continuation_values(smooth: torch.Tensor, reward: torch.Tensor) -> torch.Tensor:
+    """Evaluate V[j] = reward[j] + smooth[j+1] * V[j+1] for all slots."""
+    # Double the window each round. The transition across the next window
+    # excludes the current slot, so this works even for zero acceptance.
+    values = reward
+    transition = smooth[..., 1:]
+    width = 1
+    while width < smooth.shape[-1]:
+        joined = torch.addcmul(values[..., :-width], transition, values[..., width:])
+        values = torch.cat((joined, values[..., -width:]), dim=-1)
+        if 2 * width < smooth.shape[-1]:
+            transition = transition[..., :-width] * transition[..., width:]
+        width *= 2
+    return values
+
+
 @torch.no_grad()
 def dpace_weights(
     target_probability: torch.Tensor,
@@ -49,14 +65,8 @@ def dpace_weights(
     if mode == "dpace-continuation-value-only":
         # Cancel the prefix analytically before computing the suffix value.
         # This avoids dividing by an accumulated probability that underflowed.
-        values = torch.empty_like(
-            smooth, dtype=torch.promote_types(smooth.dtype, mask.dtype)
-        )
-        future = values.new_zeros(values.shape[:-1])
-        for position in reversed(range(smooth.shape[-1])):
-            value = mask[..., position] + future
-            values[..., position] = value
-            future = smooth[..., position] * value
+        reward = mask.to(torch.promote_types(smooth.dtype, mask.dtype))
+        values = _continuation_values(smooth, reward)
         return values.masked_fill((smooth == 0).cumsum(-1) > 0, 0)
     prefix = torch.cumprod(smooth, dim=-1)
 
@@ -111,18 +121,4 @@ def e2e_tv_weights(
         dim=-1,
     )
 
-    # Backward recurrence for expected accepted tokens strictly after slot j:
-    #   S[K - 1] = 0
-    #   S[j]     = smooth[j + 1] * (active[j + 1] + S[j + 1])
-    # A flip+cumsum form (as in dpace_weights) would require dividing suffix[j]
-    # by smooth[j], which produces 0/0 NaNs when a_j == 0. Iterating over chain
-    # length K (typically 3-16 draft slots) is exact, division-free, and cheap.
-    post_expected = torch.zeros_like(smooth)
-    k = smooth.shape[-1]
-    if k > 1:
-        running = torch.zeros_like(smooth[..., 0])
-        for j in range(k - 2, -1, -1):
-            running = smooth[..., j + 1] * (active[..., j + 1] + running)
-            post_expected[..., j] = running
-
-    return exclusive_prefix * (active + post_expected)
+    return exclusive_prefix * _continuation_values(smooth, active)
