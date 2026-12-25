@@ -302,13 +302,15 @@ class ModelConfig(StrictConfigModel):
     use_fused_conv: Optional[bool] = None
     #: Triton kernel fusing head-wise RMSNorm, full-head non-interleaved RoPE,
     #: and layout transpose in GQA/MHA attention. On by default: ``None`` (auto)
-    #: uses it on CUDA/ROCm FP16/BF16 attentions that support it; ``true`` fails
+    #: uses it on CUDA/ROCm/NPU FP16/BF16 attentions that support it; ``true`` fails
     #: when unsupported; ``false`` keeps the eager path. It differs from eager
     #: at rounding level (about one bf16 ULP); set ``false`` for main's exact
     #: numerics. On resume, unset follows the checkpoint.
     use_fused_qknorm_rope: Optional[bool] = None
-    #: Enable Triton RMSNorm and residual Add+RMSNorm independently of Liger.
-    use_fused_rmsnorm: bool = False
+    #: Auto-select Triton weighted RMSNorm and residual Add+RMSNorm on supported
+    #: devices. True requires support, False disables fusion, and None follows
+    #: the saved choice on resume.
+    use_fused_rmsnorm: Optional[bool] = None
     #: Split block attention into a context-only FlexAttention pass and a
     #: Triton intra-block merge. On by default: ``None`` (auto) uses it when
     #: ``training.attention_backend`` is ``flex_attention``, ``flex_flash`` or

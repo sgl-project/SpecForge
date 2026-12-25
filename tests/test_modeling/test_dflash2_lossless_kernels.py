@@ -5,7 +5,7 @@ import math
 import unittest
 from dataclasses import replace
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -34,8 +34,10 @@ from specforge.modeling.draft.layers.inputs import LayerInputs
 from specforge.modeling.draft.layers.kernels import (
     configure_kernels,
     fused_qknorm_rope_enabled,
+    fused_rmsnorm_enabled,
 )
 from specforge.modeling.draft.layers.mlp.dense import DenseFFN
+from specforge.modeling.draft.layers.norm.rms import RMSNorm
 from specforge.modeling.draft.layers.residual import StandardResidualConnection
 from specforge.modeling.draft.layers.rope import apply_rotary
 from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
@@ -519,9 +521,18 @@ def _triton_device():
 @unittest.skipUnless(_triton_device() is not None, "CUDA or NPU required")
 class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
     def test_fused_qknorm_rope_matches_eager(self):
+        self._check_qknorm_rope(_triton_device(), 8)
+
+    @unittest.skipUnless(
+        getattr(torch, "npu", None) and torch.npu.is_available(), "NPU required"
+    )
+    def test_npu_partial_head_tile(self):
+        # At D=128 each tile holds 32 heads. The second tile has one live head.
+        self._check_qknorm_rope("npu", 33)
+
+    def _check_qknorm_rope(self, device, heads):
         from specforge.modeling.draft.layers.kernels_triton import fused_qknorm_rope
 
-        device = _triton_device()
         torch.manual_seed(31)
         for dtype in (torch.bfloat16, torch.float16):
             for weight_offset in (0.0, 1.0):
@@ -529,7 +540,7 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
                     with self.subTest(
                         dtype=dtype, offset=weight_offset, rope_batch=rope_batch
                     ):
-                        batch, seq_len, heads, head_dim = 2, 64, 8, 128
+                        batch, seq_len, head_dim = 2, 64, 128
                         x = torch.randn(
                             batch,
                             seq_len,
@@ -598,23 +609,51 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
         torch.testing.assert_close(dx, reference_dx, atol=1e-6, rtol=0)
 
     def test_fused_rmsnorm_and_add_rmsnorm_match_eager(self):
+        self._check_norms(_triton_device(), 384)
+
+    @unittest.skipUnless(
+        getattr(torch, "npu", None) and torch.npu.is_available(), "NPU required"
+    )
+    def test_npu_wide_norms(self):
+        for width in (5120, 8192):
+            with self.subTest(width=width):
+                self._check_norms("npu", width)
+
+    @unittest.skipUnless(
+        getattr(torch, "npu", None) and torch.npu.is_available(), "NPU required"
+    )
+    def test_npu_norms_reject_width_above_limit(self):
         from specforge.modeling.draft.layers.kernels_triton import (
             fused_add_rmsnorm,
             fused_rmsnorm,
         )
 
-        device = _triton_device()
+        x = torch.zeros(1, 8193, device="npu", dtype=torch.bfloat16)
+        w = torch.ones(8193, device="npu", dtype=torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "8192"):
+            fused_rmsnorm(x, w, 1e-6)
+        with self.assertRaisesRegex(ValueError, "8192"):
+            fused_add_rmsnorm(x, x.clone(), w, 1e-6)
+
+    def _check_norms(self, device, width):
+        from specforge.modeling.draft.layers.kernels_triton import (
+            fused_add_rmsnorm,
+            fused_rmsnorm,
+        )
+
         torch.manual_seed(37)
         for dtype in (torch.bfloat16, torch.float16):
             for weight_offset in (0.0, 1.0):
                 with self.subTest(dtype=dtype, offset=weight_offset):
                     x = torch.randn(
-                        2, 128, 384, device=device, dtype=dtype, requires_grad=True
+                        2, 128, width, device=device, dtype=dtype, requires_grad=True
                     )
                     r = torch.randn(
-                        2, 128, 384, device=device, dtype=dtype, requires_grad=True
+                        2, 128, width, device=device, dtype=dtype, requires_grad=True
                     )
-                    w = torch.randn(384, device=device, dtype=dtype, requires_grad=True)
+                    w = torch.randn(
+                        width, device=device, dtype=dtype, requires_grad=True
+                    )
                     eps = 1e-6
 
                     y = fused_rmsnorm(x, w, eps, weight_offset=weight_offset)
@@ -760,6 +799,52 @@ class TritonQKNormRoPEAndRMSNormTest(unittest.TestCase):
 
 
 class ConfigureQKNormRoPEValidationTest(unittest.TestCase):
+    def test_npu_backward_options(self):
+        from specforge.modeling.draft.layers.kernel_limits import (
+            next_power_of_2,
+            rmsnorm_backward_options,
+        )
+
+        self.assertEqual(rmsnorm_backward_options("npu", 4096), {})
+        self.assertEqual(rmsnorm_backward_options("cuda", 8192), {})
+        for width in (4097, 5120, 8192):
+            self.assertEqual(
+                rmsnorm_backward_options("npu", next_power_of_2(width)),
+                {"multibuffer": False},
+            )
+
+    def test_npu_auto_checks_backend_and_width(self):
+        device = Mock(type="npu")
+        norm = Mock(spec=RMSNorm)
+        norm.weight = SimpleNamespace(
+            device=device, dtype=torch.bfloat16, numel=Mock(return_value=8192)
+        )
+        attn = Mock(spec=GQAAttention)
+        attn.q_norm = attn.k_norm = norm
+        attn.config = SimpleNamespace(head_dim=128)
+        attn.supports_fused_qknorm_rope_config.return_value = True
+        model = SimpleNamespace(modules=lambda: iter((attn, norm)))
+        with patch("specforge.losses.fused.triton_available") as available:
+            available.return_value = False
+            configure_kernels(model)
+            available.assert_called_with(device)
+            self.assertFalse(attn.use_fused_qknorm_rope)
+            self.assertFalse(fused_rmsnorm_enabled(model))
+            for key in ("use_fused_qknorm_rope", "use_fused_rmsnorm"):
+                with self.assertRaisesRegex(ValueError, "Triton backend for npu"):
+                    configure_kernels(model, **{key: True})
+            available.return_value = True
+            configure_kernels(model)
+            self.assertTrue(attn.use_fused_qknorm_rope)
+            self.assertTrue(fused_rmsnorm_enabled(model))
+            configure_kernels(model, use_fused_rmsnorm=False)
+            self.assertFalse(fused_rmsnorm_enabled(model))
+            norm.weight.numel.return_value = 8193
+            configure_kernels(model)
+            self.assertFalse(fused_rmsnorm_enabled(model))
+            with self.assertRaisesRegex(ValueError, "width <= 8192"):
+                configure_kernels(model, use_fused_rmsnorm=True)
+
     def test_npu_1d_grid_chunking_respects_65535_limit(self):
         try:
             from specforge.modeling.draft.layers.kernels_triton import (

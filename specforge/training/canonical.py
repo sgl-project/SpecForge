@@ -568,6 +568,7 @@ def build_bundle(cfg, algorithm, topology):
     from specforge.modeling.draft.layers.kernels import (
         configure_kernels,
         fused_qknorm_rope_enabled,
+        fused_rmsnorm_enabled,
         liger_hidden_act,
     )
     from specforge.training.assembly import ModelBundle, _device
@@ -589,6 +590,7 @@ def build_bundle(cfg, algorithm, topology):
         )
     source = init.checkpoint if init else None
     use_fused_qknorm_rope = cfg.model.use_fused_qknorm_rope
+    use_fused_rmsnorm = cfg.model.use_fused_rmsnorm
     use_split_context_attention = cfg.model.use_split_context_attention
     if cfg.resume_path:
         from specforge.training.checkpoint import CheckpointManager
@@ -601,6 +603,8 @@ def build_bundle(cfg, algorithm, topology):
             use_fused_qknorm_rope = recorded.get(
                 "canonical_use_fused_qknorm_rope", False
             )
+        if use_fused_rmsnorm is None:
+            use_fused_rmsnorm = recorded.get("canonical_use_fused_rmsnorm", False)
         if use_split_context_attention is None:
             use_split_context_attention = recorded.get(
                 "canonical_use_split_context_attention", False
@@ -744,7 +748,7 @@ def build_bundle(cfg, algorithm, topology):
         use_liger=use_liger,
         use_fused_conv=cfg.model.use_fused_conv,
         use_fused_qknorm_rope=use_fused_qknorm_rope,
-        use_fused_rmsnorm=cfg.model.use_fused_rmsnorm,
+        use_fused_rmsnorm=use_fused_rmsnorm,
     )
     use_fused_qknorm_rope = fused_qknorm_rope_enabled(model)
     if cfg.model.fp8_backbone:
@@ -787,7 +791,7 @@ def build_bundle(cfg, algorithm, topology):
         "canonical_use_liger_kernel": use_liger,
         "canonical_use_fused_conv": use_fused_conv,
         "canonical_use_fused_qknorm_rope": use_fused_qknorm_rope,
-        "canonical_use_fused_rmsnorm": cfg.model.use_fused_rmsnorm,
+        "canonical_use_fused_rmsnorm": fused_rmsnorm_enabled(model),
         "canonical_use_split_context_attention": use_split_context_attention,
         "canonical_fp8_backbone": cfg.model.fp8_backbone,
         # A resume keeps drawing anchors as the run did: the host draw keys on

@@ -14,8 +14,10 @@ from torch.autograd.function import once_differentiable
 from .kernel_limits import (
     MAX_FUSED_HEAD_DIM,
     MAX_NORM_HIDDEN,
+    MAX_NORM_HIDDEN_NPU,
     MIN_FUSED_HEAD_DIM,
     next_power_of_2,
+    rmsnorm_backward_options,
     supports_fused_qknorm_rope_dim,
 )
 
@@ -33,9 +35,6 @@ _DEFAULT_NPU_VECTOR_CORES = 40
 # Cap each Ascend QK-Norm+RoPE 2D tile to 2048 half-dim elements (8 KB/tensor
 # in FP32) so forward and backward stay well inside the 192 KB Unified Buffer.
 _NPU_QKNORM_MAX_TILE_HALF_ELEMS = 2048
-# Ascend 910B3's 192 KB UB fits block_size <= 8192 (hidden_size <= 8192) when
-# multibuffer is disabled above 4096; wider norms exceed single-pass UB.
-MAX_NORM_HIDDEN_NPU = 8192
 
 
 def _npu_vector_core_count(device: torch.device) -> int:
@@ -901,11 +900,7 @@ class _FusedRMSNormFunction(torch.autograd.Function):
             (num_ctas, hidden_size), device=x2.device, dtype=torch.float32
         )
         block_size = next_power_of_2(hidden_size)
-        extra_kwargs = (
-            {"multibuffer": False}
-            if x2.device.type == "npu" and block_size > 4096
-            else {}
-        )
+        extra_kwargs = rmsnorm_backward_options(x2.device.type, block_size)
         _rmsnorm_bwd_persist_kernel[(num_ctas,)](
             x2,
             weight,
@@ -979,11 +974,7 @@ class _FusedAddRMSNormFunction(torch.autograd.Function):
             (num_ctas, hidden_size), device=h2.device, dtype=torch.float32
         )
         block_size = next_power_of_2(hidden_size)
-        extra_kwargs = (
-            {"multibuffer": False}
-            if h2.device.type == "npu" and block_size > 4096
-            else {}
-        )
+        extra_kwargs = rmsnorm_backward_options(h2.device.type, block_size)
         _add_rmsnorm_bwd_persist_kernel[(num_ctas,)](
             h2,
             weight,

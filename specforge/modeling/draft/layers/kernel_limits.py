@@ -3,7 +3,15 @@
 MIN_FUSED_HEAD_DIM = 16
 MAX_FUSED_HEAD_DIM = 256
 MAX_NORM_HIDDEN = 16384
+MAX_NORM_HIDDEN_NPU = 8192
 MAX_BLOCK_MERGE_SIZE = 32
+
+
+def rmsnorm_backward_options(device_type: str, block_size: int) -> dict:
+    """Wide Ascend reductions need a single buffer to fit in Unified Buffer."""
+    if device_type == "npu" and block_size > 4096:
+        return {"multibuffer": False}
+    return {}
 
 
 def next_power_of_2(value: int) -> int:
