@@ -270,6 +270,24 @@ RULES = (
         ),
     ),
     Rule(
+        "training reads captured tensors, never media; only assembly, which prepares "
+        "the prompts, binds media to them",
+        PROGRAM + ("specforge/training/**/*.py",),
+        (
+            "specforge.data.media",
+            "PIL",
+            "av",
+            "decord",
+            "librosa",
+            "qwen_vl_utils",
+            "soundfile",
+            "torchaudio",
+            "torchcodec",
+            "torchvision",
+        ),
+        outside=("specforge/training/assembly.py",),
+    ),
+    Rule(
         "only the trainer, which builds the runtime the run chose, imports a runtime "
         "package",
         ("specforge/**/*.py",),
