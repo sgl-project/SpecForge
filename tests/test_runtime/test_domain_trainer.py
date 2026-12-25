@@ -37,6 +37,7 @@ class DomainTrainerWiringTest(unittest.TestCase):
         topology=Topology(rank=3, world_size=8),
         store="STORE",
         runtime=None,
+        dataloader_num_workers=0,
     ):
         import specforge.training.trainer as tr
         from specforge.training.contracts import PartitionHints, ProgramSpec
@@ -171,6 +172,7 @@ class DomainTrainerWiringTest(unittest.TestCase):
                 on_fit_failure=on_fit_failure,
                 on_fit_finally=on_fit_finally,
                 topology=topology,
+                dataloader_num_workers=dataloader_num_workers,
             )
         return trainer, cap, dfc_calls, model
 
@@ -234,6 +236,30 @@ class DomainTrainerWiringTest(unittest.TestCase):
         ):
             _, captured, _, _ = self._build({"refs": list(range(6))}, store=store)
         self.assertEqual(captured["loader_kw"]["device"], "cpu")
+
+    def test_pin_memory_enables_npu_loader_path(self):
+        from specforge.distributed import Topology
+
+        npu_topology = Topology(
+            rank=0,
+            world_size=1,
+            local_rank=0,
+            device_type="npu",
+        )
+        _, captured, _, _ = self._build(
+            {"refs": list(range(6))},
+            topology=npu_topology,
+            dataloader_num_workers=2,
+        )
+        self.assertTrue(captured["loader_kw"]["pin_memory"])
+
+        cpu_topology = Topology()
+        _, captured, _, _ = self._build(
+            {"refs": list(range(6))},
+            topology=cpu_topology,
+            dataloader_num_workers=2,
+        )
+        self.assertFalse(captured["loader_kw"]["pin_memory"])
 
     def test_offline_wiring_matches_assemble_trainer(self):
         try:
