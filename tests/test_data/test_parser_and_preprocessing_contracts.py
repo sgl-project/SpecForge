@@ -28,6 +28,8 @@ from specforge.data.parse import (
 from specforge.data.preprocessing import (
     build_eagle3_dataset,
     generate_vocab_mapping_file,
+    get_or_build_vocab_mapping_from_counts,
+    get_reserved_token_ids,
     preprocess_conversations,
     process_token_dict_to_mappings,
 )
@@ -630,6 +632,83 @@ class VocabMappingTest(unittest.TestCase):
         self.assertEqual(
             (torch.arange(2, dtype=torch.long) + d2t_ranked).tolist(), [3, 7]
         )
+
+    def test_reserved_tokens_are_pinned_before_frequency_ranking(self):
+        counts = Counter({5: 100, 6: 90, 7: 80, 2: 1, 9: 2})
+        d2t, t2d = process_token_dict_to_mappings(
+            counts,
+            3,
+            10,
+            reserved_token_ids=[9, 1],
+        )
+        selected = torch.nonzero(t2d, as_tuple=False).squeeze(-1).tolist()
+        self.assertEqual(selected, [1, 5, 9])
+        self.assertEqual((torch.arange(3, dtype=torch.long) + d2t).tolist(), selected)
+
+        for bad in ([10], [-1], [True], [1, 2, 3, 4]):
+            with self.subTest(reserved=bad):
+                with self.assertRaises(ValueError):
+                    process_token_dict_to_mappings(
+                        counts,
+                        3,
+                        10,
+                        reserved_token_ids=bad,
+                    )
+
+    def test_get_reserved_token_ids_keeps_special_and_template_tokens(self):
+        tokenizer = _offline_hf_tokenizer(
+            chat_template="{{ '<tool_call>' }} {{ '<think>' }}"
+        )
+        tokenizer.add_tokens(["<tool_call>", "<think>", "<fim_prefix>"])
+        tokenizer.add_special_tokens({"additional_special_tokens": ["<|eom_id|>"]})
+        target_vocab_size = len(tokenizer) + 4
+        reserved = get_reserved_token_ids(tokenizer, target_vocab_size)
+        decoded = {tokenizer.decode([token_id]) for token_id in reserved}
+        self.assertIn("<tool_call>", decoded)
+        self.assertIn("<think>", decoded)
+        self.assertIn("<|eom_id|>", decoded)
+        self.assertNotIn("<fim_prefix>", decoded)
+
+    def test_cached_mapping_refreshes_when_reserved_tokens_are_missing(self):
+        dataset = {
+            "input_ids": [torch.tensor([0, 0, 0, 1, 2, 2, 2, 3])],
+            "loss_mask": [torch.tensor([1, 1, 1, 1, 1, 1, 1, 1])],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = generate_vocab_mapping_file(
+                dataset,
+                target_vocab_size=8,
+                draft_vocab_size=3,
+                cache_dir=directory,
+                cache_key="reserved",
+            )
+            stale = torch.load(path, weights_only=True)
+            self.assertFalse(bool(stale["t2d"][7]))
+
+            refreshed_path = generate_vocab_mapping_file(
+                dataset,
+                target_vocab_size=8,
+                draft_vocab_size=3,
+                cache_dir=directory,
+                cache_key="reserved",
+                reserved_token_ids=[7],
+            )
+            refreshed = torch.load(refreshed_path, weights_only=True)
+            self.assertTrue(bool(refreshed["t2d"][7]))
+
+            d2t, t2d = get_or_build_vocab_mapping_from_counts(
+                Counter({0: 5, 2: 4, 3: 3}),
+                target_vocab_size=8,
+                draft_vocab_size=3,
+                cache_dir=directory,
+                cache_key="reserved",
+                reserved_token_ids=[7],
+            )
+            self.assertTrue(bool(t2d[7]))
+            self.assertEqual(
+                (torch.arange(3, dtype=torch.long) + d2t).tolist(),
+                torch.nonzero(t2d, as_tuple=False).squeeze(-1).tolist(),
+            )
 
     def test_generate_vocab_mapping_file_validates_up_front_and_writes_atomically(self):
         class _FailIfReadDataset:

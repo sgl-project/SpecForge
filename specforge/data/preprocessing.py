@@ -886,10 +886,130 @@ def save_vocab_mapping_atomic(
         raise
 
 
+def _chat_template_text(tokenizer) -> str:
+    """Return all chat-template strings attached to a tokenizer."""
+    template = getattr(tokenizer, "chat_template", None)
+    if isinstance(template, str):
+        return template
+    if isinstance(template, dict):
+        return "\n".join(value for value in template.values() if isinstance(value, str))
+    if isinstance(template, list):
+        return "\n".join(
+            item["template"]
+            for item in template
+            if isinstance(item, dict) and isinstance(item.get("template"), str)
+        )
+    return ""
+
+
+def _valid_token_id(value, target_vocab_size: int) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        return None
+    token_id = int(value)
+    return token_id if 0 <= token_id < target_vocab_size else None
+
+
+def get_reserved_token_ids(tokenizer, target_vocab_size: int) -> List[int]:
+    """Return special and chat-template added token IDs inside the target vocab.
+
+    ``all_special_ids`` misses control tokens that tokenizers register with
+    ``special=False`` (for example Qwen3's ``<tool_call>`` and ``<think>``).
+    Include added tokens that actually appear in the chat template, while
+    avoiding unused reserved placeholder slots and unrelated added tokens.
+    """
+    target_vocab_size = _require_int(
+        target_vocab_size,
+        f"target_vocab_size must be a positive integer, got {target_vocab_size!r}",
+        min_value=1,
+    )
+    reserved = set()
+    special_ids = getattr(tokenizer, "all_special_ids", None)
+    if special_ids is not None:
+        for token_id in special_ids:
+            valid_id = _valid_token_id(token_id, target_vocab_size)
+            if valid_id is not None:
+                reserved.add(valid_id)
+
+    template_text = _chat_template_text(tokenizer)
+    added_tokens = getattr(tokenizer, "added_tokens_decoder", None)
+    if template_text and isinstance(added_tokens, dict):
+        for token_id, token in added_tokens.items():
+            valid_id = _valid_token_id(token_id, target_vocab_size)
+            if valid_id is None:
+                continue
+            content = (
+                token if isinstance(token, str) else getattr(token, "content", None)
+            )
+            if (
+                isinstance(content, str)
+                and len(content) > 1
+                and not content.isspace()
+                and content in template_text
+            ):
+                reserved.add(valid_id)
+    return sorted(reserved)
+
+
+def _normalize_reserved_token_ids(
+    reserved_token_ids: Optional[Sequence[int]],
+    draft_vocab_size: int,
+    target_vocab_size: int,
+) -> List[int]:
+    if reserved_token_ids is None:
+        return []
+    reserved = set()
+    for token_id in reserved_token_ids:
+        reserved.add(
+            _require_int(
+                token_id,
+                f"reserved token ID outside [0, {target_vocab_size}): {token_id!r}",
+                max_value=target_vocab_size,
+            )
+        )
+    if len(reserved) > draft_vocab_size:
+        raise ValueError(
+            f"number of unique reserved tokens ({len(reserved)}) exceeds "
+            f"draft_vocab_size ({draft_vocab_size})"
+        )
+    return sorted(reserved)
+
+
+def _vocab_mapping_is_valid(
+    mapping: Any,
+    draft_vocab_size: int,
+    target_vocab_size: int,
+    reserved_token_ids: Sequence[int],
+) -> bool:
+    if not isinstance(mapping, dict):
+        return False
+    d2t = mapping.get("d2t")
+    t2d = mapping.get("t2d")
+    if (
+        not isinstance(d2t, torch.Tensor)
+        or not isinstance(t2d, torch.Tensor)
+        or d2t.ndim != 1
+        or t2d.ndim != 1
+        or tuple(d2t.shape) != (draft_vocab_size,)
+        or tuple(t2d.shape) != (target_vocab_size,)
+        or t2d.dtype != torch.bool
+    ):
+        return False
+    selected = t2d.nonzero(as_tuple=False).flatten()
+    if selected.numel() != draft_vocab_size:
+        return False
+    if not torch.equal(
+        torch.arange(draft_vocab_size, dtype=torch.long) + d2t.to(torch.long),
+        selected,
+    ):
+        return False
+    return all(bool(t2d[token_id]) for token_id in reserved_token_ids)
+
+
 def _build_mappings_from_counts(
     token_dict: Counter,
     draft_vocab_size: int,
     target_vocab_size: int,
+    reserved_token_ids: Optional[Sequence[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Build ``(d2t, t2d)`` from already-validated vocabulary sizes."""
     token_counts: Counter = Counter()
@@ -905,18 +1025,33 @@ def _build_mappings_from_counts(
             "(expected a non-negative integer)",
         )
 
-    if len(token_counts) < draft_vocab_size:
-        for token in range(draft_vocab_size):
-            if token not in token_counts:
-                token_counts[token] = 0
-                if len(token_counts) >= draft_vocab_size:
+    reserved = _normalize_reserved_token_ids(
+        reserved_token_ids,
+        draft_vocab_size,
+        target_vocab_size,
+    )
+    for token in reserved:
+        token_counts.setdefault(token, 0)
+
+    ranked_tokens = sorted(
+        (token for token in token_counts if token not in reserved),
+        key=lambda token: (-token_counts[token], token),
+    )
+    remaining = draft_vocab_size - len(reserved)
+    selected_tokens = list(reserved) + ranked_tokens[:remaining]
+    if len(selected_tokens) < draft_vocab_size:
+        current = set(selected_tokens)
+        for token in range(target_vocab_size):
+            if token not in current:
+                selected_tokens.append(token)
+                current.add(token)
+                if len(selected_tokens) >= draft_vocab_size:
                     break
+
     print(f"Added missing tokens to reach draft vocab size: {draft_vocab_size}")
     print(f"Total tokens after addition: {len(token_counts)}")
     total_frequency = sum(token_counts.values())
-    top_N = token_counts.most_common(draft_vocab_size)
-    top_N_frequency_sum = sum(freq for key, freq in top_N)
-
+    top_N_frequency_sum = sum(token_counts[token] for token in selected_tokens)
     if total_frequency == 0:
         print(
             "Warning: Total token frequency is zero. All tokens will have zero ratio."
@@ -926,9 +1061,7 @@ def _build_mappings_from_counts(
         top_N_ratio = top_N_frequency_sum / total_frequency
 
     print(f"top {draft_vocab_size} token frequency ratio: {top_N_ratio:.2%}")
-    used_tokens = [key for key, freq in top_N]
-    used_tokens.sort()
-
+    used_tokens = sorted(selected_tokens)
     used = torch.tensor(used_tokens, dtype=torch.long)
     d2t = used - torch.arange(len(used_tokens), dtype=torch.long)
     t2d = torch.zeros(target_vocab_size, dtype=torch.bool)
@@ -943,6 +1076,7 @@ def generate_vocab_mapping_file(
     draft_vocab_size: int,
     cache_dir: str = "./cache/vocab_mapping",
     cache_key: str = "vocab_mapping",
+    reserved_token_ids: Optional[Sequence[int]] = None,
 ) -> str:
     """
     Generate a vocab mapping file for the dataset.
@@ -953,6 +1087,7 @@ def generate_vocab_mapping_file(
         draft_vocab_size: The draft vocabulary size.
         cache_dir: The directory to use for caching the vocab mapping file.
         cache_key: The key to use for caching the vocab mapping file.
+        reserved_token_ids: Target token IDs to keep regardless of frequency.
 
     Returns:
         The path to the vocab mapping file.
@@ -965,10 +1100,38 @@ def generate_vocab_mapping_file(
             draft_vocab_size=draft_vocab_size,
         )
     )
+    reserved_token_ids = _normalize_reserved_token_ids(
+        reserved_token_ids,
+        draft_vocab_size,
+        target_vocab_size,
+    )
 
     if os.path.exists(vocab_mapping_path):
-        print(f"Loading vocab mapping from the cached file at: {vocab_mapping_path}")
-        return vocab_mapping_path
+        if not reserved_token_ids:
+            print(
+                f"Loading vocab mapping from the cached file at: {vocab_mapping_path}"
+            )
+            return vocab_mapping_path
+        try:
+            cached_mapping = torch.load(
+                vocab_mapping_path, map_location="cpu", weights_only=True
+            )
+        except Exception:
+            cached_mapping = None
+        if _vocab_mapping_is_valid(
+            cached_mapping,
+            draft_vocab_size,
+            target_vocab_size,
+            reserved_token_ids,
+        ):
+            print(
+                f"Loading vocab mapping from the cached file at: {vocab_mapping_path}"
+            )
+            return vocab_mapping_path
+        print(
+            "Cached vocab mapping is stale or misses reserved tokens; regenerating: "
+            f"{vocab_mapping_path}"
+        )
 
     # we first count the frequency of effective tokens in the dataset
     token_dict = Counter()
@@ -986,6 +1149,7 @@ def generate_vocab_mapping_file(
         token_dict,
         draft_vocab_size,
         target_vocab_size,
+        reserved_token_ids=reserved_token_ids,
     )
 
     save_vocab_mapping_atomic(vocab_mapping_path, d2t, t2d)
@@ -1001,6 +1165,7 @@ def get_or_build_vocab_mapping_from_counts(
     cache_dir: str,
     cache_key: str,
     save: bool = True,
+    reserved_token_ids: Optional[Sequence[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Load a cached vocab mapping or build (and optionally persist) it once."""
     vocab_mapping_path, draft_vocab_size, target_vocab_size = (
@@ -1011,14 +1176,26 @@ def get_or_build_vocab_mapping_from_counts(
             draft_vocab_size=draft_vocab_size,
         )
     )
+    reserved_token_ids = _normalize_reserved_token_ids(
+        reserved_token_ids,
+        draft_vocab_size,
+        target_vocab_size,
+    )
     if os.path.exists(vocab_mapping_path):
         mapping = torch.load(vocab_mapping_path, map_location="cpu", weights_only=True)
-        return mapping["d2t"], mapping["t2d"]
+        if not reserved_token_ids or _vocab_mapping_is_valid(
+            mapping,
+            draft_vocab_size,
+            target_vocab_size,
+            reserved_token_ids,
+        ):
+            return mapping["d2t"], mapping["t2d"]
 
     d2t, t2d = _build_mappings_from_counts(
         token_dict,
         draft_vocab_size,
         target_vocab_size,
+        reserved_token_ids=reserved_token_ids,
     )
     if save:
         save_vocab_mapping_atomic(vocab_mapping_path, d2t, t2d)
@@ -1029,6 +1206,7 @@ def process_token_dict_to_mappings(
     token_dict: Counter,
     draft_vocab_size: int,
     target_vocab_size: int,
+    reserved_token_ids: Optional[Sequence[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Process token_dict to create d2t and t2d mappings.
@@ -1037,6 +1215,7 @@ def process_token_dict_to_mappings(
         token_dict: A Counter object mapping token ids to their frequencies.
         draft_vocab_size: The size of the draft vocabulary.
         target_vocab_size: The size of the target vocabulary.
+        reserved_token_ids: Target token IDs to keep regardless of frequency.
 
     Returns:
         A tuple containing:
@@ -1050,4 +1229,5 @@ def process_token_dict_to_mappings(
         token_dict,
         draft_vocab_size,
         target_vocab_size,
+        reserved_token_ids=reserved_token_ids,
     )
