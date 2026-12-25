@@ -1,6 +1,5 @@
 """Select a reader by configuration/format; run roots resolve by the run naming."""
 
-import glob
 import json
 import os
 import re
@@ -31,11 +30,9 @@ def register_adapter(name, matches, read):
 def resolve_run_directory(path: str) -> str:
     """Resolve one unambiguous resume target to its checkpoint directory.
 
-    A run output directory is convenient in declarative configs, but it
-    must never choose between unrelated runs silently.  Prefer its single
-    complete ``*-latest`` pointer; when symlinks are unavailable, fall back
-    to the highest complete ``<run-id>-stepN`` directory only if all
-    candidates belong to the same run id.
+    Complete checkpoints must belong to one run, even when only some
+    runs have a ``*-latest`` pointer. Prefer that run's complete pointer,
+    falling back to its highest complete ``<run-id>-stepN`` directory.
     """
     path = str(path)
     if path.startswith("file://"):
@@ -55,37 +52,40 @@ def resolve_run_directory(path: str) -> str:
     if not os.path.isdir(path):
         raise FileNotFoundError(f"checkpoint path does not exist: {path}")
 
-    latest = []
-    for candidate in glob.glob(os.path.join(glob.escape(path), "*-latest")):
+    pattern = re.compile(r"^(.+)-step(\d+)$")
+    latest = {}
+    for candidate in Path(path).glob("*-latest"):
         resolved = os.path.realpath(candidate)
         if os.path.isfile(os.path.join(resolved, "training_state.pt")):
-            latest.append(resolved)
-    latest = sorted(set(latest))
-    if len(latest) == 1:
-        return latest[0]
+            step = pattern.match(os.path.basename(resolved))
+            latest[resolved] = (
+                step.group(1) if step else candidate.name.removesuffix("-latest")
+            )
     if len(latest) > 1:
         raise ValueError(
             f"run root {path} contains multiple complete *-latest runs: "
-            f"{latest}; select one checkpoint explicitly"
+            f"{sorted(latest)}; select one checkpoint explicitly"
         )
 
-    by_run: dict[str, list[tuple[int, str]]] = {}
-    pattern = re.compile(r"^(.+)-step(\d+)$")
-    for candidate in glob.glob(os.path.join(glob.escape(path), "*-step*")):
-        match = pattern.match(os.path.basename(candidate))
-        if match and os.path.isfile(os.path.join(candidate, "training_state.pt")):
-            by_run.setdefault(match.group(1), []).append(
-                (int(match.group(2)), candidate)
-            )
-    if not by_run:
+    runs = set(latest.values())
+    steps = []
+    for candidate in Path(path).glob("*-step*"):
+        match = pattern.match(candidate.name)
+        if not match or match.group(1) in latest.values():
+            continue
+        if (candidate / "training_state.pt").is_file():
+            runs.add(match.group(1))
+            steps.append((int(match.group(2)), str(candidate)))
+    if not runs:
         raise FileNotFoundError(f"no complete checkpoint found under {path}")
-    if len(by_run) > 1:
+    if len(runs) > 1:
         raise ValueError(
             f"run root {path} contains multiple checkpoint runs: "
-            f"{sorted(by_run)}; select one checkpoint explicitly"
+            f"{sorted(runs)}; select one checkpoint explicitly"
         )
-    candidates = next(iter(by_run.values()))
-    return max(candidates, key=lambda item: item[0])[1]
+    if latest:
+        return next(iter(latest))
+    return max(steps, key=lambda item: item[0])[1]
 
 
 def _is_run_root(path: Path) -> bool:

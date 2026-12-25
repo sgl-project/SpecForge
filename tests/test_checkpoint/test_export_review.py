@@ -154,6 +154,33 @@ class ExportReviewTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "multiple|several"):
                 read_export(temp)
 
+    def test_latest_link_does_not_hide_another_complete_run(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            model = build_draft_model(draft_config())
+            state = {
+                "canonical_draft_config": model.config.to_dict(),
+                "draft_state_dict": model.state_dict(),
+            }
+            rank = {"optimizer": {}, "rng": {}}
+            CheckpointManager(temp, "alpha").save(
+                dict(state, global_step=2), 2, rank_state=rank
+            )
+            with patch("os.symlink", side_effect=OSError):
+                CheckpointManager(temp, "beta").save(
+                    dict(state, global_step=7), 7, rank_state=rank
+                )
+
+            for read in (CheckpointManager.read_resume_state, read_export):
+                with (
+                    self.subTest(read=read.__name__),
+                    self.assertRaisesRegex(ValueError, "multiple checkpoint runs"),
+                ):
+                    read(root)
+            for path, step in (("alpha-latest", 2), ("beta-step7", 7)):
+                resumed = CheckpointManager.read_resume_state(root / path)
+                self.assertEqual(resumed["global_step"], step)
+
     def test_writer_preserves_shards_and_does_not_publish_on_failure(self):
         from safetensors.torch import load_file
 
