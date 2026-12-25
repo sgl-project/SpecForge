@@ -22,6 +22,7 @@ from specforge.launch import _dp_consumer_layout, build_disagg_online_consumer
 from specforge.runtime.control_plane.metadata_store import SQLiteMetadataStore
 from specforge.runtime.data_plane.feature_dataloader import FeatureDataLoader
 from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
+from specforge.runtime.data_plane.ref_distributor import RefDistributor
 from specforge.runtime.data_plane.streaming_ref_channel import StreamingRefChannel
 from tests.test_algorithms.fixtures import builtin_algorithm_registry
 from tests.test_runtime._fixtures import reference_runtime
@@ -264,6 +265,11 @@ class OnlineUSPLayoutTest(unittest.TestCase):
             mock.patch.dict(os.environ, env, clear=False),
             p_gather,
             p_bcast,
+            # This test pumps the distributor synchronously. A background pump
+            # could forward the same inbox acknowledgements concurrently.
+            mock.patch.object(
+                RefDistributor, "start", autospec=True
+            ) as start_distributor,
             mock.patch(
                 "specforge.launch._assemble_trainer", side_effect=capture_assemble
             ),
@@ -302,6 +308,7 @@ class OnlineUSPLayoutTest(unittest.TestCase):
 
         rank0_trainer = assembled_ranks[0]
         try:
+            start_distributor.assert_called_once_with(rank0_trainer.ref_distributor)
             dp_size = world_size // sp_size
             self.assertEqual(producer_channel.consumer_quantum(), dp_size)
 
