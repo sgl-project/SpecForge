@@ -66,6 +66,8 @@ def prepare_prompt_tasks(
         cache_key=cache_key,
         loss_mask_filter=loss_mask_filter,
     )
+    if media_support is not None and is_preformatted:
+        raise ValueError("preformatted text cannot carry media references")
     path_string = os.fspath(path)
     record = peek_first_json_record(path_string)
     if record is None:
@@ -82,6 +84,8 @@ def prepare_prompt_tasks(
 
     limit = None if max_prompts in (None, 0) else max_prompts
     if has_input_ids:
+        if media_support is not None:
+            raise ValueError("pre-tokenized prompts cannot carry media references")
         rows = (
             (item, source)
             for source, item in iter_json_records(path_string, max_records=limit)

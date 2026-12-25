@@ -491,20 +491,36 @@ def _tokenize_json_shards_generator(
             if parsed is None:
                 continue
             mask_list = parsed.loss_mask.tolist()
-            if parsed.skip_reason is None and (
-                (
+            if parsed.skip_reason is None:
+                num_loss_tokens = sum(mask_list)
+                if (
                     minimum_valid_tokens is not None
-                    and sum(mask_list) < minimum_valid_tokens
-                )
-                or (loss_mask_filter is not None and not loss_mask_filter(mask_list))
-            ):
-                if not parsed.slots:
-                    continue
-                parsed = _skipped_record(
-                    f"too little supervision: the reply has {sum(mask_list)} "
-                    "supervised tokens"
-                )
-                mask_list = []
+                    and num_loss_tokens < minimum_valid_tokens
+                ):
+                    if not parsed.slots:
+                        continue
+                    parsed = _skipped_record(
+                        f"too little supervision: {num_loss_tokens} supervised "
+                        f"tokens, fewer than {minimum_valid_tokens}"
+                    )
+                    mask_list = []
+                elif loss_mask_filter is not None and not loss_mask_filter(mask_list):
+                    if not parsed.slots:
+                        continue
+                    # Media expansion only inserts unsupervised tokens at slots,
+                    # shifting later replies right by at most the remaining budget.
+                    first_slot = parsed.slots[0]["start"]
+                    max_shifted = (
+                        mask_list[:first_slot]
+                        + [0] * (max_length - len(mask_list))
+                        + mask_list[first_slot:]
+                    )
+                    if not loss_mask_filter(max_shifted):
+                        parsed = _skipped_record(
+                            "too little supervision: no eligible supervised span "
+                            f"({num_loss_tokens} supervised tokens)"
+                        )
+                        mask_list = []
             row = {
                 "input_ids": [parsed.input_ids.tolist()],
                 "loss_mask": [mask_list],

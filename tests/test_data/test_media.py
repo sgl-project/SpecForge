@@ -5,14 +5,17 @@ import os
 import sys
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+from datasets.exceptions import DatasetGenerationError
 from tokenizers import AddedToken, Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Split
 from transformers import PreTrainedTokenizerFast
 
+from specforge.data.loss_mask import has_valid_anchor
 from specforge.data.media import (
     MediaSupport,
     bind_media,
@@ -109,6 +112,23 @@ class TestTakeMedia(unittest.TestCase):
             messages[0]["content"], [_text("a"), {"type": "image"}, {"type": "video"}]
         )
         self.assertEqual(messages[1], _REPLY)
+        self.assertEqual(messages[2], {"from": "human", "content": [{"type": "image"}]})
+
+    def test_media_in_an_assistant_reply_is_rejected(self):
+        for reply in (
+            {"role": "assistant", "content": [_IMAGE]},
+            {"from": "gpt", "value": [_IMAGE]},
+        ):
+            with self.subTest(reply=reply):
+                with self.assertRaisesRegex(
+                    ValueError, "assistant reply.*prompts only"
+                ):
+                    take_media([_user(_text("draw")), reply], ("image",))
+        _, media = take_media(
+            [_user(_text("run")), _REPLY, {"role": "tool", "content": [_IMAGE]}],
+            ("image",),
+        )
+        self.assertEqual(media, [("image", "/data/a.png")])
 
     def test_a_kind_the_run_did_not_enable_is_rejected(self):
         with self.assertRaisesRegex(
@@ -207,7 +227,14 @@ class TestPreparedPrompts(unittest.TestCase):
         self.path = Path(directory.name) / "data.jsonl"
 
     def _prepare(
-        self, *conversations, media_support, max_length=256, min_loss_tokens=1
+        self,
+        *conversations,
+        media_support,
+        max_length=256,
+        min_loss_tokens=1,
+        train_only_last_turn=False,
+        loss_mask_filter=None,
+        tokenizer=None,
     ):
         self.path.write_text(
             "".join(json.dumps({"conversations": c}) + "\n" for c in conversations),
@@ -215,15 +242,16 @@ class TestPreparedPrompts(unittest.TestCase):
         )
         prompts = prepare_prompt_tasks(
             self.path,
-            self.tokenizer,
+            tokenizer or self.tokenizer,
             chat_template="qwen",
             max_length=max_length,
             is_preformatted=False,
-            train_only_last_turn=False,
+            train_only_last_turn=train_only_last_turn,
             cache_dir=None,
             cache_key=None,
             num_proc=1,
             min_loss_tokens=min_loss_tokens,
+            loss_mask_filter=loss_mask_filter,
             media_support=media_support,
         )
         return [prompt["payload"] for prompt in prompts]
@@ -301,13 +329,115 @@ class TestPreparedPrompts(unittest.TestCase):
         self.assertNotIn("slots", text)
         self.assertEqual(len(text["input_ids"]), prefix + 10)
 
+    def test_assistant_media_fails_even_when_unsupervised_or_dropped_by_template(self):
+        """Qwen3-VL drops assistant media; historical turns can have loss_mask 0."""
+        qwen_vl_like = _make_tokenizer(
+            _TEMPLATE.replace(
+                "{% else %}<|vision_start|>",
+                "{% elif m['role'] != 'assistant' %}<|vision_start|>",
+            )
+        )
+        cases = (
+            (
+                [_user(_text("draw")), {"role": "assistant", "content": [_IMAGE]}],
+                dict(tokenizer=qwen_vl_like),
+            ),
+            (
+                [
+                    _user(_text("draw")),
+                    {"role": "assistant", "content": [_IMAGE, _text("here")]},
+                    _user(_text("bigger")),
+                    _REPLY,
+                ],
+                dict(train_only_last_turn=True),
+            ),
+        )
+        for conversation, options in cases:
+            with self.subTest(options=list(options)):
+                with self.assertRaises(DatasetGenerationError) as caught:
+                    self._prepare(conversation, media_support=self.support, **options)
+                self.assertIsInstance(caught.exception.__cause__, ValueError)
+                self.assertRegex(
+                    str(caught.exception.__cause__), "assistant reply.*prompts only"
+                )
+
+    def test_loss_mask_filter_skips_short_spans_and_defers_anchor_shift(self):
+        two_short_turns = [
+            _user(_IMAGE),
+            {"role": "assistant", "content": "ok"},
+            _user(_text("more")),
+            {"role": "assistant", "content": "no"},
+        ]
+        [skipped] = self._prepare(
+            two_short_turns,
+            media_support=self.support,
+            min_loss_tokens=2,
+            loss_mask_filter=partial(has_valid_anchor, min_anchor=0, anchor_span=20),
+        )
+        self.assertRegex(
+            skipped["skip_reason"],
+            "^too little supervision: no eligible supervised span",
+        )
+        shifted_filter = partial(has_valid_anchor, min_anchor=90, anchor_span=2)
+        [deferred] = self._prepare(
+            [_user(_IMAGE), _REPLY],
+            media_support=self.support,
+            max_length=256,
+            loss_mask_filter=shifted_filter,
+        )
+        self.assertIn("slots", deferred)
+        [impossible] = self._prepare(
+            [_user(_IMAGE), _REPLY],
+            media_support=self.support,
+            max_length=80,
+            loss_mask_filter=shifted_filter,
+        )
+        self.assertRegex(
+            impossible["skip_reason"],
+            "^too little supervision: no eligible supervised span",
+        )
+
     def test_preformatted_text_cannot_carry_media(self):
+        self.path.write_text("", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "preformatted"):
+            prepare_prompt_tasks(
+                self.path,
+                self.tokenizer,
+                chat_template="qwen",
+                max_length=256,
+                is_preformatted=True,
+                train_only_last_turn=False,
+                cache_dir=None,
+                cache_key=None,
+                num_proc=1,
+                media_support=self.support,
+            )
         with self.assertRaisesRegex(ValueError, "preformatted"):
             build_eagle3_dataset_from_jsonl(
                 self.path,
                 tokenizer=self.tokenizer,
                 chat_template="qwen",
                 is_preformatted=True,
+                media_support=self.support,
+            )
+
+    def test_pretokenized_prompts_cannot_carry_media(self):
+        image_id = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        self.path.write_text(
+            json.dumps({"input_ids": [1, image_id, 2], "loss_mask": [0, 0, 1]}) + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "pre-tokenized"):
+            prepare_prompt_tasks(
+                self.path,
+                self.tokenizer,
+                chat_template="qwen",
+                max_length=256,
+                is_preformatted=False,
+                train_only_last_turn=False,
+                cache_dir=None,
+                cache_key=None,
+                num_proc=1,
                 media_support=self.support,
             )
 

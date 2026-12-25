@@ -23,6 +23,7 @@ _KIND_BY_PART_KEY = {
     "video": "video",
     "video_url": "video",
 }
+_REPLY_ROLES = ("assistant", "gpt")
 _REF_PREFIXES = ("/", "file://", "http://", "https://")
 #: Inline base64 would put media bytes on the control plane.
 _MAX_REF_CHARS = 4096
@@ -123,6 +124,7 @@ def take_media(
         if not isinstance(content, list):
             messages.append(dict(message))
             continue
+        role = message.get("role") or message.get("from")
         parts = []
         for part in content:
             key = _find_media_key(part) if isinstance(part, Mapping) else None
@@ -142,10 +144,17 @@ def take_media(
                     "media. Enable the kind with data.media_kinds, or remove rows "
                     f"with it from the dataset. Content part: {str(part)[:100]}"
                 )
+            if role in _REPLY_ROLES:
+                raise ValueError(
+                    f"message {index} is an assistant reply and contains {key!r} "
+                    "content; media is supported in prompts only"
+                )
             ref = read_media_ref(part, key, where=f"message {index} {kind}")
             media.append((kind, ref))
             parts.append({"type": kind})
-        messages.append({**message, "content": parts})
+        rewritten = {k: v for k, v in message.items() if k != "value"}
+        rewritten["content"] = parts
+        messages.append(rewritten)
     return messages, media
 
 
