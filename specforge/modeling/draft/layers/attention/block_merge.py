@@ -146,7 +146,7 @@ def _tc_block_merge_fwd_kernel(
     if not is_active:
         zero_tile = tl.zeros((m_tile, head_dim), dtype=out_ptr.dtype.element_ty)
         neg_inf = tl.full((m_tile,), float("-inf"), dtype=tl.float32)
-        for head_start in range(0, gqa_group_size, heads_per_step):
+        for head_start in tl.static_range(0, gqa_group_size, heads_per_step):
             g_idx = head_start + local_head
             m_mask = (g_idx < gqa_group_size) & (row_in_blk < block_size)
             head = kv_head * gqa_group_size + g_idx
@@ -182,7 +182,7 @@ def _tc_block_merge_fwd_kernel(
         other=0.0,
     )
 
-    for head_start in range(0, gqa_group_size, heads_per_step):
+    for head_start in tl.static_range(0, gqa_group_size, heads_per_step):
         g_idx = head_start + local_head
         m_mask = (g_idx < gqa_group_size) & (row_in_blk < block_size)
         head = kv_head * gqa_group_size + g_idx
@@ -326,7 +326,7 @@ def _tc_block_merge_bwd_kernel(
         zero_m = tl.zeros((m_tile, head_dim), dtype=grad_q_ptr.dtype.element_ty)
         zero_l = tl.zeros((m_tile,), dtype=tl.float32)
         zero_k = tl.zeros((k_tile, head_dim), dtype=grad_kd_ptr.dtype.element_ty)
-        for head_start in range(0, gqa_group_size, heads_per_step):
+        for head_start in tl.static_range(0, gqa_group_size, heads_per_step):
             g_idx = head_start + local_head
             m_mask = (g_idx < gqa_group_size) & (row_in_blk < block_size)
             head = kv_head * gqa_group_size + g_idx
@@ -391,7 +391,7 @@ def _tc_block_merge_bwd_kernel(
     dk_acc = tl.zeros((k_tile, head_dim), dtype=tl.float32)
     dv_acc = tl.zeros((k_tile, head_dim), dtype=tl.float32)
 
-    for head_start in range(0, gqa_group_size, heads_per_step):
+    for head_start in tl.static_range(0, gqa_group_size, heads_per_step):
         g_idx = head_start + local_head
         m_mask = (g_idx < gqa_group_size) & (row_in_blk < block_size)
         head = kv_head * gqa_group_size + g_idx
