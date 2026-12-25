@@ -81,26 +81,107 @@ class TestPrepareData(unittest.TestCase):
                 ["--dataset", "sharegpt", "--data-path", "custom.csv"]
             )
 
-    def test_custom_json_and_jsonl_use_the_hugging_face_json_loader(self):
-        sentinel_dataset = object()
-        for suffix in (".json", ".jsonl"):
-            data_path = Path(f"custom{suffix}")
-            with (
-                self.subTest(suffix=suffix),
-                patch.object(
-                    prepare_data,
-                    "_load_hf_dataset",
-                    return_value=sentinel_dataset,
-                ) as load_dataset,
-            ):
-                dataset = prepare_data.load_dataset_from_path(data_path)
+    def test_custom_json_and_jsonl_preserve_fields_and_support_mixed_content(self):
+        raw_rows = [
+            {
+                "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                "reasoning_effort": "high",
+                "conversations": [
+                    {"from": "system", "value": "Be concise."},
+                    {"from": "human", "value": "Check weather."},
+                    {
+                        "from": "gpt",
+                        "value": [],
+                        "reasoning_content": "Calling lookup.",
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    {
+                        "from": "tool",
+                        "value": '{"temp": 22}',
+                        "tool_call_id": "c1",
+                        "name": "lookup",
+                    },
+                    {"from": "gpt", "value": "22C."},
+                ],
+            },
+            {
+                "id": "row-2",
+                "conversations": [
+                    {
+                        "from": "human",
+                        "value": [{"type": "text", "text": "structured"}],
+                    },
+                    {"from": "chatgpt", "value": "ok"},
+                ],
+            },
+        ]
+        layouts = (
+            ("array.json", json.dumps(raw_rows)),
+            ("lines.json", "".join(json.dumps(r) + "\n" for r in raw_rows)),
+            ("lines.jsonl", "".join(json.dumps(r) + "\n" for r in raw_rows)),
+            ("array.jsonl", json.dumps(raw_rows)),
+        )
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for filename, text in layouts:
+                with self.subTest(filename=filename):
+                    src_path = root / filename
+                    out_dir = root / f"out_{filename.replace('.', '_')}"
+                    src_path.write_text(text, encoding="utf-8")
+                    prepare_data.main(
+                        [
+                            "--dataset",
+                            "sharegpt",
+                            "--data-path",
+                            str(src_path),
+                            "--output-path",
+                            str(out_dir),
+                            "--split-eval",
+                        ]
+                    )
+                    converted = [
+                        json.loads(line)
+                        for name in ("sharegpt_train.jsonl", "sharegpt_test.jsonl")
+                        for line in (out_dir / name)
+                        .read_text(encoding="utf-8")
+                        .splitlines()
+                    ]
+                    self.assertEqual(len(converted), 2)
+                    by_second_flag = sorted(converted, key=lambda r: r["id"] == "row-2")
+                    first, second = by_second_flag
+                    self.assertTrue(first["id"])
+                    self.assertEqual(first["reasoning_effort"], "high")
+                    self.assertEqual(first["tools"][0]["function"]["name"], "lookup")
+                    self.assertEqual(
+                        [m["role"] for m in first["conversations"]],
+                        ["system", "user", "assistant", "tool", "assistant"],
+                    )
+                    self.assertEqual(first["conversations"][2]["content"], "")
+                    self.assertEqual(
+                        first["conversations"][2]["reasoning_content"],
+                        "Calling lookup.",
+                    )
+                    self.assertEqual(first["conversations"][3]["tool_call_id"], "c1")
+                    self.assertEqual(
+                        second["conversations"][0]["content"],
+                        [{"type": "text", "text": "structured"}],
+                    )
+                    self.assertEqual(second["conversations"][1]["role"], "assistant")
 
-                self.assertIs(sentinel_dataset, dataset)
-                load_dataset.assert_called_once_with(
-                    "json",
-                    data_files=str(data_path),
-                    split="train",
-                )
+        for unsupported in ("mystery", "function_call", "observation"):
+            with self.subTest(unsupported=unsupported):
+                with self.assertRaisesRegex(
+                    ValueError, f"Unsupported ShareGPT role {unsupported!r}"
+                ):
+                    prepare_data.process_custom_sharegpt_row(
+                        {"conversations": [{"from": unsupported, "value": "hi"}]}
+                    )
 
     def test_sharegpt_conversion_normalizes_roles(self):
         row, skipped_count = prepare_data.process_sharegpt_row(

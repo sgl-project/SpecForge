@@ -266,6 +266,9 @@ def _tokenize_and_mask_text(
 class Parser(ABC):
 
     accepted_dataset_columns: frozenset[str] = frozenset()
+    allowed_roles: frozenset[str] = frozenset(
+        {"system", "developer", "user", "assistant", "tool"}
+    )
 
     def __init__(
         self,
@@ -357,18 +360,22 @@ class Parser(ABC):
         return cleaned
 
     def _normalize_message(self, message: dict) -> dict:
-        role = message.get("role", message.get("from", ""))
-        content = message.get("content") or message.get("value") or ""
-
-        if role in ("human", "user"):
-            role = "user"
-        elif role in ("gpt", "assistant"):
-            role = "assistant"
-
-        normalized = {**message, "role": role, "content": content}
-        normalized.pop("from", None)
-        normalized.pop("value", None)
-        return normalized
+        if "from" in message or "value" in message:
+            raise ValueError(
+                "ShareGPT 'from'/'value' message keys are not supported. "
+                "Convert the dataset to OpenAI 'role'/'content' format with "
+                "'python scripts/prepare_data.py --dataset sharegpt "
+                "--data-path <input.jsonl> --output-path <output_dir>'"
+            )
+        role = message.get("role")
+        if not isinstance(role, str) or not role:
+            raise ValueError("conversation message must define a non-empty 'role'")
+        if role not in self.allowed_roles:
+            raise ValueError(
+                f"unsupported message role {role!r} for {type(self).__name__}. "
+                f"Expected one of {sorted(self.allowed_roles)}"
+            )
+        return {**message, "content": message.get("content") or ""}
 
 
 class GeneralParser(Parser):
@@ -634,6 +641,18 @@ class GeneralParser(Parser):
 
 
 class HarmonyParser(Parser):
+
+    allowed_roles: frozenset[str] = frozenset(
+        {
+            "system",
+            "user",
+            "assistant_reasoning_effort",
+            "assistant_analysis",
+            "assistant_commentary",
+            "assistant_final",
+        }
+    )
+
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
         super().__init__(tokenizer, chat_template)
         self.default_reasoning_level = "low"
@@ -679,6 +698,7 @@ class HarmonyParser(Parser):
         if not preformatted:
             prompt_text = ""
             for j, message in enumerate(conversation):
+                message = self._normalize_message(message)
                 if j == 0 and (
                     message["role"] != "system"
                     and message["role"] != "assistant_reasoning_effort"
@@ -806,6 +826,7 @@ class DeepSeekV4Parser(ThinkingParser):
     """Render DeepSeek-V4 conversations with its official Python encoder."""
 
     allow_chat_template_fallback = False
+    allowed_roles: frozenset[str] = Parser.allowed_roles | {"latest_reminder"}
     accepted_dataset_columns: frozenset[str] = frozenset(
         {
             "enable_thinking",

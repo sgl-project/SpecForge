@@ -53,6 +53,15 @@ ROLE_MAPPING = {
     "bing": "assistant",
     "bard": "assistant",
 }
+CUSTOM_SHAREGPT_ROLE_MAPPING = {
+    **ROLE_MAPPING,
+    "system": "system",
+    "developer": "developer",
+    "user": "user",
+    "assistant": "assistant",
+    "tool": "tool",
+}
+OPENAI_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
 
 ProcessedRow = tuple[dict[str, Any] | None, int]
 RowProcessor = Callable[[Mapping[str, Any], str | None], ProcessedRow]
@@ -177,6 +186,44 @@ def process_sharegpt_row(
         "id": str(row["id"]),
         "conversations": conversations,
     }, skipped_count
+
+
+def process_custom_sharegpt_row(
+    row: Mapping[str, Any], dataset_name: str | None = None
+) -> ProcessedRow:
+    del dataset_name
+    conversations = []
+    for message in row["conversations"]:
+        if "from" in message or "value" in message:
+            raw_role = message.get("from")
+            role = CUSTOM_SHAREGPT_ROLE_MAPPING.get(raw_role)
+            if role is None:
+                raise ValueError(f"Unsupported ShareGPT role {raw_role!r}")
+            content = message.get("value")
+        else:
+            raw_role = message.get("role")
+            if raw_role not in OPENAI_ROLES:
+                raise ValueError(f"Unsupported message role {raw_role!r}")
+            role = raw_role
+            content = message.get("content")
+        extra = {
+            k: v
+            for k, v in message.items()
+            if k not in ("from", "value", "role", "content")
+        }
+        conversations.append({"role": role, "content": content or "", **extra})
+
+    row_id = (
+        str(row["id"])
+        if row.get("id") is not None
+        else _stable_id(json.dumps(conversations, ensure_ascii=False, sort_keys=True))
+    )
+    top_extra = {k: v for k, v in row.items() if k not in ("id", "conversations")}
+    return {
+        "id": row_id,
+        **top_extra,
+        "conversations": conversations,
+    }, 0
 
 
 def process_nebius_infinity_instruct(
@@ -347,13 +394,60 @@ def add_index(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     return indexed
 
 
-def load_dataset_from_path(data_path: Path) -> Any:
+class _LocalJsonDataset:
+    """In-memory JSON/JSONL rows without PyArrow cross-row schema unification."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        return self._rows[index]
+
+    def select(self, indices: Iterable[int]) -> _LocalJsonDataset:
+        return _LocalJsonDataset([self._rows[i] for i in indices])
+
+    def train_test_split(
+        self, *, test_size: float = 0.05, seed: int = 42
+    ) -> dict[str, _LocalJsonDataset]:
+        total = len(self._rows)
+        num_test = max(1, round(total * test_size)) if total > 1 else 0
+        order = list(range(total))
+        random.Random(seed).shuffle(order)
+        test_indices = set(order[:num_test])
+        return {
+            "train": _LocalJsonDataset(
+                [row for i, row in enumerate(self._rows) if i not in test_indices]
+            ),
+            "test": _LocalJsonDataset(
+                [row for i, row in enumerate(self._rows) if i in test_indices]
+            ),
+        }
+
+
+def load_dataset_from_path(data_path: Path) -> _LocalJsonDataset:
     suffix = data_path.suffix.lower()
     if suffix not in SUPPORTED_DATA_PATH_SUFFIXES:
         raise ValueError(
-            f"Unsupported ShareGPT data file {data_path}; expected .json or .jsonl"
+            f"Unsupported ShareGPT data file {data_path}. Expected .json or .jsonl"
         )
-    return _load_hf_dataset("json", data_files=str(data_path), split="train")
+    with data_path.open("r", encoding="utf-8") as fh:
+        first_char = ""
+        while char := fh.read(1):
+            if not char.isspace():
+                first_char = char
+                break
+        if not first_char:
+            return _LocalJsonDataset([])
+        fh.seek(0)
+        if first_char == "[":
+            return _LocalJsonDataset(json.load(fh))
+        return _LocalJsonDataset([json.loads(line) for line in fh if line.strip()])
 
 
 def _train_split(*args: Any, **kwargs: Any) -> Any:
@@ -385,15 +479,15 @@ def load_dataset_preset(
             process_ultrachat_row,
         )
     if dataset_name == "sharegpt":
-        dataset = (
-            load_dataset_from_path(data_path)
-            if data_path is not None
-            else _load_hf_dataset(
+        if data_path is not None:
+            return load_dataset_from_path(data_path), process_custom_sharegpt_row
+        return (
+            _load_hf_dataset(
                 "Aeala/ShareGPT_Vicuna_unfiltered",
                 split="train",
-            )
+            ),
+            process_sharegpt_row,
         )
-        return dataset, process_sharegpt_row
     if dataset_name == "eaglechat":
         return _train_split("zhaode/EagleChat"), _identity_row
     if dataset_name == "perfectblend":
