@@ -33,7 +33,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from numbers import Integral
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 from datasets import Dataset as HFDataset
@@ -46,6 +46,7 @@ from transformers import PreTrainedTokenizer
 from .cache import tokenizer_chat_template_hash
 from .jsonl import JsonShard, iter_json_shard_records, plan_json_shards
 from .loss_mask import normalize_loss_mask_1d
+from .media import MediaSupport, PlaceholderMismatchError, bind_media, take_media
 from .parse import (
     DeepSeekV4Parser,
     GeneralParser,
@@ -66,6 +67,24 @@ TOKENIZED_DATASET_FEATURES = Features(
         "input_ids": HFSequence(HFSequence(Value("int64"))),
         "loss_mask": HFSequence(HFSequence(Value("int8"))),
         "attention_mask": HFSequence(HFSequence(Value("int8"))),
+    }
+)
+#: Runs that accept media also keep the rendered text and the bound slots.
+#: Text-only rows of such a run have ``text=None`` and no slots. A row with a
+#: ``skip_reason`` has no tokens and is kept only to be counted as skipped.
+MEDIA_DATASET_FEATURES = Features(
+    {
+        **TOKENIZED_DATASET_FEATURES,
+        "text": Value("string"),
+        "slots": [
+            {
+                "kind": Value("string"),
+                "ref": Value("string"),
+                "start": Value("int64"),
+                "end": Value("int64"),
+            }
+        ],
+        "skip_reason": Value("string"),
     }
 )
 
@@ -134,64 +153,6 @@ def _parse_tools_field(tool_item) -> List[Dict]:
     raise ValueError(
         f"'tools' must be a list or JSON-encoded list, got {type(tool_item).__name__}"
     )
-
-
-# A tuple: set order would change the dataset cache fingerprint between processes.
-_MEDIA_PART_KEYS = (
-    "audio",
-    "audio_url",
-    "image",
-    "image_url",
-    "input_audio",
-    "input_image",
-    "video",
-    "video_url",
-)
-
-
-def _reject_media_parts(conversation: Conversation) -> Conversation:
-    """Refuse media parts and strip Arrow's ``None`` keys from list content.
-
-    Multimodal Jinja templates such as Qwen-VL test ``'image' in content``
-    before ``'text' in content``, so leaving Arrow's ``None``-padded media keys
-    on a text part would drop its text and render a media placeholder.
-    """
-    cleaned_messages: Optional[List[Dict[str, Any]]] = None
-    for index, message in enumerate(conversation):
-        field = "content" if message.get("content") else "value"
-        content = message.get(field)
-        if not isinstance(content, list):
-            if cleaned_messages is not None:
-                cleaned_messages.append(message)
-            continue
-        cleaned_parts: Optional[List[Any]] = None
-        for part_idx, part in enumerate(content):
-            if not isinstance(part, dict):
-                if cleaned_parts is not None:
-                    cleaned_parts.append(part)
-                continue
-            for key in _MEDIA_PART_KEYS:
-                # Arrow fills keys that only other rows set with None
-                if part.get("type") == key or part.get(key) is not None:
-                    raise ValueError(
-                        f"message {index} contains {key!r} content, but prompt "
-                        "preparation is text-only and would train on its placeholder "
-                        "without the media. Remove rows with media from the dataset. "
-                        f"Content part: {str(part)[:100]}"
-                    )
-            if any(value is None for value in part.values()):
-                if cleaned_parts is None:
-                    cleaned_parts = list(content[:part_idx])
-                cleaned_parts.append({k: v for k, v in part.items() if v is not None})
-            elif cleaned_parts is not None:
-                cleaned_parts.append(part)
-        if cleaned_parts is not None:
-            if cleaned_messages is None:
-                cleaned_messages = list(conversation[:index])
-            cleaned_messages.append({**message, field: cleaned_parts})
-        elif cleaned_messages is not None:
-            cleaned_messages.append(message)
-    return conversation if cleaned_messages is None else cleaned_messages
 
 
 def _resolve_cache_config(
@@ -280,7 +241,7 @@ def preprocess_conversations(
         if not source:
             continue
         if not is_preformatted:
-            source = _reject_media_parts(source)
+            source, _ = take_media(source, kinds=())
         parsed = parser.parse(
             source,
             max_length,
@@ -298,6 +259,20 @@ def preprocess_conversations(
     return results
 
 
+class _TokenizedRecord(NamedTuple):
+    input_ids: torch.Tensor
+    loss_mask: torch.Tensor
+    text: Optional[str] = None
+    slots: Sequence[Dict] = ()
+    skip_reason: Optional[str] = None
+
+
+def _skipped_record(reason: str) -> _TokenizedRecord:
+    """``reason`` starts with a category and a colon; the producer counts by it."""
+    no_tokens = torch.empty(0, dtype=torch.long)
+    return _TokenizedRecord(no_tokens, no_tokens, skip_reason=reason)
+
+
 def _tokenize_record(
     record: dict,
     parser,
@@ -306,7 +281,8 @@ def _tokenize_record(
     max_length: int,
     is_preformatted: bool,
     train_only_last_turn: bool,
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    media_support: Optional[MediaSupport] = None,
+) -> Optional[_TokenizedRecord]:
     if is_preformatted:
         if "text" not in record:
             raise ValueError(
@@ -315,12 +291,14 @@ def _tokenize_record(
         source = record["text"]
         if not source:
             return None
-        return parser.parse(
-            source,
-            max_length,
-            preformatted=True,
-            train_only_last_turn=train_only_last_turn,
-            tool=[],
+        return _TokenizedRecord(
+            *parser.parse(
+                source,
+                max_length,
+                preformatted=True,
+                train_only_last_turn=train_only_last_turn,
+                tool=[],
+            )
         )
 
     if "conversations" not in record:
@@ -334,21 +312,41 @@ def _tokenize_record(
         raise ValueError(
             f"'conversations' must be a list of message dicts, got {type(source).__name__}"
         )
-    source = _reject_media_parts(source)
+    messages, media = take_media(source, media_support.kinds if media_support else ())
     tool = _parse_tools_field(record.get("tools"))
     template_kwargs = {
         key: record[key]
         for key in accepted_columns
         if key in record and record[key] is not None
     }
-    return parser.parse(
-        source,
-        max_length,
-        preformatted=False,
-        train_only_last_turn=train_only_last_turn,
-        tool=tool,
-        **template_kwargs,
+    if not media:
+        parsed = parser.parse(
+            messages,
+            max_length,
+            preformatted=False,
+            train_only_last_turn=train_only_last_turn,
+            tool=tool,
+            **template_kwargs,
+        )
+        return None if parsed is None else _TokenizedRecord(*parsed)
+
+    text = parser.render(messages, tool=tool, **template_kwargs)
+    if text is None:
+        return None
+    # The server receives the full text, so the IDs must not be truncated.
+    input_ids, loss_mask = parser.parse(
+        text, None, preformatted=True, train_only_last_turn=train_only_last_turn
     )
+    if len(input_ids) > max_length:
+        return _skipped_record(
+            f"too long: {len(input_ids)} tokens before media expansion exceed max_length "
+            f"{max_length}"
+        )
+    try:
+        slots = bind_media(input_ids.tolist(), loss_mask.tolist(), media, media_support)
+    except PlaceholderMismatchError as exc:
+        return _skipped_record(f"mismatched placeholders: {exc}")
+    return _TokenizedRecord(input_ids, loss_mask, text, slots)
 
 
 @dataclass
@@ -462,6 +460,7 @@ def _tokenize_json_shards_generator(
     minimum_valid_tokens: Optional[int],
     loss_mask_filter: Optional[Callable[[Sequence[int]], bool]],
     cache_key: Optional[str],
+    media_support: Optional[MediaSupport] = None,
 ):
     del cache_key
     store = sys.modules[__name__].__dict__["_FORK_TOKENIZER_STORE"]
@@ -487,24 +486,53 @@ def _tokenize_json_shards_generator(
                 max_length=max_length,
                 is_preformatted=is_preformatted,
                 train_only_last_turn=train_only_last_turn,
+                media_support=media_support,
             )
             if parsed is None:
                 continue
-            input_ids, loss_mask = parsed
-            mask_list = loss_mask.tolist()
-            if (
-                minimum_valid_tokens is not None
-                and sum(mask_list) < minimum_valid_tokens
-            ):
-                continue
-            if loss_mask_filter is not None and not loss_mask_filter(mask_list):
-                continue
-            ids_list = input_ids.tolist()
-            yield {
-                "input_ids": [ids_list],
+            mask_list = parsed.loss_mask.tolist()
+            if parsed.skip_reason is None:
+                num_loss_tokens = sum(mask_list)
+                if (
+                    minimum_valid_tokens is not None
+                    and num_loss_tokens < minimum_valid_tokens
+                ):
+                    if not parsed.slots:
+                        continue
+                    parsed = _skipped_record(
+                        f"too little supervision: {num_loss_tokens} supervised "
+                        f"tokens, fewer than {minimum_valid_tokens}"
+                    )
+                    mask_list = []
+                elif loss_mask_filter is not None and not loss_mask_filter(mask_list):
+                    if not parsed.slots:
+                        continue
+                    # Media expansion only inserts unsupervised tokens at slots,
+                    # shifting later replies right by at most the remaining budget.
+                    first_slot = parsed.slots[0]["start"]
+                    max_shifted = (
+                        mask_list[:first_slot]
+                        + [0] * (max_length - len(mask_list))
+                        + mask_list[first_slot:]
+                    )
+                    if not loss_mask_filter(max_shifted):
+                        parsed = _skipped_record(
+                            "too little supervision: no eligible supervised span "
+                            f"({num_loss_tokens} supervised tokens)"
+                        )
+                        mask_list = []
+            row = {
+                "input_ids": [parsed.input_ids.tolist()],
                 "loss_mask": [mask_list],
                 "attention_mask": [[1] * len(mask_list)],
             }
+            if media_support is not None:
+                row.update(
+                    text=parsed.text,
+                    slots=list(parsed.slots),
+                    skip_reason=parsed.skip_reason,
+                )
+            yield row
 
 
 def build_eagle3_dataset_from_jsonl(
@@ -521,6 +549,7 @@ def build_eagle3_dataset_from_jsonl(
     minimum_valid_tokens: Optional[int] = None,
     loss_mask_filter: Optional[Callable[[Sequence[int]], bool]] = None,
     max_records: Optional[int] = None,
+    media_support: Optional[MediaSupport] = None,
 ) -> HFDataset:
     """Read, parse, tokenize, and filter a conversation JSONL/JSON file in one sharded pass.
 
@@ -549,6 +578,9 @@ def build_eagle3_dataset_from_jsonl(
         minimum_valid_tokens: If set, drops samples with fewer trainable tokens.
         loss_mask_filter: Optional algorithm-owned predicate applied after truncation.
         max_records: Optional cap on raw input records read from ``data_path``.
+        media_support: Media kinds to accept. Rows then also carry ``text``,
+            ``slots`` and ``skip_reason``. A media row longer than ``max_length``
+            is skipped, not truncated. ``None`` rejects rows with media.
 
     Returns:
         The tokenized HuggingFace ``Dataset`` formatted as PyTorch tensors.
@@ -560,12 +592,17 @@ def build_eagle3_dataset_from_jsonl(
     _resolve_dataset_template(
         tokenizer, chat_template, minimum_valid_tokens, loss_mask_filter
     )
+    if media_support is not None and is_preformatted:
+        raise ValueError("preformatted text cannot carry media references")
+    features = (
+        TOKENIZED_DATASET_FEATURES if media_support is None else MEDIA_DATASET_FEATURES
+    )
     use_disk_cache = _resolve_cache_config(cache_dir, cache_key)
     shards = plan_json_shards(data_path, max_records=max_records)
     if not shards:
         empty = HFDataset.from_dict(
-            {"input_ids": [], "loss_mask": [], "attention_mask": []},
-            features=TOKENIZED_DATASET_FEATURES,
+            {name: [] for name in features},
+            features=features,
         )
         empty.set_format(type="torch")
         return empty
@@ -599,6 +636,9 @@ def build_eagle3_dataset_from_jsonl(
         "loss_mask_filter": loss_mask_filter,
         "cache_key": cache_key if use_disk_cache else None,
     }
+    if media_support is not None:
+        # left out otherwise, so text-only runs keep their cache fingerprints
+        gen_kwargs["media_support"] = media_support
 
     with ExitStack() as stack:
         if use_disk_cache:
@@ -614,7 +654,7 @@ def build_eagle3_dataset_from_jsonl(
         stream = GeneratorDatasetInputStream(
             generator=_tokenize_json_shards_generator,
             gen_kwargs=gen_kwargs,
-            features=TOKENIZED_DATASET_FEATURES,
+            features=features,
             cache_dir=resolved_cache_dir,
             keep_in_memory=not use_disk_cache,
             num_proc=effective_num_proc,

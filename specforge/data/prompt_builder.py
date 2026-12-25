@@ -11,9 +11,12 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from numbers import Integral
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from .jsonl import iter_json_records, peek_first_json_record
+
+if TYPE_CHECKING:
+    from .media import MediaSupport
 
 PromptTaskDict = dict[str, Any]
 
@@ -32,6 +35,7 @@ def prepare_prompt_tasks(
     min_loss_tokens: int = 1,
     max_prompts: int | None = None,
     loss_mask_filter: Callable[[Sequence[int]], bool] | None = None,
+    media_support: MediaSupport | None = None,
 ) -> Sequence[PromptTaskDict]:
     """Prepare runtime prompt dictionaries from a JSONL file.
 
@@ -42,6 +46,12 @@ def prepare_prompt_tasks(
     data and processed through :func:`build_eagle3_dataset_from_jsonl`, then exposed as a
     lazy random-access sequence so large Arrow datasets are not expanded into
     Python token lists before rollout starts.
+
+    With ``media_support``, the payload of a conversation with media also has
+    ``text``, the exact string its IDs came from, and ``slots``, one
+    ``{"kind", "ref", "span"}`` per media input. A conversation whose media
+    cannot be used becomes ``{"skip_reason": ...}``, so that the producer counts
+    it. Other payloads are unchanged.
 
     ``max_prompts`` caps input records before preprocessing and filtering on
     both paths. Rejected records count toward the cap and are not replaced,
@@ -56,6 +66,8 @@ def prepare_prompt_tasks(
         cache_key=cache_key,
         loss_mask_filter=loss_mask_filter,
     )
+    if media_support is not None and is_preformatted:
+        raise ValueError("preformatted text cannot carry media references")
     path_string = os.fspath(path)
     record = peek_first_json_record(path_string)
     if record is None:
@@ -72,6 +84,8 @@ def prepare_prompt_tasks(
 
     limit = None if max_prompts in (None, 0) else max_prompts
     if has_input_ids:
+        if media_support is not None:
+            raise ValueError("pre-tokenized prompts cannot carry media references")
         rows = (
             (item, source)
             for source, item in iter_json_records(path_string, max_records=limit)
@@ -96,6 +110,7 @@ def prepare_prompt_tasks(
         min_loss_tokens=min_loss_tokens,
         limit=limit,
         loss_mask_filter=loss_mask_filter,
+        media_support=media_support,
     )
 
 
@@ -113,6 +128,7 @@ def _prepare_raw_prompts(
     min_loss_tokens: int,
     limit: int | None,
     loss_mask_filter: Callable[[Sequence[int]], bool] | None,
+    media_support: MediaSupport | None,
 ) -> Sequence[PromptTaskDict]:
     try:
         import datasets  # noqa: F401
@@ -136,6 +152,7 @@ def _prepare_raw_prompts(
         minimum_valid_tokens=min_loss_tokens,
         loss_mask_filter=loss_mask_filter,
         max_records=limit,
+        media_support=media_support,
     )
     return _ProcessedPromptSequence(
         processed_dataset,
@@ -215,6 +232,8 @@ def _prompt_from_record(
     max_length: int,
     min_loss_tokens: int,
 ) -> PromptTaskDict | None:
+    if record.get("skip_reason"):
+        return {"payload": {"skip_reason": record["skip_reason"]}}
     if "input_ids" not in record or "loss_mask" not in record:
         raise ValueError(f"{source} must contain both input_ids and loss_mask")
 
@@ -232,16 +251,27 @@ def _prompt_from_record(
     if not input_ids:
         raise ValueError(f"{source} contains an empty token sequence")
 
-    input_ids = input_ids[:max_length]
-    loss_mask = loss_mask[:max_length]
-    if sum(loss_mask) < min_loss_tokens:
-        return None
-    return {
-        "payload": {
-            "input_ids": input_ids,
-            "loss_mask": loss_mask,
-        }
+    slots = record.get("slots")
+    if slots and len(input_ids) > max_length:
+        # truncated IDs would not match the full text the server receives
+        raise ValueError(f"{source} has media and exceeds max_length {max_length}")
+    payload = {
+        "input_ids": input_ids[:max_length],
+        "loss_mask": loss_mask[:max_length],
     }
+    if sum(payload["loss_mask"]) < min_loss_tokens:
+        return None
+    if slots:
+        payload["text"] = record["text"]
+        payload["slots"] = [
+            {
+                "kind": slot["kind"],
+                "ref": slot["ref"],
+                "span": [int(slot["start"]), int(slot["end"])],
+            }
+            for slot in slots
+        ]
+    return {"payload": payload}
 
 
 def _normalize_integer_sequence(
