@@ -1,6 +1,17 @@
 import unittest
 
-from specforge.data.parse import GeneralParser, ThinkingParser
+from tokenizers import AddedToken, Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Split
+from transformers import PreTrainedTokenizerFast
+
+from specforge.data.parse import (
+    DeepSeekV4Parser,
+    GeneralParser,
+    HarmonyParser,
+    Qwen4Parser,
+    ThinkingParser,
+)
 from specforge.data.preprocessing import preprocess_conversations
 from specforge.data.template import ChatTemplate
 
@@ -56,35 +67,124 @@ class DummyTokenizer:
 
 
 class TestParserNormalization(unittest.TestCase):
-    def test_general_parser_normalizes_sharegpt_keys_and_drops_leading_non_user(self):
-        tokenizer = DummyTokenizer()
-        parser = GeneralParser(
-            tokenizer,
-            ChatTemplate(
-                assistant_header="<assistant>",
-                user_header="<user>",
-                system_prompt=None,
-                end_of_turn_token="</eot>",
+    @staticmethod
+    def _make_jinja_tokenizer(with_template: bool = True) -> PreTrainedTokenizerFast:
+        chars = ["<unk>", "\n", *map(chr, range(32, 127))]
+        backend = Tokenizer(
+            WordLevel({c: i for i, c in enumerate(chars)}, unk_token="<unk>")
+        )
+        backend.pre_tokenizer = Split(pattern="", behavior="isolated")
+        backend.add_special_tokens(
+            [AddedToken("<|im_start|>"), AddedToken("<|im_end|>")]
+        )
+        jinja = (
+            "{% for m in messages %}"
+            "{{- '<|im_start|>' + m['role'] + '\n' + m['content'] + '<|im_end|>\n' }}"
+            "{% endfor %}"
+            if with_template
+            else None
+        )
+        return PreTrainedTokenizerFast(
+            tokenizer_object=backend,
+            unk_token="<unk>",
+            pad_token="<unk>",
+            chat_template=jinja,
+        )
+
+    def test_general_parser_drops_leading_non_user_and_normalizes_empty_content(self):
+        template = ChatTemplate(
+            assistant_header="<|im_start|>assistant\n",
+            user_header="<|im_start|>user\n",
+            system_prompt=None,
+            end_of_turn_token="<|im_end|>\n",
+        )
+        for with_template in (True, False):
+            for empty_content in (None, []):
+                with self.subTest(
+                    with_template=with_template, empty_content=empty_content
+                ):
+                    tokenizer = self._make_jinja_tokenizer(with_template=with_template)
+                    parser = GeneralParser(tokenizer, template)
+                    with self.assertWarns(Warning):
+                        ids, mask = parser.parse(
+                            [
+                                {"role": "assistant", "content": "orphan"},
+                                {"role": "user", "content": "hi"},
+                                {"role": "assistant", "content": empty_content},
+                                {"role": "user", "content": "next"},
+                                {"role": "assistant", "content": "ok"},
+                            ],
+                            max_length=512,
+                        )
+                    supervised = "".join(
+                        tokenizer.convert_ids_to_tokens(
+                            [t for t, m in zip(ids.tolist(), mask.tolist()) if m]
+                        )
+                    )
+                    self.assertEqual(supervised, "<|im_end|>\nok<|im_end|>\n")
+
+    def test_parsers_enforce_allowed_roles_and_reject_sharegpt_keys(self):
+        template = ChatTemplate(
+            assistant_header="<assistant>",
+            user_header="<user>",
+            system_prompt=None,
+            end_of_turn_token="</eot>",
+        )
+        openai_parsers = (
+            GeneralParser(DummyTokenizer(), template),
+            ThinkingParser(DummyTokenizer(), template),
+            Qwen4Parser(DummyTokenizer(), template),
+        )
+        common_invalid = (
+            ({"from": "human", "value": "question"}, "scripts/prepare_data.py"),
+            ({"role": "user", "value": "question"}, "scripts/prepare_data.py"),
+            ({"from": "human", "content": "question"}, "scripts/prepare_data.py"),
+            ({"content": "missing role"}, "non-empty 'role'"),
+            ({"role": "", "content": "empty role"}, "non-empty 'role'"),
+            (
+                {"role": "human", "content": "question"},
+                "unsupported message role 'human'",
+            ),
+            ({"role": "gpt", "content": "answer"}, "unsupported message role 'gpt'"),
+            (
+                {"role": "chatgpt", "content": "answer"},
+                "unsupported message role 'chatgpt'",
+            ),
+            (
+                {"role": "model", "content": "answer"},
+                "unsupported message role 'model'",
+            ),
+            (
+                {"role": "function_call", "content": "{}"},
+                "unsupported message role 'function_call'",
             ),
         )
+        for parser in openai_parsers:
+            for bad_message, pattern in common_invalid:
+                with self.subTest(parser=type(parser).__name__, message=bad_message):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        parser.parse([bad_message], max_length=512)
 
-        with self.assertWarnsRegex(Warning, "Dropping leading 'assistant'"):
-            parser.parse(
-                [
-                    {"from": "gpt", "value": "orphan assistant"},
-                    {"from": "human", "value": "question"},
-                    {"from": "gpt", "value": "answer"},
-                ],
-                max_length=512,
-            )
-
+        dsv4 = DeepSeekV4Parser(DummyTokenizer(), template)
+        self.assertIn("latest_reminder", dsv4.allowed_roles)
         self.assertEqual(
-            tokenizer.messages,
-            [
-                {"role": "user", "content": "question"},
-                {"role": "assistant", "content": "answer"},
+            dsv4._normalize_message({"role": "latest_reminder", "content": "note"})[
+                "role"
             ],
+            "latest_reminder",
         )
+        with self.assertRaisesRegex(ValueError, "unsupported message role 'chatgpt'"):
+            dsv4.parse([{"role": "chatgpt", "content": "hi"}], max_length=512)
+
+        harmony = HarmonyParser(self._make_jinja_tokenizer(), template)
+        for unsupported in ("assistant", "developer", "tool", "human", "gpt"):
+            with self.subTest(harmony_unsupported=unsupported):
+                with self.assertRaisesRegex(
+                    ValueError, f"unsupported message role {unsupported!r}"
+                ):
+                    harmony.parse(
+                        [{"role": unsupported, "content": "hi"}], max_length=512
+                    )
 
     def test_general_parser_skips_conversation_without_user_turn(self):
         # HF tokenizers raise IndexError from apply_chat_template([]).
@@ -100,8 +200,8 @@ class TestParserNormalization(unittest.TestCase):
             end_of_turn_token="</eot>",
         )
         no_user_turn = [
-            {"from": "bing", "value": "hi"},
-            {"from": "chatgpt", "value": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "tool", "content": "hello"},
         ]
         valid = [
             {"role": "user", "content": "question"},

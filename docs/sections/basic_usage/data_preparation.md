@@ -45,9 +45,14 @@ python scripts/prepare_data.py \
     --output-path ./cache/dataset
 ```
 
-Each raw row must contain an `id` and a `conversations` list whose messages use
-ShareGPT's `from` and `value` keys. Custom paths are intentionally limited to
-the `sharegpt` preset.
+Each raw row must contain a `conversations` list whose messages use ShareGPT's
+`from` and `value` keys (`id` is optional and derived deterministically when
+omitted, and extra fields such as `system` / `tool` turns, `tools`,
+`tool_calls`, and `reasoning_content` are preserved). `prepare_data.py` writes
+`<output-path>/sharegpt_train.jsonl` in the OpenAI `role`/`content` format
+required by training (pass a distinct `--output-path` if
+`cache/dataset/sharegpt_train.jsonl` already exists). Custom paths are
+intentionally limited to the `sharegpt` preset.
 
 
 ## ↩️ Regenerate Datasets
@@ -214,7 +219,7 @@ Besides the provided datasets, you can also prepare your own dataset. We support
 
 ### Option 1: Conversation Format
 
-You should prepare the dataset in JSONL format (one JSON object per line). A minimal conversation row looks like this:
+You should prepare the dataset in JSONL format (one JSON object per line) using the OpenAI message format (`role` and `content`). Training data only accepts OpenAI-format messages. Raw ShareGPT `from`/`value` keys and non-OpenAI roles are rejected and must be converted first with `python scripts/prepare_data.py --dataset sharegpt --data-path <input.jsonl> --output-path <output_dir>`. A minimal conversation row looks like this:
 
 ```json
 {
@@ -236,7 +241,7 @@ In addition to `conversations`, each JSONL row may include optional top-level co
 - Per-row template controls forwarded to the parser when present and non-`null` (rows that omit a column or set it to `null` fall back to the chat template's default):
   - For `qwen4` and `qwen4-non-thinking`: `reasoning_effort` (`"off" | "low" | "high" | "xhigh"`), `enable_thinking` (`true | false`), and `preserve_thinking` (`true | false`).
   - Use `data.chat_template: qwen4` as the default template: it leaves `enable_thinking` unset (`None`, defaulting to Qwen4's native `reasoning_effort="high"`) so a single dataset can mix thinking and non-thinking rows via per-row `reasoning_effort` / `enable_thinking`. Use `data.chat_template: qwen4-non-thinking` to force `reasoning_effort="off"` across datasets that do not specify it. Conflicting `enable_thinking` and `reasoning_effort` values on the same row raise `ValueError`.
-- Message fields inside `conversations`: `role` (`system`, `developer`, `user`, `assistant`, `tool`; ShareGPT `from`/`value` keys are also accepted), `content`, `reasoning_content` (alias `reasoning`), `tool_calls`, `name`, and `tool_call_id`.
+- Message fields inside `conversations` (OpenAI message format only): `role` (`system`, `developer`, `user`, `assistant`, `tool`), `content`, `reasoning_content` (alias `reasoning`), `tool_calls`, `name`, and `tool_call_id`.
 - `content` is a string, or a list of text parts when the selected chat template accepts structured content blocks (for example `qwen4` or multimodal templates such as Qwen-VL). Preparation is text-only and raises an error on image, audio or video parts, so remove rows with media first.
 
 Below are two multi-turn example rows (pretty-printed for readability; store each object on a single line in `.jsonl`) that can live in the same dataset with `data.chat_template: qwen4`:
