@@ -370,6 +370,41 @@ class Parser(ABC):
             A list of tensors: [input_ids, loss_mask]
         """
 
+    def render_with_boundaries(
+        self,
+        conversation: "Conversation",
+        tool: Optional[List[Dict]] = None,
+        **kwargs,
+    ) -> Optional[Tuple[str, str]]:
+        """Render ``(text, boundaries)`` for ``tokenize_rendered``, or None without a user turn."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not build one rendered string"
+        )
+
+    def render(
+        self,
+        conversation: "Conversation",
+        tool: Optional[List[Dict]] = None,
+        **kwargs,
+    ) -> Optional[str]:
+        """Render the exact text that ``parse`` tokenizes, or None without a user turn."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not build one rendered string"
+        )
+
+    def tokenize_rendered(
+        self,
+        text: str,
+        max_length: Optional[int],
+        *,
+        train_only_last_turn: bool = False,
+        boundaries: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Tokenize a rendered prompt string and compute its assistant loss mask."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not build one rendered string"
+        )
+
     def _sanitize_message(self, message: dict) -> dict:
         """
         Clean up individual messages, handling the following issues:
@@ -653,6 +688,123 @@ class GeneralParser(Parser):
                 parts.append(f"{assistant_header}{msg['content']}{end_of_turn}")
         return "".join(parts)
 
+    def trim_conversation(self, conversation: "Conversation") -> List[dict]:
+        conversation = [self._normalize_message(message) for message in conversation]
+        trimmed: List[dict] = []
+
+        if conversation and conversation[0]["role"] == "system":
+            warnings.warn(
+                "The first message is from system, we will use the system prompt from the data and ignore the system prompt from the template"
+            )
+            trimmed.append(conversation[0])
+            conversation = conversation[1:]
+
+        while conversation and conversation[0]["role"] != "user":
+            warnings.warn(
+                f"Dropping leading '{conversation[0]['role']}' message before the first user turn."
+            )
+            conversation = conversation[1:]
+
+        for j, sentence in enumerate(conversation):
+            role = sentence["role"]
+            if j > 0:
+                prev_role = conversation[j - 1]["role"]
+                if role == "tool" and prev_role not in ["assistant", "tool"]:
+                    warnings.warn(
+                        f"A 'tool' message must follow an 'assistant' or 'tool' message, but was preceded by '{prev_role}'. Conversation truncated."
+                    )
+                    break
+                if role == "assistant" and prev_role not in ["user", "tool"]:
+                    warnings.warn(
+                        f"An 'assistant' message must follow a 'user' or 'tool' message, but was preceded by '{prev_role}'. Conversation truncated."
+                    )
+                    break
+            trimmed.append(sentence)
+        return trimmed
+
+    def render_with_boundaries(
+        self,
+        conversation: "Conversation",
+        tool: Optional[List[Dict]] = None,
+        *,
+        trimmed: bool = False,
+        **kwargs,
+    ) -> Optional[Tuple[str, str]]:
+        if not trimmed:
+            conversation = self.trim_conversation(conversation)
+        messages = []
+        raw_messages = []
+
+        if conversation and conversation[0]["role"] == "system":
+            raw_messages.append(conversation[0])
+            messages.append(self._prepare_system_message(conversation[0]))
+            conversation = conversation[1:]
+        elif self.system_prompt:
+            system_message = {"role": "system", "content": self.system_prompt}
+            raw_messages.append(system_message)
+            messages.append(system_message)
+
+        for sentence in conversation:
+            raw_messages.append(sentence)
+            messages.append(self._sanitize_message(sentence))
+        if not messages:
+            warnings.warn(
+                "Skipping conversation with no 'user' turn: nothing to render."
+            )
+            return None
+        fallback = (
+            self.allow_chat_template_fallback
+            and self._tokenizer_lacks_chat_template(**kwargs)
+        )
+
+        payload_kwargs = {
+            k: v for k, v in kwargs.items() if k in self.accepted_dataset_columns
+        }
+        control_kwargs = {
+            k: v for k, v in kwargs.items() if k not in self.accepted_dataset_columns
+        }
+
+        def render_fn(rows, tools, row_options):
+            if fallback:
+                return self._render_fallback_conversation(
+                    rows, tool=tools, raw_messages=raw_messages
+                )
+            return self.apply_chat_template(
+                rows, tool=tools, **{**control_kwargs, **row_options}
+            )
+
+        return _render_with_boundaries(
+            render_fn, self._markers, messages, tool, payload_kwargs
+        )
+
+    def render(
+        self,
+        conversation: "Conversation",
+        tool: Optional[List[Dict]] = None,
+        **kwargs,
+    ) -> Optional[str]:
+        rendered = self.render_with_boundaries(conversation, tool=tool, **kwargs)
+        return None if rendered is None else rendered[0]
+
+    def tokenize_rendered(
+        self,
+        text: str,
+        max_length: Optional[int],
+        *,
+        train_only_last_turn: bool = False,
+        boundaries: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return _tokenize_and_mask_text(
+            self.tokenizer,
+            text,
+            self.assistant_pattern,
+            max_length=max_length,
+            train_only_last_turn=train_only_last_turn,
+            ignore_tokens=self.chat_template.ignore_token,
+            select_matches=self._select_matches,
+            boundaries=boundaries,
+        )
+
     def parse(
         self,
         conversation: "Conversation",
@@ -664,87 +816,14 @@ class GeneralParser(Parser):
     ) -> Dict[str, List[torch.Tensor]]:
         boundaries = None
         if not preformatted:
-            conversation = [
-                self._normalize_message(message) for message in conversation
-            ]
-            messages = []
-            raw_messages = []
-
-            if conversation and conversation[0]["role"] == "system":
-                warnings.warn(
-                    "The first message is from system, we will use the system prompt from the data and ignore the system prompt from the template"
-                )
-                raw_messages.append(conversation[0])
-                messages.append(self._prepare_system_message(conversation[0]))
-                conversation = conversation[1:]
-            else:
-                if self.system_prompt:
-                    system_message = {"role": "system", "content": self.system_prompt}
-                    raw_messages.append(system_message)
-                    messages.append(system_message)
-
-            while conversation and conversation[0]["role"] != "user":
-                warnings.warn(
-                    f"Dropping leading '{conversation[0]['role']}' message before the first user turn."
-                )
-                conversation = conversation[1:]
-
-            for j, sentence in enumerate(conversation):
-                role = sentence["role"]
-                if j > 0:
-                    prev_role = conversation[j - 1]["role"]
-                    if role == "tool" and prev_role not in ["assistant", "tool"]:
-                        warnings.warn(
-                            f"A 'tool' message must follow an 'assistant' or 'tool' message, but was preceded by '{prev_role}'. Conversation truncated."
-                        )
-                        break
-                    if role == "assistant" and prev_role not in ["user", "tool"]:
-                        warnings.warn(
-                            f"An 'assistant' message must follow a 'user' or 'tool' message, but was preceded by '{prev_role}'. Conversation truncated."
-                        )
-                        break
-                raw_messages.append(sentence)
-                messages.append(self._sanitize_message(sentence))
-            if not messages:
-                warnings.warn(
-                    "Skipping conversation with no 'user' turn: nothing to render."
-                )
+            rendered = self.render_with_boundaries(conversation, tool=tool, **kwargs)
+            if rendered is None:
                 return None
-            fallback = (
-                self.allow_chat_template_fallback
-                and self._tokenizer_lacks_chat_template(**kwargs)
-            )
-
-            payload_kwargs = {
-                k: v for k, v in kwargs.items() if k in self.accepted_dataset_columns
-            }
-            control_kwargs = {
-                k: v
-                for k, v in kwargs.items()
-                if k not in self.accepted_dataset_columns
-            }
-
-            def render(rows, tools, row_options):
-                if fallback:
-                    return self._render_fallback_conversation(
-                        rows, tool=tools, raw_messages=raw_messages
-                    )
-                return self.apply_chat_template(
-                    rows, tool=tools, **{**control_kwargs, **row_options}
-                )
-
-            conversation, boundaries = _render_with_boundaries(
-                render, self._markers, messages, tool, payload_kwargs
-            )
-
-        return _tokenize_and_mask_text(
-            self.tokenizer,
+            conversation, boundaries = rendered
+        return self.tokenize_rendered(
             conversation,
-            self.assistant_pattern,
-            max_length=max_length,
+            max_length,
             train_only_last_turn=train_only_last_turn,
-            ignore_tokens=self.chat_template.ignore_token,
-            select_matches=self._select_matches,
             boundaries=boundaries,
         )
 
@@ -908,20 +987,18 @@ class ThinkingParser(GeneralParser):
         )
         return conversation
 
-    def parse(
+    def render_with_boundaries(
         self,
         conversation: "Conversation",
-        max_length: int,
-        preformatted: bool = False,
-        train_only_last_turn: bool = False,
         tool: Optional[List[Dict]] = None,
+        *,
+        trimmed: bool = False,
         **kwargs,
-    ) -> Dict[str, List[torch.Tensor]]:
-        """Parse conversation, processing all assistant turns for loss mask."""
+    ) -> Optional[Tuple[str, str]]:
         if self.chat_template.enable_thinking is not None:
             kwargs["enable_thinking"] = self.chat_template.enable_thinking
-        return super().parse(
-            conversation, max_length, preformatted, train_only_last_turn, tool, **kwargs
+        return super().render_with_boundaries(
+            conversation, tool=tool, trimmed=trimmed, **kwargs
         )
 
 

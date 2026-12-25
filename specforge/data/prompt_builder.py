@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from .jsonl import iter_json_records, peek_first_json_record
 from .pretokenized import (
@@ -18,6 +18,9 @@ from .pretokenized import (
     normalize_pretokenized_record,
     validate_pretokenized_options,
 )
+
+if TYPE_CHECKING:
+    from .media import MediaSupport
 
 PromptTaskDict = dict[str, Any]
 
@@ -37,6 +40,7 @@ def prepare_prompt_tasks(
     max_prompts: int | None = None,
     loss_mask_filter: Callable[[Sequence[int]], bool] | None = None,
     vocab_size: int | None = None,
+    media_support: MediaSupport | None = None,
 ) -> Sequence[PromptTaskDict]:
     """Prepare runtime prompt dictionaries from a JSONL file.
 
@@ -47,6 +51,12 @@ def prepare_prompt_tasks(
     data and processed through :func:`build_eagle3_dataset_from_jsonl`, then exposed as a
     lazy random-access sequence so large Arrow datasets are not expanded into
     Python token lists before rollout starts.
+
+    With ``media_support``, the payload of a conversation with media also has
+    ``text``, the exact string its IDs came from, and ``slots``, one
+    ``{"kind", "ref", "span"}`` per media input. A conversation whose media
+    cannot be used becomes ``{"skip_reason": ...}``, so that the producer counts
+    it. Other payloads are unchanged.
 
     ``max_prompts`` caps input records before preprocessing and filtering on
     both paths. Rejected records count toward the cap and are not replaced,
@@ -95,6 +105,7 @@ def prepare_prompt_tasks(
         min_loss_tokens=min_loss_tokens,
         limit=limit,
         loss_mask_filter=loss_mask_filter,
+        media_support=media_support,
     )
 
 
@@ -112,6 +123,7 @@ def _prepare_raw_prompts(
     min_loss_tokens: int,
     limit: int | None,
     loss_mask_filter: Callable[[Sequence[int]], bool] | None,
+    media_support: MediaSupport | None,
 ) -> Sequence[PromptTaskDict]:
     try:
         import datasets  # noqa: F401
@@ -136,6 +148,7 @@ def _prepare_raw_prompts(
         loss_mask_filter=loss_mask_filter,
         max_records=limit,
         is_pretokenized=False,
+        media_support=media_support,
     )
     return _ProcessedPromptSequence(
         processed_dataset,
@@ -218,21 +231,44 @@ def _prompt_from_record(
     min_loss_tokens: int,
     vocab_size: int | None = None,
 ) -> PromptTaskDict | None:
+    if record.get("skip_reason"):
+        return {"payload": {"skip_reason": record["skip_reason"]}}
+    slots = record.get("slots")
+    if slots:
+        validate_pretokenized_options(
+            max_length=max_length,
+            min_loss_tokens=min_loss_tokens,
+            vocab_size=vocab_size,
+        )
     sample = normalize_pretokenized_record(
         record,
         source=source,
-        max_length=max_length,
-        min_loss_tokens=min_loss_tokens,
+        max_length=max_length + 1 if slots else max_length,
+        min_loss_tokens=0 if slots else min_loss_tokens,
         vocab_size=vocab_size,
     )
     if sample is None:
         return None
-    return {
-        "payload": {
-            "input_ids": sample.input_ids,
-            "loss_mask": sample.loss_mask,
-        }
+    if slots and len(sample.input_ids) > max_length:
+        # truncated IDs would not match the full text the server receives
+        raise ValueError(f"{source} has media and exceeds max_length {max_length}")
+    payload: dict[str, Any] = {
+        "input_ids": sample.input_ids,
+        "loss_mask": sample.loss_mask,
     }
+    if sum(payload["loss_mask"]) < min_loss_tokens:
+        return None
+    if slots:
+        payload["text"] = record["text"]
+        payload["slots"] = [
+            {
+                "kind": slot["kind"],
+                "ref": slot["ref"],
+                "span": [int(slot["start"]), int(slot["end"])],
+            }
+            for slot in slots
+        ]
+    return {"payload": payload}
 
 
 def _validate_options(
