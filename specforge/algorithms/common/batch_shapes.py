@@ -6,7 +6,9 @@ def padded_sequence_length(length: int) -> int:
     return length
 
 
-def eligible_anchors(valid, *, min_anchor: int = 0, anchor_span: int = 2):
+def eligible_anchors(
+    valid, *, min_anchor: int = 0, anchor_span: int = 2, document_ids=None
+):
     """Boolean [batch, sequence - 1] mask of sequence indices eligible as block anchors.
 
     An index ``a`` is eligible iff ``a >= min_anchor`` and all ``anchor_span``
@@ -31,10 +33,24 @@ def eligible_anchors(valid, *, min_anchor: int = 0, anchor_span: int = 2):
         if anchor_span == 2:
             eligible = eligible.clone()
         eligible[:, :min_anchor] = False
+    if document_ids is not None:
+        if (
+            min_anchor != 0
+            or anchor_span != 2
+            or valid.shape != (1, document_ids.numel())
+        ):
+            raise ValueError(
+                "packed anchors require a single row of adjacent token pairs"
+            )
+        eligible &= document_ids[None, :-1] == document_ids[None, 1:]
     return eligible
 
 
-def anchor_capacity(valid, *, min_anchor: int = 0, anchor_span: int = 2) -> int:
+def anchor_capacity(
+    valid, *, min_anchor: int = 0, anchor_span: int = 2, document_ids=None
+) -> int:
     """Use the largest number of eligible anchor positions in a row."""
-    eligible = eligible_anchors(valid, min_anchor=min_anchor, anchor_span=anchor_span)
+    eligible = eligible_anchors(
+        valid, min_anchor=min_anchor, anchor_span=anchor_span, document_ids=document_ids
+    )
     return int(eligible.sum(-1).max()) if eligible.shape[1] else 0
