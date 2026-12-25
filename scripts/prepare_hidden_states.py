@@ -32,7 +32,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import Callable, Mapping, Optional
+from typing import Callable, Mapping, Optional, Sequence
 
 import torch
 import torch.distributed as dist
@@ -47,6 +47,7 @@ from specforge.data.cache import data_file_fingerprint, tokenized_dataset_cache_
 from specforge.data.preprocessing import (
     build_eagle3_dataset_from_jsonl,
     generate_vocab_mapping_file,
+    get_reserved_token_ids,
 )
 from specforge.offline_capture import (
     OfflineCaptureClient,
@@ -244,6 +245,7 @@ def _generate_shared_vocab_mapping(
     output_path: str,
     target_vocab_size: int,
     draft_vocab_size: int,
+    reserved_token_ids: Optional[Sequence[int]] = None,
 ) -> str:
     """Generate one mapping on global rank 0 and propagate failures to peers."""
 
@@ -260,6 +262,7 @@ def _generate_shared_vocab_mapping(
                 draft_vocab_size=draft_vocab_size,
                 cache_dir=mapping_dir,
                 cache_key=temporary_key,
+                reserved_token_ids=reserved_token_ids,
             )
             mapping = torch.load(
                 temporary_path,
@@ -722,11 +725,13 @@ def main():
             )
         print_with_rank(f"Dataset prepared with {len(eagle3_dataset)} samples.")
 
+        reserved_token_ids = get_reserved_token_ids(tokenizer, target_vocab_size)
         vocab_mapping_path = _generate_shared_vocab_mapping(
             eagle3_dataset,
             output_path=args.output_path,
             target_vocab_size=target_vocab_size,
             draft_vocab_size=draft_vocab_size,
+            reserved_token_ids=reserved_token_ids,
         )
         if _rank() == 0:
             print(f"Vocabulary mapping ready at {vocab_mapping_path}")

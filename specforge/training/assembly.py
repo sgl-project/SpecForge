@@ -380,6 +380,7 @@ def _install_dataset_vocab_mapping(
     *,
     counts: Counter,
     dataset_identity: str,
+    reserved_token_ids: Optional[Sequence[int]] = None,
 ) -> None:
     """Build, cache, and install one deterministic EAGLE vocabulary map."""
     if (
@@ -398,8 +399,7 @@ def _install_dataset_vocab_mapping(
 
     key = hashlib.sha256(
         (
-            f"{dataset_identity}:{bundle.target_vocab_size}:"
-            f"{bundle.draft_vocab_size}"
+            f"{dataset_identity}:{bundle.target_vocab_size}:{bundle.draft_vocab_size}"
         ).encode()
     ).hexdigest()
     # Every rank derives the same mapping and installs it directly, so training
@@ -415,8 +415,33 @@ def _install_dataset_vocab_mapping(
         cache_dir=os.path.join(cfg.data.cache_dir, "vocab_mapping"),
         cache_key=key,
         save=not distributed or torch.distributed.get_rank() == 0,
+        reserved_token_ids=reserved_token_ids,
     )
     bundle.draft_model.vocabulary.load_mapping(t2d=t2d, d2t=d2t)
+
+
+def _reserved_token_ids_for_offline_mapping(
+    cfg: Config, target_vocab_size: int
+) -> List[int]:
+    """Best-effort local tokenizer lookup for reserved vocab tokens."""
+    from specforge.data.preprocessing import get_reserved_token_ids
+    from specforge.utils import load_tokenizer
+
+    try:
+        tokenizer = load_tokenizer(
+            cfg.model.target_model_path,
+            cache_dir=cfg.model.cache_dir,
+            trust_remote_code=cfg.model.trust_remote_code,
+            local_files_only=True,
+        )
+    except Exception as exc:
+        warnings.warn(
+            "Could not load a local target tokenizer for reserved vocab tokens; "
+            f"building the mapping by frequency only ({type(exc).__name__}: {exc})",
+            stacklevel=2,
+        )
+        return []
+    return get_reserved_token_ids(tokenizer, target_vocab_size)
 
 
 def _ensure_offline_vocab_mapping(
@@ -457,11 +482,15 @@ def _ensure_offline_vocab_mapping(
         max_length=cfg.data.max_length,
         target_vocab_size=bundle.target_vocab_size,
     )
+    reserved_token_ids = _reserved_token_ids_for_offline_mapping(
+        cfg, bundle.target_vocab_size
+    )
     _install_dataset_vocab_mapping(
         cfg,
         bundle,
         counts=counts,
         dataset_identity=identity,
+        reserved_token_ids=reserved_token_ids,
     )
 
 
