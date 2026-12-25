@@ -18,6 +18,7 @@ initialization:
 data:
   hidden_states_path: ./cache/hidden_states/qwen3.5-4b-native-mtp
   max_length: 512
+  chat_template: qwen3.5
 training:
   # Reference FP32 cross entropy, the kernel these recipes were validated
   # with; remove to let a CUDA trainer use the fused one.
