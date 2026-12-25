@@ -9,6 +9,7 @@ initialization:
 data:
   hidden_states_path: /path/to/captured-features
   max_length: 32768
+  chat_template: qwen3.5
 training:
   max_steps: 3634
   num_epochs: 3

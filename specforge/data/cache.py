@@ -120,6 +120,9 @@ def tokenized_dataset_cache_key(
         "preselected_samples": preselected_samples,
         "shuffle_seed": shuffle_seed,
     }
+    # Older structured rows may contain labels inferred from literal delimiters.
+    if not is_preformatted:
+        identity["structured_mask_version"] = 2
     if extra is not None:
         identity["extra"] = dict(extra)
     return hashlib.sha256(

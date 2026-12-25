@@ -5,6 +5,7 @@ draft: specforge/config/draft/presets/qwen3-8b-eagle3.yaml
 data:
   hidden_states_path: cache/hidden_states/qwen3-8b
   max_length: 4096
+  chat_template: qwen
 training:
   num_epochs: 10
   batch_size: 1
