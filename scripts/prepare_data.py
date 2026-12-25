@@ -59,9 +59,7 @@ CUSTOM_SHAREGPT_ROLE_MAPPING = {
     "developer": "developer",
     "user": "user",
     "assistant": "assistant",
-    "function_call": "assistant",
     "tool": "tool",
-    "observation": "tool",
 }
 OPENAI_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
 
@@ -438,13 +436,17 @@ def load_dataset_from_path(data_path: Path) -> _LocalJsonDataset:
         raise ValueError(
             f"Unsupported ShareGPT data file {data_path}. Expected .json or .jsonl"
         )
-    if suffix == ".json":
-        with data_path.open("r", encoding="utf-8") as fh:
-            payload = json.load(fh)
-        if not isinstance(payload, list):
-            raise ValueError(f"Expected a top-level JSON array in {data_path}")
-        return _LocalJsonDataset(payload)
     with data_path.open("r", encoding="utf-8") as fh:
+        first_char = ""
+        while char := fh.read(1):
+            if not char.isspace():
+                first_char = char
+                break
+        if not first_char:
+            return _LocalJsonDataset([])
+        fh.seek(0)
+        if first_char == "[":
+            return _LocalJsonDataset(json.load(fh))
         return _LocalJsonDataset([json.loads(line) for line in fh if line.strip()])
 
 

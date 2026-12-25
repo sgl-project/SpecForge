@@ -102,7 +102,7 @@ class TestPrepareData(unittest.TestCase):
                         ],
                     },
                     {
-                        "from": "observation",
+                        "from": "tool",
                         "value": '{"temp": 22}',
                         "tool_call_id": "c1",
                         "name": "lookup",
@@ -121,17 +121,18 @@ class TestPrepareData(unittest.TestCase):
                 ],
             },
         ]
+        layouts = (
+            ("array.json", json.dumps(raw_rows)),
+            ("lines.json", "".join(json.dumps(r) + "\n" for r in raw_rows)),
+            ("lines.jsonl", "".join(json.dumps(r) + "\n" for r in raw_rows)),
+            ("array.jsonl", json.dumps(raw_rows)),
+        )
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for suffix in (".json", ".jsonl"):
-                with self.subTest(suffix=suffix):
-                    src_path = root / f"custom{suffix}"
-                    out_dir = root / f"out_{suffix.lstrip('.')}"
-                    text = (
-                        json.dumps(raw_rows)
-                        if suffix == ".json"
-                        else "".join(json.dumps(r) + "\n" for r in raw_rows)
-                    )
+            for filename, text in layouts:
+                with self.subTest(filename=filename):
+                    src_path = root / filename
+                    out_dir = root / f"out_{filename.replace('.', '_')}"
                     src_path.write_text(text, encoding="utf-8")
                     prepare_data.main(
                         [
@@ -173,10 +174,14 @@ class TestPrepareData(unittest.TestCase):
                     )
                     self.assertEqual(second["conversations"][1]["role"], "assistant")
 
-        with self.assertRaisesRegex(ValueError, "Unsupported ShareGPT role 'mystery'"):
-            prepare_data.process_custom_sharegpt_row(
-                {"conversations": [{"from": "mystery", "value": "hi"}]}
-            )
+        for unsupported in ("mystery", "function_call", "observation"):
+            with self.subTest(unsupported=unsupported):
+                with self.assertRaisesRegex(
+                    ValueError, f"Unsupported ShareGPT role {unsupported!r}"
+                ):
+                    prepare_data.process_custom_sharegpt_row(
+                        {"conversations": [{"from": unsupported, "value": "hi"}]}
+                    )
 
     def test_sharegpt_conversion_normalizes_roles(self):
         row, skipped_count = prepare_data.process_sharegpt_row(
