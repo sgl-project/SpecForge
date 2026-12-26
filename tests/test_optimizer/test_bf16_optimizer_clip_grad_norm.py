@@ -86,6 +86,23 @@ def _run_legacy_and_current(device, *, max_grad_norm, steps=3):
 
 
 class TestClipGradNormSingleProcess(unittest.TestCase):
+    def test_fused_adamw_requires_supported_npu_masters(self):
+        from specforge.optimizer import _adamw_fused_flag
+
+        master = mock.Mock(is_cuda=False, dtype=torch.float32)
+        master.device.type = "npu"
+        with mock.patch(
+            "torch._C._dispatch_has_kernel_for_dispatch_key", return_value=False
+        ) as has_kernel:
+            self.assertIsNone(_adamw_fused_flag([master]))
+            has_kernel.assert_called_once_with("aten::_fused_adamw_", "PrivateUse1")
+            has_kernel.return_value = True
+            self.assertTrue(_adamw_fused_flag([master]))
+            self.assertIsNone(_adamw_fused_flag([master, torch.zeros(1)]))
+            self.assertIsNone(_adamw_fused_flag([]))
+            master.dtype = torch.bfloat16
+            self.assertIsNone(_adamw_fused_flag([master]))
+
     def test_matches_torch_reference(self):
         model, optimizer = _make_optimizer()
         grad = torch.randn(8, 8)
@@ -340,6 +357,46 @@ class TestClipGradNormSingleProcess(unittest.TestCase):
                 if isinstance(tensor, torch.Tensor)
             )
         )
+
+
+class TestBF16OptimizerNpu(unittest.TestCase):
+    def setUp(self):
+        try:
+            import torch_npu  # noqa: F401
+        except ImportError:
+            self.skipTest("requires torch_npu")
+        if (
+            not torch.npu.is_available()
+            or not torch._C._dispatch_has_kernel_for_dispatch_key(
+                "aten::_fused_adamw_", "PrivateUse1"
+            )
+        ):
+            self.skipTest("requires fused AdamW on Ascend")
+
+    def test_fused_step_matches_legacy(self):
+        legacy, current, norms = _run_legacy_and_current("npu", max_grad_norm=0.5)
+        self.assertTrue(all(g["fused"] for g in current.optimizer.param_groups))
+        for expected, actual in norms:
+            torch.testing.assert_close(actual, expected, rtol=1e-6, atol=0)
+        for expected, actual in zip(legacy.fp32_params, current.fp32_params):
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+    def test_resume_across_master_offload(self):
+        model = torch.nn.Linear(8, 8, bias=False).to("npu", torch.bfloat16)
+        checkpoint = None
+        for step, offload in enumerate((True, False, True), start=1):
+            adapter = BF16Optimizer(model, offload_master=offload)
+            if checkpoint is not None:
+                with mock.patch("specforge.optimizer.print_on_rank0"):
+                    adapter.load_state_dict(checkpoint)
+            group = adapter.optimizer.param_groups[0]
+            self.assertIs(group["fused"], None if offload else True)
+            model.weight.grad = torch.full_like(model.weight, 0.05)
+            adapter.step()
+            counter = next(iter(adapter.optimizer.state.values()))["step"]
+            self.assertEqual(counter.device.type, "cpu" if offload else "npu")
+            self.assertEqual(counter.item(), step)
+            checkpoint = adapter.state_dict()
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
