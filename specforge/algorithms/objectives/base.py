@@ -361,7 +361,7 @@ class ObjectiveModel(nn.Module):
             blocks: Prepared tokens, labels, masks and teacher positions.
             batch: Captured batch inputs used to gather teacher data.
             ordered_unit_chains: Certify that each flattened block is one complete
-                chain in slot order, with sequence IDs densely indexing batch rows.
+                chain in slot order, with sequence IDs indexing the source samples.
             **options: Projection, loss plan and other prediction overrides.
 
         Returns:
@@ -370,11 +370,17 @@ class ObjectiveModel(nn.Module):
         protocol = self.draft_model.config.draft.spec_config.protocol
         if type(ordered_unit_chains) is not bool:
             raise TypeError("ordered_unit_chains must be boolean")
+        packed = "sample_lengths" in batch
+        if packed:
+            # Chain-based weightings normalize anchors within each document.
+            options["sequence_ids"] = blocks.sequence_ids[..., None]
         if ordered_unit_chains:
             from .predictions import OrderedUnitChains
 
             options["ordered_unit_chains"] = OrderedUnitChains(
-                batch["input_ids"].shape[0]
+                batch["sample_lengths"].numel()
+                if packed
+                else batch["input_ids"].shape[0]
             )
         slots = protocol.num_model_slots
         slot_ids = torch.arange(slots, device=blocks.labels.device)
@@ -405,7 +411,7 @@ class ObjectiveModel(nn.Module):
 
         Args:
             tensors: The batch tensors, on the host.
-            sample_ids: The batch's sample ids, one per row.
+            sample_ids: One ID per sample, including each document in a pack.
             epoch: The epoch the batch belongs to.
         """
         training = self.registration.training if self.registration else None
@@ -556,7 +562,12 @@ class ObjectiveModel(nn.Module):
         statistic = (
             self.registration.training.window_statistic if self.registration else None
         )
-        valid_tokens(batch)
+        packed_blocks = (
+            "sample_lengths" in batch
+            and self.registration is not None
+            and self.registration.training.samples_anchors
+        )
+        valid_tokens(batch, min_length=1 if packed_blocks else 2)
         if self.anchor_sampling == "host":
             missing = {"anchors", "anchor_keep"} | (
                 {"anchor_draws"}

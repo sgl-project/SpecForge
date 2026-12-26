@@ -47,8 +47,9 @@ class ContextBlocks:
     Queries are ``context_lengths.shape[1]`` consecutive blocks of ``block_size``
     slots, and each block's queries sit at consecutive positions; keys are the
     context rows followed by those queries. Block ``n`` of
-    row ``b`` sees the context rows before ``context_lengths[b, n]`` that are
-    ``context_valid``, and every slot of its own block. Inactive blocks see
+    row ``b`` sees valid context rows in the half-open interval from
+    ``context_starts[b, n]`` (default zero) to ``context_lengths[b, n]``,
+    plus every slot of its own block. Inactive blocks see
     nothing. Lengths lie in ``[0, context rows]``. ``context_window`` keeps only
     the last that many of those context rows, the same rows for every slot.
     """
@@ -58,6 +59,7 @@ class ContextBlocks:
     context_valid: Tensor
     active_blocks: Tensor
     context_window: int | None = None
+    context_starts: Tensor | None = None
 
     def __post_init__(self):
         positive_int("block_size", self.block_size)
@@ -70,6 +72,13 @@ class ContextBlocks:
         )
         if lengths.ndim != 2 or lengths.dtype not in (torch.int32, torch.int64):
             raise ValueError("context_lengths must be integer [batch, blocks]")
+        starts = self.context_starts
+        if starts is not None and (
+            starts.shape != lengths.shape
+            or starts.device != lengths.device
+            or starts.dtype != lengths.dtype
+        ):
+            raise ValueError("context_starts must match context_lengths")
         if valid.ndim != 2 or valid.dtype != torch.bool:
             raise ValueError("context_valid must be boolean [batch, context]")
         if active.dtype != torch.bool or active.shape != lengths.shape:
@@ -112,6 +121,10 @@ class ContextBlocks:
             context_visible = (k < lengths) & self.context_valid[
                 b % self.context_valid.shape[0], context_k
             ]
+            if self.context_starts is not None:
+                context_visible = context_visible & (
+                    k >= self.context_starts[b_blocks, block_id]
+                )
             context_window = self._resolve_context_window()
             if context_window is not None:
                 context_visible = context_visible & (k >= lengths - context_window)
@@ -126,6 +139,8 @@ class ContextBlocks:
         rows = torch.arange(self.num_context_rows, device=device)
         lengths = self.context_lengths[..., None]
         context_visible = (rows < lengths) & self.context_valid[:, None, :]
+        if self.context_starts is not None:
+            context_visible &= rows >= self.context_starts[..., None]
         context_window = self._resolve_context_window()
         if context_window is not None:
             context_visible &= rows >= lengths - context_window
@@ -156,6 +171,7 @@ class ContextBlocks:
         num_context = self.num_context_rows
         block_size = self.block_size
         lengths = self.context_lengths
+        starts = self.context_starts
         valid = self.context_valid
         active = self.active_blocks
         context_window = self._resolve_context_window()
@@ -170,6 +186,8 @@ class ContextBlocks:
             b_blocks = b % lengths.shape[0]
             block_len = lengths[b_blocks, block_id]
             allowed = (safe_k < block_len) & active[b_blocks, block_id]
+            if starts is not None:
+                allowed = allowed & (safe_k >= starts[b_blocks, block_id])
             if context_window is not None:
                 allowed = allowed & (safe_k >= block_len - context_window)
             allowed = allowed & valid[b % valid.shape[0], safe_k]
