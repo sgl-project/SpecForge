@@ -424,7 +424,7 @@ def _ensure_offline_vocab_mapping(
     bundle: ModelBundle,
     algorithm: AlgorithmRegistration,
 ) -> None:
-    """Derive a local-offline map from the exact feature ids and loss masks."""
+    """Derive a local-offline map from supervised, non-padding tokens."""
     if FeatureMode.OFFLINE not in algorithm.providers.vocab_mapping_modes:
         return
     if (
@@ -446,7 +446,7 @@ def _ensure_offline_vocab_mapping(
         identity_parts.append((os.path.abspath(path), stat.st_size, stat.st_mtime_ns))
     identity = json.dumps(
         {
-            "kind": "offline-features-v1",
+            "kind": "offline-features-v2",
             "files": identity_parts,
             "max_length": cfg.data.max_length,
         },

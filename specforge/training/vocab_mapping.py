@@ -22,9 +22,8 @@ def count_effective_feature_tokens(
 ) -> Counter:
     """Count loss-bearing tokens directly from prepared offline features.
 
-    Offline feature files already contain the exact ``input_ids`` and
-    ``loss_mask`` used for training. Reading those tensors avoids requiring the
-    original raw conversation dataset solely to rebuild a vocabulary map.
+    Use the same supervision threshold and optional attention mask as the
+    training objective so padded tokens cannot displace real vocabulary entries.
     """
     from specforge.runtime.data_plane.feature_store import load_feature_file
     from specforge.runtime.data_plane.offline_reader import list_feature_files
@@ -48,10 +47,13 @@ def count_effective_feature_tokens(
                 f"{path} has {input_ids.numel()} input ids but "
                 f"{loss_mask.numel()} loss-mask entries"
             )
-        if max_length is not None:
-            input_ids = input_ids[:max_length]
-            loss_mask = loss_mask[:max_length]
-        selected = input_ids[loss_mask.to(dtype=bool)]
+        supervised = loss_mask[:max_length] > 0.5
+        if "attention_mask" in raw:
+            attention = raw["attention_mask"].reshape(-1)[:max_length]
+            if attention.shape != supervised.shape:
+                raise ValueError(f"{path}: attention_mask must align with input_ids")
+            supervised &= attention.bool()
+        selected = input_ids[:max_length][supervised]
         if selected.numel() == 0:
             continue
         token_ids, frequencies = selected.unique(return_counts=True)
