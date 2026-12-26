@@ -122,6 +122,26 @@ def validate_step_scalars(
     return host_values
 
 
+def _adamw_fused_flag(params: Sequence[torch.Tensor]) -> Optional[bool]:
+    """Select the live AdamW implementation at construction and after resume."""
+    if not params:
+        return None
+    if all(local_tensor(p).is_cuda for p in params):
+        return True
+    # Ascend registers fused AdamW on PrivateUse1. Keep the default for older
+    # plugins, CPU-offloaded masters and FSDP2's distributed parameters.
+    if all(
+        not isinstance(p, DTensor)
+        and p.device.type == "npu"
+        and p.dtype == torch.float32
+        for p in params
+    ) and torch._C._dispatch_has_kernel_for_dispatch_key(
+        "aten::_fused_adamw_", "PrivateUse1"
+    ):
+        return True
+    return None
+
+
 def restore_optimizer_kernel_state(
     optimizer: torch.optim.Optimizer, *, fused: Optional[bool] = None
 ) -> None:
@@ -140,9 +160,7 @@ def restore_optimizer_kernel_state(
         return
     if fused is None:
         params = [p for group in optimizer.param_groups for p in group["params"]]
-        fused = (
-            True if params and all(local_tensor(p).is_cuda for p in params) else None
-        )
+        fused = _adamw_fused_flag(params)
     for group in optimizer.param_groups:
         group["fused"] = fused
         if fused:
@@ -275,9 +293,7 @@ def _build_adamw(
     param_groups: List[Dict[str, Any]], spec: OptimizerSpec
 ) -> torch.optim.Optimizer:
     params = [p for group in param_groups for p in group["params"]]
-    # One fused kernel updates every CUDA parameter; CPU parameters keep the
-    # default AdamW implementation.
-    fused = True if params and all(local_tensor(p).is_cuda for p in params) else None
+    fused = _adamw_fused_flag(params)
     return torch.optim.AdamW(
         param_groups,
         lr=spec.lr,
@@ -585,11 +601,7 @@ class BF16Optimizer:
             if resolved_ndims
             else None
         )
-        self._adamw_fused = (
-            True
-            if self.fp32_params and all(mp.is_cuda for mp in self.fp32_params)
-            else None
-        )
+        self._adamw_fused = _adamw_fused_flag(self.fp32_params)
         self.optimizer = build_optimizer(
             named_masters, opt_spec, param_ndims=master_ndims
         )
