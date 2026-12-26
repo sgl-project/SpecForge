@@ -145,12 +145,23 @@ class Eagle3Objective:
         anchor = torch.arange(length, device=ids.device)
         initial = model.fusion(batch["hidden_states"][:, :length])
         hidden, prefix, positions = initial, None, []
+        padding = batch.get(
+            "attention_mask", torch.ones_like(ids, dtype=torch.bool)
+        ).bool()
+        path_valid = padding
+        key_masks = []
         for depth in range(self.ttt_length):
             original = (anchor + depth + 1).expand(ids.shape[0], -1)
-            tokens = gather(ids, original).masked_fill(original >= limit, 0)
+            active = original < limit
+            if cached is None:
+                # Each recurrent row needs the anchor feature and every shifted
+                # input through this depth. Padding breaks the path permanently.
+                path_valid = path_valid & gather(padding, original) & active
+                active = path_valid
+                key_masks.append(active)
+            tokens = gather(ids, original).masked_fill(~active, 0)
             positions.append((anchor + depth).expand(ids.shape[0], -1))
             if cached is not None:
-                padding = batch.get("attention_mask", torch.ones_like(ids))
                 rope_positions = batch.get("position_ids", anchor[None])[..., :length]
                 if documents is None:
                     hidden = cached.step(tokens, hidden, padding, rope_positions)
@@ -169,13 +180,10 @@ class Eagle3Objective:
                 if packed is not None:
                     document = packed.document_ids
                     visibility &= document[:, None] == document[all_anchor][None]
-                padding = (
-                    batch.get("attention_mask", torch.ones_like(ids, dtype=torch.bool))
-                    .bool()
-                    .repeat(1, depth + 1)
-                )
                 visibility = (
-                    visibility[None] & padding[:, None, :] & padding[:, -length:, None]
+                    visibility[None]
+                    & torch.cat(key_masks, 1)[:, None, :]
+                    & active[:, :, None]
                 )
                 output = model(
                     tokens,
@@ -198,7 +206,7 @@ class Eagle3Objective:
                 hidden = output.hidden_states
                 prefix = output.kv.prepend(prefix)
             model.vocabulary.require_ready()
-            supervised = gather(valid, original) & (original < limit)
+            supervised = gather(valid, original) & active
             common = dict(
                 positions=depth_ids[depth],
                 vocab_mask=model.vocabulary.t2d,
