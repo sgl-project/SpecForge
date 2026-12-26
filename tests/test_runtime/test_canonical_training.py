@@ -142,6 +142,68 @@ class CanonicalTrainingTest(unittest.TestCase):
             self.addCleanup(torch.distributed.destroy_process_group)
         return Topology(world_group=torch.distributed.group.WORLD)
 
+    def test_draft_checkpointing_is_independent_of_loss_checkpointing(self):
+        from specforge.config import apply_overrides
+        from tests.test_modeling.test_canonical_eagle3 import install_mapping
+
+        draft = eagle_config(target_width=32)
+        with (
+            TemporaryDirectory() as temp,
+            patch(
+                "specforge.training.assembly._device", return_value=torch.device("cpu")
+            ),
+        ):
+            target = target_directory(Path(temp))
+            results = []
+            for enabled, checkpoint_loss in (
+                (False, True),
+                (True, True),
+                (True, False),
+                (False, False),
+            ):
+                training = {
+                    "attention_backend": "eager",
+                    "objective_options": {"ttt_length": 2},
+                    "loss": {
+                        "execution": {"chunk_size": 2, "checkpoint": checkpoint_loss}
+                    },
+                }
+                cfg = run_config(target, draft, training=training)
+                if enabled:
+                    cfg = apply_overrides(
+                        cfg, ["training.draft_gradient_checkpointing=true"]
+                    )
+                cfg.model.use_liger_kernel = False
+                run = resolve_run(cfg)
+                torch.manual_seed(0)
+                bundle = build_model_bundle(
+                    run.config, algorithm=run.algorithm, topology=Topology()
+                )
+                self.assertEqual(bundle.model.execution.checkpoint, checkpoint_loss)
+                self.assertIs(
+                    bundle.strategy_kwargs.resume_contract[
+                        "canonical_draft_gradient_checkpointing"
+                    ],
+                    enabled,
+                )
+                install_mapping(bundle.draft_model)
+                batch = training_batch(draft)
+                visits = []
+                layer = bundle.draft_model.backbone.layers[0]
+                with layer.register_forward_pre_hook(lambda *_: visits.append(1)):
+                    loss = bundle.model(batch, step=1, total_steps=10).loss
+                    forwards = len(visits)
+                    loss.backward()
+                self.assertGreater(forwards, 0)
+                self.assertEqual(len(visits), 2 * forwards if enabled else forwards)
+                grads = [
+                    p.grad for p in bundle.draft_model.parameters() if p.requires_grad
+                ]
+                self.assertTrue(grads and all(g is not None for g in grads))
+                results.append((loss.detach(), grads))
+            for result in results[1:]:
+                torch.testing.assert_close(result, results[0], rtol=0, atol=0)
+
     def test_loss_execution_reaches_runtime_and_resume_contract(self):
         with TemporaryDirectory() as temp:
             target = target_directory(Path(temp))

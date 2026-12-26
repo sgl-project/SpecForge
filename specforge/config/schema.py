@@ -1192,6 +1192,9 @@ class TrainingConfig(StrictConfigModel):
     #: Keep FP32 Adam masters and moments on CPU while the trainable draft
     #: remains on the accelerator.
     optimizer_cpu_offload: bool = False
+    #: Recompute draft backbone activations in backward, independently of
+    #: the projection and loss checkpoint in training.loss.execution.
+    draft_gradient_checkpointing: bool = False
     attention_backend: Literal[
         "eager", "sdpa", "flex_attention", "flex_flash", "fa", "usp"
     ] = "flex_attention"

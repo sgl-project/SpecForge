@@ -764,6 +764,8 @@ def build_bundle(cfg, algorithm, topology):
                 "vocab_mapping_path disagrees with the loaded draft vocabulary"
             )
         model.vocabulary.load_mapping(t2d=mapping["t2d"], d2t=mapping["d2t"])
+    if cfg.training.draft_gradient_checkpointing:
+        model.gradient_checkpointing_enable()
     runtime = build_objective_model(
         model,
         **_objective_settings(cfg),
@@ -790,6 +792,7 @@ def build_bundle(cfg, algorithm, topology):
         "canonical_use_fused_rmsnorm": cfg.model.use_fused_rmsnorm,
         "canonical_use_split_context_attention": use_split_context_attention,
         "canonical_fp8_backbone": cfg.model.fp8_backbone,
+        "canonical_draft_gradient_checkpointing": cfg.training.draft_gradient_checkpointing,
         # A resume keeps drawing anchors as the run did: the host draw keys on
         # the seed, so it is part of the record.
         "canonical_anchor_sampling": (

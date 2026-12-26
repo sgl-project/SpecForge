@@ -385,6 +385,12 @@ when a requested split cannot be honored. Unsafe replay disables checkpointing
 with a warning. Unchunked D-PACE also reports that its materialized
 chain-weighting path cannot use loss checkpointing.
 
+To trade extra compute for lower activation memory, set
+`draft_gradient_checkpointing: true` under `training`. This recomputes draft
+backbone layers during backward, independently of `training.loss.execution.checkpoint`.
+Keep the same setting on resume. The default is `false`, including for checkpoints
+saved before this option was added.
+
 LossConfiguration.bind() installs formulas and coefficients while preserving
 algorithm-owned joint ranges. The effective settings are stored in the resume
 contract. Users do not configure groups, implementation names or term execution.
