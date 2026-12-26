@@ -61,6 +61,19 @@ def build_runtime(architecture, *, dtype=None, **selection):
 
 
 class ObjectiveContractTest(unittest.TestCase):
+    def test_backward_can_find_objective_tensors(self):
+        from torch.utils._pytree import tree_leaves
+
+        numerator = torch.tensor(3.0, requires_grad=True)
+        term = torch.tensor(2.0, requires_grad=True)
+        weight = torch.tensor(1.0)
+        result = ObjectiveResult(numerator, weight, terms=((1.0, term, weight),))
+
+        # FSDP2 on older PyTorch versions finds tensors through pytree leaves.
+        leaves = tree_leaves(result)
+        self.assertTrue(any(t is numerator for t in leaves))
+        self.assertTrue(any(t is term for t in leaves))
+
     def test_fractional_denominator_and_default_weighting(self):
         first = ObjectiveResult(torch.tensor(0.6), torch.tensor(0.2))
         self.assertAlmostEqual(first.loss.item(), 3)

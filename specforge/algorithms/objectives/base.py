@@ -37,6 +37,10 @@ class ObjectiveResult:
         return self.numerator / self.denominator.where(self.denominator > 0, 1)
 
 
+# The FSDP2 pre-backward hook must see the loss inside this dataclass.
+torch.export.register_dataclass(ObjectiveResult)
+
+
 class SequenceParallelGroups(Protocol):
     """The sequence-parallel axis an objective model is built with.
 
