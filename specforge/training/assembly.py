@@ -609,6 +609,7 @@ def build_training_run(
             target_head=bundle.target_head,
             ttt_length=t.objective_options.get("ttt_length", 7),
             max_len=cfg.data.max_length,
+            pack_max_tokens=t.pack_max_tokens,
             num_epochs=t.num_epochs,
             use_usp_preprocess=(t.attention_backend == "usp"),
             seed=t.seed,

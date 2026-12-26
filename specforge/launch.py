@@ -671,6 +671,7 @@ def build_offline_runtime(
     ttt_length: int = 7,
     max_len: int = 2048,
     batch_size: int = 1,
+    pack_max_tokens: Optional[int] = None,
     accumulation_steps: int = 1,
     num_epochs: int = 1,
     max_steps: Optional[int] = None,
@@ -726,7 +727,41 @@ def build_offline_runtime(
             epoch=epoch,
         )
 
-    refs = refs_for_epoch(0)
+    checkpoint_extra = {
+        "offline_sampler_version": 1,
+        "sampler_seed": seed,
+        "source_dataset_size": len(source_refs),
+    }
+    if pack_max_tokens is None:
+        ref_source = {"refs": refs_for_epoch(0), "refs_for_epoch": refs_for_epoch}
+    else:
+        from specforge.training.packing import build_pack_plan
+
+        if (
+            algorithm.name != "dspark"
+            or batch_size != 1
+            or use_usp_preprocess
+            or topology.sp_size != 1
+        ):
+            raise ValueError("packing requires one offline DSpark row per DP rank")
+        # Eligibility is checked inside each document after truncation.
+        # Documents without anchors are allowed only in packed training.
+        per_sample_transform = provider.build_normalizer(max_len, loss_mask_filter=None)
+        plan = build_pack_plan(
+            source_refs,
+            normalize=per_sample_transform,
+            topology=topology,
+            max_len=max_len,
+            capacity=pack_max_tokens,
+            seed=seed,
+            num_epochs=num_epochs,
+            accumulation_steps=accumulation_steps,
+        )
+        checkpoint_extra.update(offline_sampler_version=2, packing=plan.contract)
+        # Every file get owns a fresh mapping or decompressed storage. The
+        # collator copies the retained tokens into its own contiguous row.
+        ref_source = {"refs": source_refs, "pack_plan": plan, "clone_on_fetch": False}
+        collate_fn = provider.build_collator(varlen=True)
     store = LocalFeatureStore(run_id)
     if eval_hidden_states_path:
         if eval_data_factory is not None:
@@ -749,7 +784,7 @@ def build_offline_runtime(
         algorithm=algorithm,
         controller=controller,
         store=store,
-        ref_source={"refs": refs, "refs_for_epoch": refs_for_epoch},
+        ref_source=ref_source,
         model=draft_model,
         optimizer_factory=optimizer_factory,
         optimizer_spec=optimizer_spec,
@@ -773,11 +808,7 @@ def build_offline_runtime(
         per_sample_transform=per_sample_transform,
         durable_ack=False,
         resume_from=resume_from,
-        checkpoint_extra={
-            "offline_sampler_version": 1,
-            "sampler_seed": seed,
-            "source_dataset_size": len(source_refs),
-        },
+        checkpoint_extra=checkpoint_extra,
         max_checkpoints=max_checkpoints,
         topology=topology,
         fsdp_sharding=fsdp_sharding,

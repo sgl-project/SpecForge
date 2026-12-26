@@ -1155,6 +1155,8 @@ class TrainingConfig(StrictConfigModel):
     total_steps: Optional[int] = Field(default=None, gt=0)
     batch_size: int = Field(default=1, gt=0)
     batching: Literal["padded", "varlen"] = "padded"
+    #: Per-rank context budget for dynamic offline DSpark training batches.
+    pack_max_tokens: Optional[int] = Field(default=None, gt=0, strict=True)
     accumulation_steps: int = Field(default=1, gt=0)
     fsdp_sharding: Literal["SHARD_GRAD_OP", "FULL_SHARD", "NO_SHARD"] = "SHARD_GRAD_OP"
     #: The data-parallel runtime; ``None`` takes the default, ``fsdp2``, which
@@ -1234,6 +1236,12 @@ class TrainingConfig(StrictConfigModel):
             reject_removed_loss_fields(value)
             reject_removed_fields("training", value)
         return value
+
+    @field_validator("pack_max_tokens", mode="before")
+    @classmethod
+    def _parse_pack_budget(cls, value):
+        # Dotted CLI overrides arrive as strings. Keep booleans and floats invalid.
+        return int(value) if isinstance(value, str) and value.isdecimal() else value
 
     @field_validator("loss")
     @classmethod
