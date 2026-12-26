@@ -109,6 +109,20 @@ class OfflineVocabMappingTest(unittest.TestCase):
 
         self.assertEqual(counts, {2: 3, 4: 1})
 
+    def test_counts_follow_the_training_mask_after_truncation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            torch.save(
+                {
+                    "input_ids": torch.tensor([[1, 2, 3, 4, 5, 6]]),
+                    "loss_mask": torch.tensor([[-1, 0.5, 0.75, 1, 1, 1]]),
+                    "attention_mask": torch.tensor([[1, 1, 1, 0, 1, 1]]),
+                },
+                Path(directory) / "000.ckpt",
+            )
+            counts = count_effective_feature_tokens(directory, max_length=5)
+
+        self.assertEqual(counts, {3: 1, 5: 1})
+
     def test_rejects_out_of_range_token_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             torch.save(
@@ -133,8 +147,9 @@ class OfflineVocabMappingTest(unittest.TestCase):
             feature_dir.mkdir()
             torch.save(
                 {
-                    "input_ids": torch.tensor([1, 2, 2, 3, 6]),
-                    "loss_mask": torch.tensor([0, 1, 1, 1, 0]),
+                    "input_ids": torch.tensor([1, 2, 2, 3, 6, 7, 0, 0, 0]),
+                    "loss_mask": torch.tensor([0, 1, 1, 1, 1, 1, 1, 1, 1]),
+                    "attention_mask": torch.tensor([1, 1, 1, 1, 1, 1, 0, 0, 0]),
                 },
                 feature_dir / "000.ckpt",
             )
@@ -160,6 +175,7 @@ class OfflineVocabMappingTest(unittest.TestCase):
             cached = list((root / "cache" / "vocab_mapping").glob("*.pt"))
             self.assertEqual(len(cached), 1)
             self.assertTrue(first_draft.vocabulary.ready)
+            self.assertEqual(first_draft.vocabulary.target_ids().tolist(), [2, 3, 6, 7])
 
             second_draft = _DraftWithMapping()
             second = SimpleNamespace(
