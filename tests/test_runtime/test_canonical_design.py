@@ -269,6 +269,29 @@ class KernelChoiceTest(unittest.TestCase):
                 resolve_attention_backend("flex_attention").split_context_blocks
             )
 
+    def test_rmsnorm_resume_uses_resolved_choice(self):
+        def enabled(bundle):
+            return bundle.strategy_kwargs.resume_contract["canonical_use_fused_rmsnorm"]
+
+        with (
+            TemporaryDirectory() as temp,
+            patch(
+                "specforge.modeling.draft.layers.kernels.fused_rmsnorm_unsupported",
+                return_value=None,
+            ),
+        ):
+            target = target_directory(Path(temp))
+            checkpoint = Path(temp) / "checkpoint"
+            initialize_draft(draft_config(), target=target).save_pretrained(checkpoint)
+            state = checkpoint / "training_state.pt"
+            self.assertIs(enabled(self._bundle(target)), True)
+            torch.save({}, state)
+            self.assertIs(enabled(self._bundle(target, resume=checkpoint)), False)
+            torch.save({"canonical_use_fused_rmsnorm": True}, state)
+            self.assertIs(enabled(self._bundle(target, resume=checkpoint)), True)
+            bundle = self._bundle(target, resume=checkpoint, use_fused_rmsnorm=False)
+            self.assertIs(enabled(bundle), False)
+
     def test_unset_kernel_choices_follow_the_resumed_checkpoint(self):
         with (
             TemporaryDirectory() as temp,
