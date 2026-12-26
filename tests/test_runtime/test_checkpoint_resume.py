@@ -906,6 +906,7 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
             "canonical_use_fused_rmsnorm",
             "canonical_use_split_context_attention",
             "canonical_fp8_backbone",
+            "canonical_draft_gradient_checkpointing",
         )
         with tempfile.TemporaryDirectory() as root:
             features = _write_feature_files(os.path.join(root, "features"), n=4)

@@ -149,6 +149,7 @@ the capture server.
 | `training.min_lr_ratio` | `0.0` | Minimum learning-rate floor as a fraction in `[0, 1]` of `learning_rate` (used by decaying schedules). |
 | `training.max_grad_norm` | `0.5` | Positive gradient-clipping norm. |
 | `training.optimizer_cpu_offload` | `false` | Keep the optimizer's FP32 master parameters and Adam state on CPU. Requires `training.runtime: fsdp`. |
+| `training.draft_gradient_checkpointing` | `false` | Recompute draft backbone layers during backward to save activation memory. Independent of `training.loss.execution.checkpoint`. Keep the same setting on resume. |
 | `training.attention_backend` | `flex_attention` | `eager`, `sdpa`, `flex_attention`, `flex_flash`, `fa`, or `usp`; the selected strategy must support it. `flex_flash` runs FlexAttention with `kernel_backend="FLASH"` (requires `flash_attn.cute`). DFlash, DFlash2 and EAGLE3 accept `flex_flash`. Cached EAGLE3 requires right-padded offline inputs. |
 | `training.tp_size` | `1` | Online disaggregated consumers must keep it at 1; configure target TP on capture servers. Offline non-USP ranks consume disjoint data. |
 | `training.sp_ulysses_size` | `1` | Ulysses sequence-parallel factor for offline EAGLE3 USP. |
