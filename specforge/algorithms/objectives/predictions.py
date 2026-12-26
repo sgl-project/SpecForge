@@ -29,6 +29,33 @@ class Teacher:
         with torch.no_grad():
             return self.head(self.values) if self.head is not None else self.values
 
+    def _compact_weight(self, vocab_mask):
+        from specforge.modeling.draft.bindings import BoundLMHead
+
+        if isinstance(self.head, BoundLMHead):
+            weight = self.head.bound_weight()
+        elif isinstance(self.head, torch.nn.Linear) and self.head.bias is None:
+            weight = self.head.weight
+        else:
+            raise ValueError(
+                "compact teacher requires hidden states and a linear teacher head"
+            )
+        if vocab_mask is None or vocab_mask.shape != (weight.shape[0],):
+            raise ValueError(
+                "compact teacher requires a matching draft vocabulary mask"
+            )
+        return weight
+
+    def compact_argmax(self, vocab_mask, chunk_size, columns=None):
+        """Skip normalization for top-token IDs when inputs and weights share a dtype."""
+        from .teacher import tiled_argmax
+
+        weight = self._compact_weight(vocab_mask)
+        if self.values.dtype != weight.dtype:
+            # Keep mixed-dtype projections on the same path as the loss.
+            return self.compact(vocab_mask, chunk_size, columns)[1]
+        return tiled_argmax(self.values, weight, chunk_size=chunk_size)
+
     def compact(self, vocab_mask, chunk_size, columns=None):
         """Project a linear teacher in vocabulary tiles.
 
@@ -45,22 +72,9 @@ class Teacher:
             ValueError: The head is not a supported linear projection or the
                 vocabulary mask does not match its weight rows.
         """
-        from specforge.modeling.draft.bindings import BoundLMHead
-
         from .teacher import tiled_logsumexp_argmax
 
-        if isinstance(self.head, BoundLMHead):
-            weight = self.head.bound_weight()
-        elif isinstance(self.head, torch.nn.Linear) and self.head.bias is None:
-            weight = self.head.weight
-        else:
-            raise ValueError(
-                "compact teacher requires hidden states and a linear teacher head"
-            )
-        if vocab_mask is None or vocab_mask.shape != (weight.shape[0],):
-            raise ValueError(
-                "compact teacher requires a matching draft vocabulary mask"
-            )
+        weight = self._compact_weight(vocab_mask)
         ids = vocab_mask.nonzero().flatten() if columns is None else columns
         log_z, argmax, logits = tiled_logsumexp_argmax(
             self.values, weight, chunk_size=chunk_size, selected_token_ids=ids

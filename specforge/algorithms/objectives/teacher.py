@@ -78,3 +78,29 @@ def tiled_logsumexp_argmax(
 
     log_z = running_max + torch.log(running_sumexp)
     return log_z, running_argmax, selected_logits
+
+
+@torch.no_grad()
+def tiled_argmax(
+    hidden: torch.Tensor, weight: torch.Tensor, *, chunk_size: int = 32768
+) -> torch.Tensor:
+    """Return the first winning token without computing teacher probabilities."""
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
+
+    best = torch.full(
+        hidden.shape[:-1], -torch.inf, dtype=torch.float32, device=hidden.device
+    )
+    ids = torch.zeros_like(best, dtype=torch.long)
+    for start in range(0, weight.shape[0], chunk_size):
+        logits = F.linear(hidden, weight[start : start + chunk_size])
+        # Match the FP32 ordering used by tiled_logsumexp_argmax.
+        if logits.dtype == torch.float64:
+            logits = logits.float()
+        value, index = logits.max(dim=-1)
+        del logits
+        value = value.float()
+        take = value > best
+        best = torch.where(take, value, best)
+        ids = torch.where(take, index + start, ids)
+    return ids

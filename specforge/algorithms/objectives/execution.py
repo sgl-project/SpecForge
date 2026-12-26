@@ -614,7 +614,7 @@ def evaluate_chunks(
                 for part in prediction_slices(predictions, chunk_size):
                     teacher = predictions.teacher.select(part)
                     if execution.teacher_chunk_size:
-                        _, ids, _ = teacher.compact(
+                        ids = teacher.compact_argmax(
                             predictions.vocab_mask,
                             execution.teacher_chunk_size,
                             predictions.vocab_columns,
