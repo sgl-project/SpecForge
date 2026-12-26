@@ -47,9 +47,8 @@ _OFFLINE_EAGLE3_KEYS = ("input_ids", "loss_mask", "hidden_state", "aux_hidden_st
 _VALIDATE_ENV = "SPECFORGE_VALIDATE_OFFLINE_FEATURES"
 
 
-def _inspect_feature_file(
-    path: str, feature_keys: Tuple[str, ...], aliases=None
-) -> Tuple[Dict[str, FeatureSpec], int, int]:
+def read_feature_record(path: str, feature_keys: Tuple[str, ...], aliases=None):
+    """Load one record and resolve required feature names before inspection."""
     raw = load_feature_file(path)
     for key, candidates in (aliases or {}).items():
         if key not in raw:
@@ -60,7 +59,13 @@ def _inspect_feature_file(
     missing = [key for key in feature_keys if key not in raw]
     if missing:
         raise KeyError(f"{path} missing required offline feature keys {missing}")
+    return raw
 
+
+def _inspect_feature_file(
+    path: str, feature_keys: Tuple[str, ...], aliases=None
+) -> Tuple[Dict[str, FeatureSpec], int, int]:
+    raw = read_feature_record(path, feature_keys, aliases)
     specs: Dict[str, FeatureSpec] = {}
     estimated_bytes = 0
     for key in feature_keys:
@@ -175,4 +180,4 @@ class OfflineManifestReader:
         return refs
 
 
-__all__ = ["OfflineManifestReader", "list_feature_files"]
+__all__ = ["OfflineManifestReader", "list_feature_files", "read_feature_record"]
