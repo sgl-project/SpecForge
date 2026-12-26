@@ -121,6 +121,11 @@ class Trainer:
 
             for ref in ref_source["refs"]:
                 assert_no_tensors(ref)
+        pack_plan = ref_source.pop("pack_plan", None)
+        if pack_plan is not None:
+            ref_source["ref_batches"] = pack_plan.epochs
+            if total_steps is None and max_steps is None:
+                total_steps = pack_plan.total_steps
         refs_for_epoch = ref_source.pop("refs_for_epoch", None)
         if refs_for_epoch is not None and (
             "refs" not in ref_source or not callable(refs_for_epoch)
@@ -180,7 +185,8 @@ class Trainer:
                 f"dataset_size={dataset_size} does not match the "
                 f"{inferred_dataset_size} supplied refs"
             )
-        if dataset_size is not None:
+        # A variable-sized plan has already trimmed its final optimizer window.
+        if dataset_size is not None and pack_plan is None:
             from specforge.training.schedule import validate_fixed_accumulation_plan
 
             validate_fixed_accumulation_plan(
@@ -556,7 +562,15 @@ class Trainer:
                     f"checkpoint {resume_from} is complete at epoch={saved_epoch} "
                     f"but still records epoch_samples={samples}"
                 )
-            if "refs" in ref_source or data_prepositioned:
+            if pack_plan is not None:
+                # All replicas resume at the same round, even when their local
+                # batches contained different numbers of documents.
+                start_batch = int(state["epoch_batch"])
+                start_samples = samples
+                pack_plan.validate_cursor(
+                    saved_epoch, start_batch, samples, state["global_step"]
+                )
+            elif "refs" in ref_source or data_prepositioned:
                 if samples % batch_size:
                     raise ValueError(
                         f"checkpoint {resume_from} stopped mid-epoch after "

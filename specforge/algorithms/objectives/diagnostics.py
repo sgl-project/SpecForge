@@ -338,7 +338,12 @@ def collect_prediction_metrics(
             valid,
             step_offset=step_offset,
         )
-    return ratios, {}
+    sums = {}
+    if getattr(blocks, "sequence_ids", None) is not None:
+        sums[f"{runtime.objective_name}/supervised_slots"] = (
+            predictions.mask.count_nonzero()
+        )
+    return ratios, sums
 
 
 @torch.no_grad()

@@ -134,6 +134,7 @@ the capture server.
 | `training.total_steps` | `null` | Positive optimizer/loss schedule horizon; it does not itself stop an online stream. A finite online disaggregated run may omit both fields: the producer publishes the exact horizon derived from prepared prompts, epochs, DP size, batch size, and accumulation. |
 | `training.batch_size` | `1` | Per-rank microbatch size. USP requires 1; P-EAGLE requires 1 unless `training.batching` is `varlen`. |
 | `training.batching` | `padded` | Batching approach: `padded` or `varlen`. |
+| `training.pack_max_tokens` | `null` | Optional positive context token limit per rank for [offline DSpark packing](../../docs/sections/concepts/DSpark.md#dynamic-packing-for-offline-training). Keep `batch_size=1` and default batching. Each training row shares one `num_anchors` budget across documents. Evaluation stays unpacked. |
 | `training.accumulation_steps` | `1` | Positive microbatches per optimizer update. |
 | `training.fsdp_sharding` | `SHARD_GRAD_OP` | Trainer FSDP mode: `SHARD_GRAD_OP`, `FULL_SHARD`, or `NO_SHARD`. |
 | `training.ddp_bucket_cap_mb` | unset | Optional DDP bucket target in MiB for `NO_SHARD`; unset keeps PyTorch's default. Benchmark changes because larger buckets trade launch overhead for later overlap. |

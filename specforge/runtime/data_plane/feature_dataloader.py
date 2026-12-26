@@ -24,11 +24,11 @@ import time
 from collections import OrderedDict
 from concurrent import futures
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence
 
 import torch
 
-from specforge.runtime.contracts import SampleRef, TrainBatch
+from specforge.runtime.contracts import RefBatch, SampleRef, TrainBatch
 from specforge.runtime.data_plane.feature_store import FeatureStore
 from specforge.runtime.data_plane.sample_ref_queue import SampleRefQueue
 
@@ -148,6 +148,7 @@ class FeatureDataLoader:
         queue: Optional[SampleRefQueue] = None,
         *,
         refs: Optional[List[SampleRef]] = None,
+        ref_batches: Optional[Sequence[Sequence[RefBatch]]] = None,
         batch_size: int = 1,
         collate_fn: Optional[CollateFn] = None,
         per_sample_transform: Optional[PerSampleTransform] = None,
@@ -167,6 +168,10 @@ class FeatureDataLoader:
         self.store = store
         self.queue = queue
         self._refs = list(refs) if refs is not None else None
+        if ref_batches is not None and refs is None:
+            raise ValueError("ref_batches require a fixed offline manifest")
+        self._ref_batches = ref_batches
+        self._epoch = 0
         self.batch_size = batch_size
         self.collate_fn = collate_fn or _default_collate
         self.per_sample_transform = per_sample_transform
@@ -371,12 +376,22 @@ class FeatureDataLoader:
     def _iter_refs(self) -> Iterator[TrainBatch]:
         # Acking (the durable marker) is the trainer's job here, not the loader's.
         skip, self._seek_batches = self._seek_batches, 0
+        if self._ref_batches is not None:
+            plan = self._ref_batches[self._epoch][skip:]
+            chunks = ([self._refs[i] for i in item.indices] for item in plan)
+            for item, batch in zip(plan, self._load_chunks(chunks), strict=True):
+                batch.metadata["ref_batch"] = item
+                yield batch
+            return
         chunks = []
         for start in range(skip * self.batch_size, len(self._refs), self.batch_size):
             chunk = self._refs[start : start + self.batch_size]
             if self.drop_last and len(chunk) < self.batch_size:
                 break
             chunks.append(chunk)
+        yield from self._load_chunks(chunks)
+
+    def _load_chunks(self, chunks: Iterable[List[SampleRef]]) -> Iterator[TrainBatch]:
         if self.num_workers > 0:
             yield from self._iter_refs_prefetch(chunks)
             return
@@ -384,7 +399,7 @@ class FeatureDataLoader:
             yield self._make_batch(chunk)
 
     def _iter_refs_prefetch(
-        self, chunks: List[List[SampleRef]]
+        self, chunks: Iterable[List[SampleRef]]
     ) -> Iterator[TrainBatch]:
         """Materialize fixed offline batches concurrently while preserving order."""
         from collections import deque
@@ -421,7 +436,9 @@ class FeatureDataLoader:
                 "seek() applies to refs mode only; a queue stream is consume-once"
             )
         skip = max(0, int(num_batches))
-        if self.drop_last:
+        if self._ref_batches is not None:
+            available = len(self._ref_batches[self._epoch])
+        elif self.drop_last:
             available = len(self._refs) // self.batch_size
         else:
             available = -(-len(self._refs) // self.batch_size)
@@ -708,7 +725,6 @@ class FeatureDataLoader:
                 self._prefetch_state = None
 
     def set_epoch(self, epoch: int) -> None:
-        # hook for per-epoch shuffling of the offline ref set (no-op for now)
         self._epoch = epoch
 
     def close(self) -> None:
