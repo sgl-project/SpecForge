@@ -62,16 +62,19 @@ def tiled_logsumexp_argmax(
                 )
             selected_start = selected_end
 
-        chunk_max = chunk_logits.max(dim=-1, keepdim=True).values
+        chunk_max, chunk_idx = chunk_logits.max(dim=-1, keepdim=True)
         new_max = torch.maximum(running_max, chunk_max)
-        running_sumexp = running_sumexp * torch.exp(running_max - new_max) + torch.exp(
-            chunk_logits - new_max
-        ).sum(dim=-1, keepdim=True)
+        # Selected logits and row maxima are independent of the projection now.
+        chunk_sumexp = chunk_logits.sub_(new_max).exp_().sum(dim=-1, keepdim=True)
+        del chunk_logits
+        running_sumexp = (
+            running_sumexp * torch.exp(running_max - new_max) + chunk_sumexp
+        )
         running_max = new_max
 
         # Ascending scan + strict-greater update keeps the lowest global index on ties.
-        chunk_val, chunk_idx = chunk_logits.max(dim=-1)
-        chunk_idx = chunk_idx + start
+        chunk_val = chunk_max.squeeze(-1)
+        chunk_idx = chunk_idx.squeeze(-1) + start
         take = chunk_val > running_argval
         running_argmax = torch.where(take, chunk_idx, running_argmax)
         running_argval = torch.where(take, chunk_val, running_argval)
