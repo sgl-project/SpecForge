@@ -44,7 +44,12 @@ from tqdm import tqdm
 from transformers import PreTrainedTokenizer
 
 from .cache import tokenizer_chat_template_hash
-from .jsonl import JsonShard, iter_json_shard_records, plan_json_shards
+from .jsonl import (
+    JsonShard,
+    iter_json_shard_records,
+    peek_first_json_record,
+    plan_json_shards,
+)
 from .loss_mask import normalize_loss_mask_1d
 from .parse import (
     DeepSeekV4Parser,
@@ -56,6 +61,7 @@ from .parse import (
     ThinkingParser,
     require_right_truncation,
 )
+from .prompt_builder import _is_pretokenized, _prompt_from_record
 from .template import TEMPLATE_REGISTRY, ChatTemplate
 
 # define a type called conversation
@@ -476,22 +482,42 @@ def _tokenize_json_shards_generator(
 
     template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template_name)
     accepted_columns = _accepted_dataset_columns(template)
-    parser = _resolve_parser_class(template)(tokenizer, template)
+    # Every shard comes from one file, and its first record decides the format.
+    # Read here, not by the caller, so a warm cache does not read it again.
+    path = shards[0][0]
+    first_record = peek_first_json_record(path)
+    pretokenized = first_record is not None and _is_pretokenized(first_record, path)
+    parser = (
+        None if pretokenized else _resolve_parser_class(template)(tokenizer, template)
+    )
 
     for shard in shards:
         for record in iter_json_shard_records(shard):
-            parsed = _tokenize_record(
-                record,
-                parser,
-                accepted_columns=accepted_columns,
-                max_length=max_length,
-                is_preformatted=is_preformatted,
-                train_only_last_turn=train_only_last_turn,
-            )
-            if parsed is None:
-                continue
-            input_ids, loss_mask = parsed
-            mask_list = loss_mask.tolist()
+            if pretokenized:
+                # Same validation and truncation as online prompt preparation,
+                # which also drops rows without a trainable token.
+                prompt = _prompt_from_record(
+                    record,
+                    source=f"pre-tokenized record in {path!r}",
+                    max_length=max_length,
+                    min_loss_tokens=1,
+                )
+                if prompt is None:
+                    continue
+                ids_list = prompt["payload"]["input_ids"]
+                mask_list = prompt["payload"]["loss_mask"]
+            else:
+                parsed = _tokenize_record(
+                    record,
+                    parser,
+                    accepted_columns=accepted_columns,
+                    max_length=max_length,
+                    is_preformatted=is_preformatted,
+                    train_only_last_turn=train_only_last_turn,
+                )
+                if parsed is None:
+                    continue
+                ids_list, mask_list = parsed[0].tolist(), parsed[1].tolist()
             if (
                 minimum_valid_tokens is not None
                 and sum(mask_list) < minimum_valid_tokens
@@ -499,7 +525,6 @@ def _tokenize_json_shards_generator(
                 continue
             if loss_mask_filter is not None and not loss_mask_filter(mask_list):
                 continue
-            ids_list = input_ids.tolist()
             yield {
                 "input_ids": [ids_list],
                 "loss_mask": [mask_list],
@@ -523,6 +548,11 @@ def build_eagle3_dataset_from_jsonl(
     max_records: Optional[int] = None,
 ) -> HFDataset:
     """Read, parse, tokenize, and filter a conversation JSONL/JSON file in one sharded pass.
+
+    If the first record has ``input_ids`` and ``loss_mask``, every record is used
+    as those token ids, under the rules of
+    :func:`~specforge.data.prompt_builder.prepare_prompt_tasks`: nothing is
+    rendered or tokenized, and rows with no trainable token are dropped.
 
     Raw JSON records stay as native Python dicts inside each worker process and
     are never materialized as an intermediate Arrow struct table, avoiding both

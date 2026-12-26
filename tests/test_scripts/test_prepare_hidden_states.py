@@ -757,6 +757,100 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             ):
                 script.parse_args()
 
+    def _write_rows(self, root, rows):
+        import json
+
+        data_path = str(Path(root) / "rows.jsonl")
+        Path(data_path).write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+        return data_path
+
+    def test_capture_uses_pretokenized_ids_as_they_are(self):
+        row = {"input_ids": [7, 3, 9, 4], "loss_mask": [0, 0, 1, 1]}
+        with tempfile.TemporaryDirectory() as root:
+            data_path = self._write_rows(root, [row])
+            self.assertEqual(
+                self._run_main_capture(root, data_path), [row["input_ids"]]
+            )
+
+    def test_pretokenized_rows_follow_online_prompt_preparation(self):
+        from specforge.data.preprocessing import build_eagle3_dataset_from_jsonl
+        from specforge.data.prompt_builder import prepare_prompt_tasks
+
+        rows = [
+            {"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]},
+            {"input_ids": [4, 5], "loss_mask": [0, 0]},  # nothing to train on
+            {"input_ids": [6, 7, 8, 9, 10], "loss_mask": [0, 1, 1, 1, 1]},  # cut
+            {"input_ids": [1, 2, 3, 4, 5], "loss_mask": [0, 0, 0, 0, 1]},  # cut away
+        ]
+        tokenizer = self._tokenizer()
+        with tempfile.TemporaryDirectory() as root:
+            data_path = self._write_rows(root, rows)
+            offline = build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=tokenizer,
+                chat_template="qwen",
+                max_length=4,
+                num_proc=1,
+                shuffle_seed=None,
+                is_preformatted=True,  # does not apply to token ids
+            )
+            online = prepare_prompt_tasks(
+                data_path,
+                tokenizer,
+                chat_template="qwen",
+                max_length=4,
+                is_preformatted=False,
+                train_only_last_turn=False,
+                cache_dir=None,
+                cache_key=None,
+                num_proc=1,
+            )
+
+        self.assertEqual(
+            [
+                (row["input_ids"][0].tolist(), row["loss_mask"][0].tolist())
+                for row in offline
+            ],
+            [([1, 2, 3], [0, 1, 1]), ([6, 7, 8, 9], [0, 1, 1, 1])],
+        )
+        self.assertEqual(
+            [row["attention_mask"][0].tolist() for row in offline],
+            [[1, 1, 1], [1, 1, 1, 1]],
+        )
+        self.assertEqual(
+            [
+                (task["payload"]["input_ids"], task["payload"]["loss_mask"])
+                for task in online
+            ],
+            [([1, 2, 3], [0, 1, 1]), ([6, 7, 8, 9], [0, 1, 1, 1])],
+        )
+
+    def test_pretokenized_file_rejects_incomplete_rows(self):
+        from datasets.exceptions import DatasetGenerationError
+
+        from specforge.data.preprocessing import build_eagle3_dataset_from_jsonl
+
+        def build(data_path):
+            return build_eagle3_dataset_from_jsonl(
+                data_path,
+                tokenizer=self._tokenizer(),
+                chat_template="qwen",
+                num_proc=1,
+            )
+
+        tokens = {"input_ids": [1, 2], "loss_mask": [0, 1]}
+        conversation = {"conversations": [{"role": "user", "content": "Hi"}]}
+        with tempfile.TemporaryDirectory() as root:
+            for rows, message in (
+                ([{"input_ids": [1, 2]}], "missing loss_mask"),
+                ([tokens, conversation], "must contain both input_ids and loss_mask"),
+            ):
+                with self.assertRaises(DatasetGenerationError) as raised:
+                    build(self._write_rows(root, rows))
+                self.assertIn(message, str(raised.exception.__cause__))
+
 
 if __name__ == "__main__":
     unittest.main()

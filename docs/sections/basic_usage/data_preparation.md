@@ -212,6 +212,8 @@ bash examples/data_regeneration/run_qwen_sharegpt_regeneration.sh
 
 Besides the provided datasets, you can also prepare your own dataset. We support two formats:
 
+Rows that are already token IDs, such as `{"input_ids": [1, 2, 3], "loss_mask": [0, 0, 1]}`, also work, both as online `data.prompts_path` and as `--data-path` of `scripts/prepare_hidden_states.py`. The first row decides for the whole file, so every row must then have both fields, one mask value (0 or 1) per token. The IDs are not rendered or tokenized again, so the chat template and `is_preformatted` do not change them. Rows are cut at `max_length`, and a row with no trainable token left is dropped.
+
 ### Option 1: Conversation Format
 
 You should prepare the dataset in JSONL format (one JSON object per line). A minimal conversation row looks like this:

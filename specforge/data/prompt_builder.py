@@ -61,17 +61,9 @@ def prepare_prompt_tasks(
     if record is None:
         return []
 
-    has_input_ids = "input_ids" in record
-    has_loss_mask = "loss_mask" in record
-    if has_input_ids != has_loss_mask:
-        missing = "loss_mask" if has_input_ids else "input_ids"
-        raise ValueError(
-            f"pre-tokenized prompt record must contain both input_ids and "
-            f"loss_mask; missing {missing} in {path_string!r}"
-        )
-
+    pretokenized = _is_pretokenized(record, path_string)
     limit = None if max_prompts in (None, 0) else max_prompts
-    if has_input_ids:
+    if pretokenized:
         rows = (
             (item, source)
             for source, item in iter_json_records(path_string, max_records=limit)
@@ -97,6 +89,19 @@ def prepare_prompt_tasks(
         limit=limit,
         loss_mask_filter=loss_mask_filter,
     )
+
+
+def _is_pretokenized(first_record: Mapping[str, Any], path: str) -> bool:
+    """Decide from the first record whether a whole file is pre-tokenized."""
+    has_input_ids = "input_ids" in first_record
+    has_loss_mask = "loss_mask" in first_record
+    if has_input_ids != has_loss_mask:
+        missing = "loss_mask" if has_input_ids else "input_ids"
+        raise ValueError(
+            f"pre-tokenized prompt record must contain both input_ids and "
+            f"loss_mask; missing {missing} in {path!r}"
+        )
+    return has_input_ids
 
 
 def _prepare_raw_prompts(
