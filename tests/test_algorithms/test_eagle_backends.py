@@ -82,6 +82,38 @@ class EagleBackendTest(unittest.TestCase):
                     losses[backend], losses["eager"], rtol=1e-4, atol=1e-5
                 )
 
+    def test_dense_rollouts_stop_at_masked_tokens(self):
+        for backend in ("eager", "sdpa"):
+            config, runtime = objective_model(backend, options={"ttt_length": 4})
+            batch = training_batch(config, device=DEVICE)
+            for masked, expected in (([0, 1], [6, 5, 4, 3]), ([2, 3], [5, 3, 2, 1])):
+                with self.subTest(backend=backend, masked=masked):
+                    attention = torch.ones_like(batch["input_ids"], dtype=torch.bool)
+                    attention[:, masked] = False
+                    batch["attention_mask"] = attention
+                    batch["loss_mask"] = torch.ones_like(attention)
+                    original = runtime(batch, step=0, total_steps=1)
+                    counts = [original.ratios[f"acc_{i}"][1].item() for i in range(4)]
+                    self.assertEqual(counts, expected)
+                    params = tuple(p for p in runtime.parameters() if p.requires_grad)
+                    grads = torch.autograd.grad(original.loss, params)
+
+                    # A real feature immediately before a gap is also paired
+                    # with a masked token. Later rows must not see that key.
+                    invalid = ~attention | ~attention.roll(-1, dims=1)
+                    changed = {
+                        **batch,
+                        "input_ids": batch["input_ids"].masked_fill(~attention, 30),
+                        "hidden_states": batch["hidden_states"].masked_fill(
+                            invalid[..., None], 10
+                        ),
+                    }
+                    result = runtime(changed, step=0, total_steps=1)
+                    torch.testing.assert_close(result.loss, original.loss)
+                    torch.testing.assert_close(
+                        torch.autograd.grad(result.loss, params), grads
+                    )
+
     def test_flex_runs_through_the_cached_rollout(self):
         # The uncached branch builds a tensor visibility without active
         # queries, which Flex preparation rejects; the rollout supplies both.
