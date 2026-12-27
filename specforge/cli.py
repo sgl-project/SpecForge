@@ -119,18 +119,8 @@ def _validate_world_size(cfg: Config, world_size: int) -> None:
     cfg.validate_world_size(world_size)
 
 
-def _train(resolved) -> int:
-    from accelerate.utils import set_seed
-
-    cfg = resolved.config
-    set_seed(cfg.training.seed)
-    if cfg.training.role == "producer":
-        # A server-capture/offline-ingest producer owns no trainer process
-        # group and must not initialize CUDA merely to publish feature refs.
-        from specforge.application import build_application_run
-
-        return build_application_run(resolved).run()
-
+def _run_distributed(cfg: Config, work):
+    """Run ``work(topology)`` as one rank of the job, then tear the job down."""
     from specforge.distributed import destroy_distributed, init_distributed
 
     _bootstrap_single_process_env()
@@ -144,9 +134,7 @@ def _train(resolved) -> int:
     failed = True
     try:
         _validate_world_size(cfg, topology.world_size)
-        from specforge.application import build_application_run
-
-        result = build_application_run(resolved, topology=topology).run()
+        result = work(topology)
         failed = False
         return result
     except BaseException:
@@ -169,6 +157,26 @@ def _train(resolved) -> int:
             sys.stdout.flush()
             sys.stderr.flush()
             os._exit(1)
+
+
+def _train(resolved) -> int:
+    from accelerate.utils import set_seed
+
+    cfg = resolved.config
+    set_seed(cfg.training.seed)
+    if cfg.training.role == "producer":
+        # A server-capture/offline-ingest producer owns no trainer process
+        # group and must not initialize CUDA merely to publish feature refs.
+        from specforge.application import build_application_run
+
+        return build_application_run(resolved).run()
+
+    def work(topology):
+        from specforge.application import build_application_run
+
+        return build_application_run(resolved, topology=topology).run()
+
+    return _run_distributed(cfg, work)
 
 
 def _config_for_role(cfg: Config, role: str) -> Config:
@@ -333,6 +341,89 @@ def export(
         raise click.UsageError(str(error), ctx) from error
     export_draft(checkpoint, output_dir, **options)
     return 0
+
+
+@cli.command(
+    "eval", short_help="score a draft checkpoint on captured features, offline"
+)
+@click.option(
+    "-c",
+    "--config",
+    "config_path",
+    required=True,
+    metavar="PATH",
+    help="YAML or JSON run config; its data source and deployment are not used.",
+)
+@click.option(
+    "--checkpoint",
+    required=True,
+    metavar="PATH",
+    help="Canonical draft: a training checkpoint, a run root, or a model directory.",
+)
+@click.option(
+    "--hidden-states",
+    "hidden_states",
+    required=True,
+    multiple=True,
+    metavar="DIR",
+    help="Directory of captured features to score (repeatable).",
+)
+@click.option(
+    "--output-json",
+    default=None,
+    metavar="PATH",
+    help="Also write the result to this file.",
+)
+@click.argument("overrides", nargs=-1)
+def evaluate(
+    config_path: str,
+    checkpoint: str,
+    hidden_states: Sequence[str],
+    output_json: Optional[str],
+    overrides: Sequence[str],
+) -> int:
+    """Score a draft checkpoint on captured features and print JSON.
+
+    Reports the same ``eval/*`` metrics as evaluation during training. The target
+    model is not loaded, no optimizer is built and no checkpoint is written.
+    Runs as one process, or as the ranks of a surrounding torchrun.
+
+    OVERRIDES are dotted ``section.field=value`` assignments applied on top of
+    the config file, e.g. ``training.batch_size=4``.
+    """
+    import json
+
+    from accelerate.utils import set_seed
+
+    from specforge.application import resolve_run
+    from specforge.training.evaluation import evaluate_checkpoint, evaluation_config
+    from specforge.training.model_loading import training_target_config
+
+    try:
+        cfg = evaluation_config(
+            load_config(config_path, list(overrides)), checkpoint, hidden_states
+        )
+        resolved = resolve_run(cfg, target_config=training_target_config(cfg))
+    except (ValueError, OSError) as error:
+        raise click.UsageError(str(error)) from error
+
+    def work(topology):
+        # Objectives that sample positions draw them from the run's seed.
+        set_seed(resolved.config.training.seed)
+        results = evaluate_checkpoint(resolved, hidden_states, topology=topology)
+        if topology.rank == 0:
+            report = json.dumps({"checkpoint": checkpoint, "results": results})
+            print(report, flush=True)
+            if output_json:
+                with open(output_json, "w") as f:
+                    f.write(report + "\n")
+        return 0
+
+    try:
+        with _worker_signal_unwind():
+            return _run_distributed(resolved.config, work)
+    except _WorkerTermination as received:
+        return 128 + received.signum
 
 
 @cli.command(short_help="benchmark an SGLang server across tasks and configurations")
