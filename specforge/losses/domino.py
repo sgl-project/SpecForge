@@ -16,10 +16,11 @@ def domino_weighted_cross_entropy(
 ):
     """Return weighted final/base loss sums and predictions for Domino logits.
 
-    ``use_fused=True`` requires CUDA and imports the Triton implementation
-    lazily. Otherwise, the reference path materializes final logits without
-    requiring Triton. Only the two logit tensors are differentiable; targets,
-    weights, and layout arguments are treated as fixed inputs.
+    ``use_fused=True`` requires CUDA/ROCm or Ascend NPU and imports the Triton
+    implementation lazily. Otherwise, the reference path materializes final
+    logits without requiring Triton. Only the two logit tensors are
+    differentiable; targets, weights, and layout arguments are treated as fixed
+    inputs.
 
     Tensor layout:
         ``num_rows = num_blocks * block_size``
@@ -70,8 +71,8 @@ def domino_weighted_cross_entropy(
             block_size,
             suffix_start,
         )
-    if not base_logits.is_cuda:
-        raise ValueError("Fused Domino cross entropy requires CUDA logits")
+    if base_logits.device.type not in ("cuda", "npu"):
+        raise ValueError("Fused Domino cross entropy requires CUDA or NPU logits")
     if base_logits.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError(
             "Fused Domino cross entropy requires FP16, BF16, or FP32 logits"
@@ -106,10 +107,13 @@ def _domino_weighted_cross_entropy_reference(
     suffix_start,
 ):
     """Reference implementation that materializes the corrected logits."""
-    num_blocks = base_logits.shape[0] // block_size
+    num_rows, vocab_size = base_logits.shape
+    num_blocks = num_rows // block_size
     suffix_size = block_size - suffix_start
-    base_logits_3d = base_logits.reshape(num_blocks, block_size, -1)
-    correction_logits_3d = correction_logits.reshape(num_blocks, suffix_size, -1)
+    base_logits_3d = base_logits.reshape(num_blocks, block_size, vocab_size)
+    correction_logits_3d = correction_logits.reshape(
+        num_blocks, suffix_size, vocab_size
+    )
     final_logits = torch.cat(
         [
             base_logits_3d[:, :suffix_start],

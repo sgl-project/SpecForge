@@ -94,8 +94,8 @@ full supervision to the GRU-corrected output.
   which `lambda_base` decays to `0`.
 
 Domino supports `eager`, `sdpa`, `flex_attention`, and `usp` attention
-backends. On CUDA or ROCm, Domino uses its specialized fused CE kernel when
-`training.loss.fused` is unset or `true`.
+backends. On CUDA, ROCm, or Ascend NPU, Domino uses its specialized fused CE
+kernel when `training.loss.fused` is unset or `true`.
 
 ## Inference and serving export
 

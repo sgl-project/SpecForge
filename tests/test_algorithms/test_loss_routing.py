@@ -23,7 +23,6 @@ from specforge.algorithms.objectives.losses import LossContext, TokenLoss
 
 
 class LossRoutingTest(unittest.TestCase):
-
     def setUp(self):
         # Built-in implementations register on first use. Do it before any test
         # patches the registry, or the patch exit drops them for later tests.
@@ -941,3 +940,227 @@ class LossRoutingTest(unittest.TestCase):
                     execution=LossExecution(chunk_size=0, checkpoint=False, fused=True),
                     selection=ExecutionSelection(),
                 )
+
+    def test_domino_npu_routing_and_missing_triton(self):
+        from specforge.algorithms.objectives.execution import execute_batch
+        from specforge.algorithms.objectives.execution_options import LossExecution
+        from specforge.algorithms.objectives.losses import PositionWeighting
+        from specforge.algorithms.objectives.plan import LossPlan, LossTerm
+        from specforge.algorithms.objectives.predictions import (
+            PredictionBatch,
+            Predictions,
+        )
+        from specforge.algorithms.objectives.projection import (
+            DominoSuffixProjection,
+            LinearProjection,
+        )
+
+        class _NpuHidden:
+            def __init__(self, tensor):
+                self._tensor = tensor
+                self.device = SimpleNamespace(type="npu")
+                self.is_cuda = False
+                self.dtype = torch.bfloat16
+                self.shape = tensor.shape
+                self.ndim = tensor.ndim
+
+            def numel(self):
+                return self._tensor.numel()
+
+            def __getitem__(self, item):
+                return _NpuHidden(self._tensor[item])
+
+        raw = torch.randn(2, 4, 6)
+        labels = torch.zeros(2, 4, dtype=torch.long)
+        mask = torch.ones(2, 4)
+        projection = DominoSuffixProjection(
+            lambda h: {"logits": h._tensor, "base_logits": h._tensor},
+            lambda h: (h._tensor, h._tensor[:, :, 1:]),
+            block_size=4,
+            suffix_start=1,
+        )
+        pred = Predictions(
+            hidden=_NpuHidden(raw),
+            projection=projection,
+            labels=labels,
+            mask=mask,
+            positions=torch.arange(4).expand(2, 4),
+            plan=LossPlan((LossTerm("logits"), LossTerm("base_logits")), ((0, 1),)),
+        )
+        batch = PredictionBatch((pred,))
+        req = ExecutionRequest(
+            pred,
+            (
+                TermInputs(TokenLoss("ce"), mask, mask, mask.sum(), LossContext(mask)),
+                TermInputs(TokenLoss("ce"), mask, mask, mask.sum(), LossContext(mask)),
+            ),
+            labels,
+            None,
+            None,
+            {},
+        )
+        with patch.dict(sys.modules, self._fake_triton_modules(backend="npu")):
+            for fused in (None, True):
+                self.assertEqual(
+                    select_implementation(req, (0, 1), fused=fused).name,
+                    "domino_suffix_ce",
+                )
+            # Linear Liger CE remains CUDA/ROCm-only on NPU.
+            head = torch.nn.Linear(6, 6, bias=False)
+            lin_pred = Predictions(
+                hidden=_NpuHidden(raw),
+                projection=LinearProjection(
+                    lambda h: {"logits": head(h._tensor)}, head
+                ),
+                labels=labels,
+                mask=mask,
+                positions=torch.arange(4).expand(2, 4),
+                plan=LossPlan((LossTerm("logits"),)),
+            )
+            lin_req = ExecutionRequest(
+                lin_pred,
+                (
+                    TermInputs(
+                        TokenLoss("ce"), mask, mask, mask.sum(), LossContext(mask)
+                    ),
+                ),
+                labels,
+                None,
+                None,
+                {},
+            )
+            reasons = []
+            self.assertNotEqual(
+                select_implementation(
+                    lin_req, (0,), fused=True, rejections=reasons
+                ).name,
+                "linear_ce",
+            )
+            self.assertTrue(
+                any("linear_ce: requires CUDA/ROCm" in r for r in reasons), reasons
+            )
+
+        with patch.dict(
+            sys.modules,
+            {"triton": None, "triton.language": None, "triton.runtime": None},
+        ):
+            auto_selection = ExecutionSelection()
+            result = execute_batch(
+                batch,
+                TokenLoss("ce"),
+                PositionWeighting(),
+                training=False,
+                execution=LossExecution(chunk_size=0, checkpoint=False, fused=None),
+                selection=auto_selection,
+            )
+            self.assertTrue(torch.isfinite(result.loss))
+            self.assertEqual(
+                auto_selection.names,
+                {"0:0,1": "split", "0:0": "reference", "0:1": "reference"},
+            )
+            with self.assertRaisesRegex(ImportError, "requires Triton"):
+                execute_batch(
+                    batch,
+                    TokenLoss("ce"),
+                    PositionWeighting(),
+                    training=False,
+                    execution=LossExecution(chunk_size=0, checkpoint=False, fused=True),
+                    selection=ExecutionSelection(),
+                )
+
+    def test_domino_npu_automatic_mode_checkpoint_resume_honors_split(self):
+        from specforge.algorithms.objectives.plan import LossPlan, LossTerm
+        from specforge.algorithms.objectives.predictions import Predictions
+        from specforge.algorithms.objectives.projection import DominoSuffixProjection
+
+        class _NpuHidden:
+            def __init__(self, tensor):
+                self._tensor = tensor
+                self.device = SimpleNamespace(type="npu")
+                self.is_cuda = False
+                self.dtype = torch.bfloat16
+                self.shape = tensor.shape
+                self.ndim = tensor.ndim
+
+            def numel(self):
+                return self._tensor.numel()
+
+        raw = torch.randn(2, 4, 6)
+        labels = torch.zeros(2, 4, dtype=torch.long)
+        mask = torch.ones(2, 4)
+        projection = DominoSuffixProjection(
+            lambda h: {"logits": h, "base_logits": h},
+            lambda h: (h, h),
+            block_size=4,
+            suffix_start=1,
+        )
+        pred = Predictions(
+            hidden=_NpuHidden(raw),
+            projection=projection,
+            labels=labels,
+            mask=mask,
+            positions=torch.arange(4).expand(2, 4),
+            plan=LossPlan((LossTerm("logits"), LossTerm("base_logits")), ((0, 1),)),
+        )
+        joint_req = ExecutionRequest(
+            pred,
+            (
+                TermInputs(TokenLoss("ce"), mask, mask, mask.sum(), LossContext(mask)),
+                TermInputs(TokenLoss("ce"), mask, mask, mask.sum(), LossContext(mask)),
+            ),
+            labels,
+            None,
+            None,
+            {},
+        )
+
+        with patch.dict(sys.modules, self._fake_triton_modules(backend="npu")):
+            # 1. Pre-Triton-Ascend NPU checkpoint: split + reference.
+            resumed_ref = ExecutionSelection()
+            resumed_ref.restore(
+                {"0:0,1": "split", "0:0": "reference", "0:1": "reference"}
+            )
+            self.assertIsNone(resumed_ref.resolve(joint_req, (0, 1), 0, fused=None))
+            self.assertEqual(
+                resumed_ref.resolve(joint_req, (0,), 0, fused=None).name, "reference"
+            )
+            self.assertEqual(
+                resumed_ref.resolve(joint_req, (1,), 0, fused=None).name, "reference"
+            )
+            self.assertEqual(
+                resumed_ref.names,
+                {"0:0,1": "split", "0:0": "reference", "0:1": "reference"},
+            )
+
+            # 2. Post-#1355 pre-Domino NPU checkpoint: split + token_ce.
+            resumed_tok = ExecutionSelection()
+            resumed_tok.restore(
+                {"0:0,1": "split", "0:0": "token_ce", "0:1": "token_ce"}
+            )
+            self.assertIsNone(resumed_tok.resolve(joint_req, (0, 1), 0, fused=None))
+            self.assertEqual(
+                resumed_tok.resolve(joint_req, (0,), 0, fused=None).name, "token_ce"
+            )
+            self.assertEqual(
+                resumed_tok.resolve(joint_req, (1,), 0, fused=None).name, "token_ce"
+            )
+            self.assertEqual(
+                resumed_tok.names,
+                {"0:0,1": "split", "0:0": "token_ce", "0:1": "token_ce"},
+            )
+
+            # 3. Strict fused=True still raises changed on resume.
+            strict = ExecutionSelection()
+            strict.restore({"0:0,1": "split"})
+            with self.assertRaisesRegex(ValueError, "changed on resume"):
+                strict.resolve(joint_req, (0, 1), 0, fused=True)
+
+        # 4. Resuming domino_suffix_ce without Triton still raises changed on resume.
+        with patch.dict(
+            sys.modules,
+            {"triton": None, "triton.language": None, "triton.runtime": None},
+        ):
+            downgraded = ExecutionSelection()
+            downgraded.restore({"0:0,1": "domino_suffix_ce"})
+            with self.assertRaisesRegex(ValueError, "changed on resume"):
+                downgraded.resolve(joint_req, (0, 1), 0, fused=None)

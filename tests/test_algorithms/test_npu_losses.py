@@ -301,3 +301,242 @@ class NPUTokenLossTest(unittest.TestCase):
                 self.assertGreater(
                     selector.successor_codebook.grad.abs().max().item(), 0
                 )
+
+    def test_domino_weighted_cross_entropy(self):
+        from specforge.losses.domino import domino_weighted_cross_entropy
+
+        torch.manual_seed(13)
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            for vocab in (777, 151936):
+                with self.subTest(dtype=dtype, vocab=vocab):
+                    block_size, suffix_start, num_blocks = 4, 1, 2
+                    rows = num_blocks * block_size
+                    corr_rows = num_blocks * (block_size - suffix_start)
+                    base = torch.randn(
+                        rows, vocab, device="npu", dtype=dtype, requires_grad=True
+                    )
+                    corr = torch.randn(
+                        corr_rows, vocab, device="npu", dtype=dtype, requires_grad=True
+                    )
+                    ref_base = base.detach().clone().requires_grad_(True)
+                    ref_corr = corr.detach().clone().requires_grad_(True)
+                    targets = torch.randint(vocab, (rows,), device="npu")
+                    weights = torch.rand(rows, device="npu")
+                    weights[::3] = 0
+
+                    actual = domino_weighted_cross_entropy(
+                        base,
+                        corr,
+                        targets,
+                        weights,
+                        block_size,
+                        suffix_start,
+                        use_fused=True,
+                    )
+                    expected = domino_weighted_cross_entropy(
+                        ref_base,
+                        ref_corr,
+                        targets,
+                        weights,
+                        block_size,
+                        suffix_start,
+                        use_fused=False,
+                    )
+                    if dtype == torch.bfloat16:
+                        rtol, atol = 1e-2, 5e-3
+                    elif dtype == torch.float16:
+                        rtol, atol = 2e-3, 1e-3
+                    else:
+                        rtol, atol = 1e-4, 1e-4
+                    torch.testing.assert_close(
+                        actual[0], expected[0], rtol=rtol, atol=atol
+                    )
+                    torch.testing.assert_close(
+                        actual[1], expected[1], rtol=rtol, atol=atol
+                    )
+                    torch.testing.assert_close(actual[2], expected[2])
+                    torch.testing.assert_close(actual[3], expected[3])
+
+                    (0.7 * actual[0] + 0.3 * actual[1]).backward()
+                    (0.7 * expected[0] + 0.3 * expected[1]).backward()
+                    torch.testing.assert_close(
+                        base.grad, ref_base.grad, rtol=rtol, atol=atol
+                    )
+                    torch.testing.assert_close(
+                        corr.grad, ref_corr.grad, rtol=rtol, atol=atol
+                    )
+                    self.assertTrue((base.grad[::3] == 0).all())
+
+        # Leftmost tie breaking, >65535 mid-block chunked grid launch, and empty rows.
+        base_tie = torch.zeros(8, 2053, device="npu")
+        corr_tie = torch.zeros(6, 2053, device="npu")
+        out_tie = domino_weighted_cross_entropy(
+            base_tie,
+            corr_tie,
+            torch.arange(8, device="npu"),
+            torch.ones(8, device="npu"),
+            block_size=4,
+            suffix_start=1,
+            use_fused=True,
+        )
+        torch.testing.assert_close(out_tie[2], torch.zeros_like(out_tie[2]))
+        torch.testing.assert_close(out_tie[3], torch.zeros_like(out_tie[3]))
+
+        # block_size=32 straddles _NPU_ROW_CHUNK=65520 mid-block (65520 % 32 == 16).
+        rows_big, vocab_small, bs_big, ss_big = 65536, 32, 32, 4
+        suffix_len_big = bs_big - ss_big
+        base_big = torch.randn(
+            rows_big,
+            vocab_small,
+            device="npu",
+            dtype=torch.bfloat16,
+            requires_grad=True,
+        )
+        corr_big = torch.randn(
+            (rows_big // bs_big) * suffix_len_big,
+            vocab_small,
+            device="npu",
+            dtype=torch.bfloat16,
+            requires_grad=True,
+        )
+        ref_base_big = base_big.detach().clone().requires_grad_(True)
+        ref_corr_big = corr_big.detach().clone().requires_grad_(True)
+        tgt_big = torch.randint(vocab_small, (rows_big,), device="npu")
+        w_big = torch.ones(rows_big, device="npu")
+        w_big[::7] = 0
+        out_big = domino_weighted_cross_entropy(
+            base_big, corr_big, tgt_big, w_big, bs_big, ss_big, use_fused=True
+        )
+        ref_big = domino_weighted_cross_entropy(
+            ref_base_big, ref_corr_big, tgt_big, w_big, bs_big, ss_big, use_fused=False
+        )
+        torch.testing.assert_close(out_big[0], ref_big[0], rtol=1e-2, atol=1e-1)
+        torch.testing.assert_close(out_big[1], ref_big[1], rtol=1e-2, atol=1e-1)
+        torch.testing.assert_close(out_big[2], ref_big[2])
+        torch.testing.assert_close(out_big[3], ref_big[3])
+        (out_big[0] + out_big[1]).backward()
+        (ref_big[0] + ref_big[1]).backward()
+        torch.testing.assert_close(
+            base_big.grad[:bs_big], ref_base_big.grad[:bs_big], rtol=2e-2, atol=2e-2
+        )
+        torch.testing.assert_close(
+            corr_big.grad[:suffix_len_big],
+            ref_corr_big.grad[:suffix_len_big],
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        torch.testing.assert_close(
+            base_big.grad[65504:65536],
+            ref_base_big.grad[65504:65536],
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        torch.testing.assert_close(
+            corr_big.grad[-suffix_len_big:],
+            ref_corr_big.grad[-suffix_len_big:],
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+        empty_b = torch.empty(
+            0, 64, device="npu", dtype=torch.bfloat16, requires_grad=True
+        )
+        empty_c = torch.empty(
+            0, 64, device="npu", dtype=torch.bfloat16, requires_grad=True
+        )
+        out_empty = domino_weighted_cross_entropy(
+            empty_b,
+            empty_c,
+            torch.empty(0, device="npu", dtype=torch.long),
+            torch.empty(0, device="npu"),
+            4,
+            1,
+            use_fused=True,
+        )
+        self.assertEqual(out_empty[0].item(), 0.0)
+        (out_empty[0] + out_empty[1]).backward()
+        self.assertEqual(empty_b.grad.shape, (0, 64))
+        self.assertEqual(empty_c.grad.shape, (0, 64))
+
+    def test_domino_target_across_int32_offset(self):
+        from specforge.losses.domino import domino_weighted_cross_entropy
+
+        vocab = 1 << 17
+        block_size, suffix_start = 4, 3
+        rows = (((1 << 31) // vocab) // block_size + 1) * block_size
+        corr_rows = (rows // block_size) * (block_size - suffix_start)
+        base = torch.zeros(rows, vocab, device="npu", dtype=torch.bfloat16)
+        corr = torch.zeros(corr_rows, vocab, device="npu", dtype=torch.bfloat16)
+        targets = torch.zeros(rows, device="npu", dtype=torch.long)
+        weights = torch.zeros(rows, device="npu", dtype=torch.float32)
+        targets[-2] = vocab - 1
+        targets[-1] = 0
+        weights[-2:] = 1.0
+        base[-2, -1] = 2.0
+        base[-1, 0] = 3.0
+        corr[-1, 0] = 1.5
+        base.requires_grad_()
+        corr.requires_grad_()
+
+        sample_base = base[-block_size:].detach().clone().requires_grad_()
+        sample_corr = corr[-1:].detach().clone().requires_grad_()
+        expected = domino_weighted_cross_entropy(
+            sample_base,
+            sample_corr,
+            targets[-block_size:],
+            weights[-block_size:],
+            block_size,
+            suffix_start,
+            use_fused=False,
+        )
+        actual = domino_weighted_cross_entropy(
+            base,
+            corr,
+            targets,
+            weights,
+            block_size,
+            suffix_start,
+            use_fused=True,
+        )
+        torch.testing.assert_close(actual[0], expected[0], rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(actual[1], expected[1], rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(actual[2][-block_size:], expected[2])
+        torch.testing.assert_close(actual[3][-block_size:], expected[3])
+        (0.7 * actual[0] + 0.3 * actual[1]).backward()
+        (0.7 * expected[0] + 0.3 * expected[1]).backward()
+        torch.testing.assert_close(
+            base.grad[-block_size:], sample_base.grad, rtol=1e-2, atol=1e-3
+        )
+        torch.testing.assert_close(
+            corr.grad[-1:], sample_corr.grad, rtol=1e-2, atol=1e-3
+        )
+        self.assertTrue((base.grad[0] == 0).all())
+
+    def test_domino_training(self):
+        config, runtime = build_runtime("DominoDraftModel", options={"num_anchors": 3})
+        runtime.to("npu")
+        batch = training_batch(config, device="npu")
+
+        def run(fused):
+            runtime.execution = LossExecution(
+                chunk_size=1, checkpoint=True, fused=fused
+            )
+            runtime.zero_grad(set_to_none=True)
+            torch.manual_seed(31)
+            result = runtime(
+                batch, step=1, total_steps=10, collect_detailed_metrics=False
+            )
+            result.loss.backward()
+            return result.loss.detach(), {
+                n: p.grad.clone()
+                for n, p in runtime.named_parameters()
+                if p.grad is not None
+            }
+
+        expected = run(False)
+        actual = run(True)
+        self.assertEqual(
+            runtime.loss_implementations.names["0:0,1"], "domino_suffix_ce"
+        )
+        self.assertTrue(actual[1])
+        torch.testing.assert_close(actual, expected, rtol=8e-4, atol=3e-5)
