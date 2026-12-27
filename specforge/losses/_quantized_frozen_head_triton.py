@@ -76,7 +76,7 @@ def _get_quantized_weight(weight: Tensor, precision: str) -> tuple:
             wq = (
                 (weight.float() * inv_sw)
                 .clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
-                .to(torch.float8_e4m3fn)
+                .to(torch.float8_e4m3fn, memory_format=torch.contiguous_format)
             )
             wqt = wq.t().contiguous()
             payload = (wq, wqt, sw)
