@@ -44,10 +44,12 @@ from specforge.application import resolve_offline_capture
 from specforge.config import Config
 from specforge.config.draft.architecture.features import TargetFeatureSpec
 from specforge.data.cache import data_file_fingerprint, tokenized_dataset_cache_key
+from specforge.data.jsonl import peek_first_json_record
 from specforge.data.preprocessing import (
     build_eagle3_dataset_from_jsonl,
     generate_vocab_mapping_file,
 )
+from specforge.data.pretokenized import is_pretokenized_record
 from specforge.offline_capture import (
     OfflineCaptureClient,
     VllmOfflineCaptureClient,
@@ -682,19 +684,35 @@ def main():
             if args.num_samples is not None and capture_plan.loss_mask_filter is None
             else None
         )
-        tokenizer = load_tokenizer(
-            args.target_model_path, trust_remote_code=args.trust_remote_code
+        first_record = peek_first_json_record(args.data_path)
+        pretokenized = first_record is not None and is_pretokenized_record(
+            first_record, args.data_path
+        )
+        tokenizer = (
+            None
+            if pretokenized
+            else load_tokenizer(
+                args.target_model_path, trust_remote_code=args.trust_remote_code
+            )
         )
         cache_key = tokenized_dataset_cache_key(
             data_path=args.data_path,
             file_fingerprint=file_fingerprint,
             target_model_path=args.target_model_path,
-            chat_template=args.chat_template,
+            chat_template=None if pretokenized else args.chat_template,
             tokenizer=tokenizer,
             max_length=args.max_length,
-            is_preformatted=args.is_preformatted,
+            is_preformatted=False if pretokenized else args.is_preformatted,
             preselected_samples=preselected_samples,
-            extra={"strategy": capture_plan.strategy},
+            extra=(
+                {
+                    "strategy": capture_plan.strategy,
+                    "pretokenized": True,
+                    "target_vocab_size": target_vocab_size,
+                }
+                if pretokenized
+                else {"strategy": capture_plan.strategy}
+            ),
         )
 
         # Build or load the tokenized Arrow cache once on rank 0, then memory-map on peers
@@ -703,14 +721,16 @@ def main():
             eagle3_dataset = build_eagle3_dataset_from_jsonl(
                 args.data_path,
                 tokenizer=tokenizer,
-                chat_template=args.chat_template,
+                chat_template=None if pretokenized else args.chat_template,
                 max_length=args.max_length,
                 cache_dir=os.path.join(args.cache_dir, "processed_dataset"),
                 cache_key=cache_key,
-                is_preformatted=args.is_preformatted,
+                is_preformatted=False if pretokenized else args.is_preformatted,
                 num_proc=args.build_dataset_num_proc,
                 loss_mask_filter=capture_plan.loss_mask_filter,
                 max_records=preselected_samples,
+                vocab_size=target_vocab_size if pretokenized else None,
+                is_pretokenized=pretokenized,
             )
         if capture_plan.loss_mask_filter is not None and args.num_samples is not None:
             eagle3_dataset = eagle3_dataset.select(

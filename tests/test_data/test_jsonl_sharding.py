@@ -71,7 +71,7 @@ def _make_word_tokenizer() -> PreTrainedTokenizerFast:
 class JsonlByteShardingTest(unittest.TestCase):
     def test_import_stays_stdlib_only(self):
         code = (
-            "import sys, specforge.data.jsonl; "
+            "import sys, specforge.data.jsonl, specforge.data.pretokenized, specforge.data.prompt_builder; "
             "loaded = {m for m in ('torch', 'transformers', 'datasets') if m in sys.modules}; "
             "assert not loaded, loaded"
         )

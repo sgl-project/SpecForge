@@ -210,9 +210,7 @@ bash examples/data_regeneration/run_qwen_sharegpt_regeneration.sh
 
 ## Prepare your own dataset
 
-Besides the provided datasets, you can also prepare your own dataset. We support two formats:
-
-Rows that are already token IDs, such as `{"input_ids": [1, 2, 3], "loss_mask": [0, 0, 1]}`, also work, both as online `data.prompts_path` and as `--data-path` of `scripts/prepare_hidden_states.py`. The first row decides for the whole file, so every row must then have both fields, one mask value (0 or 1) per token. The IDs are not rendered or tokenized again, so the chat template and `is_preformatted` do not change them. Rows are cut at `max_length`, and a row with no trainable token left is dropped.
+Besides the provided datasets, you can also prepare your own dataset. We support three formats:
 
 ### Option 1: Conversation Format
 
@@ -348,6 +346,16 @@ loss mask.
 #   chat_template: llama3
 specforge train --config ./my-eagle3-disaggregated.yaml
 ```
+
+### Option 3: Pre-tokenized Format
+
+If you already captured exact token IDs and supervision masks (for example from an inference server or custom chat template), pass them directly as JSONL or a top-level JSON array:
+
+```json
+{"input_ids": [1, 2, 3], "loss_mask": [0, 0, 1]}
+```
+
+This format works both for online training (`data.prompts_path` / `data.train_data_path`) and offline feature capture (`scripts/prepare_hidden_states.py --data-path`). The first row determines the file format, so every row must provide equal-length `input_ids` (non-negative token IDs within `[0, vocab_size)`) and `loss_mask` (`0` or `1` per token). When a row includes both `input_ids`/`loss_mask` and `conversations` or `text`, `input_ids` and `loss_mask` take precedence. Token IDs are never re-rendered or re-tokenized: no registered `chat_template` is required, and `is_preformatted` / `train_only_last_turn` do not alter them. Rows are right-truncated to `max_length` and dropped when no supervised token remains.
 
 ## Prepare offline target features
 

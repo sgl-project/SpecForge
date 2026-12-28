@@ -414,14 +414,25 @@ class TestPreparePromptTasks(unittest.TestCase):
 
     def test_rejects_incomplete_or_mismatched_token_records(self):
         cases = [
-            ({"input_ids": [1, 2]}, "missing loss_mask"),
+            ({"input_ids": [1, 2]}, None, "missing loss_mask"),
             (
                 {"input_ids": [1, 2], "loss_mask": [1]},
+                None,
                 "mismatched input_ids/loss_mask lengths",
             ),
+            (
+                {"input_ids": [-1, 2], "loss_mask": [0, 1]},
+                None,
+                "must be non-negative, got -1",
+            ),
+            (
+                {"input_ids": [16, 2], "loss_mask": [0, 1]},
+                16,
+                r"must be in \[0, 16\), got 16",
+            ),
         ]
-        for record, expected_message in cases:
-            with self.subTest(record=record):
+        for record, vocab_size, expected_message in cases:
+            with self.subTest(record=record, vocab_size=vocab_size):
                 with tempfile.TemporaryDirectory() as tmp_dir:
                     path = os.path.join(tmp_dir, "invalid.jsonl")
                     _write_jsonl(path, [record])
@@ -436,6 +447,7 @@ class TestPreparePromptTasks(unittest.TestCase):
                             cache_dir=None,
                             cache_key=None,
                             num_proc=1,
+                            vocab_size=vocab_size,
                         )
 
     def test_rejects_partial_cache_configuration(self):
