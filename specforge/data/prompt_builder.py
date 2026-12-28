@@ -15,7 +15,7 @@ from typing import Any, Callable
 from .jsonl import iter_json_records, peek_first_json_record
 from .pretokenized import (
     is_pretokenized_record,
-    normalize_validated_pretokenized_record,
+    normalize_pretokenized_record,
     validate_pretokenized_options,
 )
 
@@ -218,20 +218,19 @@ def _prompt_from_record(
     min_loss_tokens: int,
     vocab_size: int | None = None,
 ) -> PromptTaskDict | None:
-    normalized = normalize_validated_pretokenized_record(
+    sample = normalize_pretokenized_record(
         record,
         source=source,
         max_length=max_length,
         min_loss_tokens=min_loss_tokens,
         vocab_size=vocab_size,
     )
-    if normalized is None:
+    if sample is None:
         return None
-    input_ids, loss_mask = normalized
     return {
         "payload": {
-            "input_ids": input_ids,
-            "loss_mask": loss_mask,
+            "input_ids": sample.input_ids,
+            "loss_mask": sample.loss_mask,
         }
     }
 

@@ -63,8 +63,8 @@ from .parse import (
 )
 from .pretokenized import (
     is_pretokenized_record,
-    normalize_validated_pretokenized_record,
-    validate_vocab_size,
+    normalize_pretokenized_record,
+    validate_pretokenized_options,
 )
 from .template import TEMPLATE_REGISTRY, ChatTemplate
 
@@ -541,22 +541,21 @@ def _pretokenized_json_shards_generator(
     del cache_key
     for shard in shards:
         for source, record in iter_json_shard_records(shard, with_source=True):
-            normalized = normalize_validated_pretokenized_record(
+            sample = normalize_pretokenized_record(
                 record,
                 source=source,
                 max_length=max_length,
                 min_loss_tokens=min_loss_tokens,
                 vocab_size=vocab_size,
             )
-            if normalized is None:
+            if sample is None:
                 continue
-            ids_list, mask_list = normalized
-            if loss_mask_filter is not None and not loss_mask_filter(mask_list):
+            if loss_mask_filter is not None and not loss_mask_filter(sample.loss_mask):
                 continue
             yield {
-                "input_ids": [ids_list],
-                "loss_mask": [mask_list],
-                "attention_mask": [[1] * len(mask_list)],
+                "input_ids": [sample.input_ids],
+                "loss_mask": [sample.loss_mask],
+                "attention_mask": [[1] * len(sample.loss_mask)],
             }
 
 
@@ -626,14 +625,12 @@ def build_eagle3_dataset_from_jsonl(
     from datasets import is_caching_enabled
     from datasets.io.generator import GeneratorDatasetInputStream
 
-    if (
-        isinstance(max_length, bool)
-        or not isinstance(max_length, Integral)
-        or max_length < 1
-    ):
-        raise ValueError(f"max_length must be a positive integer, got {max_length!r}")
     _validate_dataset_filter_options(minimum_valid_tokens, loss_mask_filter)
-    resolved_vocab_size = validate_vocab_size(vocab_size)
+    resolved_vocab_size = validate_pretokenized_options(
+        max_length=max_length,
+        min_loss_tokens=1 if minimum_valid_tokens is None else minimum_valid_tokens,
+        vocab_size=vocab_size,
+    )
     use_disk_cache = _resolve_cache_config(cache_dir, cache_key)
 
     if is_pretokenized is None:

@@ -981,7 +981,17 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             # Top-level JSON array works for valid rows and reports 1-based element index on error.
             import json
 
-            from specforge.data.pretokenized import normalize_pretokenized_record
+            from specforge.data.pretokenized import (
+                PretokenizedRecord,
+                normalize_pretokenized_record,
+            )
+
+            sample = normalize_pretokenized_record(
+                tokens, source="direct", max_length=8
+            )
+            self.assertEqual(
+                sample, PretokenizedRecord(input_ids=[1, 2], loss_mask=[0, 1])
+            )
 
             array_path = str(Path(root) / "array_rows.json")
             Path(array_path).write_text(
