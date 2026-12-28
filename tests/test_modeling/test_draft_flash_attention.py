@@ -11,9 +11,9 @@ import torch
 from specforge.modeling.draft.layers.attention.backends import (
     AttentionPreparationScope,
     PaddingMask,
-    resolve_attention_backend,
 )
 from specforge.modeling.draft.layers.attention.backends import flash as flash_mod
+from specforge.modeling.draft.layers.attention.backends import resolve_attention_backend
 from specforge.modeling.draft.layers.attention.masks import AttentionLayout
 
 
@@ -85,12 +85,18 @@ class FlashAttentionTest(unittest.TestCase):
                     sliding_window=3,
                 )
 
-            prepared = prepare(layout)
+            with patch.object(
+                torch.Tensor,
+                "tolist",
+                side_effect=AssertionError("non-NPU prepare must not call tolist()"),
+            ):
+                prepared = prepare(layout)
             self.assertIs(prepared, prepare(layout))
             self.assertEqual(prepared.mask.cu_query.tolist(), [0, 3, 5])
             self.assertEqual(prepared.mask.cu_key.tolist(), [0, 5, 8])
-            self.assertEqual(prepared.mask.actual_seq_qlen, (3, 5))
-            self.assertEqual(prepared.mask.actual_seq_kvlen, (5, 8))
+            self.assertEqual(prepared.mask.actual_seq_qlen, ())
+            self.assertEqual(prepared.mask.actual_seq_kvlen, ())
+            self.assertIsNone(prepared.mask.npu_query_indices)
             with self.assertRaisesRegex(ValueError, "aligned"):
                 prepare(replace(layout, query_positions=layout.query_positions + 1))
             with self.assertRaisesRegex(ValueError, "PaddingMask"):
@@ -259,8 +265,11 @@ class FlashAttentionTest(unittest.TestCase):
             active_queries=layout.visibility.key_valid,
         )
         backend = resolve_attention_backend("fa")
-        prepared = prepare_causal_flash(layout)
-        prepared_rev = prepare_causal_flash(reversed_layout)
+        with patch.object(flash_mod, "_is_npu_tensor", return_value=True):
+            prepared = prepare_causal_flash(layout)
+            prepared_rev = prepare_causal_flash(reversed_layout)
+        self.assertEqual(prepared.mask.actual_seq_qlen, (3, 5))
+        self.assertEqual(prepared.mask.actual_seq_kvlen, (5, 8))
         q = torch.randn(5, 4, 32, dtype=torch.bfloat16, requires_grad=True)
         k = torch.randn(8, 2, 32, dtype=torch.bfloat16, requires_grad=True)
         v = torch.randn(8, 2, 32, dtype=torch.bfloat16, requires_grad=True)
@@ -322,7 +331,10 @@ class FlashAttentionTest(unittest.TestCase):
             torch.manual_seed(11)
             for cur_layout in (layout, reversed_layout):
                 for is_causal in (False, True):
-                    with AttentionPreparationScope() as scope:
+                    with (
+                        patch.object(flash_mod, "_is_npu_tensor", return_value=True),
+                        AttentionPreparationScope() as scope,
+                    ):
                         prep_e = scope.prepare(
                             resolve_attention_backend("eager"),
                             cur_layout,

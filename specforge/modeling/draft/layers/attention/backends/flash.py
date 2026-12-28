@@ -14,27 +14,41 @@ from .base import AttentionBackend
 _NPU_UNBOUNDED_TOKENS = 2147483647
 
 
-def _unpad_metadata(valid):
+def _is_npu_tensor(tensor: Tensor) -> bool:
+    return tensor.device.type == "npu"
+
+
+def _unpad_metadata(valid, *, materialize_host: bool = False):
     lengths = valid.sum(dim=-1, dtype=torch.int32)
-    lengths_list = lengths.tolist()
-    if any(length == 0 for length in lengths_list):
+    if materialize_host:
+        lengths_list = lengths.tolist()
+        if any(length == 0 for length in lengths_list):
+            raise ValueError(
+                "FlashAttention requires at least one query and key per sequence"
+            )
+        indices = valid.flatten().nonzero().flatten()
+        cumulative = torch.cat(
+            (lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32))
+        )
+        actual_seq_lens = []
+        running = 0
+        for length in lengths_list:
+            running += length
+            actual_seq_lens.append(running)
+        return (
+            indices,
+            cumulative,
+            max(lengths_list, default=0),
+            tuple(actual_seq_lens),
+            tuple(lengths_list),
+        )
+    if (lengths == 0).any():
         raise ValueError(
             "FlashAttention requires at least one query and key per sequence"
         )
     indices = valid.flatten().nonzero().flatten()
     cumulative = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
-    actual_seq_lens = []
-    running = 0
-    for length in lengths_list:
-        running += length
-        actual_seq_lens.append(running)
-    return (
-        indices,
-        cumulative,
-        max(lengths_list, default=0),
-        tuple(actual_seq_lens),
-        tuple(lengths_list),
-    )
+    return indices, cumulative, int(lengths.max().item()), (), ()
 
 
 def _reject_lse_gradient(grad):
@@ -122,13 +136,12 @@ def _attend_npu_single_token_window(
     """
     kv_indices_parts = []
     prev_q = 0
-    prev_k = 0
     for cq, ck in zip(actual_seq_qlen, actual_seq_kvlen):
         ql = cq - prev_q
         kv_indices_parts.append(
             torch.arange(ck - ql, ck, device=k_unpad.device, dtype=torch.long)
         )
-        prev_q, prev_k = cq, ck
+        prev_q = cq
     partner_idx = torch.cat(kv_indices_parts)
     k_aligned = k_unpad[partner_idx]
     v_aligned = v_unpad[partner_idx]
@@ -246,8 +259,9 @@ class FlashAttentionBackend(AttentionBackend):
         kvalid = padding.key_valid.expand(batch_size, -1)
         if layout.active_queries is not None:
             qvalid = qvalid & layout.active_queries
-        qi, cq, mq, seq_q, q_lens = _unpad_metadata(qvalid)
-        ki, ck, mk, seq_k, k_lens = _unpad_metadata(kvalid)
+        is_npu = _is_npu_tensor(qvalid)
+        qi, cq, mq, seq_q, q_lens = _unpad_metadata(qvalid, materialize_host=is_npu)
+        ki, ck, mk, seq_k, k_lens = _unpad_metadata(kvalid, materialize_host=is_npu)
         if is_causal or sliding_window is not None:
             # FA2 aligns query/key sequence ends. Check logical positions after
             # unpadding so causal/window semantics are identical to other backends.
@@ -286,10 +300,10 @@ class FlashAttentionBackend(AttentionBackend):
         )
         if is_causal:
             active = active & (aligned >= 0)
-            has_empty_rows = any(ql > kl for ql, kl in zip(q_lens, k_lens))
+            has_empty_rows = is_npu and any(ql > kl for ql, kl in zip(q_lens, k_lens))
         elif sliding_window is not None:
             active = active & (aligned >= 1 - sliding_window)
-            has_empty_rows = any(
+            has_empty_rows = is_npu and any(
                 ql - kl > sliding_window - 1 for ql, kl in zip(q_lens, k_lens)
             )
         else:
@@ -299,9 +313,11 @@ class FlashAttentionBackend(AttentionBackend):
         # query per sequence) guarantees Sq_active <= Skv + right while leaving
         # inactive rows zeroed on scatter.
         if has_empty_rows:
-            npu_qi, _, _, npu_seq_q, _ = _unpad_metadata(active)
-        else:
+            npu_qi, _, _, npu_seq_q, _ = _unpad_metadata(active, materialize_host=True)
+        elif is_npu:
             npu_qi, npu_seq_q = qi, seq_q
+        else:
+            npu_qi, npu_seq_q = None, ()
         return (
             FlashMask(
                 qi,
