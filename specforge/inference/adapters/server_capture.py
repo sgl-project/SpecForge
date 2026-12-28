@@ -262,7 +262,7 @@ class SGLangServerCaptureAdapter:
             and prefix_cache != "auto"
         ):
             raise ValueError(
-                "prefix_cache must be False, True, or 'auto', " f"got {prefix_cache!r}"
+                f"prefix_cache must be False, True, or 'auto', got {prefix_cache!r}"
             )
         if prefix_cache is True:
             if self.request_input_adapter is not None:
@@ -449,7 +449,7 @@ class SGLangServerCaptureAdapter:
                     "dtype": "int64",
                 }
             )
-        return {
+        result = {
             "store_id": self.store.store_id,
             "sample_id": self._sample_id(task),
             # A task id is unique within a run, and retries happen only before
@@ -462,6 +462,9 @@ class SGLangServerCaptureAdapter:
             "features": features,
             "passthrough": passthrough,
         }
+        if "specopd_tree" in task.payload:
+            result["specopd_tree"] = task.payload["specopd_tree"]
+        return result
 
     # -- ref construction ------------------------------------------------------
     def _ref_from_result(
@@ -686,6 +689,18 @@ class SGLangServerCaptureAdapter:
                     f"task {task.task_id}: {actual_identity} != "
                     f"{expected_identity}"
                 )
+            if "specopd_tree" in task.payload:
+                import hashlib
+
+                digest = hashlib.sha256(
+                    json.dumps(
+                        task.payload["specopd_tree"],
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode()
+                ).hexdigest()
+                if result.get("specopd_tree_digest") != digest:
+                    raise RuntimeError("server did not verify the pending SpecOPD tree")
             ref = self._ref_from_result(task, result, capture)
             # A capture shorter than the prompt is corrupt: it means cache
             # isolation or another full-prefill invariant failed despite the

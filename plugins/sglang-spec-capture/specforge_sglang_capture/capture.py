@@ -333,7 +333,20 @@ class CaptureObserver:
         checked = []
         for item in items:
             if item.error is None:
-                if batch_error is not None:
+                state = getattr(forward_batch, "_specopd_tree_state", None) or {}
+                applied = state.get("applied", {})
+                digests = getattr(forward_batch, "_specopd_tree_digests", {})
+                if "specopd_tree" in item.spec and not applied.get(item.rid):
+                    item = dataclasses.replace(
+                        item, error="SpecOPD tree attention was not applied"
+                    )
+                elif "specopd_tree" in item.spec and (
+                    applied[item.rid] != digests.get(item.rid)
+                ):
+                    item = dataclasses.replace(
+                        item, error="SpecOPD tree identity mismatch"
+                    )
+                elif batch_error is not None:
                     item = dataclasses.replace(item, error=batch_error)
                 elif missing := _missing_artifacts(item.spec, available):
                     item = dataclasses.replace(
@@ -346,6 +359,8 @@ class CaptureObserver:
                             "--disable-radix-cache"
                         ),
                     )
+            if item.error is None and "specopd_tree" in item.spec:
+                item.spec["_specopd_tree_applied"] = applied[item.rid]
             checked.append(item)
         if cache is not None and aux is not None:
             req_by_id = {req.rid: req for req in batch.reqs}
@@ -865,6 +880,11 @@ class CaptureCompletion:
                 )
             # set only when the server sized the prompt itself
             result = {**results[self.index], **self.spec.get("prompt_counts", {})}
+            if self.spec.get("_specopd_tree_applied"):
+                result = {
+                    **result,
+                    "specopd_tree_digest": self.spec["_specopd_tree_applied"],
+                }
         except Exception as exc:
             logger.error("spec-capture failed for %s: %s", self.rid, exc)
             result = error_result(self.spec, str(exc))
@@ -990,6 +1010,7 @@ def _configure_prefix_cache(tree, model_runner, features, budget, is_writer):
         return None, 0
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.runtime_context import get_parallel
+
     from specforge_sglang_capture.prefix_cache import HiddenPrefixCache
 
     if (

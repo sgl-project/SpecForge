@@ -28,6 +28,43 @@ def _server_info(url, timeout):
     return response.json()
 
 
+def _validate_tree_head(shards, weight):
+    from specforge.algorithms.specopd.remote import head_fingerprint
+
+    if weight is None or weight.ndim != 2 or not isinstance(shards, list) or not shards:
+        raise ValueError("SGLang tree output head identity is unavailable")
+    cursor = 0
+    for shard in shards:
+        if (
+            not isinstance(shard, Mapping)
+            or set(shard) != {"start", "end", "sha256"}
+            or type(shard["start"]) is not int
+            or type(shard["end"]) is not int
+            or shard["start"] != cursor
+            or not cursor <= shard["end"] <= weight.shape[0]
+            or shard["sha256"] != head_fingerprint(weight[cursor : shard["end"]])
+        ):
+            raise ValueError(
+                "SGLang tree output head identity differs from the trainer"
+            )
+        cursor = shard["end"]
+    if cursor != weight.shape[0]:
+        raise ValueError(
+            "SGLang tree output head identity does not cover the full vocabulary"
+        )
+
+
+def _post_fresh_tree(url, json_body, timeout):
+    # Optimizer steps can outlast the capture server's keep-alive timeout.
+    import requests
+
+    response = requests.post(
+        url, json=json_body, timeout=timeout, headers={"Connection": "close"}
+    )
+    response.raise_for_status()
+    return response.json()
+
+
 class OfflineCaptureClient:
     """A bounded-batch CPU client; independent workers shard dataset samples."""
 
@@ -45,7 +82,15 @@ class OfflineCaptureClient:
         store=None,
         server_info_fn=None,
         post_fn=None,
+        tree_head_weight=None,
     ):
+        self.tree_enabled = tree_head_weight is not None
+        if self.tree_enabled:
+            if layout.capture_method != "dflash":
+                raise ValueError("tree scoring requires DFlash capture")
+            self.tree_head_weight = tree_head_weight
+            self.tree_target_id = target_model_path
+            post_fn = post_fn or _post_fresh_tree
         self.urls = tuple(url.rstrip("/") for url in server_urls)
         if not self.urls or any(not url for url in self.urls):
             raise ValueError("offline capture requires at least one server URL")
@@ -64,6 +109,8 @@ class OfflineCaptureClient:
                     f"{url}: model_path={info.get('model_path')!r}, "
                     f"expected {target_model_path!r}"
                 )
+            if self.tree_enabled and not info.get("internal_states"):
+                raise ValueError("missing tree server capabilities")
             for state in info.get("internal_states") or []:
                 if (
                     not isinstance(state, Mapping)
@@ -85,6 +132,17 @@ class OfflineCaptureClient:
                         f"{url}: mtp_hidden capture requires launching the server "
                         "with --enable-return-mtp-hidden-states and --disable-radix-cache"
                     )
+                if self.tree_enabled:
+                    if (
+                        state.get("specopd_tree_backend")
+                        != "flashinfer_paged_experimental_v1"
+                    ):
+                        raise ValueError(
+                            f"{url}: SpecOPD tree capability is unavailable"
+                        )
+                    _validate_tree_head(
+                        state.get("specopd_tree_head_shards"), tree_head_weight
+                    )
                 if state.get("spec_capture_aux_hidden_source") != target_hidden_source:
                     raise ValueError(
                         f"{url}: aux_hidden_source="
@@ -93,7 +151,11 @@ class OfflineCaptureClient:
                         "--return-aux-hidden-state-source to match the draft config"
                     )
         aux = "aux_hidden_states" if layout.aux_feature is not None else None
-        last = "last_hidden_states" if layout.last_hidden_feature is not None else None
+        last = (
+            "last_hidden_states"
+            if self.tree_enabled or layout.last_hidden_feature is not None
+            else None
+        )
         mtp = "mtp_hidden_states" if layout.mtp_hidden_feature is not None else None
         self.contract = CaptureConfig.from_strategy(
             required_features={name for name in (aux, last, mtp) if name is not None},
@@ -161,7 +223,7 @@ class OfflineCaptureClient:
         )
 
     @contextmanager
-    def capture_rows(self, input_ids, *, sample_ids):
+    def capture_rows(self, input_ids, *, sample_ids, tree_proposals=None):
         """Hold captured CPU tensors and store objects until files are written."""
         if self._closed:
             raise RuntimeError("offline capture client is closed")
@@ -172,6 +234,25 @@ class OfflineCaptureClient:
             return
         if any(not row for row in input_ids):
             raise ValueError("capture rows must contain at least one token")
+        if tree_proposals is not None:
+            if not self.tree_enabled:
+                raise ValueError("tree capture requires a verified target head")
+            from dataclasses import asdict
+
+            from specforge.algorithms.specopd.protocol import ProposalRequest
+
+            if len(tree_proposals) != len(input_ids):
+                raise ValueError("tree proposals must align with capture rows")
+            tree_payloads = []
+            for row, proposal in zip(input_ids, tree_proposals):
+                if not isinstance(proposal, ProposalRequest):
+                    raise TypeError("invalid tree proposal")
+                proposal.validate()
+                if proposal.build_tree().input_ids.tolist() != list(row):
+                    raise ValueError("capture row does not match tree proposal")
+                tree_payloads.append(asdict(proposal))
+        else:
+            tree_payloads = [None] * len(input_ids)
         # Keep retry attempts isolated; the caller's file IDs remain stable.
         attempt = uuid.uuid4().hex
         tasks = [
@@ -179,10 +260,13 @@ class OfflineCaptureClient:
                 task_id=f"{sample_id}-{attempt}",
                 run_id=self.run_id,
                 source_id="offline-preparation",
-                payload={"input_ids": list(row)},
+                payload={
+                    "input_ids": list(row),
+                    **({"specopd_tree": tree} if tree is not None else {}),
+                },
                 max_length=len(row),
             )
-            for sample_id, row in zip(sample_ids, input_ids)
+            for sample_id, row, tree in zip(sample_ids, input_ids, tree_payloads)
         ]
         adapter = self.adapters[self._next_server % len(self.adapters)]
         self._next_server += 1
