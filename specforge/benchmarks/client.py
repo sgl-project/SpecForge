@@ -124,13 +124,19 @@ class Generation:
     @classmethod
     def from_response(cls, payload: Dict[str, Any]) -> "Generation":
         meta = payload.get("meta_info") or {}
+        # Match from_chat_response: 0/0.0 means the request had no verification
+        # steps (e.g. non-speculative baseline or single-token prefill-only reply).
         verify = meta.get("spec_verify_ct")
         accept = meta.get("spec_accept_length")
+        verify_int = int(verify) if verify is not None else None
+        accept_float = float(accept) if accept is not None else None
         return cls(
             text=payload.get("text", ""),
             completion_tokens=int(meta.get("completion_tokens", 0)),
-            spec_verify_count=int(verify) if verify is not None else None,
-            spec_accept_length=float(accept) if accept is not None else None,
+            spec_verify_count=verify_int if verify_int and verify_int > 0 else None,
+            spec_accept_length=(
+                accept_float if accept_float and accept_float > 0 else None
+            ),
         )
 
 

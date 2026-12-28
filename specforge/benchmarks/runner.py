@@ -190,7 +190,7 @@ class TaskRunner:
             if verify is not None:
                 if verify <= 0:
                     continue
-                if accept is not None:
+                if accept is not None and accept > 0:
                     tau_i = accept
                     length_i = verify * accept
                 else:
@@ -199,7 +199,7 @@ class TaskRunner:
                 macro_values.append(tau_i)
                 micro_length_sum += length_i
                 micro_verify_sum += verify
-            elif accept is not None:
+            elif accept is not None and accept > 0:
                 macro_values.append(accept)
 
         accept_length_macro = statistics.fmean(macro_values) if macro_values else None
