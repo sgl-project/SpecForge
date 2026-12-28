@@ -199,12 +199,13 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
                     (run.pred == run.logits_ref.argmax(-1)).float().mean().item(), 0.9
                 )
 
-    def test_fp8_transposed_weight_matches_contiguous(self):
+    def test_fp8_noncontiguous_weights_match_contiguous(self):
         torch.manual_seed(19)
         hidden = torch.randn(
             19, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True
         )
-        weight = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16).t()
+        transposed = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16).t()
+        sliced = F.pad(transposed, (0, 16))[:, :64]
         targets = torch.randint(0, 128, (19,), device="cuda")
 
         def run(w):
@@ -214,9 +215,11 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
             (dx,) = torch.autograd.grad(ce.sum() + topv.sum(), hidden)
             return ce, topv, topi, pred, dx
 
-        torch.testing.assert_close(
-            run(weight), run(weight.contiguous()), rtol=0, atol=0
-        )
+        expected = run(transposed.contiguous())
+        for layout, weight in (("transposed", transposed), ("sliced", sliced)):
+            with self.subTest(layout=layout):
+                self.assertFalse(weight.is_contiguous())
+                torch.testing.assert_close(run(weight), expected, rtol=0, atol=0)
 
     def test_weight_cache_reuses_and_invalidates_on_inplace_reload(self):
         from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
