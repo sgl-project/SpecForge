@@ -617,7 +617,6 @@ def evaluate_chunks(
                         ids = teacher.compact_argmax(
                             predictions.vocab_mask,
                             execution.teacher_chunk_size,
-                            predictions.vocab_columns,
                         )
                     else:
                         ids = teacher.logits().argmax(-1)

@@ -46,14 +46,11 @@ class Teacher:
             )
         return weight
 
-    def compact_argmax(self, vocab_mask, chunk_size, columns=None):
-        """Skip normalization for top-token IDs when inputs and weights share a dtype."""
+    def compact_argmax(self, vocab_mask, chunk_size):
+        """Return full-vocabulary top-token IDs without computing probabilities."""
         from .teacher import tiled_argmax
 
         weight = self._compact_weight(vocab_mask)
-        if self.values.dtype != weight.dtype:
-            # Keep mixed-dtype projections on the same path as the loss.
-            return self.compact(vocab_mask, chunk_size, columns)[1]
         return tiled_argmax(self.values, weight, chunk_size=chunk_size)
 
     def compact(self, vocab_mask, chunk_size, columns=None):
