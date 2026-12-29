@@ -2,7 +2,8 @@
 
 Package-private: call specforge.losses.quantized_frozen_head, which validates
 shapes. Weight quantization is cached weakly per frozen weight tensor and
-refreshed when ``weight._version`` or ``weight.data_ptr()`` changes.
+refreshed when its version, data pointer, shape, stride, device, or dtype
+changes.
 """
 
 from __future__ import annotations
@@ -29,6 +30,8 @@ class _CachedQuantizedWeight:
     weight_ref: weakref.ReferenceType[Tensor]
     version: int
     data_ptr: int
+    shape: torch.Size
+    stride: tuple[int, ...]
     device: torch.device
     dtype: torch.dtype
     precision: str
@@ -58,11 +61,15 @@ def _get_quantized_weight(weight: Tensor, precision: str) -> tuple:
     cached = _WEIGHT_CACHE.get(key_id)
     version = weight._version
     data_ptr = weight.data_ptr()
+    shape = weight.shape
+    stride = weight.stride()
     if (
         cached is not None
         and cached.weight_ref() is weight
         and cached.version == version
         and cached.data_ptr == data_ptr
+        and cached.shape == shape
+        and cached.stride == stride
         and cached.device == weight.device
         and cached.dtype == weight.dtype
         and cached.precision == precision
@@ -70,42 +77,38 @@ def _get_quantized_weight(weight: Tensor, precision: str) -> tuple:
         return cached.payload
 
     with torch.no_grad():
+        weight_c = weight.contiguous()
+        amax = weight_c.abs().amax().float().clamp(min=_MIN_SCALE_AMAX)
         if precision == "fp8":
-            sw = weight.abs().amax().float().clamp(min=_MIN_SCALE_AMAX) / _FP8_E4M3_MAX
+            sw = amax / _FP8_E4M3_MAX
             inv_sw = 1.0 / sw
             wq = (
-                (weight.float() * inv_sw)
+                (weight_c.float() * inv_sw)
                 .clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
-                .to(torch.float8_e4m3fn, memory_format=torch.contiguous_format)
+                .to(torch.float8_e4m3fn)
             )
             wqt = wq.t().contiguous()
             payload = (wq, wqt, sw)
         elif precision == "nvfp4_fwd":
             import flashinfer
 
-            sw_fp8 = (
-                weight.abs().amax().float().clamp(min=_MIN_SCALE_AMAX) / _FP8_E4M3_MAX
-            )
+            sw_fp8 = amax / _FP8_E4M3_MAX
             wqt_fp8 = (
-                (weight.float() / sw_fp8)
+                (weight_c.float() / sw_fp8)
                 .clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX)
                 .to(torch.float8_e4m3fn)
                 .t()
                 .contiguous()
             )
-            gsw_nv = _NVFP4_GLOBAL_MAX / weight.abs().amax().float().clamp(
-                min=_MIN_SCALE_AMAX
-            )
-            w4_nv, sw4_nv = flashinfer.nvfp4_quantize(weight, gsw_nv)
+            gsw_nv = _NVFP4_GLOBAL_MAX / amax
+            w4_nv, sw4_nv = flashinfer.nvfp4_quantize(weight_c, gsw_nv)
             payload = (w4_nv, sw4_nv, gsw_nv, wqt_fp8, sw_fp8)
         else:
             import flashinfer
 
-            gsw_nv = _NVFP4_GLOBAL_MAX / weight.abs().amax().float().clamp(
-                min=_MIN_SCALE_AMAX
-            )
-            w4_nv, sw4_nv = flashinfer.nvfp4_quantize(weight, gsw_nv)
-            w_t = weight.t().contiguous()
+            gsw_nv = _NVFP4_GLOBAL_MAX / amax
+            w4_nv, sw4_nv = flashinfer.nvfp4_quantize(weight_c, gsw_nv)
+            w_t = weight_c.t().contiguous()
             w4_t, sw4_t = flashinfer.nvfp4_quantize(w_t, gsw_nv)
             payload = (w4_nv, sw4_nv, gsw_nv, w4_t, sw4_t, gsw_nv)
 
@@ -119,6 +122,8 @@ def _get_quantized_weight(weight: Tensor, precision: str) -> tuple:
         weight_ref=weight_ref,
         version=version,
         data_ptr=data_ptr,
+        shape=shape,
+        stride=stride,
         device=weight.device,
         dtype=weight.dtype,
         precision=precision,

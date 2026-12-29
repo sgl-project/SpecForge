@@ -200,6 +200,8 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
                 )
 
     def test_fp8_noncontiguous_weights_match_contiguous(self):
+        from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
+
         torch.manual_seed(19)
         hidden = torch.randn(
             19, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True
@@ -220,6 +222,45 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
             with self.subTest(layout=layout):
                 self.assertFalse(weight.is_contiguous())
                 torch.testing.assert_close(run(weight), expected, rtol=0, atol=0)
+                cached_entry = _WEIGHT_CACHE[id(weight)]
+                torch.testing.assert_close(run(weight), expected, rtol=0, atol=0)
+                self.assertIs(_WEIGHT_CACHE[id(weight)], cached_entry)
+
+    def test_nvfp4_weight_quantization_normalizes_noncontiguous_layouts(self):
+        import types
+
+        from specforge.losses._quantized_frozen_head_triton import (
+            _WEIGHT_CACHE,
+            _get_quantized_weight,
+        )
+
+        # Emulate FlashInfer's strict contiguous row-major [M, K] contract without
+        # triggering on-demand nvcc JIT compilation in SM90 CI environments.
+        def fake_nvfp4_quantize(tensor, global_scale):
+            if not tensor.is_contiguous():
+                raise RuntimeError("self must be contiguous")
+            m, k = tensor.shape
+            packed = tensor.float().reshape(m, k // 2, 2).mean(-1).to(torch.float16)
+            scales = tensor.float().abs().reshape(m, k // 16, 16).amax(-1)
+            return packed.view(torch.uint8), (scales * global_scale).to(torch.float16)
+
+        fake_flashinfer = types.SimpleNamespace(nvfp4_quantize=fake_nvfp4_quantize)
+        torch.manual_seed(23)
+        transposed = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16).t()
+        sliced = F.pad(transposed, (0, 16))[:, :64]
+        contiguous = transposed.contiguous()
+
+        with patch.dict("sys.modules", {"flashinfer": fake_flashinfer}):
+            for precision in ("nvfp4_fwd", "nvfp4"):
+                _WEIGHT_CACHE.clear()
+                expected = _get_quantized_weight(contiguous, precision)
+                for layout, weight in (("transposed", transposed), ("sliced", sliced)):
+                    with self.subTest(precision=precision, layout=layout):
+                        self.assertFalse(weight.is_contiguous())
+                        actual = _get_quantized_weight(weight, precision)
+                        self.assertEqual(len(actual), len(expected))
+                        for got, ref in zip(actual, expected, strict=True):
+                            torch.testing.assert_close(got, ref, rtol=0, atol=0)
 
     def test_weight_cache_reuses_and_invalidates_on_inplace_reload(self):
         from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
@@ -249,6 +290,39 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
         self.assertIsNot(_WEIGHT_CACHE[id(weight)], first_entry)
         self.assertIs(_WEIGHT_CACHE[id(weight)].weight_ref, first_entry.weight_ref)
         self.assertGreater((ce3 - ce1).abs().max().item(), 0.1)
+
+        # Rebinding .data to a view with the same data_ptr and _version but a
+        # different stride or shape must also refresh the cache entry.
+        buf = torch.randn(128 * 64, device="cuda", dtype=torch.bfloat16)
+        param = torch.nn.Parameter(buf.view(128, 64), requires_grad=False)
+        ce_row, _, _, _ = quantized_frozen_head_ce_loss(
+            hidden, param, targets, precision="fp8"
+        )
+        row_entry = _WEIGHT_CACHE[id(param)]
+        param.data = buf.view(64, 128).t()
+        self.assertEqual(param.data_ptr(), row_entry.data_ptr)
+        self.assertEqual(param._version, row_entry.version)
+        ce_col, _, _, _ = quantized_frozen_head_ce_loss(
+            hidden, param, targets, precision="fp8"
+        )
+        col_entry = _WEIGHT_CACHE[id(param)]
+        self.assertIsNot(col_entry, row_entry)
+        self.assertNotEqual(ce_col[0].item(), ce_row[0].item())
+        ce_col_ref, _, _, _ = quantized_frozen_head_ce_loss(
+            hidden, param.contiguous(), targets, precision="fp8"
+        )
+        torch.testing.assert_close(ce_col, ce_col_ref, rtol=0, atol=0)
+
+        param.data = buf[: 64 * 64].view(64, 64)
+        targets_small = torch.randint(0, 64, (32,), device="cuda")
+        ce_small, _, _, _ = quantized_frozen_head_ce_loss(
+            hidden, param, targets_small, precision="fp8"
+        )
+        self.assertIsNot(_WEIGHT_CACHE[id(param)], col_entry)
+        ce_small_ref, _, _, _ = quantized_frozen_head_ce_loss(
+            hidden, param.contiguous(), targets_small, precision="fp8"
+        )
+        torch.testing.assert_close(ce_small, ce_small_ref, rtol=0, atol=0)
 
         # The finalizer registered on first use still evicts the refreshed entry.
         key = id(weight)
@@ -446,6 +520,30 @@ class QuantizedFrozenHeadNVFP4Test(unittest.TestCase):
                         -1, run.pred[:, None]
                     ).squeeze(-1)
                     self.assertLess(gap.max().item(), 0.6)
+
+    def test_nvfp4_noncontiguous_weights_match_contiguous(self):
+        torch.manual_seed(31)
+        hidden = torch.randn(
+            19, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        transposed = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16).t()
+        sliced = F.pad(transposed, (0, 16))[:, :64]
+        targets = torch.randint(0, 128, (19,), device="cuda")
+
+        for precision in ("nvfp4_fwd", "nvfp4"):
+
+            def run(w, mode=precision):
+                ce, topv, topi, pred = quantized_frozen_head_ce_loss(
+                    hidden, w, targets, precision=mode, top_k=3
+                )
+                (dx,) = torch.autograd.grad(ce.sum() + topv.sum(), hidden)
+                return ce, topv, topi, pred, dx
+
+            expected = run(transposed.contiguous())
+            for layout, weight in (("transposed", transposed), ("sliced", sliced)):
+                with self.subTest(precision=precision, layout=layout):
+                    self.assertFalse(weight.is_contiguous())
+                    torch.testing.assert_close(run(weight), expected, rtol=0, atol=0)
 
 
 @unittest.skipUnless(
