@@ -312,6 +312,86 @@ class ManualLoopGRUTest(unittest.TestCase):
                             msg=lambda msg: f"{name}: {msg}",
                         )
 
+    def test_manual_loop_used_for_fp32_inputs_on_npu_and_under_autocast(self):
+        import copy
+
+        from specforge.modeling.draft.heads.domino_gru import _run_gru
+
+        for use_autocast in (False, True):
+            with self.subTest(use_autocast=use_autocast):
+                gru = torch.nn.GRU(16, 32, bias=True, batch_first=True)
+                reference = copy.deepcopy(gru)
+                inputs = torch.randn(4, 8, 16, dtype=torch.float32, requires_grad=True)
+                ref_inputs = inputs.detach().clone().requires_grad_()
+
+                expected = reference(ref_inputs)[0]
+                with (
+                    torch.autocast("cpu", dtype=torch.bfloat16, enabled=use_autocast),
+                    patch.object(gru, "forward", wraps=gru.forward) as spy,
+                ):
+                    actual = _run_gru(gru, inputs, device_type="npu")
+                    spy.assert_not_called()
+
+                self.assertEqual(actual.dtype, torch.float32)
+                torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+                upstream = torch.randn_like(actual)
+                actual.backward(upstream)
+                expected.backward(upstream)
+                torch.testing.assert_close(
+                    inputs.grad, ref_inputs.grad, rtol=1e-5, atol=1e-5
+                )
+                ref_params = dict(reference.named_parameters())
+                for name, param in gru.named_parameters():
+                    torch.testing.assert_close(
+                        param.grad,
+                        ref_params[name].grad,
+                        rtol=1e-5,
+                        atol=1e-5,
+                        msg=lambda msg: f"{name}: {msg}",
+                    )
+
+    def test_manual_loop_stays_fp32_under_autocast(self):
+        from specforge.modeling.draft.heads.domino_gru import _run_gru
+
+        gru = torch.nn.GRU(16, 32, bias=True, batch_first=True).to(torch.bfloat16)
+        inputs = torch.randn(4, 8, 16, dtype=torch.bfloat16)
+        expected = _run_gru(gru, inputs, device_type="npu")
+
+        seen_dtypes = []
+        orig_linear = torch.nn.functional.linear
+
+        def spy_linear(inp, weight, bias=None):
+            out = orig_linear(inp, weight, bias)
+            seen_dtypes.append((inp.dtype, out.dtype))
+            return out
+
+        with (
+            torch.autocast("cpu", dtype=torch.bfloat16),
+            patch.object(torch.nn.functional, "linear", side_effect=spy_linear),
+        ):
+            actual = _run_gru(gru, inputs, device_type="npu")
+
+        self.assertTrue(seen_dtypes)
+        self.assertTrue(
+            all(
+                in_dt == torch.float32 and out_dt == torch.float32
+                for in_dt, out_dt in seen_dtypes
+            ),
+            f"Expected all F.linear ops in manual loop to stay FP32, got {seen_dtypes}",
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_manual_loop_supports_meta_tensors(self):
+        from specforge.modeling.draft.heads.domino_gru import _run_gru
+
+        gru = torch.nn.GRU(16, 32, bias=False, batch_first=True, device="meta")
+        inputs = torch.empty(2, 4, 16, device="meta", dtype=torch.float32)
+        actual = _run_gru(gru, inputs, device_type="npu")
+        self.assertEqual(actual.shape, (2, 4, 32))
+        self.assertEqual(actual.dtype, torch.float32)
+        self.assertTrue(actual.is_meta)
+
 
 if __name__ == "__main__":
     unittest.main()

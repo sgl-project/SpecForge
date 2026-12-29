@@ -1,6 +1,7 @@
 """GRU correction over aligned token prefixes and decoder suffix states."""
 
 import math
+from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -25,36 +26,43 @@ class _PrefixGRU(nn.GRU):
 
 
 def _run_gru(gru: nn.GRU, inputs: Tensor, *, device_type: str) -> Tensor:
-    if device_type == "npu" and inputs.dtype in (torch.bfloat16, torch.float16):
+    if device_type == "npu":
         # Ascend's fused DynamicGRUV2 forward has no FP32 engine and its FP16
         # backward hits a tiling bug for several (lead-batch, seq) shapes
         # (DynamicGRUV2Grad Autotiling failed). A manual single-layer GRU loop is
         # numerically identical, avoids the fused kernel entirely, and works for
-        # every shape. The GRU here is single-layer (num_layers=1) and the bias
-        # may be absent.
-        w_ih = gru.weight_ih_l0.to(torch.float32)
-        w_hh = gru.weight_hh_l0.to(torch.float32)
-        b_ih = gru.bias_ih_l0.to(torch.float32) if gru.bias else None
-        b_hh = gru.bias_hh_l0.to(torch.float32) if gru.bias else None
-        x = inputs.to(torch.float32)
-        B, T, _ = x.shape
-        H = w_hh.shape[1]
-        h = x.new_zeros(B, H)
-        # Precompute the input projection for every timestep, then combine the
-        # three recurrent gate projections into one F.linear per step (r, z, n
-        # order, PyTorch convention). This keeps the explicit recurrent loop but
-        # cuts matmuls from 6T to T + 1.
-        gi = F.linear(x, w_ih, b_ih)
-        outs = []
-        for gi_t in gi.unbind(dim=1):
-            ir, iz, inn = gi_t.chunk(3, dim=-1)
-            hr, hz, hn = F.linear(h, w_hh, b_hh).chunk(3, dim=-1)
-            r = torch.sigmoid(ir + hr)
-            z = torch.sigmoid(iz + hz)
-            n = torch.tanh(inn + r * hn)
-            h = (1.0 - z) * n + z * h
-            outs.append(h)
-        output = torch.stack(outs, dim=1)
+        # every shape and dtype (including FP32 embeddings under BF16/FP16
+        # autocast). Disable autocast while computing in FP32 so mixed-precision
+        # training does not silently downcast F.linear back to BF16/FP16.
+        # The GRU here is single-layer (num_layers=1) and the bias may be absent.
+        with (
+            nullcontext()
+            if inputs.is_meta
+            else torch.autocast(device_type=inputs.device.type, enabled=False)
+        ):
+            w_ih = gru.weight_ih_l0.to(torch.float32)
+            w_hh = gru.weight_hh_l0.to(torch.float32)
+            b_ih = gru.bias_ih_l0.to(torch.float32) if gru.bias else None
+            b_hh = gru.bias_hh_l0.to(torch.float32) if gru.bias else None
+            x = inputs.to(torch.float32)
+            B, _, _ = x.shape
+            H = w_hh.shape[1]
+            h = x.new_zeros(B, H)
+            # Precompute the input projection for every timestep, then combine the
+            # three recurrent gate projections into one F.linear per step (r, z, n
+            # order, PyTorch convention). This keeps the explicit recurrent loop but
+            # cuts matmuls from 6T to T + 1.
+            gi = F.linear(x, w_ih, b_ih)
+            outs = []
+            for gi_t in gi.unbind(dim=1):
+                ir, iz, inn = gi_t.chunk(3, dim=-1)
+                hr, hz, hn = F.linear(h, w_hh, b_hh).chunk(3, dim=-1)
+                r = torch.sigmoid(ir + hr)
+                z = torch.sigmoid(iz + hz)
+                n = torch.tanh(inn + r * hn)
+                h = (1.0 - z) * n + z * h
+                outs.append(h)
+            output = torch.stack(outs, dim=1)
         return output.to(dtype=inputs.dtype)
     return gru(inputs)[0]
 
