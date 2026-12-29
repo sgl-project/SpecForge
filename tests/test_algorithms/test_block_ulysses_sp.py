@@ -24,7 +24,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from specforge.algorithms.objectives import build_objective_model
 from specforge.application.composition import resolve_run
@@ -46,13 +45,13 @@ from specforge.training.sequence_parallel import (
     SequenceParallel,
     sequence_parallel_groups,
 )
+from tests.rendezvous import spawn_ranks
 from tests.test_config.draft_fixtures import draft_config as dflash_config
 from tests.test_modeling.test_canonical_dmtp import model_config as dmtp_config
 from tests.test_modeling.test_canonical_domino import model_config as domino_config
 from tests.test_modeling.test_canonical_dspark import model_config as dspark_config
 from tests.test_modeling.test_draft_moe_ffn import expert_spec, moe_spec, router_spec
 from tests.test_runtime.test_canonical_training import run_config
-from tests.utils import get_available_port
 
 CUDA = torch.cuda.is_available()
 NGPU = torch.cuda.device_count() if CUDA else 0
@@ -758,12 +757,7 @@ def _fsdp2_trainer_worker(
 
 class BlockUlyssesSPCPUParityTest(unittest.TestCase):
     def test_cpu_4rank_ulysses_parity_all_scenarios(self):
-        mp.spawn(
-            _parity_worker,
-            nprocs=4,
-            args=(4, get_available_port(), ALL_SCENARIOS, False),
-            join=True,
-        )
+        spawn_ranks(_parity_worker, 4, ALL_SCENARIOS, False)
 
 
 @unittest.skipUnless(
@@ -772,12 +766,7 @@ class BlockUlyssesSPCPUParityTest(unittest.TestCase):
 )
 class BlockUlyssesSP2GPUCUDATest(unittest.TestCase):
     def test_2gpu_ulysses_flex_forward_gradient_and_eval_parity(self):
-        mp.spawn(
-            _parity_worker,
-            nprocs=2,
-            args=(2, get_available_port(), ALL_SCENARIOS, True),
-            join=True,
-        )
+        spawn_ranks(_parity_worker, 2, ALL_SCENARIOS, True)
 
     def test_2gpu_ulysses_fsdp2_trainer_matches_1gpu_reference(self):
         with tempfile.TemporaryDirectory(prefix="dspark_sp2_vs_1gpu_") as work:
@@ -789,18 +778,8 @@ class BlockUlyssesSP2GPUCUDATest(unittest.TestCase):
 
             # USP scales accumulation_steps by sp_size=2 in assembly.py so one
             # optimizer step consumes 2 logical samples; match with acc=2 on 1 GPU.
-            mp.spawn(
-                _fsdp2_trainer_worker,
-                nprocs=1,
-                args=(1, get_available_port(), work, 1, 2, 2, "ref1", 1),
-                join=True,
-            )
-            mp.spawn(
-                _fsdp2_trainer_worker,
-                nprocs=2,
-                args=(2, get_available_port(), work, 2, 1, 2, "sp2", 1),
-                join=True,
-            )
+            spawn_ranks(_fsdp2_trainer_worker, 1, work, 1, 2, 2, "ref1", 1)
+            spawn_ranks(_fsdp2_trainer_worker, 2, work, 2, 1, 2, "sp2", 1)
 
             ref = json.loads((work_path / "ref1_rank_0.json").read_text())
             for rank in range(2):
@@ -843,18 +822,8 @@ class BlockUlyssesSP4GPUCUDATest(unittest.TestCase):
 
             # DP=2 x SP=2 (batch_size=1, acc=1 -> effective acc=2) processes 2
             # samples per global microbatch across 2 microbatches (4/step).
-            mp.spawn(
-                _fsdp2_trainer_worker,
-                nprocs=1,
-                args=(1, get_available_port(), work, 1, 2, 2, "ref1_bs2_acc2", 2),
-                join=True,
-            )
-            mp.spawn(
-                _fsdp2_trainer_worker,
-                nprocs=4,
-                args=(4, get_available_port(), work, 2, 1, 2, "dp2_sp2", 1),
-                join=True,
-            )
+            spawn_ranks(_fsdp2_trainer_worker, 1, work, 1, 2, 2, "ref1_bs2_acc2", 2)
+            spawn_ranks(_fsdp2_trainer_worker, 4, work, 2, 1, 2, "dp2_sp2", 1)
 
             ref = json.loads((work_path / "ref1_bs2_acc2_rank_0.json").read_text())
             for rank in range(4):

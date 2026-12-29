@@ -2,19 +2,13 @@
 
 import functools
 import os
-import socket
 import unittest
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from torch import nn
 
-
-def _free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+from tests.rendezvous import spawn_ranks
 
 
 def _loss(model, config):
@@ -99,12 +93,7 @@ class CanonicalDFlash2FSDPTest(unittest.TestCase):
         loss = _loss(model, config)
         loss.backward()
         grads = {name: p.grad.detach().clone() for name, p in model.named_parameters()}
-        mp.spawn(
-            _train_steps,
-            args=(2, _free_port(), loss.detach(), grads),
-            nprocs=2,
-            join=True,
-        )
+        spawn_ranks(_train_steps, 2, loss.detach(), grads)
 
 
 if __name__ == "__main__":

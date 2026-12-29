@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from specforge.algorithms.objectives import build_objective_model
 from specforge.application.composition import resolve_run
@@ -31,13 +30,13 @@ from specforge.modeling.draft.layers.attention.masks import (
 from specforge.modeling.draft.layers.attention.mla import MLAAttention
 from specforge.modeling.draft.models import build_draft_model
 from specforge.training.sequence_parallel import SequenceParallel, gather_sharded_rows
+from tests.rendezvous import spawn_ranks
 from tests.test_config.draft_fixtures import draft_config as dflash_config
 from tests.test_modeling.test_canonical_dflash2 import dflash2_config
 from tests.test_modeling.test_canonical_domino import model_config as domino_config
 from tests.test_modeling.test_canonical_dspark import model_config as dspark_config
 from tests.test_modeling.test_canonical_eagle3 import model_config as eagle3_config
 from tests.test_runtime.test_canonical_training import run_config, target_directory
-from tests.utils import get_available_port
 
 
 class _FakeGroup:
@@ -473,12 +472,7 @@ class USPAttentionBackendUnitTest(unittest.TestCase):
             "mla",
         ):
             with self.subTest(mode=mode):
-                mp.spawn(
-                    _gloo_worker,
-                    nprocs=2,
-                    args=(2, get_available_port(), mode),
-                    join=True,
-                )
+                spawn_ranks(_gloo_worker, 2, mode)
 
 
 if __name__ == "__main__":
