@@ -540,9 +540,11 @@ specforge eval --config run.yaml --checkpoint CHECKPOINT \
 
 `CHECKPOINT` is a training checkpoint, a run root or a canonical model directory,
 and must hold the draft's `config.json`. It supplies the draft's structure and
-weights; the run config supplies the target, the objective, `data.max_length` and
-the batch size. The config's own data source and deployment are not used, so an
-online config works too.
+weights (and, for a training checkpoint, any precision, objective, loss,
+anchor-sampling or kernel settings left unset in the config); the run config supplies the target,
+`data.max_length`, the batch size and any explicit evaluation overrides. The
+config's own data source and deployment are not used, so an online config works
+too.
 
 The last line of standard output is one JSON object, with the metrics of each
 feature directory under `results`. The command runs as one process; start it with

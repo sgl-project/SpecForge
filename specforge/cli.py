@@ -392,31 +392,44 @@ def evaluate(
     the config file, e.g. ``training.batch_size=4``.
     """
     import json
+    from pathlib import Path
 
     from accelerate.utils import set_seed
 
-    from specforge.application import resolve_run
-    from specforge.training.evaluation import evaluate_checkpoint, evaluation_config
-    from specforge.training.model_loading import training_target_config
+    from specforge.training.evaluation import (
+        evaluate_checkpoint,
+        load_evaluation_config,
+        resolve_evaluation_run,
+    )
 
+    output_path: Optional[Path] = None
     try:
-        cfg = evaluation_config(
-            load_config(config_path, list(overrides)), checkpoint, hidden_states
-        )
-        resolved = resolve_run(cfg, target_config=training_target_config(cfg))
+        if output_json is not None:
+            output_path = Path(output_json).expanduser()
+            if int(os.environ.get("RANK", "0")) == 0:
+                if output_path.is_dir():
+                    raise ValueError(
+                        f"--output-json path {output_json!r} is a directory"
+                    )
+                if not output_path.parent.is_dir():
+                    raise ValueError(
+                        "--output-json parent directory does not exist: "
+                        f"{output_path.parent}"
+                    )
+        cfg = load_evaluation_config(config_path, checkpoint, hidden_states, overrides)
+        cfg.validate_world_size(int(os.environ.get("WORLD_SIZE", "1")))
+        resolved = resolve_evaluation_run(cfg, hidden_states)
     except (ValueError, OSError) as error:
         raise click.UsageError(str(error)) from error
 
     def work(topology):
-        # Objectives that sample positions draw them from the run's seed.
         set_seed(resolved.config.training.seed)
         results = evaluate_checkpoint(resolved, hidden_states, topology=topology)
         if topology.rank == 0:
             report = json.dumps({"checkpoint": checkpoint, "results": results})
             print(report, flush=True)
-            if output_json:
-                with open(output_json, "w") as f:
-                    f.write(report + "\n")
+            if output_path is not None:
+                output_path.write_text(report + "\n")
         return 0
 
     try:
