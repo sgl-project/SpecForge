@@ -67,13 +67,15 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 ### Attention backends on Ascend
 
-Use `sdpa` or `fa` for single-device canonical attention (`fa` dispatches
-variable-length `PaddingMask` attention to `torch_npu.npu_fusion_attention` in
-`TND` layout, supporting causal, sliding-window, GQA, and LSE outputs without
-external attention packages; for EAGLE3 and EAGLE3.1 cached rollouts on Ascend,
-continue using `sdpa` or `usp`). For offline EAGLE3 and EAGLE3.1
-training, `usp` can split one sequence across several NPUs. The Ascend path
-uses HCCL for Ulysses all-to-all and Ring send/receive, and
+Use `sdpa` or `fa` for the standalone single-device canonical `PaddingMask`
+attention backend (`fa` dispatches variable-length `PaddingMask` attention to
+`torch_npu.npu_fusion_attention` in `TND` layout, supporting causal,
+sliding-window, GQA, and LSE outputs without external attention packages).
+Existing full-objective trainers keep their current Ascend attention paths:
+EAGLE3 and EAGLE3.1 cached rollouts continue using `sdpa` or `usp`, while
+DFlash and DSpark use block attention (`sdpa` or `eager`). For offline EAGLE3
+and EAGLE3.1 training, `usp` can split one sequence across several NPUs. The
+Ascend path uses HCCL for Ulysses all-to-all and Ring send/receive, and
 `torch_npu.npu_fusion_attention` for local attention blocks. It requires
 the matching CANN and torch_npu installation. It runs independently of
 Yunchang and CUDA FlashAttention.

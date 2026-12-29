@@ -377,7 +377,8 @@ class FlashAttentionTest(unittest.TestCase):
                         return_lse=True,
                     )
                     out_e = res_e.mask_output(res_e.output.transpose(1, 2).flatten(2))
-                    out_e.square().mean().backward()
+                    grad_w1 = torch.randn_like(out_e)
+                    (out_e * grad_w1).sum().backward()
 
                     qi = prep_f.mask.npu_query_indices
                     ki = prep_f.mask.key_indices
@@ -399,7 +400,7 @@ class FlashAttentionTest(unittest.TestCase):
                         1, qi, lse_u
                     )
                     pad_lse = pad_lse.view(h, b, qlen).transpose(0, 1)
-                    pad_out.square().mean().backward()
+                    (pad_out * grad_w1).sum().backward()
                     torch.testing.assert_close(pad_out, out_e)
                     torch.testing.assert_close(pad_lse, res_e.lse)
                     torch.testing.assert_close(q_w1.grad, qe.grad)
@@ -525,6 +526,12 @@ class FlashAttentionTest(unittest.TestCase):
         for current in (layout, reversed_layout):
             self.check_parity(current, device="npu")
 
+    @unittest.skipUnless(_has_npu(), "Ascend NPU is required")
+    def test_npu_long_sequence_random_grad_parity(self):
+        """Verify >2048 compressed-mask boundary with O(1) random upstream grads."""
+        torch.manual_seed(17)
+        self.check_long_sequence_parity(device="npu")
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_cuda_autocast_casts_promoted_inputs(self):
         """Weighted QK norm hands FP32 inputs to FA2 under autocast; cast, don't reject."""
@@ -581,6 +588,94 @@ class FlashAttentionTest(unittest.TestCase):
         for layout in (layout, reversed_layout):
             self.check_parity(layout)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_cuda_long_sequence_random_grad_parity(self):
+        torch.manual_seed(17)
+        self.check_long_sequence_parity(device="cuda")
+
+    def check_long_sequence_parity(self, *, device="cuda"):
+        lengths = [2560, 1792]
+        max_len = 2560
+        pos = torch.arange(max_len, device=device).unsqueeze(0).expand(len(lengths), -1)
+        valid = pos < torch.tensor(lengths, device=device).unsqueeze(1)
+        positions = torch.where(valid, pos, torch.zeros_like(pos))
+        layout = AttentionLayout(
+            query_positions=positions,
+            key_positions=positions,
+            visibility=PaddingMask(valid, valid),
+            active_queries=valid,
+        )
+        for causal, window in ((False, None), (True, None), (False, 256), (True, 256)):
+            for dtype in (torch.float16, torch.bfloat16):
+                with self.subTest(causal=causal, window=window, dtype=dtype):
+                    values = [
+                        torch.randn(2, h, max_len, 64, device=device, dtype=dtype)
+                        for h in (8, 2, 2)
+                    ]
+                    grad_output = torch.randn(
+                        2, max_len, 8 * 64, device=device, dtype=torch.float32
+                    )
+                    results = []
+                    for backend in ("eager", "fa"):
+                        q, k, v = [t.clone().requires_grad_() for t in values]
+                        with AttentionPreparationScope() as scope:
+                            prepared = scope.prepare(
+                                resolve_attention_backend(backend),
+                                layout,
+                                batch_size=2,
+                                num_heads=8,
+                                is_causal=causal,
+                                sliding_window=window,
+                            )
+                        result = prepared.attend(
+                            q,
+                            k,
+                            v,
+                            scale=64**-0.5,
+                            dropout_p=0,
+                            training=True,
+                            return_lse=True,
+                        )
+                        output = result.mask_output(
+                            result.output.transpose(1, 2).flatten(2)
+                        )
+                        (output.float() * grad_output).sum().backward()
+                        self.assertEqual(
+                            torch.count_nonzero(output[~valid]).item(),
+                            0,
+                        )
+                        self.assertEqual(
+                            torch.count_nonzero(q.grad.transpose(1, 2)[~valid]).item(),
+                            0,
+                        )
+                        self.assertEqual(
+                            torch.count_nonzero(k.grad.transpose(1, 2)[~valid]).item(),
+                            0,
+                        )
+                        self.assertEqual(
+                            torch.count_nonzero(v.grad.transpose(1, 2)[~valid]).item(),
+                            0,
+                        )
+                        results.append((output, result.lse, q.grad, k.grad, v.grad))
+                    self.assertGreater(results[1][2].float().abs().max().item(), 0.1)
+                    self.assertGreater(results[1][3].float().abs().max().item(), 0.1)
+                    self.assertGreater(results[1][4].float().abs().max().item(), 0.1)
+                    for idx, (actual, expected) in enumerate(
+                        zip(results[1], results[0])
+                    ):
+                        is_grad = idx >= 2
+                        atol = (
+                            (0.06 if is_grad else 0.04)
+                            if dtype == torch.bfloat16
+                            else (0.01 if is_grad else 0.005)
+                        )
+                        torch.testing.assert_close(
+                            actual,
+                            expected,
+                            atol=atol,
+                            rtol=0.03,
+                        )
+
     def check_parity(self, layout, *, device="cuda"):
         for causal, window in ((False, None), (True, None), (False, 2), (True, 2)):
             for dtype in (torch.float16, torch.bfloat16):
@@ -593,6 +688,13 @@ class FlashAttentionTest(unittest.TestCase):
                             (2, layout.key_positions.shape[1]),
                         )
                     ]
+                    grad_output = torch.randn(
+                        2,
+                        layout.query_positions.shape[1],
+                        4 * 32,
+                        device=device,
+                        dtype=torch.float32,
+                    )
                     results = []
                     for backend in ("eager", "fa"):
                         q, k, v = [t.clone().requires_grad_() for t in values]
@@ -623,7 +725,7 @@ class FlashAttentionTest(unittest.TestCase):
                         output = result.mask_output(
                             result.output.transpose(1, 2).flatten(2) + 1
                         )
-                        output.float().square().mean().backward()
+                        (output.float() * grad_output).sum().backward()
                         self.assertEqual(
                             torch.count_nonzero(output[~layout.active_queries]).item(),
                             0,
