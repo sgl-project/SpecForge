@@ -352,9 +352,9 @@ class OfflineCaptureTest(unittest.TestCase):
                     }
                 ],
             }
-            (info if field == "model_path" else info["internal_states"][0])[field] = (
-                value
-            )
+            (info if field == "model_path" else info["internal_states"][0])[
+                field
+            ] = value
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 self.client(server_info_fn=lambda *_: info)
         self.assertFalse(self.calls)

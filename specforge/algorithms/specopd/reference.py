@@ -8,9 +8,7 @@ def eos_ids(value, vocab_size=None):
     ids = (
         (value,)
         if type(value) is int
-        else tuple(value)
-        if isinstance(value, (list, tuple))
-        else ()
+        else tuple(value) if isinstance(value, (list, tuple)) else ()
     )
     if (
         not ids

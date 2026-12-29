@@ -1010,7 +1010,6 @@ def _configure_prefix_cache(tree, model_runner, features, budget, is_writer):
         return None, 0
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.runtime_context import get_parallel
-
     from specforge_sglang_capture.prefix_cache import HiddenPrefixCache
 
     if (
