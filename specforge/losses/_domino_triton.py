@@ -575,11 +575,8 @@ def _update_online_logsumexp_and_argmax(
     argmax = tl.where(take_block, block_argmax, previous_argmax)
     max_logit = tl.maximum(previous_max, block_max)
     # Guard against exp(-inf - -inf) = NaN when leading tiles are all -inf.
-    scale = tl.where(
-        previous_max != float("-inf"), tl.exp(previous_max - max_logit), 0.0
+    safe_max = tl.where(max_logit == float("-inf"), 0.0, max_logit)
+    exp_sum = previous_exp_sum * tl.exp(previous_max - safe_max) + tl.sum(
+        tl.where(mask, tl.exp(logits - safe_max), 0.0)
     )
-    tile_exp = tl.where(
-        mask & (logits != float("-inf")), tl.exp(logits - max_logit), 0.0
-    )
-    exp_sum = previous_exp_sum * scale + tl.sum(tile_exp)
     return max_logit, exp_sum, argmax

@@ -382,6 +382,53 @@ class NPUTokenLossTest(unittest.TestCase):
         torch.testing.assert_close(out_tie[2], torch.zeros_like(out_tie[2]))
         torch.testing.assert_close(out_tie[3], torch.zeros_like(out_tie[3]))
 
+        # Leading all-(-inf) tiles across multiple vocab tiles (BLOCK=1024/4096)
+        # must stay NaN-free under the scalar safe_max guard in fwd and bwd.
+        for inf_dtype in (torch.bfloat16, torch.float32):
+            base_inf = torch.randn(
+                8, 5003, device="npu", dtype=inf_dtype, requires_grad=True
+            )
+            corr_inf = torch.randn(
+                6, 5003, device="npu", dtype=inf_dtype, requires_grad=True
+            )
+            with torch.no_grad():
+                base_inf[:, :4096] = float("-inf")
+                corr_inf[:, :4096] = 0.0
+            ref_base_inf = base_inf.detach().clone().requires_grad_(True)
+            ref_corr_inf = corr_inf.detach().clone().requires_grad_(True)
+            tgt_inf = torch.randint(4096, 5003, (8,), device="npu")
+            w_inf = torch.ones(8, device="npu")
+            w_inf[2] = 0.0
+            out_inf = domino_weighted_cross_entropy(
+                base_inf, corr_inf, tgt_inf, w_inf, 4, 1, use_fused=True
+            )
+            ref_inf = domino_weighted_cross_entropy(
+                ref_base_inf, ref_corr_inf, tgt_inf, w_inf, 4, 1, use_fused=False
+            )
+            rtol_inf, atol_inf = (
+                (1e-2, 5e-3) if inf_dtype == torch.bfloat16 else (1e-4, 1e-4)
+            )
+            torch.testing.assert_close(
+                out_inf[0], ref_inf[0], rtol=rtol_inf, atol=atol_inf
+            )
+            torch.testing.assert_close(
+                out_inf[1], ref_inf[1], rtol=rtol_inf, atol=atol_inf
+            )
+            torch.testing.assert_close(out_inf[2], ref_inf[2])
+            torch.testing.assert_close(out_inf[3], ref_inf[3])
+            (0.7 * out_inf[0] + 0.3 * out_inf[1]).backward()
+            (0.7 * ref_inf[0] + 0.3 * ref_inf[1]).backward()
+            self.assertTrue(torch.isfinite(base_inf.grad).all())
+            self.assertTrue(torch.isfinite(corr_inf.grad).all())
+            torch.testing.assert_close(
+                base_inf.grad, ref_base_inf.grad, rtol=rtol_inf, atol=atol_inf
+            )
+            torch.testing.assert_close(
+                corr_inf.grad, ref_corr_inf.grad, rtol=rtol_inf, atol=atol_inf
+            )
+            self.assertTrue((base_inf.grad[:, :4096] == 0).all())
+            self.assertTrue((corr_inf.grad[:, :4096] == 0).all())
+
         # block_size=32 straddles _NPU_ROW_CHUNK=65520 mid-block (65520 % 32 == 16).
         rows_big, vocab_small, bs_big, ss_big = 65536, 32, 32, 4
         suffix_len_big = bs_big - ss_big

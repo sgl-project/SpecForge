@@ -302,6 +302,40 @@ domino_weighted_cross_entropy(
         torch.testing.assert_close(actual[2], torch.zeros_like(actual[2]))
         torch.testing.assert_close(actual[3], torch.zeros_like(actual[3]))
 
+        # Leading all-(-inf) tiles must stay NaN-free under the scalar safe_max guard.
+        base_inf = torch.randn(8, 5003, device=device, requires_grad=True)
+        corr_inf = torch.randn(6, 5003, device=device, requires_grad=True)
+        with torch.no_grad():
+            base_inf[:, :4096] = float("-inf")
+            corr_inf[:, :4096] = 0.0
+        ref_base_inf = base_inf.detach().clone().requires_grad_(True)
+        ref_corr_inf = corr_inf.detach().clone().requires_grad_(True)
+        tgt_inf = torch.randint(4096, 5003, (8,), device=device)
+        w_inf = torch.ones(8, device=device)
+        w_inf[2] = 0.0
+        out_inf = domino_weighted_cross_entropy(
+            base_inf, corr_inf, tgt_inf, w_inf, 4, 1, use_fused=True
+        )
+        ref_inf = domino_weighted_cross_entropy(
+            ref_base_inf, ref_corr_inf, tgt_inf, w_inf, 4, 1, use_fused=False
+        )
+        torch.testing.assert_close(out_inf[0], ref_inf[0], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(out_inf[1], ref_inf[1], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(out_inf[2], ref_inf[2])
+        torch.testing.assert_close(out_inf[3], ref_inf[3])
+        (0.7 * out_inf[0] + 0.3 * out_inf[1]).backward()
+        (0.7 * ref_inf[0] + 0.3 * ref_inf[1]).backward()
+        self.assertTrue(torch.isfinite(base_inf.grad).all())
+        self.assertTrue(torch.isfinite(corr_inf.grad).all())
+        torch.testing.assert_close(
+            base_inf.grad, ref_base_inf.grad, rtol=1e-4, atol=1e-4
+        )
+        torch.testing.assert_close(
+            corr_inf.grad, ref_corr_inf.grad, rtol=1e-4, atol=1e-4
+        )
+        self.assertTrue((base_inf.grad[:, :4096] == 0).all())
+        self.assertTrue((corr_inf.grad[:, :4096] == 0).all())
+
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
         "Triton BF16 loss requires a BF16 CUDA device",
