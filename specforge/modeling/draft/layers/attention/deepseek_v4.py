@@ -78,7 +78,7 @@ class DeepseekV4Attention(nn.Module):
                 "deepseek_v4 attention rotates the full qk_rope_head_dim; "
                 "set partial_rotary_factor=1.0 and adjust qk_rope_head_dim instead"
             )
-        self.backend = resolve_attention_backend(backend)
+        self.backend = resolve_attention_backend(backend, config=config)
         self.rope = rope
         self.config = config
         self.train(training)  # Validate the backend before allocating parameters.

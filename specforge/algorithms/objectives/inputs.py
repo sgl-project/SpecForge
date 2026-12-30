@@ -306,6 +306,7 @@ def prepare_blocks(
         query_positions=global_query,
         key_positions=global_keys,
         context_blocks=ContextBlocks(
+            contiguous_positions=True,
             block_size=size,
             context_lengths=(
                 anchors + input_offset + protocol.context_end_offset

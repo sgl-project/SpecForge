@@ -21,6 +21,17 @@ from ..projection import LinearProjection
 from ..registry import TrainingRequirements, register_protocol
 
 COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
+DFLASH_ATTENTION_BACKENDS = frozenset(
+    {
+        "eager",
+        "sdpa",
+        "ascend_dflash",
+        "auto",
+        "flex_attention",
+        "flex_flash",
+        "usp",
+    }
+)
 
 
 @register_protocol(
@@ -30,9 +41,7 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
         host_inputs=prepare_anchor_capacity,
         samples_anchors=True,
         supports_sequence_parallel=True,
-        attention_backends=frozenset(
-            {"eager", "sdpa", "flex_attention", "flex_flash", "usp"}
-        ),
+        attention_backends=DFLASH_ATTENTION_BACKENDS,
         capture_method="dflash",
         dataloader_workers=8,
         liger_by_default=True,

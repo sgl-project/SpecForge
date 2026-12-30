@@ -28,7 +28,7 @@ training:
   learning_rate: 0.0006
   warmup_ratio: 0.04
   max_grad_norm: 1
-  attention_backend: "sdpa"
+  attention_backend: "auto"
   objective_options:
     # If OOM occurs on low-memory NPU devices, retry with a smaller num_anchors value.
     num_anchors: 512

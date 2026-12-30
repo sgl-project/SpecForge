@@ -67,7 +67,60 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 ### Attention backends on Ascend
 
-Use `sdpa` for single-device attention. For offline EAGLE3 and EAGLE3.1
+The external and managed-local DFlash NPU recipes default to
+`auto`. On 910C the standard 512-anchor recipe automatically builds and
+caches the [AscendC merge kernel](#ascendc-merge-on-910c) on first use.
+Source the CANN toolkit environment before training. To require AscendC explicitly, run
+
+```bash
+specforge train -c examples/configs/online/disaggregated/external/qwen3.5-4b-dflash-npu.yaml \
+  training.attention_backend=ascend_dflash
+```
+
+Leave `model.use_split_context_attention` unset. That option controls Flex.
+The trainer runs native FA over the shared prefix and each draft block.
+AscendC merges both outputs and their softmax statistics. Backward uses
+the merged values for both calls to `npu_fusion_attention_grad`.
+For blocks of 1–128 tokens and up to 65,536 context rows, the AscendC backend
+uses Triton-Ascend by default to combine padding, prefix bounds, the context
+window and empty-row handling. Masks with at least 2^31 elements, oversized
+windows and unsupported shapes use PyTorch. The 16-token path up to 4096
+context rows retains its specialized kernel for noncausal full attention.
+Longer prefixes use tiled construction. The prefix mask scales with
+batch × draft length × prefix width. Grouped sliding-window attention uses
+the gathered width. Other paths use the full context length.
+The first use includes JIT compilation. If the NPU backend is unavailable or compilation
+fails, training stops with a diagnostic. Install Triton-Ascend matching the
+training environment. We tested Torch 2.10.0, torch-npu 2.10.0.post7 and CANN
+9.2.1 with `python -m pip install triton-ascend==3.6.0.post3`. To keep native
+FA and build masks with PyTorch, set `SPECFORGE_ASCEND_MASK=torch`.
+
+Use DFlash or DFlash2 ContextBlocks with equal Q/K/V head widths of 64 or
+128, BF16 or FP16, and zero attention dropout. Causal layers and sliding
+windows apply to both branches using logical token positions. A window of
+W keeps distances strictly below W, with future keys excluded on causal
+layers. The standard draft input builder provides contiguous positions
+within each block and zero-based prefix keys. Other layouts use explicit
+position comparisons.
+
+On 910C, auto selects AscendC for 32–64 query heads
+and 4,096–65,536 draft query slots per sample, including padding, with block sizes
+up to 128. For 32 heads, 16-token blocks and at least 1,024 context rows,
+the lower threshold is 2,048 slots. Auto also checks that the batch-wide
+padded query count times the query head count times 128 is below 2³¹.
+On NVIDIA CUDA, `auto` selects `flex_attention` and follows the same
+`model.use_split_context_attention` and checkpoint settings as explicit Flex.
+Other devices (including ROCm), unsupported Ascend shapes and layers with
+attention dropout use SDPA. A build or load failure
+raises an error when AscendC is selected. SDPA materializes a
+dense mask, so check memory before using it on very long contexts.
+
+For noncausal dense DFlash, the backend bounds prefix FA using the anchor
+end positions. Long prefixes can use two block-aligned query groups or
+reshape GQA replicas into additional rows. The latter increases mask memory.
+Sliding-window layers retain their existing window planner.
+
+For offline EAGLE3 and EAGLE3.1
 training, `usp` can split one sequence across several NPUs. The Ascend path
 uses HCCL for Ulysses all-to-all and Ring send/receive, and
 `torch_npu.npu_fusion_attention` for local attention blocks. It requires
@@ -288,7 +341,7 @@ specforge train -c examples/configs/online/disaggregated/external/qwen3.5-4b-dfl
 
 Notes specific to DFlash 2 on Ascend:
 
-- **`attention_backend: sdpa` is mandatory** (already set in the recipe). The
+- The DFlash 2 recipe retains `attention_backend: sdpa` by default. The
   schema default `flex_attention` is rejected at the first training forward
   with `flex_attention is not available on this device; use sdpa/eager`.
 - **`sdpa` and `eager` share the explicit boolean-mask path**; both implement
@@ -429,3 +482,55 @@ The last column divides verified output tokens (including target tokens) by tota
 Each cell represents one timing pass over 16 held-out MT-Bench prompts with
 greedy decoding and up to 256 new tokens. At each concurrency, 7 of 16 draft-assisted
 responses matched the target-only token sequence exactly.
+
+### AscendC merge on 910C
+
+The tested target is Ascend 910C (A3, `dav-2201`). Explicit
+`ascend_dflash` bypasses the device check in `auto` and builds for this
+target even on other devices. Use `auto` or `sdpa` on unverified hardware.
+
+`ascend_dflash` keeps both native FA calls and
+their native gradients. Its AscendC vector kernel combines both outputs in
+BSND and writes the two softmax statistic layouts required by backward.
+This saves two additional FP32 tensors (32 MiB per layer for batch 2 at
+512 anchors with 16 slots and 32 heads).
+
+The kernel accepts up to 64 query heads, head widths 64/128, BF16 or FP16,
+and block sizes 1–128, subject to native FA support. The KV head count must
+divide the query head count. The draft length must be at most 65,536 and
+the padded output must fit signed 32-bit indexing.
+
+Blocks dividing 128 can share a tile. A block-diagonal mask isolates
+them even across batch boundaries. The final tile may include padding
+by whole blocks. Non-divisors and layouts with arbitrary per-block
+position masks use one block per tile. This optimization does not
+turn prefix attention into a sparse band kernel.
+
+SpecForge ships `ascend_merge.asc` and invokes `bisheng` for dav-2201
+on first use. Ranks sharing a cache coordinate through a file lock.
+The cache lives under `$XDG_CACHE_HOME/specforge/ascend` (by default
+`~/.cache/specforge/ascend`). Source and toolchain changes invalidate it.
+Each node needs the CANN toolkit environment and a writable cache.
+Select `training.attention_backend=sdpa` to skip AscendC entirely.
+
+For contiguous DFlash positions in eager mode, the backend uses the
+layer's `sliding_window` to bound native FA work. At context lengths of
+8,192 or more it may gather overlapping KV ranges for groups of anchors.
+Planning may synchronize with the host. Gathering can
+increase peak memory and change the order of gradient accumulation.
+Graph capture and compilation skip this planning step.
+
+### Mixed sequence lengths in DFlash
+
+The default batched path masks padded context keys and inactive draft blocks.
+For batches with very different effective lengths, try
+`SPECFORGE_ASCEND_VARLEN=1`. During eager execution the AscendC backend
+trims left and right context padding per example, preserves internal
+holes and keeps the draft positions relative to the retained prefix.
+An empty prefix uses a masked dummy key. The external Q/K/V layout stays
+padded and gradients retain their original shapes. Each example runs
+separately, so the host synchronization and extra launches can outweigh
+the reduction in attention work. Measure on your length distribution.
+Compilation, graph capture and arbitrary position layouts retain the
+batched path. This option does not accept packed documents or
+`cu_seqlens` and does not change the generic `fa` backend.

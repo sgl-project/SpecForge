@@ -48,7 +48,7 @@ class GQAAttention(nn.Module):
         if config.rope_parameters is not None and rope != config.rope_parameters:
             raise ValueError("rope must match the attention RoPE override")
         rotary_dim = attention_rotary_dim(rope, config.rotary_input_dim)
-        self.backend = resolve_attention_backend(backend)
+        self.backend = resolve_attention_backend(backend, config=config)
         self.config = config
         self.train(training)  # Validate the backend before allocating parameters.
         self.rotary_dim = rotary_dim

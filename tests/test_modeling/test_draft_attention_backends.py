@@ -31,9 +31,10 @@ def layout_for(device):
 
 
 def check_backend(backend_name):
-    if backend_name == "flex_attention" and not torch.cuda.is_available():
+    flex = backend_name in ("auto", "flex_attention")
+    if flex and not torch.cuda.is_available():
         raise unittest.SkipTest("compiled Flex parity requires CUDA")
-    device = "cuda" if backend_name == "flex_attention" else "cpu"
+    device = "cuda" if flex else "cpu"
     torch.manual_seed(0)
     layout = layout_for(device)
     values = [torch.randn(1, heads, 7, 16, device=device) for heads in (4, 2, 2)]
@@ -58,7 +59,7 @@ def check_backend(backend_name):
         results.append((projected.detach(), q.grad, k.grad, v.grad, result.lse))
     for expected, actual in zip(results[0][:4], results[1][:4]):
         torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
-    if backend_name == "flex_attention":
+    if flex:
         torch.testing.assert_close(results[1][4], results[0][4], atol=3e-5, rtol=3e-5)
 
 
@@ -106,6 +107,10 @@ class TestAttentionBackends(unittest.TestCase):
 
     def test_flex(self):
         check_backend("flex_attention")
+
+    @unittest.skipUnless(torch.version.hip is None, "NVIDIA CUDA required")
+    def test_auto_cuda(self):
+        check_backend("auto")
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA FlexAttention")
     def test_compiled_tensor_visibility_with_partial_key_block(self):
