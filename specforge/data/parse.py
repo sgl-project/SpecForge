@@ -219,21 +219,21 @@ class PrefixTokenCounter:
         return min(total, self.limit) if self.limit is not None else total
 
 
-def _render_with_boundaries(render, markers, *inputs):
+def _render_with_boundaries(render, markers, messages, *payloads):
     """Return canonical text and an aligned view for finding template delimiters.
 
     A literal delimiter in a field is indistinguishable from a template delimiter
     after rendering. Only for such rows, render again with one character of each
     literal hidden. Never tokenize the second view or trust unaligned offsets.
     """
-    text = render(*inputs)
+    text = render(messages, *payloads)
     restore = {}
 
     def unused_characters():
+        occupied = set(text).union(*markers)
         # Prefer printable ASCII so tool arguments survive JSON serialization.
-        yield from (ch for ch in "~^@#%+=!?" if ch not in text)
+        yield from (ch for ch in "~^@#%+=!?" if ch not in occupied)
         # Search the private-use area only if the ASCII candidates run out.
-        occupied = set(text)
         for codepoint in range(0xE000, 0xF900):
             ch = chr(codepoint)
             if ch not in occupied:
@@ -256,7 +256,8 @@ def _render_with_boundaries(render, markers, *inputs):
                         raise ValueError("Cannot disambiguate literal chat delimiters")
                     restore[ord(ch)] = marker[i]
                     replacements[marker] = marker[:i] + ch + marker[i + 1 :]
-                value = value.replace(marker, replacements[marker])
+                while marker in value:
+                    value = value.replace(marker, replacements[marker])
         elif isinstance(value, list):
             parts = [protect(v) for v in value]
             # Templates can concatenate content blocks without a separator.
@@ -275,13 +276,17 @@ def _render_with_boundaries(render, markers, *inputs):
                     start = end
             return parts
         elif isinstance(value, dict):
-            return {protect(k): protect(v) for k, v in value.items()}
+            return {k: protect(v) for k, v in value.items()}
         return value
 
-    masked = [protect(value) for value in inputs]
+    masked_messages = [
+        {k: (v if k == "role" else protect(v)) for k, v in message.items()}
+        for message in messages
+    ]
+    masked_payloads = [protect(payload) for payload in payloads]
     if not replacements:
         return text, text
-    boundaries = render(*masked)
+    boundaries = render(masked_messages, *masked_payloads)
     if boundaries.translate(restore) != text:
         raise ValueError("Chat template changed the layout of a literal delimiter")
     return text, boundaries
@@ -347,6 +352,9 @@ class Parser(ABC):
         self.tokenizer = tokenizer
         self.chat_template = chat_template
         self.standard_keys = {"role", "content", "tool_calls"}
+
+    def validate_tokenizer(self, *, preformatted: bool = False) -> None:
+        """Validate tokenizer capabilities required before dataset sharding."""
 
     @abstractmethod
     def parse(
@@ -448,6 +456,13 @@ class GeneralParser(Parser):
     accepted_dataset_columns: frozenset[str] = frozenset(
         {"enable_thinking", "reasoning_effort", "clear_thinking"}
     )
+    _LONGCAT_ROUND_PREFIX = "[Round "
+    _GLM_NEXT_ROLE_TOKENS = ("<|assistant|>", "<|system|>", "<|observation|>")
+    _INKLING_TERMINATORS = (
+        "<|message_user|>",
+        "<|message_tool|>",
+        "<|message_system|>",
+    )
 
     def __init__(
         self,
@@ -460,19 +475,16 @@ class GeneralParser(Parser):
         self.set_assistant_pattern(chat_template)
         self._markers = self._boundary_markers(chat_template)
 
-    @staticmethod
-    def _boundary_markers(template):
+    def _boundary_markers(self, template: ChatTemplate) -> Tuple[str, ...]:
         # Match the protocol tag itself, even if its trailing newline comes
         # from the renderer rather than the message.
-        if template.parser_type == "muse":
-            return ("<|start|>", "<|eom|>", "<|eot|>", "<|message|>")
         header = (template.assistant_header or "").strip()
         if header.startswith("<") and ">" in header:
             header = header[: header.index(">") + 1]
         stops = {
-            "longcat": ("[Round ",),
-            "glm": ("<|user|>", "<|system|>", "<|observation|>"),
-            "inkling": ("<|message_user|>", "<|message_tool|>", "<|message_system|>"),
+            "longcat": (self._LONGCAT_ROUND_PREFIX,),
+            "glm": (template.end_of_turn_token, *self._GLM_NEXT_ROLE_TOKENS),
+            "inkling": self._INKLING_TERMINATORS,
         }.get(template.assistant_pattern_type, (template.end_of_turn_token,))
         return tuple(dict.fromkeys(m.rstrip() or m for m in (header, *stops) if m))
 
@@ -496,19 +508,14 @@ class GeneralParser(Parser):
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
                 + r"([\s\S]*?(?:"
-                + re.escape("[Round ")
+                + re.escape(self._LONGCAT_ROUND_PREFIX)
                 + r"\d+"
                 + re.escape("] USER:")
                 + "|$))"
             )
         elif chat_template.assistant_pattern_type == "inkling":
             terminators = "|".join(
-                re.escape(token)
-                for token in (
-                    "<|message_user|>",
-                    "<|message_tool|>",
-                    "<|message_system|>",
-                )
+                re.escape(token) for token in self._INKLING_TERMINATORS
             )
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
@@ -518,12 +525,14 @@ class GeneralParser(Parser):
             )
         elif chat_template.assistant_pattern_type == "glm":
             # Stop before any next role, leaving assistant headers for the next match.
+            glm_stops = "|".join(
+                re.escape(token)
+                for token in (self._end_of_turn_token(), *self._GLM_NEXT_ROLE_TOKENS)
+            )
             self.assistant_pattern = (
                 re.escape(self.assistant_message_separator)
                 + r"(?:</think>)?"
-                + r"([\s\S]*?)(?="
-                + re.escape(self._end_of_turn_token())
-                + r"|<\|(?:assistant|system|observation)\|>|$)"
+                + rf"([\s\S]*?)(?={glm_stops}|$)"
             )
         elif chat_template.assistant_pattern_type == "think_prefix":
             header = self.assistant_message_separator or ""
@@ -706,15 +715,26 @@ class GeneralParser(Parser):
                 and self._tokenizer_lacks_chat_template(**kwargs)
             )
 
-            def render(rows, tools, options):
+            payload_kwargs = {
+                k: v for k, v in kwargs.items() if k in self.accepted_dataset_columns
+            }
+            control_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k not in self.accepted_dataset_columns
+            }
+
+            def render(rows, tools, row_options):
                 if fallback:
                     return self._render_fallback_conversation(
                         rows, tool=tools, raw_messages=raw_messages
                     )
-                return self.apply_chat_template(rows, tool=tools, **options)
+                return self.apply_chat_template(
+                    rows, tool=tools, **{**control_kwargs, **row_options}
+                )
 
             conversation, boundaries = _render_with_boundaries(
-                render, self._markers, messages, tool, kwargs
+                render, self._markers, messages, tool, payload_kwargs
             )
 
         return _tokenize_and_mask_text(
@@ -1053,6 +1073,10 @@ class MuseParser(ThinkingParser):
         del chat_template
         self.assistant_pattern = r"<\|start\|>assistant to=.*?<\|message\|>([\s\S]*?(?:<\|eom\|>|<\|eot\|>|$))"
 
+    def _boundary_markers(self, template: ChatTemplate) -> Tuple[str, ...]:
+        del template
+        return ("<|start|>", "<|eom|>", "<|eot|>", "<|message|>")
+
     def _select_matches(self, matches, conversation, train_only_last_turn):
         if not train_only_last_turn or not matches:
             return matches
@@ -1211,12 +1235,18 @@ class Qwen4Parser(Parser):
                     return encoder_cls
         return None
 
+    def validate_tokenizer(self, *, preformatted: bool = False) -> None:
+        if not preformatted:
+            self._get_encoder()
+
     def _get_encoder(self):
         if self._encoder is not None:
             return self._encoder
         if not callable(getattr(self.tokenizer, "tokenize_segment", None)):
             raise ValueError(
-                "Qwen4Parser requires a Qwen4Tokenizer providing 'tokenize_segment'."
+                "Qwen4Parser requires a Qwen4Tokenizer providing 'tokenize_segment', "
+                f"got {type(self.tokenizer).__name__}. Load the target tokenizer with "
+                "trust_remote_code=True (or pass --trust-remote-code)."
             )
         encoder_cls = self._load_encoder_class()
         if encoder_cls is None:

@@ -40,6 +40,7 @@ class PrepareHiddenStatesCaptureLayersTest(unittest.TestCase):
         self.assertFalse(args.is_preformatted)
         self.assertFalse(args.train_only_last_turn)
         self.assertEqual(args.build_dataset_num_proc, 8)
+        self.assertIsNone(args.cache_key)
         self.assertFalse(hasattr(args, "strategy"))
 
     def test_preprocessing_defaults_and_explicit_overrides(self):
@@ -64,7 +65,9 @@ class PrepareHiddenStatesCaptureLayersTest(unittest.TestCase):
             ]
             with mock.patch("sys.argv", argv):
                 args = parse_args()
-            self.assertEqual((args.chat_template, args.max_length), ("qwen3-instruct", 3072))
+            self.assertEqual(
+                (args.chat_template, args.max_length), ("qwen3-instruct", 3072)
+            )
             self.assertTrue(args.is_preformatted)
             self.assertTrue(args.train_only_last_turn)
             self.assertEqual(args.build_dataset_num_proc, 2)
@@ -84,6 +87,60 @@ class PrepareHiddenStatesCaptureLayersTest(unittest.TestCase):
             self.assertFalse(args.is_preformatted)
             self.assertFalse(args.train_only_last_turn)
             self.assertEqual(args.build_dataset_num_proc, 1)
+
+            qwen4_recipe = (
+                REPO_ROOT / "examples/configs/offline/colocated/qwen4-35b-a3b-dmtp.yaml"
+            )
+            qwen4_cfg = yaml.safe_load(qwen4_recipe.read_text())
+            qwen4_cfg["model"].update(
+                cache_dir="/tmp/model-cache", tokenizer_pad_token_id=7
+            )
+            qwen4_cfg["data"].update(
+                cache_dir="/tmp/data-cache", cache_key="yaml-cache-key"
+            )
+            qwen4_path = Path(tmp) / "qwen4.yaml"
+            qwen4_path.write_text(yaml.safe_dump(qwen4_cfg))
+            qwen4_argv = [
+                "prepare_hidden_states.py",
+                "-c",
+                str(qwen4_path),
+                "--server-urls",
+                "http://localhost:30000",
+                "--data-path",
+                "data.jsonl",
+            ]
+            with mock.patch("sys.argv", qwen4_argv):
+                qwen4_args = parse_args()
+            self.assertTrue(qwen4_args.trust_remote_code)
+            self.assertEqual(qwen4_args.chat_template, "qwen4")
+            self.assertEqual(qwen4_args.cache_dir, "/tmp/data-cache")
+            self.assertEqual(qwen4_args.cache_key, "yaml-cache-key")
+            self.assertEqual(qwen4_args.model_cache_dir, "/tmp/model-cache")
+            self.assertEqual(qwen4_args.tokenizer_pad_token_id, 7)
+
+            with mock.patch(
+                "sys.argv",
+                qwen4_argv
+                + [
+                    "--no-trust-remote-code",
+                    "--cache-dir",
+                    "/tmp/cli-cache",
+                    "--cache-key",
+                    "cli-cache-key",
+                ],
+            ):
+                cli_args = parse_args()
+            self.assertFalse(cli_args.trust_remote_code)
+            self.assertEqual(cli_args.cache_dir, "/tmp/cli-cache")
+            self.assertEqual(cli_args.cache_key, "cli-cache-key")
+            self.assertEqual(cli_args.model_cache_dir, "/tmp/cli-cache")
+
+            with (
+                mock.patch("sys.argv", qwen4_argv + ["--cache-key", "   "]),
+                mock.patch("sys.stderr"),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args()
 
     def test_strategy_capture_plans_use_draft_owned_layers_and_schemas(self):
         expected = {
@@ -347,6 +404,13 @@ class CanonicalCaptureTest(unittest.TestCase):
                 plans["config"].layout.last_hidden_feature,
                 "target_last_hidden_states",
             )
+            minimal_plan = resolve_offline_capture_plan(
+                SimpleNamespace(config=str(run), output_path=None)
+            )
+            self.assertEqual(
+                minimal_plan.layout.last_hidden_feature,
+                "target_last_hidden_states",
+            )
             other = ["--target-model-path", str(root / "other")]
             with (
                 mock.patch("sys.argv", argv + selections["config"] + other),
@@ -454,6 +518,7 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
         chat_template="qwen",
         is_preformatted=False,
         train_only_last_turn=False,
+        cache_key=None,
         return_masks=False,
         load_tokenizer_side_effect=None,
     ):
@@ -466,6 +531,7 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             num_io_threads=1,
             output_path=str(Path(root) / "out"),
             cache_dir=str(Path(root) / "cache"),
+            cache_key=cache_key,
             target_model_path="target",
             dist_timeout=1,
             capture_backend="sglang",
@@ -625,6 +691,90 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             self.assertEqual(len(masks), 1)
             self.assertGreater(sum(masks[0]), 0)
             self.assertLess(len(masks[0]), 512)
+
+    def test_explicit_cache_key_bypasses_auto_hash_and_hits_warm_cache(self):
+        import json
+
+        import scripts.prepare_hidden_states as script
+
+        tokenizer = self._tokenizer()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            path.write_text(
+                json.dumps(
+                    {
+                        "conversations": [
+                            {"role": "user", "content": "Q"},
+                            {"role": "assistant", "content": "Answer"},
+                        ]
+                    }
+                )
+                + "\n"
+            )
+            seen_keys = []
+            real_build = script.build_eagle3_dataset_from_jsonl
+
+            def spy_build(*args, **kwargs):
+                seen_keys.append(kwargs.get("cache_key"))
+                return real_build(*args, **kwargs)
+
+            with (
+                mock.patch.object(
+                    script,
+                    "_resolve_shared_data_fingerprint",
+                    side_effect=AssertionError(
+                        "explicit cache_key should not compute auto fingerprint"
+                    ),
+                ),
+                mock.patch.object(
+                    script,
+                    "tokenized_dataset_cache_key",
+                    side_effect=AssertionError(
+                        "explicit cache_key should not compute auto hash"
+                    ),
+                ),
+                mock.patch.object(
+                    script,
+                    "build_eagle3_dataset_from_jsonl",
+                    side_effect=spy_build,
+                ),
+            ):
+                first = self._run_main_capture(
+                    root, str(path), tokenizer=tokenizer, cache_key="fixed-key-v1"
+                )
+                with mock.patch(
+                    "specforge.data.preprocessing._tokenize_record",
+                    side_effect=AssertionError("warm cache hit must not retokenize"),
+                ):
+                    second = self._run_main_capture(
+                        root, str(path), tokenizer=tokenizer, cache_key="fixed-key-v1"
+                    )
+            self.assertEqual(seen_keys, ["fixed-key-v1", "fixed-key-v1"])
+            self.assertEqual(first, second)
+
+    def test_all_turn_capture_drops_truncated_zero_loss_rows(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            rows = [
+                {
+                    "conversations": [
+                        {"role": "user", "content": question},
+                        {"role": "assistant", "content": "answer"},
+                    ]
+                }
+                for question in ("x" * 600, "short")
+            ]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            masks = self._run_main_capture(
+                root,
+                str(path),
+                train_only_last_turn=False,
+                return_masks=True,
+            )
+            self.assertEqual(len(masks), 1)
+            self.assertGreater(sum(masks[0]), 0)
 
     def test_rewritten_data_file_is_reloaded_and_retokenized(self):
         import json

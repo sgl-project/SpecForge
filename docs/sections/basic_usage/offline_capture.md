@@ -73,8 +73,11 @@ python scripts/prepare_hidden_states.py \
 ```
 
 With `-c` (`--config`), the client reads `chat_template`, `max_length`,
-`is_preformatted`, `train_only_last_turn` and `build_dataset_num_proc` from
-the YAML's `data` section. Explicit CLI flags take precedence. For example,
+`is_preformatted`, `train_only_last_turn`, `build_dataset_num_proc`,
+`cache_dir` and `cache_key` from the YAML's `data` section, plus
+`trust_remote_code`,
+`cache_dir` and `tokenizer_pad_token_id` from `model`. Explicit CLI flags take
+precedence. For example,
 `--max-length 4096` overrides only the length, and `--no-train-only-last-turn`
 turns off last-turn filtering even if the YAML enables it.
 
@@ -83,6 +86,10 @@ The client applies defaults independently. If both the YAML and CLI omit
 With `--draft`, only CLI flags can override these defaults.
 A mismatched template can leave the loss mask empty, and a short length limit
 can truncate the input before the assistant answers.
+Rows left with fewer supervised tokens than the objective requires are skipped;
+selective runs (`--train-only-last-turn` or block-anchor objectives) filter
+before applying `--num-samples`, whereas unfiltered all-turn runs slice the
+first `--num-samples` raw records before dropping empty rows.
 
 Add `--compress` for `.ckpt.gz`. The output retains the existing
 `rows_START-END/data_INDEX.ckpt[.gz]` layout and vocabulary mapping. Algorithms

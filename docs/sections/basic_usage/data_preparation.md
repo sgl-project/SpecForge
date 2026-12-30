@@ -352,9 +352,9 @@ SpecForge can distinguish a quoted assistant header in a user message from
 the start of a real answer, and keep the text after a literal `<|im_end|>`
 in an answer. A preformatted `text` string loses that distinction.
 
-If you set `data.cache_key` explicitly for online training, change it when
-rebuilding affected samples. SpecForge updates automatic cache keys for
-structured inputs.
+To rebuild cached samples affected by quoted markers without modifying the
+input file, clear the dataset cache directory or set a new `data.cache_key`
+(`--cache-key`).
 
 ```bash
 # After copying an online disaggregated example YAML, set these data fields:
