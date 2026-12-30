@@ -1,4 +1,4 @@
-"""DFlash on Ascend: prefix FA, batched block FA and one global softmax."""
+"""Ascend attention over a shared prefix and independent query blocks."""
 
 import os
 from dataclasses import dataclass, replace
@@ -19,7 +19,7 @@ def _mask_error(reason):
             return "missing"
 
     return RuntimeError(
-        f"Ascend DFlash mask: {reason}. Detected torch={torch.__version__}, "
+        f"Ascend attention mask: {reason}. Detected torch={torch.__version__}, "
         f"torch-npu={version('torch-npu')}, triton-ascend={version('triton-ascend')}, "
         f"triton={version('triton')}. Install Triton-Ascend matching your "
         "Torch, torch-npu and CANN in the training environment. Tested on "
@@ -124,20 +124,25 @@ def _prefix_backward_max(maximum, empty):
     return maximum.masked_fill(empty, torch.finfo(maximum.dtype).max)
 
 
-@lru_cache(maxsize=16)
-def _supported_device(device):
-    return torch.npu.get_device_name(device).startswith(("Ascend910_93", "Ascend910C"))
-
-
-def _use_ascendc(blocks, heads, batch_size=1):
+def _use_ascendc(blocks, heads, batch_size=1, *, dense_a3=False):
     if blocks is None:
         return False
     # The 32-head, 16-slot packed kernel breaks even at fewer queries.
     packed = blocks.block_size == 16 and heads == 32 and blocks.num_context_rows >= 1024
     threshold = 2048 if packed else 4096
+    if (
+        dense_a3
+        and blocks.block_size == 7
+        and heads in (32, 64)
+        and 1024 <= blocks.num_context_rows <= 16384
+        and blocks.context_window is None
+        and blocks.contiguous_positions
+    ):
+        # Seven-slot blocks need more anchors to amortize long prefix work.
+        threshold = 7 * (256 if blocks.num_context_rows <= 4096 else 384)
     # prepare() has no head dimension. Bound the largest supported width
     # and the largest possible padded tile before allocating any mask.
-    padded = (batch_size * blocks.num_queries + 127) // 128 * 128
+    padded = batch_size * blocks.num_queries + 127
     return (
         32 <= heads <= 64
         and blocks.block_size <= 128
@@ -148,12 +153,10 @@ def _use_ascendc(blocks, heads, batch_size=1):
 
 def _validate_ascend(head_dim, value_head_dim, dropout_p):
     if head_dim != value_head_dim or head_dim not in (64, 128) or dropout_p:
-        raise ValueError(
-            "ascend_dflash requires equal 64/128 head widths and zero dropout"
-        )
+        raise ValueError("ascend requires equal 64/128 head widths and zero dropout")
 
 
-class AscendDFlashAttentionBackend(AttentionBackend):
+class AscendAttentionBackend(AttentionBackend):
     """Native prefix and block FA with an AscendC softmax merge."""
 
     def validate(self, *, head_dim, value_head_dim, dropout_p):
@@ -162,7 +165,7 @@ class AscendDFlashAttentionBackend(AttentionBackend):
     def prepare(self, layout, *, batch_size, num_heads, is_causal, sliding_window):
         blocks = layout.context_blocks
         if blocks is None:
-            raise ValueError("ascend_dflash requires ContextBlocks")
+            raise ValueError("ascend requires ContextBlocks")
         n = blocks.num_context_rows
         sliding = layout._resolve_window(sliding_window)
         q, k = layout.query_positions, layout.key_positions
@@ -339,7 +342,7 @@ class AscendDFlashAttentionBackend(AttentionBackend):
                 or key.size(2) != mask.context + query.size(2)
                 or key.shape != value.shape
             ):
-                raise ValueError("Invalid variable-length DFlash input")
+                raise ValueError("Invalid variable-length Ascend attention input")
             outputs = []
             start = 0
             for i, (lo, hi, row) in enumerate(mask.rows):
@@ -370,19 +373,17 @@ class AscendDFlashAttentionBackend(AttentionBackend):
                 if mask.split_queries:
                     start = end
             if mask.split_queries and start != query.size(2):
-                raise ValueError("Invalid DFlash query length")
+                raise ValueError("Invalid Ascend attention query length")
             return torch.cat(outputs, 2 if mask.split_queries else 0), None
         if not isinstance(mask, _Mask):
-            raise TypeError("Expected an Ascend DFlash prepared mask")
+            raise TypeError("Expected a prepared Ascend attention mask")
         _validate_ascend(
             head_dim=query.size(-1),
             value_head_dim=value.size(-1),
             dropout_p=dropout_p if training else 0.0,
         )
         if return_lse:
-            raise NotImplementedError(
-                "ascend_dflash does not expose differentiable LSE"
-            )
+            raise NotImplementedError("ascend does not expose differentiable LSE")
         if query.device.type == "npu" and torch.is_autocast_enabled("npu"):
             dtype = torch.get_autocast_dtype("npu")
             query, key, value = (
@@ -397,7 +398,7 @@ class AscendDFlashAttentionBackend(AttentionBackend):
             torch.bfloat16,
             torch.float16,
         ):
-            raise ValueError("ascend_dflash requires BF16 or FP16 on Ascend NPU")
+            raise ValueError("ascend requires BF16 or FP16 on Ascend NPU")
         if (
             query.ndim != 4
             or key.ndim != 4
@@ -411,7 +412,7 @@ class AscendDFlashAttentionBackend(AttentionBackend):
             or query.size(2) != mask.inactive.size(1) * mask.plan.groups
             or key.size(2) != query.size(2) + mask.plan.context
         ):
-            raise ValueError("Invalid DFlash Q/K/V or prepared mask shape")
+            raise ValueError("Invalid Ascend attention Q/K/V or prepared mask shape")
         q, k, v = (x.transpose(1, 2).contiguous() for x in (query, key, value))
         if mask.plan.indices is not None:
             q = q.reshape(mask.blocked.size(0), -1, *q.shape[2:])
@@ -437,7 +438,7 @@ class AscendDFlashAttentionBackend(AttentionBackend):
         else:
             if not supports_merge(q, mask):
                 raise ValueError(
-                    "Unsupported AscendC DFlash shape. Use training.attention_backend=sdpa."
+                    "Unsupported AscendC shape. Use training.attention_backend=sdpa."
                 )
             if mask.blocked.size(2) != q.size(1) and q.size(2) % (2 * k.size(2)):
                 # KV head count is only known here. Odd GQA ratios cannot

@@ -1,29 +1,37 @@
-"""Merge DFlash FA branches and write both stats layouts in one kernel."""
+"""Merge prefix and block FA outputs and write both stats layouts in one kernel."""
 
 import ctypes as c
 from functools import lru_cache
 
 import torch
 
+from .ascend import _group_mask, _mask_local_stats, _prefix_backward_max
 from .ascend_build import build_merge_library
-from .ascend_dflash import _group_mask, _mask_local_stats, _prefix_backward_max
 
 
-@lru_cache(maxsize=1)
-def _merge_launcher():
-    path = build_merge_library()
+@lru_cache(maxsize=16)
+def _merge_launcher(device):
+    path = build_merge_library(torch.npu.get_device_name(device))
     try:
         launch = c.CDLL(path).launch_merge
     except (OSError, AttributeError) as exc:
-        raise RuntimeError(f"Cannot load Ascend DFlash from {path}: {exc}") from exc
+        raise RuntimeError(f"Cannot load AscendC merge from {path}: {exc}") from exc
     launch.argtypes = [c.c_void_p] * 12 + [c.c_int] * 6
     launch.restype = None
     return launch
 
 
 def _tile(rows, size, positional):
-    if positional or 128 % size:
+    if positional:
         return size
+    if 128 % size:
+        if rows < 512:
+            return size
+        # Pack whole blocks even after splitting a long prefix into groups.
+        tile = size
+        while tile <= 64:
+            tile *= 2
+        return tile
     if rows >= 1024:
         return 128
     return next(t for t in (128, 64, size) if t >= size and rows % t == 0)
@@ -79,7 +87,7 @@ def merge(block, prefix, bm, bz, cm, cz):
         out[3][-1].zero_()
         out[4][-1].fill_(1.0)
     with torch.npu.device(prefix.device):
-        launch = _merge_launcher()
+        launch = _merge_launcher(prefix.device)
         launch(
             c.c_void_p(torch.npu.current_stream(prefix.device).npu_stream),
             *[c.c_void_p(t.data_ptr()) for t in (block, prefix, bm, bz, cm, cz, *out)],

@@ -5,7 +5,7 @@ from functools import lru_cache
 import torch
 
 from ..masks import PaddingMask
-from .ascend_dflash import AscendDFlashAttentionBackend, _supported_device, _use_ascendc
+from .ascend import AscendAttentionBackend, _use_ascendc
 from .base import (
     AttentionBackend,
     AttentionPreparationScope,
@@ -31,11 +31,20 @@ def auto_backend_for_device(device):
     return "auto" if device.type == "npu" else "sdpa"
 
 
+@lru_cache(maxsize=16)
+def _supported_device(device, *, a3_only=False):
+    # Only auto selection uses the hardware validated for these thresholds.
+    name = torch.npu.get_device_name(device)
+    return name.startswith(("Ascend910_93", "Ascend910C")) or (
+        not a3_only and name.startswith("Ascend950DT")
+    )
+
+
 @lru_cache(maxsize=3)
 def _log_selection(name):
     from specforge.utils import print_on_rank0
 
-    print_on_rank0(f"DFlash auto selected {name}")
+    print_on_rank0(f"Attention auto selected {name}")
 
 
 class _AutoAttentionBackend(AttentionBackend):
@@ -48,12 +57,19 @@ class _AutoAttentionBackend(AttentionBackend):
         device = layout.query_positions.device
         name = auto_backend_for_device(device)
         if name == "auto":
+            blocks = layout.context_blocks
+            dense_a3 = (
+                self.allow_ascend
+                and not is_causal
+                and sliding_window is None
+                and _supported_device(device, a3_only=True)
+            )
             ascendc = (
                 self.allow_ascend
-                and _use_ascendc(layout.context_blocks, num_heads, batch_size)
+                and _use_ascendc(blocks, num_heads, batch_size, dense_a3=dense_a3)
                 and _supported_device(device)
             )
-            name = "ascend_dflash" if ascendc else "sdpa"
+            name = "ascend" if ascendc else "sdpa"
         elif name == "flex_attention" and (
             layout.active_queries is None
             or not layout.query_positions.size(1)
@@ -82,7 +98,7 @@ _AUTO_NO_ASCEND = _AutoAttentionBackend(allow_ascend=False)
 _BACKENDS = {
     "eager": EagerAttentionBackend(),
     "sdpa": SDPAAttentionBackend(),
-    "ascend_dflash": AscendDFlashAttentionBackend(),
+    "ascend": AscendAttentionBackend(),
     "auto": _AutoAttentionBackend(),
     "flex_attention": FlexAttentionBackend(),
     "flex_flash": FlexAttentionBackend(kernel_backend="FLASH"),
@@ -118,7 +134,7 @@ __all__ = [
     "PreparedAttention",
     "EagerAttentionBackend",
     "SDPAAttentionBackend",
-    "AscendDFlashAttentionBackend",
+    "AscendAttentionBackend",
     "FlexAttentionBackend",
     "FlashAttentionBackend",
     "LocalSequenceExecutor",

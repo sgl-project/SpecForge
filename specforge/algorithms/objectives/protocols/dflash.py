@@ -25,7 +25,7 @@ DFLASH_ATTENTION_BACKENDS = frozenset(
     {
         "eager",
         "sdpa",
-        "ascend_dflash",
+        "ascend",
         "auto",
         "flex_attention",
         "flex_flash",

@@ -37,9 +37,9 @@ def prepare(name, layout, heads=8):
     return backend, mask, active
 
 
-class TestAscendDFlash(unittest.TestCase):
+class TestAscendAttention(unittest.TestCase):
     def test_auto_routing(self):
-        from specforge.modeling.draft.layers.attention.backends.ascend_dflash import (
+        from specforge.modeling.draft.layers.attention.backends.ascend import (
             _use_ascendc,
         )
 
@@ -76,10 +76,33 @@ class TestAscendDFlash(unittest.TestCase):
 
         torch.testing.assert_close(run("auto"), run("sdpa"))
 
+    def test_dspark_auto(self):
+        from specforge.algorithms.objectives.registry import protocol_registrations
+        from specforge.modeling.draft.layers.attention.backends.ascend import (
+            _use_ascendc,
+        )
+
+        training = protocol_registrations()["dspark"].training
+        self.assertTrue({"ascend", "auto"} <= training.attention_backends)
+        for n, threshold in [(4096, 256), (8192, 384), (16384, 384)]:
+            for count in (threshold - 1, threshold):
+                blocks = ContextBlocks(
+                    block_size=7,
+                    context_lengths=torch.ones(1, count, dtype=torch.long),
+                    context_valid=torch.ones(1, n, dtype=torch.bool),
+                    active_blocks=torch.ones(1, count, dtype=torch.bool),
+                    contiguous_positions=True,
+                )
+                for heads in (32, 64):
+                    self.assertEqual(
+                        _use_ascendc(blocks, heads, dense_a3=True), count == threshold
+                    )
+                    self.assertFalse(_use_ascendc(blocks, heads))
+
     def test_padded_merge_limit(self):
         from types import SimpleNamespace
 
-        from specforge.modeling.draft.layers.attention.backends.ascend_dflash import (
+        from specforge.modeling.draft.layers.attention.backends.ascend import (
             _use_ascendc,
         )
         from specforge.modeling.draft.layers.attention.backends.ascend_merge import (
@@ -97,7 +120,9 @@ class TestAscendDFlash(unittest.TestCase):
                 self.assertEqual(_use_ascendc(blocks, 64, b), b < batch)
                 self.assertEqual(supports_merge(q, mask), b < batch)
         self.assertEqual(_tile(2048, 16, True), 16)
-        self.assertEqual(_tile(2048, 12, False), 12)
+        self.assertEqual(_tile(2040, 12, False), 96)
+        self.assertEqual(_tile(3584, 7, False), 112)
+        self.assertEqual(_tile(3584, 7, True), 7)
 
     def test_dense_prefix_ranges(self):
         from specforge.modeling.draft.layers.attention.backends.ascend_swa import (
@@ -125,7 +150,7 @@ class TestAscendDFlash(unittest.TestCase):
                 )
 
     def test_spans_and_group_mask(self):
-        from specforge.modeling.draft.layers.attention.backends.ascend_dflash import (
+        from specforge.modeling.draft.layers.attention.backends.ascend import (
             _group_mask,
             _valid_spans,
         )
@@ -138,7 +163,7 @@ class TestAscendDFlash(unittest.TestCase):
                 self.assertEqual(not blocked[i, j], i // 4 == j // 4 and 0 <= i - j < 2)
 
     def test_noncontiguous_empty_rows(self):
-        op = resolve_attention_backend("ascend_dflash")
+        op = resolve_attention_backend("ascend")
         blocks = ContextBlocks(
             block_size=2,
             context_lengths=torch.tensor([[1, 0]]),
@@ -166,7 +191,7 @@ class TestAscendDFlash(unittest.TestCase):
             key_positions=torch.arange(3072)[None],
             context_blocks=blocks,
         )
-        from specforge.modeling.draft.layers.attention.backends.ascend_dflash import (
+        from specforge.modeling.draft.layers.attention.backends.ascend import (
             _use_ascendc,
         )
 
@@ -186,6 +211,24 @@ class TestAscendDFlash(unittest.TestCase):
                 resolve_attention_backend(expected),
             )
 
+    def test_auto_ascend_devices(self):
+        from specforge.modeling.draft.layers.attention.backends import _supported_device
+
+        _supported_device.cache_clear()
+        self.addCleanup(_supported_device.cache_clear)
+        with patch.object(torch, "npu", create=True) as npu:
+            npu.get_device_name.side_effect = [
+                "Ascend910_9392",
+                "Ascend910C",
+                "Ascend950DT_9582",
+                "Ascend910B3",
+                "unknown",
+            ]
+            self.assertEqual(
+                [_supported_device(i) for i in range(5)],
+                [True, True, True, False, False],
+            )
+
     def test_auto_device_selection(self):
         from types import SimpleNamespace
 
@@ -198,7 +241,7 @@ class TestAscendDFlash(unittest.TestCase):
             ("cuda", None, 96, "flex_attention"),
             ("cuda", "6.0", 128, "sdpa"),
             ("npu", None, 96, "sdpa"),
-            ("npu", None, 128, "ascend_dflash"),
+            ("npu", None, 128, "ascend"),
         ]:
             config = SimpleNamespace(head_dim=dim, attention_dropout=0.0)
             auto = resolve_attention_backend("auto", config=config)
@@ -233,7 +276,7 @@ class TestAscendDFlash(unittest.TestCase):
 
     def test_prefix_mask(self):
         layout = layout_for(16, 71, "cpu")
-        _, mask, active = prepare("ascend_dflash", layout)
+        _, mask, active = prepare("ascend", layout)
         expected = layout.context_blocks.compute_visibility()[..., :71]
         self.assertEqual(mask.blocked.shape, (2, 1, 64, 71))
         actual = ~mask.blocked & ~mask.empty & active[:, None, :, None]
@@ -244,11 +287,9 @@ class TestAscendDFlash(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import Mock
 
-        from specforge.modeling.draft.layers.attention.backends import (
-            ascend_dflash as fa,
-        )
+        from specforge.modeling.draft.layers.attention.backends import ascend as fa
 
-        backend = resolve_attention_backend("ascend_dflash")
+        backend = resolve_attention_backend("ascend")
         blocks = SimpleNamespace(
             block_size=16,
             context_lengths=Mock(),
@@ -284,9 +325,7 @@ class TestAscendDFlash(unittest.TestCase):
     def test_missing_ascend_backend(self):
         from types import SimpleNamespace
 
-        from specforge.modeling.draft.layers.attention.backends import (
-            ascend_dflash as fa,
-        )
+        from specforge.modeling.draft.layers.attention.backends import ascend as fa
 
         for module in (None, SimpleNamespace(backends={})):
             fa._load_mask_kernel.cache_clear()
@@ -307,7 +346,7 @@ class TestAscendDFlash(unittest.TestCase):
     )
     @patch.dict(os.environ, {"SPECFORGE_ASCEND_MASK": "triton"})
     def test_indexed_position_limits(self):
-        backend = resolve_attention_backend("ascend_dflash")
+        backend = resolve_attention_backend("ascend")
         blocks = ContextBlocks(
             block_size=1,
             context_lengths=torch.full((1, 4), 17, device="npu"),
@@ -335,7 +374,7 @@ class TestAscendDFlash(unittest.TestCase):
             self.skipTest("Triton required")
         from specforge.modeling.draft.layers.attention.backends import ascend_mask
 
-        backend = resolve_attention_backend("ascend_dflash")
+        backend = resolve_attention_backend("ascend")
         for n, window, dtype, shared in [
             (1, None, torch.int64, True),
             (71, 37, torch.int32, False),
@@ -403,7 +442,7 @@ class TestAscendDFlash(unittest.TestCase):
                     )
                     return (out.detach(), *torch.autograd.grad(out, inputs, grad))
 
-                actual, baseline = run("ascend_dflash"), run("sdpa")
+                actual, baseline = run("ascend"), run("sdpa")
                 q, k, v = [x.detach().float().cpu().requires_grad_() for x in inputs]
                 visible = layout.context_blocks.compute_visibility().cpu()
                 scores = (
@@ -458,7 +497,7 @@ class TestAscendDFlash(unittest.TestCase):
                 )
                 return (y.detach(), *torch.autograd.grad(y, inputs, grad))
 
-            actual = run("ascend_dflash")
+            actual = run("ascend")
             for x, ref in zip(actual, run("sdpa")):
                 err = (x.float() - ref.float()).norm() / ref.float().norm()
                 self.assertLess(err.item(), 0.01)
@@ -517,7 +556,7 @@ class TestAscendDFlash(unittest.TestCase):
                     return (y.detach(), *torch.autograd.grad(y, inputs, grad))
 
                 ref = run("sdpa")
-                result = run("ascend_dflash")
+                result = run("ascend")
                 for x, y in zip(result, ref):
                     self.assertTrue(torch.isfinite(x).all().item())
                     self.assertLess(
@@ -539,9 +578,7 @@ class TestAscendDFlash(unittest.TestCase):
                             training=True,
                             return_lse=False,
                         )
-                    torch.testing.assert_close(
-                        cast, run("ascend_dflash")[0], atol=0, rtol=0
-                    )
+                    torch.testing.assert_close(cast, run("ascend")[0], atol=0, rtol=0)
 
     @unittest.skipUnless(
         hasattr(torch, "npu") and torch.npu.is_available(),
@@ -562,14 +599,18 @@ class TestAscendDFlash(unittest.TestCase):
             (8, 2, 64, 8, 129, False, 3, torch.bfloat16),
             (8, 2, 64, 8, 129, True, 1, torch.bfloat16),
             (32, 8, 128, 7, 131, False, None, torch.bfloat16),
+            (64, 16, 64, 7, 1024, False, None, torch.bfloat16),
+            (32, 8, 128, 7, 1024, False, None, torch.bfloat16),
             (8, 1, 64, 16, 16384, False, None, torch.bfloat16),
             (8, 1, 64, 8, 16384, False, 4096, torch.bfloat16),
         ]:
             with self.subTest(
                 heads=h, dim=d, size=size, context=n, window=window, causal=causal
             ):
-                lengths = torch.tensor([[0, n // 2, n]])
-                length = 3 * size
+                # Exercise a partial final tile with both DSpark GQA layouts.
+                count = 257 if size == 7 and n == 1024 else 3
+                lengths = torch.arange(count)[None] * n // (count - 1)
+                length = count * size
                 query = (lengths[:, :, None] + torch.arange(size)).flatten(1)
                 keys = torch.cat([torch.arange(n)[None], query], dim=1)
                 # No draft key is visible to the last query in a narrow window.
@@ -615,7 +656,7 @@ class TestAscendDFlash(unittest.TestCase):
 
                 valid, ref = run("sdpa")
                 with patch.object(Hybrid, "apply", wraps=Hybrid.apply) as call:
-                    active, got = run("ascend_dflash")
+                    active, got = run("ascend")
                     call.assert_called_once()
                 torch.testing.assert_close(active, valid)
                 for index, (x, y) in enumerate(zip(got, ref)):
@@ -653,7 +694,7 @@ class TestAscendDFlash(unittest.TestCase):
         q = (ends[..., None] + torch.arange(size) - 1).flatten(1)
         pre, post = _bounds(blocks, q, window)
         keys = torch.arange(n)[None]
-        op = resolve_attention_backend("ascend_dflash")
+        op = resolve_attention_backend("ascend")
         full, empty = op._torch_prefix_mask(blocks, 1, (q, keys), False, window)
         allowed = (~full & ~empty)[0, 0]
         row, col = allowed.nonzero(as_tuple=True)
@@ -692,7 +733,7 @@ class TestAscendDFlash(unittest.TestCase):
         self.assertEqual(_bounds(blocks, q, 300)[1], 511)
         plan, compact, rebased = _compact(blocks, q, 1, 300, 2)
         self.assertEqual(compact.num_context_rows, 256)
-        op = resolve_attention_backend("ascend_dflash")
+        op = resolve_attention_backend("ascend")
         blocked, empty = op._torch_prefix_mask(
             compact, 2, (rebased, torch.arange(256)[None]), False, 300
         )
@@ -705,13 +746,13 @@ class TestAscendDFlash(unittest.TestCase):
         "Ascend required",
     )
     def test_prefix_routes(self):
-        from specforge.modeling.draft.layers.attention.backends import ascend_dflash
+        from specforge.modeling.draft.layers.attention.backends import ascend
         from specforge.modeling.draft.layers.attention.backends.ascend_swa import (
             PrefixPlan,
         )
 
         torch.manual_seed(147)
-        op = resolve_attention_backend("ascend_dflash")
+        op = resolve_attention_backend("ascend")
         for mode, n, a, size, kv, window in [
             ("bounded", 4096, 512, 8, 2, 1024),
             ("compact", 16384, 128, 8, 2, 1024),
@@ -770,7 +811,7 @@ class TestAscendDFlash(unittest.TestCase):
                 else:
                     planner = "plan_prefix"
                     baseline = (PrefixPlan(n), layout.context_blocks, qpos.npu())
-                with patch.object(ascend_dflash, planner, return_value=baseline):
+                with patch.object(ascend, planner, return_value=baseline):
                     _, ref = run()
                 mask, got = run()
                 if mode == "bounded":
@@ -838,7 +879,7 @@ class TestAscendDFlash(unittest.TestCase):
                     is_causal=causal,
                     sliding_window=window,
                 )
-                if name == "ascend_dflash":
+                if name == "ascend":
                     self.assertEqual(
                         [(lo, hi) for lo, hi, _ in mask.rows],
                         [(0, 129), (365, 512), (0, 512), (0, 1)],
@@ -855,7 +896,7 @@ class TestAscendDFlash(unittest.TestCase):
 
             with patch.dict(os.environ, {"SPECFORGE_ASCEND_VARLEN": "1"}):
                 ref = run("sdpa")
-                got = run("ascend_dflash")
+                got = run("ascend")
             for x, y in zip(got, ref):
                 self.assertLess(
                     float(

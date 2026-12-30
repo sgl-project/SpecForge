@@ -1,4 +1,4 @@
-"""Build the packaged 910C merge kernel once per source and CANN toolchain."""
+"""Build the AscendC merge kernel for the executing NPU and CANN toolchain."""
 
 import hashlib
 import logging
@@ -13,18 +13,18 @@ from pathlib import Path
 from filelock import FileLock
 
 
-@lru_cache(maxsize=1)
-def build_merge_library() -> str:
+@lru_cache(maxsize=16)
+def build_merge_library(soc: str) -> str:
     source = Path(__file__).resolve().with_name("ascend_merge.asc")
     home = os.getenv("ASCEND_HOME_PATH") or os.getenv("ASCEND_TOOLKIT_HOME")
     compiler = shutil.which("bisheng")
     if not home or not compiler:
         raise RuntimeError(
-            "Ascend DFlash needs the CANN toolkit. Source its set_env.sh to "
+            "AscendC merge needs the CANN toolkit. Source its set_env.sh to "
             "set ASCEND_HOME_PATH and put bisheng on PATH, or select "
             "training.attention_backend=sdpa."
         )
-    flags = ("-x", "asc", "--npu-arch=dav-2201", "-O3", "-fPIC", "-shared")
+    flags = ("-x", "asc", f"--npu-soc={soc}", "-O3", "-fPIC", "-shared")
     libdir = Path(home).resolve() / "lib64"
     try:
         key = hashlib.sha256(source.read_bytes())
@@ -40,7 +40,9 @@ def build_merge_library() -> str:
             return str(target)
         with FileLock(str(target) + ".lock", timeout=300):
             if not target.is_file():
-                logging.getLogger(__name__).info("Building Ascend DFlash in %s", cache)
+                logging.getLogger(__name__).info(
+                    "Building AscendC merge for %s in %s", soc, cache
+                )
                 with tempfile.TemporaryDirectory(dir=cache) as tmp:
                     output = Path(tmp) / target.name
                     subprocess.run(
@@ -64,6 +66,6 @@ def build_merge_library() -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         detail = getattr(exc, "stderr", None) or str(exc)
         raise RuntimeError(
-            f"Ascend DFlash build failed: {detail}. Check the CANN toolkit and "
+            f"AscendC merge build failed: {detail}. Check the CANN toolkit and "
             "writable XDG_CACHE_HOME, or set training.attention_backend=sdpa."
         ) from exc

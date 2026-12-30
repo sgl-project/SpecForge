@@ -1196,7 +1196,7 @@ class TrainingConfig(StrictConfigModel):
     attention_backend: Literal[
         "eager",
         "sdpa",
-        "ascend_dflash",
+        "ascend",
         "auto",
         "flex_attention",
         "flex_flash",
