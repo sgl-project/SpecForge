@@ -32,9 +32,11 @@ def dense_prefixes(blocks, batch):
     """
     n, length, size = blocks.num_context_rows, blocks.num_queries, blocks.block_size
     ends = blocks.context_lengths.masked_fill(~blocks.active_blocks, 0)
+    # Unpadding can leave logical ends beyond the physical dense prefix.
+    ends.clamp_(0, n)
     count = ends.size(1)
     # Keep small query sets in one launch even for a very long context.
-    split = n >= 8192 and 1024 <= length <= n // 4
+    split = count >= 2 and n >= 8192 and 1024 <= length <= n // 4
     fold = (
         n >= 8192
         and 1.8 * length <= n <= 2.2 * length

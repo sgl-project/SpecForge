@@ -149,6 +149,23 @@ class TestAscendAttention(unittest.TestCase):
                     (prefix.context_lengths - 1 <= rows + plan.bounds[1]).all()
                 )
 
+    def test_dense_single_block_after_unpadding(self):
+        from specforge.modeling.draft.layers.attention.backends.ascend_swa import (
+            dense_prefixes,
+        )
+
+        blocks = ContextBlocks(
+            block_size=1024,
+            context_lengths=torch.tensor([[9000], [-1], [8192]]),
+            active_blocks=torch.tensor([[True], [True], [False]]),
+            context_valid=torch.ones(1, 8192, dtype=torch.bool),
+            contiguous_positions=True,
+        )
+        ((prefix, plan),) = dense_prefixes(blocks, 3)
+        self.assertEqual(prefix.context_lengths.tolist(), [[8192], [0], [0]])
+        self.assertEqual(plan.bounds[1], 8191)
+        self.assertEqual(blocks.context_lengths.tolist(), [[9000], [-1], [8192]])
+
     def test_spans_and_group_mask(self):
         from specforge.modeling.draft.layers.attention.backends.ascend import (
             _group_mask,
