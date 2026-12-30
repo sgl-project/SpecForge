@@ -65,7 +65,7 @@ class Teacher:
         log_z, argmax, logits = tiled_logsumexp_argmax(
             self.values, weight, chunk_size=chunk_size, selected_token_ids=ids
         )
-        mass = (logits - log_z).exp().sum(-1)
+        mass = (logits - log_z).exp_().sum(-1)
         return logits, argmax, mass
 
     def select(self, units):
