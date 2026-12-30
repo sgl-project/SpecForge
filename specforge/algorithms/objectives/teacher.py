@@ -46,9 +46,10 @@ def tiled_logsumexp_argmax(
             (*lead_shape, len(selected_ids_host)), dtype=torch.float32, device=device
         )
 
+    hidden_proj = hidden.to(weight.dtype)
     for start in range(0, vocab_size, chunk_size):
         end = min(start + chunk_size, vocab_size)
-        chunk_logits = F.linear(hidden, weight[start:end]).float()
+        chunk_logits = F.linear(hidden_proj, weight[start:end]).float()
 
         if selected_ids_host is not None:
             selected_end = bisect_left(selected_ids_host, end, lo=selected_start)
@@ -64,11 +65,14 @@ def tiled_logsumexp_argmax(
 
         chunk_max, chunk_idx = chunk_logits.max(dim=-1, keepdim=True)
         new_max = torch.maximum(running_max, chunk_max)
+        safe_max = torch.where(
+            torch.isfinite(new_max), new_max, torch.zeros_like(new_max)
+        )
         # Selected logits and row maxima are independent of the projection now.
-        chunk_sumexp = chunk_logits.sub_(new_max).exp_().sum(dim=-1, keepdim=True)
+        chunk_sumexp = chunk_logits.sub_(safe_max).exp_().sum(dim=-1, keepdim=True)
         del chunk_logits
         running_sumexp = (
-            running_sumexp * torch.exp(running_max - new_max) + chunk_sumexp
+            running_sumexp * torch.exp(running_max - safe_max) + chunk_sumexp
         )
         running_max = new_max
 
