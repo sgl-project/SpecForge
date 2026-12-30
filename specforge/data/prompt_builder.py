@@ -10,10 +10,14 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from numbers import Integral
 from typing import Any, Callable
 
 from .jsonl import iter_json_records, peek_first_json_record
+from .pretokenized import (
+    is_pretokenized_record,
+    normalize_pretokenized_record,
+    validate_pretokenized_options,
+)
 
 PromptTaskDict = dict[str, Any]
 
@@ -32,6 +36,7 @@ def prepare_prompt_tasks(
     min_loss_tokens: int = 1,
     max_prompts: int | None = None,
     loss_mask_filter: Callable[[Sequence[int]], bool] | None = None,
+    vocab_size: int | None = None,
 ) -> Sequence[PromptTaskDict]:
     """Prepare runtime prompt dictionaries from a JSONL file.
 
@@ -55,23 +60,16 @@ def prepare_prompt_tasks(
         cache_dir=cache_dir,
         cache_key=cache_key,
         loss_mask_filter=loss_mask_filter,
+        vocab_size=vocab_size,
     )
     path_string = os.fspath(path)
     record = peek_first_json_record(path_string)
     if record is None:
         return []
 
-    has_input_ids = "input_ids" in record
-    has_loss_mask = "loss_mask" in record
-    if has_input_ids != has_loss_mask:
-        missing = "loss_mask" if has_input_ids else "input_ids"
-        raise ValueError(
-            f"pre-tokenized prompt record must contain both input_ids and "
-            f"loss_mask; missing {missing} in {path_string!r}"
-        )
-
+    pretokenized = is_pretokenized_record(record, path_string)
     limit = None if max_prompts in (None, 0) else max_prompts
-    if has_input_ids:
+    if pretokenized:
         rows = (
             (item, source)
             for source, item in iter_json_records(path_string, max_records=limit)
@@ -81,6 +79,7 @@ def prepare_prompt_tasks(
             max_length=max_length,
             min_loss_tokens=min_loss_tokens,
             loss_mask_filter=loss_mask_filter,
+            vocab_size=vocab_size,
         )
 
     return _prepare_raw_prompts(
@@ -136,6 +135,7 @@ def _prepare_raw_prompts(
         minimum_valid_tokens=min_loss_tokens,
         loss_mask_filter=loss_mask_filter,
         max_records=limit,
+        is_pretokenized=False,
     )
     return _ProcessedPromptSequence(
         processed_dataset,
@@ -189,6 +189,7 @@ def _materialize_prompt_tasks(
     max_length: int,
     min_loss_tokens: int,
     loss_mask_filter: Callable[[Sequence[int]], bool] | None,
+    vocab_size: int | None = None,
 ) -> list[PromptTaskDict]:
     prompts: list[PromptTaskDict] = []
     for record, source in rows:
@@ -197,6 +198,7 @@ def _materialize_prompt_tasks(
             source=source,
             max_length=max_length,
             min_loss_tokens=min_loss_tokens,
+            vocab_size=vocab_size,
         )
         if prompt is None:
             continue
@@ -214,73 +216,23 @@ def _prompt_from_record(
     source: str,
     max_length: int,
     min_loss_tokens: int,
+    vocab_size: int | None = None,
 ) -> PromptTaskDict | None:
-    if "input_ids" not in record or "loss_mask" not in record:
-        raise ValueError(f"{source} must contain both input_ids and loss_mask")
-
-    input_ids = _normalize_integer_sequence(
-        record["input_ids"], field="input_ids", source=source, binary=False
+    sample = normalize_pretokenized_record(
+        record,
+        source=source,
+        max_length=max_length,
+        min_loss_tokens=min_loss_tokens,
+        vocab_size=vocab_size,
     )
-    loss_mask = _normalize_integer_sequence(
-        record["loss_mask"], field="loss_mask", source=source, binary=True
-    )
-    if len(input_ids) != len(loss_mask):
-        raise ValueError(
-            f"{source} has mismatched input_ids/loss_mask lengths: "
-            f"{len(input_ids)} != {len(loss_mask)}"
-        )
-    if not input_ids:
-        raise ValueError(f"{source} contains an empty token sequence")
-
-    input_ids = input_ids[:max_length]
-    loss_mask = loss_mask[:max_length]
-    if sum(loss_mask) < min_loss_tokens:
+    if sample is None:
         return None
     return {
         "payload": {
-            "input_ids": input_ids,
-            "loss_mask": loss_mask,
+            "input_ids": sample.input_ids,
+            "loss_mask": sample.loss_mask,
         }
     }
-
-
-def _normalize_integer_sequence(
-    value: Any,
-    *,
-    field: str,
-    source: str,
-    binary: bool,
-) -> list[int]:
-    if hasattr(value, "tolist"):
-        value = value.tolist()
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        raise ValueError(f"{source} field {field} must be a sequence")
-
-    sequence = list(value)
-    if len(sequence) == 1 and _is_sequence(sequence[0]):
-        sequence = list(sequence[0])
-    if any(_is_sequence(item) for item in sequence):
-        raise ValueError(f"{source} field {field} must be one-dimensional")
-
-    normalized: list[int] = []
-    for index, item in enumerate(sequence):
-        is_invalid_token_id = field == "input_ids" and isinstance(item, bool)
-        if not isinstance(item, Integral) or is_invalid_token_id:
-            raise ValueError(
-                f"{source} field {field}[{index}] must be an integer, got "
-                f"{type(item).__name__}"
-            )
-        integer = int(item)
-        if binary and integer not in (0, 1):
-            raise ValueError(
-                f"{source} field {field}[{index}] must be 0 or 1, got {integer}"
-            )
-        normalized.append(integer)
-    return normalized
-
-
-def _is_sequence(value: Any) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
 
 
 def _validate_options(
@@ -291,21 +243,13 @@ def _validate_options(
     cache_dir: str | None,
     cache_key: str | None,
     loss_mask_filter: Callable[[Sequence[int]], bool] | None,
+    vocab_size: int | None = None,
 ) -> None:
-    if (
-        not isinstance(max_length, int)
-        or isinstance(max_length, bool)
-        or max_length < 1
-    ):
-        raise ValueError(f"max_length must be a positive integer, got {max_length!r}")
-    if (
-        not isinstance(min_loss_tokens, int)
-        or isinstance(min_loss_tokens, bool)
-        or min_loss_tokens < 0
-    ):
-        raise ValueError(
-            f"min_loss_tokens must be a non-negative integer, got {min_loss_tokens!r}"
-        )
+    validate_pretokenized_options(
+        max_length=max_length,
+        min_loss_tokens=min_loss_tokens,
+        vocab_size=vocab_size,
+    )
     if max_prompts is not None and (
         not isinstance(max_prompts, int)
         or isinstance(max_prompts, bool)

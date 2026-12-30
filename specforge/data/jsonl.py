@@ -27,7 +27,7 @@ import json
 import os
 from collections.abc import Iterator
 from numbers import Integral
-from typing import Any
+from typing import Any, Literal, overload
 
 MIN_SHARD_BYTES = 64 * 1024
 TARGET_SHARD_BYTES = 16 * 1024 * 1024
@@ -315,13 +315,35 @@ def peek_first_json_record(path: str | os.PathLike[str]) -> dict[str, Any] | Non
     return None if first is None else first[1]
 
 
-def iter_json_shard_records(shard: JsonShard) -> Iterator[dict[str, Any]]:
-    """Yield parsed JSON object dicts owned by ``shard``."""
+@overload
+def iter_json_shard_records(
+    shard: JsonShard,
+    *,
+    with_source: Literal[False] = ...,
+) -> Iterator[dict[str, Any]]: ...
+
+
+@overload
+def iter_json_shard_records(
+    shard: JsonShard,
+    *,
+    with_source: Literal[True],
+) -> Iterator[tuple[str, dict[str, Any]]]: ...
+
+
+def iter_json_shard_records(
+    shard: JsonShard,
+    *,
+    with_source: bool = False,
+) -> Iterator[dict[str, Any]] | Iterator[tuple[str, dict[str, Any]]]:
+    """Yield parsed JSON object dicts (or ``(source, record)`` pairs) owned by ``shard``."""
     file_path, start, end, is_json_array, max_records = shard
 
     if is_json_array:
-        for _, record in _iter_json_array_records(file_path, max_records=max_records):
-            yield record
+        for index, record in _iter_json_array_records(
+            file_path, max_records=max_records
+        ):
+            yield (f"{file_path}:{index}", record) if with_source else record
         return
 
     with open(file_path, "rb") as stream:
@@ -346,7 +368,11 @@ def iter_json_shard_records(shard: JsonShard) -> Iterator[dict[str, Any]]:
                 raise ValueError(
                     f"JSON record in {file_path!r} at byte offset {line_offset} must be an object"
                 )
-            yield record
+            yield (
+                (f"{file_path} (byte offset {line_offset})", record)
+                if with_source
+                else record
+            )
 
 
 __all__ = [
