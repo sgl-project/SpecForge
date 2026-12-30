@@ -3,7 +3,7 @@
 import os
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from importlib import metadata
+from importlib import import_module, metadata
 
 import torch
 
@@ -40,10 +40,9 @@ def _load_mask_kernel():
             or driver.active.get_current_target().backend != "npu"
         ):
             raise ImportError("Triton has no active Ascend NPU backend")
-        from . import ascend_mask
+        return import_module(".ascend_mask", __package__)
     except (ImportError, AttributeError, OSError, RuntimeError, TypeError) as exc:
         raise _mask_error(f"cannot load Triton-Ascend ({exc})") from exc
-    return ascend_mask
 
 
 def _run_mask_kernel(blocks, batch_size, positions, causal, sliding):
@@ -417,11 +416,13 @@ class AscendAttentionBackend(AttentionBackend):
         if mask.plan.indices is not None:
             q = q.reshape(mask.blocked.size(0), -1, *q.shape[2:])
             k, v = mask.plan.pack(k), mask.plan.pack(v)
-        from .ascend_merge import Hybrid, supports_merge
 
         if not mask.plan.context:
             # No shared prefix means no merge. Native FA owns the backward.
-            import torch_npu
+            try:
+                import torch_npu
+            except ImportError as exc:
+                raise ImportError("Ascend attention requires torch-npu") from exc
 
             out = (
                 torch_npu.npu_fusion_attention(
@@ -436,7 +437,9 @@ class AscendAttentionBackend(AttentionBackend):
                 .masked_fill(mask.inactive, 0)
             )
         else:
-            if not supports_merge(q, mask):
+            # Standalone HF exports do not ship the AscendC training kernel.
+            merge = import_module(".ascend_merge", __package__)
+            if not merge.supports_merge(q, mask):
                 raise ValueError(
                     "Unsupported AscendC shape. Use training.attention_backend=sdpa."
                 )
@@ -448,7 +451,7 @@ class AscendAttentionBackend(AttentionBackend):
                     blocked=mask.blocked[:, :, ::2].contiguous(),
                     plan=PrefixPlan(mask.plan.context),
                 )
-            out = Hybrid.apply(q, k, v, mask, scale)
+            out = merge.Hybrid.apply(q, k, v, mask, scale)
         return (
             out.reshape(query.size(0), query.size(2), *q.shape[2:]).transpose(1, 2),
             None,

@@ -72,7 +72,7 @@ To override it, set `training.attention_backend` in the recipe or on the command
 
 | Backend | Behavior on Ascend |
 | --- | --- |
-| `auto` | Uses `ascend` for eligible shapes on A3 and A5 (950DT), otherwise `sdpa`. Rank 0 logs the selection. |
+| `auto` | Uses `ascend` for eligible shapes on A3 and A5 (950DT), otherwise `sdpa`. At INFO level, each process logs each selected backend once. |
 | `ascend` | Runs native FlashAttention on the prefix and draft blocks, then merges the results with AscendC. |
 | `sdpa` | Skips AscendC. The dense mask can use substantial memory for long contexts. |
 

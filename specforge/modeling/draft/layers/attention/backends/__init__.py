@@ -3,6 +3,7 @@
 from functools import lru_cache
 
 import torch
+from transformers.utils import logging
 
 from ..masks import PaddingMask
 from .ascend import AscendAttentionBackend, _use_ascendc
@@ -23,6 +24,8 @@ from .usp import (
     USPAttentionBackend,
 )
 
+logger = logging.get_logger(__name__)
+
 
 def auto_backend_for_device(device):
     """Only Ascend needs the runtime block layout to finish selection."""
@@ -38,13 +41,6 @@ def _supported_device(device, *, a3_only=False):
     return name.startswith(("Ascend910_93", "Ascend910C")) or (
         not a3_only and name.startswith("Ascend950DT")
     )
-
-
-@lru_cache(maxsize=3)
-def _log_selection(name):
-    from specforge.utils import print_on_rank0
-
-    print_on_rank0(f"Attention auto selected {name}")
 
 
 class _AutoAttentionBackend(AttentionBackend):
@@ -76,7 +72,6 @@ class _AutoAttentionBackend(AttentionBackend):
             or not layout.key_positions.size(1)
         ):
             name = "sdpa"
-        _log_selection(name)
         backend = _BACKENDS[name]
         mask, active = backend.prepare(
             layout,
@@ -85,6 +80,7 @@ class _AutoAttentionBackend(AttentionBackend):
             is_causal=is_causal,
             sliding_window=sliding_window,
         )
+        logger.info_once("Attention auto selected %s", name)
         # Save the choice per layout. A single model may prepare several
         # different shapes before any layer executes its attention.
         return (backend, mask), active
@@ -111,6 +107,7 @@ def resolve_attention_backend(
 ) -> AttentionBackend:
     if config is not None and (backend == "auto" or backend is _BACKENDS["auto"]):
         if config.attention_dropout:
+            logger.info_once("Attention auto selected %s", "sdpa")
             return _BACKENDS["sdpa"]
         # Separate QK/V widths (MLA) and other head sizes can still use Flex.
         if getattr(config, "head_dim", None) not in (64, 128):

@@ -246,6 +246,18 @@ class TestAscendAttention(unittest.TestCase):
                 [True, True, True, False, False],
             )
 
+    def test_auto_logs_each_backend_once(self):
+        from specforge.modeling.draft.layers.attention import backends
+
+        layout = layout_for(16, 71, "cpu")
+        logger = backends.logging.get_logger(self.id())
+        with patch.object(backends, "logger", logger), self.assertLogs(logger) as logs:
+            for _ in range(2):
+                prepare("auto", layout, 32)
+        self.assertEqual(
+            [r.getMessage() for r in logs.records], ["Attention auto selected sdpa"]
+        )
+
     def test_auto_device_selection(self):
         from types import SimpleNamespace
 
