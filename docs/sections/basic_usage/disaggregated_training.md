@@ -558,3 +558,5 @@ The optional scripts `examples/disagg/run_online.sh` and
 `examples/disagg/run_offline.sh` are thin delegates to the same command. Their
 arguments use the CLI form, for example `run_online.sh --role producer`; they do
 not parse `NPROC_PER_NODE`, construct torchrun, or manage transport state.
+
+For experimental on-policy DFlash training, see [SpecOPD](specopd.md).

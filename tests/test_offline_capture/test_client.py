@@ -112,6 +112,79 @@ class OfflineCaptureTest(unittest.TestCase):
             {"input_ids": [4, 5], "attention_mask": [1, 1], "loss_mask": [1, 1]},
         ]
 
+    def test_tree_identity_and_readout(self):
+        from specforge.algorithms.specopd.protocol import (
+            ProposalBranch,
+            ProposalRequest,
+            proposal_digest,
+        )
+        from specforge.algorithms.specopd.remote import (
+            RemoteSGLangTreeTarget,
+            head_fingerprint,
+        )
+
+        head = torch.nn.Linear(4, 8, bias=False)
+        with self.assertRaisesRegex(ValueError, "capability"):
+            self.client("dflash", tree_head_weight=head.weight)
+        state = {
+            "spec_capture_backend": "plugin",
+            "spec_capture_method": "dflash",
+            "spec_capture_aux_layer_ids": [1, 3],
+            "specopd_tree_backend": "flashinfer_paged_experimental_v1",
+            "specopd_tree_head_shards": [
+                {"start": 0, "end": 8, "sha256": head_fingerprint(head.weight)}
+            ],
+        }
+
+        def post(url, json_body, timeout):
+            result = self.post(url, json_body, timeout)
+            (spec,) = _request_specs(json_body)
+            self.assertEqual(spec["specopd_tree"]["request_id"], "req")
+            result[0]["meta_info"]["spec_capture"][0]["specopd_tree_digest"] = digest
+            return result
+
+        client = self.client(
+            "dflash",
+            tree_head_weight=head.weight,
+            post_fn=post,
+            server_info_fn=lambda *_: {
+                "model_path": "target",
+                "internal_states": [state],
+            },
+        )
+        scorer = RemoteSGLangTreeTarget(client, head, target_id="target")
+        request = ProposalRequest(
+            1,
+            "req",
+            "attempt",
+            "target",
+            scorer.head_id,
+            "step-0",
+            "s",
+            (1, 2, 3),
+            1,
+            (ProposalBranch("s", "b", 1, (3, 4), 2, (2, 3), (1, 3)),),
+        )
+        digest = proposal_digest(request)
+        torch.testing.assert_close(
+            scorer.score_tree_hidden(request), torch.ones(1, 2, 4)
+        )
+        digest = "stale"
+        with self.assertRaisesRegex(RuntimeError, "pending SpecOPD tree"):
+            scorer.score_tree_hidden(request)
+
+    def test_fresh_tree_http(self):
+        from specforge.offline_capture.client import _post_fresh_tree
+
+        with mock.patch("requests.post") as post:
+            self.assertIs(
+                _post_fresh_tree("url", {}, 4), post.return_value.json.return_value
+            )
+            post.assert_called_once_with(
+                "url", json={}, timeout=4, headers={"Connection": "close"}
+            )
+            post.return_value.raise_for_status.assert_called_once()
+
     def test_algorithms_round_trip_and_resume(self):
         for strategy in ("eagle3", "dflash", "domino", "dspark"):
             for compress in (False, True):
