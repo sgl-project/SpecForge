@@ -4,6 +4,7 @@ direct registry-built optimizers/schedulers, and conformance checks."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 import math
 import os
 import tempfile
@@ -1736,6 +1737,332 @@ class FSDP2NestedBlocksAndBF16GradTest(unittest.TestCase):
             backend.prepare_model(model, blocks=("DoesNotExist",))
         self.assertEqual(model.weight.dtype, torch.bfloat16)
         self.assertEqual(backend._owned_groups, ())
+
+
+@dataclasses.dataclass
+class _NonGradMeta:
+    tag: str
+
+    def __init__(self, tag: str):
+        # Custom signature incompatible with register_dataclass unflatten if touched.
+        self.tag = f"meta:{tag}"
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _CustomBlockInput:
+    meta: _NonGradMeta
+    context: torch.Tensor
+    cache: Tuple[torch.Tensor, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class _CustomRouting:
+    expert_ids: torch.Tensor
+    scores: torch.Tensor
+
+
+@dataclasses.dataclass(frozen=True)
+class _CustomBlockOutput:
+    hidden: torch.Tensor
+    routing: _CustomRouting
+
+
+@dataclasses.dataclass
+class _CustomRootOutput:
+    numerator: torch.Tensor
+    denominator: torch.Tensor
+    terms: Tuple[Tuple[float, torch.Tensor, torch.Tensor], ...] = ()
+
+
+class _CustomDataclassBlock(nn.Module):
+    def __init__(self, width: int = 4):
+        super().__init__()
+        self.proj = nn.Linear(width, width, bias=False)
+        self.gate = nn.Linear(width, 2, bias=False)
+
+    def forward(
+        self, hidden: torch.Tensor, inputs: _CustomBlockInput
+    ) -> _CustomBlockOutput:
+        mixed = hidden + inputs.context
+        for cached in inputs.cache:
+            mixed = mixed + cached
+        out = self.proj(mixed)
+        scores = self.gate(out).softmax(dim=-1)
+        ids = scores.argmax(dim=-1, keepdim=True)
+        return _CustomBlockOutput(
+            hidden=out,
+            routing=_CustomRouting(expert_ids=ids, scores=scores),
+        )
+
+
+class _CustomDataclassProgram(nn.Module):
+    def __init__(self, width: int = 4):
+        super().__init__()
+        self.fusion = nn.Linear(width, width, bias=False)
+        self.blocks = nn.ModuleList([_CustomDataclassBlock(width) for _ in range(2)])
+
+    def forward(self, x: torch.Tensor) -> _CustomRootOutput:
+        # Step into block 0 with a non-grad hidden tensor; only inputs.context
+        # carries gradients on the first call, while block 1 also passes a
+        # grad-requiring tensor inside inputs.cache.
+        meta = _NonGradMeta("step")
+        context = self.fusion(x)
+        first = self.blocks[0](
+            x.detach(), _CustomBlockInput(meta=meta, context=context)
+        )
+        second = self.blocks[1](
+            first.hidden,
+            _CustomBlockInput(meta=meta, context=context, cache=(first.hidden,)),
+        )
+        num = (
+            second.hidden.float().pow(2).sum()
+            + 0.1
+            * (first.routing.scores[..., 0] + second.routing.scores[..., 0])
+            .float()
+            .sum()
+        )
+        den = torch.tensor(float(second.hidden.numel()), device=x.device)
+        return _CustomRootOutput(
+            numerator=num, denominator=den, terms=((1.0, num, den),)
+        )
+
+
+def _collect_all_grad_tensor_ids(value, seen=None):
+    if seen is None:
+        seen = set()
+    if torch.is_tensor(value):
+        if value.requires_grad:
+            seen.add(id(value))
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_all_grad_tensor_ids(item, seen)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_all_grad_tensor_ids(item, seen)
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for field in dataclasses.fields(value):
+            if field.init:
+                _collect_all_grad_tensor_ids(getattr(value, field.name), seen)
+    return seen
+
+
+def _pytree_dataclass_compat_worker(rank: int, world_size: int, out_dir: Path) -> dict:
+    from torch.utils._pytree import SUPPORTED_NODES, tree_flatten, tree_unflatten
+
+    import specforge.training.backends.fsdp2 as fsdp2_mod
+    from specforge.algorithms.objectives.base import ObjectiveResult
+    from specforge.modeling.draft.layers.inputs import (
+        ExpertRouting,
+        LayerInputs,
+        MoELayerOutput,
+    )
+    from tests.test_modeling.test_canonical_dspark import moe_model_config
+
+    # Fresh spawned process: none of these classes are pre-registered in modeling/algorithms.
+    initially_unregistered = all(
+        cls not in SUPPORTED_NODES
+        for cls in (
+            _NonGradMeta,
+            _CustomBlockInput,
+            _CustomRouting,
+            _CustomBlockOutput,
+            _CustomRootOutput,
+            ObjectiveResult,
+            LayerInputs,
+            ExpertRouting,
+            MoELayerOutput,
+        )
+    )
+
+    with mock.patch.object(fsdp2_mod, "_NEEDS_PYTREE_DATACLASS_HOOKS", True):
+        # 1. Arbitrary custom nested dataclasses + non-grad metadata dataclass.
+        torch.manual_seed(0)
+        custom = _CustomDataclassProgram(width=4).to(torch.bfloat16)
+        backend = FSDP2TrainingBackend(
+            ParallelConfig(
+                sharding_strategy="FULL_SHARD",
+                fsdp_process_group=dist.group.WORLD,
+            ),
+            optimizer_spec=_opt_spec(lr=1e-2),
+            scheduler_spec=_sched_spec(),
+            max_grad_norm=1.0,
+            precision=_FSDP2_BF16,
+        )
+        wrapped = backend.prepare_model(custom, blocks=("_CustomDataclassBlock",))
+
+        # Verify hook ordering: input registration sits at index 0 (before FSDP2
+        # _pre_forward) and output registration sits before FSDP2 _post_forward.
+        for unit in (custom, *custom.blocks):
+            pre_hooks = list(unit._forward_pre_hooks.values())
+            post_hooks = list(unit._forward_hooks.values())
+            assert pre_hooks[0] is fsdp2_mod._register_input_dataclasses
+            assert (
+                post_hooks.index(fsdp2_mod._register_output_dataclasses)
+                < len(post_hooks) - 1
+            )
+
+        # Verify pytree roundtrip sees every grad tensor at the point FSDP2 runs.
+        def check_pytree_complete(container):
+            expected = _collect_all_grad_tensor_ids(container)
+            flat, spec = tree_flatten(container)
+            actual = {id(t) for t in flat if torch.is_tensor(t) and t.requires_grad}
+            assert actual == expected, f"missed grad tensors: {expected - actual}"
+            tree_unflatten(flat, spec)
+
+        for unit in (custom, *custom.blocks):
+            unit.register_forward_pre_hook(
+                lambda mod, args, kwargs: check_pytree_complete((args, kwargs)),
+                prepend=False,
+                with_kwargs=True,
+            )
+            unit.register_forward_hook(
+                lambda mod, inp, out: check_pytree_complete(out),
+                prepend=False,
+            )
+
+        before = [p.full_tensor().detach().clone() for p in backend._trainable]
+        x = torch.randn(2, 3, 4, dtype=torch.bfloat16)
+        out = wrapped(x)
+        loss = out.numerator / out.denominator
+        backend.backward(loss, is_boundary=True)
+        norm_custom = backend.step()
+        after = [p.full_tensor().detach().clone() for p in backend._trainable]
+        custom_updated = sum(not torch.equal(a, b) for a, b in zip(before, after))
+
+        # 2. Real Eagle3 (single root ObjectiveResult) and MoE DSpark (LayerInputs + MoELayerOutput).
+        eagle_cfg = next(
+            c for c in configurations() if c.architecture == "Eagle3DraftModel"
+        )
+        moe_cfg = moe_model_config()
+        real_updated = {}
+        for tag, cfg in (("eagle3", eagle_cfg), ("dspark_moe", moe_cfg)):
+            torch.manual_seed(7)
+            draft = build_draft_model(cfg, dtype=torch.bfloat16)
+            if hasattr(draft, "vocabulary"):
+                from tests.test_modeling.test_canonical_eagle3 import install_mapping
+
+                install_mapping(draft)
+            for name in cfg.target_bindings:
+                draft.get_submodule(name).load_target_weight(
+                    torch.randn(cfg.vocab_size, cfg.hidden_size)
+                )
+            raw_batch = training_batch(cfg)
+            width = raw_batch["target_last_hidden_states"].shape[-1]
+            head = nn.Linear(width, cfg.vocab_size, bias=False)
+            frozen = [draft.get_submodule(n) for n in cfg.target_bindings] + [head]
+            rt = build_objective_model(draft, target_head=head, frozen_modules=frozen)
+            rt.train()
+            rt_backend = FSDP2TrainingBackend(
+                ParallelConfig(
+                    sharding_strategy="FULL_SHARD",
+                    fsdp_process_group=dist.group.WORLD,
+                ),
+                optimizer_spec=_opt_spec(lr=1e-2),
+                scheduler_spec=_sched_spec(),
+                max_grad_norm=1.0,
+                precision=_FSDP2_BF16,
+            )
+            blocks = program_spec(rt).partition.blocks
+            wrapped_rt = rt_backend.prepare_model(
+                rt,
+                optimizer_target=rt.draft_model,
+                frozen_modules=rt.frozen_modules,
+                blocks=blocks,
+            )
+            sharded_units = [rt] + [
+                m
+                for m in rt.modules()
+                if m is not rt and type(m).__name__ in set(blocks)
+            ]
+            for unit in sharded_units:
+                unit.register_forward_pre_hook(
+                    lambda mod, args, kwargs: check_pytree_complete((args, kwargs)),
+                    prepend=False,
+                    with_kwargs=True,
+                )
+                unit.register_forward_hook(
+                    lambda mod, inp, out: check_pytree_complete(out),
+                    prepend=False,
+                )
+            p_before = [p.full_tensor().detach().clone() for p in rt_backend._trainable]
+            res = wrapped_rt(raw_batch, step=0, total_steps=10)
+            step_loss = (
+                sum(c * (num / den.clamp_min(1)) for c, num, den in res.terms)
+                if res.terms
+                else res.loss
+            )
+            rt_backend.backward(step_loss, is_boundary=True)
+            rt_backend.step()
+            p_after = [p.full_tensor().detach().clone() for p in rt_backend._trainable]
+            real_updated[tag] = (
+                sum(not torch.equal(a, b) for a, b in zip(p_before, p_after)),
+                len(p_before),
+            )
+
+    return {
+        "initially_unregistered": initially_unregistered,
+        "non_grad_meta_untouched": _NonGradMeta not in SUPPORTED_NODES,
+        "grad_dataclasses_registered": all(
+            cls in SUPPORTED_NODES
+            for cls in (
+                _CustomBlockInput,
+                _CustomRouting,
+                _CustomBlockOutput,
+                _CustomRootOutput,
+                ObjectiveResult,
+                LayerInputs,
+                ExpertRouting,
+                MoELayerOutput,
+            )
+        ),
+        "norm_custom_finite": bool(torch.isfinite(norm_custom)),
+        "custom_updated": (custom_updated, len(before)),
+        "real_updated": real_updated,
+    }
+
+
+@unittest.skipUnless(_GLOO, "needs gloo")
+class FSDP2PytreeDataclassHookTest(unittest.TestCase):
+    def test_torch_2_12_plus_installs_no_pytree_compat_hooks(self):
+        import specforge.training.backends.fsdp2 as fsdp2_mod
+
+        if torch.__version__ < (2, 12):
+            self.skipTest("runs on PyTorch >= 2.12")
+        self.assertFalse(fsdp2_mod._NEEDS_PYTREE_DATACLASS_HOOKS)
+        with gloo_single_rank():
+            model = nn.Linear(4, 4, bias=False).to(torch.bfloat16)
+            backend = FSDP2TrainingBackend(
+                ParallelConfig(
+                    sharding_strategy="FULL_SHARD",
+                    fsdp_process_group=dist.group.WORLD,
+                ),
+                precision=_FSDP2_BF16,
+            )
+            backend.prepare_model(model)
+            self.assertNotIn(
+                fsdp2_mod._register_input_dataclasses,
+                model._forward_pre_hooks.values(),
+            )
+            self.assertNotIn(
+                fsdp2_mod._register_output_dataclasses,
+                model._forward_hooks.values(),
+            )
+
+    def test_pytree_compat_hooks_register_grad_dataclasses_automatically(self):
+        for report in spawn_gloo(_pytree_dataclass_compat_worker):
+            self.assertTrue(report["initially_unregistered"])
+            self.assertTrue(report["non_grad_meta_untouched"])
+            self.assertTrue(report["grad_dataclasses_registered"])
+            self.assertTrue(report["norm_custom_finite"])
+            self.assertEqual(report["custom_updated"][0], report["custom_updated"][1])
+            self.assertEqual(
+                report["real_updated"]["eagle3"][0],
+                report["real_updated"]["eagle3"][1],
+            )
+            self.assertEqual(
+                report["real_updated"]["dspark_moe"][0],
+                report["real_updated"]["dspark_moe"][1],
+            )
 
 
 if __name__ == "__main__":

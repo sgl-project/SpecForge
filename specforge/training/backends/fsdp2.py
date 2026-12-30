@@ -11,11 +11,13 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.utils._pytree import SUPPORTED_NODES
 
 from specforge.optimizer import FSDP2_OPTIMIZER_FORMAT_KEY, local_tensor
 from specforge.training.backend import (
@@ -38,6 +40,10 @@ _RESHARD_AFTER_FORWARD = {
     "SHARD_GRAD_OP": False,
     "NO_SHARD": False,
 }
+
+#: Before PyTorch 2.12 (pytorch/pytorch#174692), FSDP2 traversed forward inputs
+#: and outputs via pytree and missed grad tensors inside unregistered dataclasses.
+_NEEDS_PYTREE_DATACLASS_HOOKS = torch.__version__ < (2, 12)
 
 
 class FSDP2TrainingBackend(FSDPTrainingBackend):
@@ -248,8 +254,10 @@ class FSDP2TrainingBackend(FSDPTrainingBackend):
             if module is not model and type(module) in block_classes
         ]
         for module in reversed(block_modules):
-            fully_shard(module, reshard_after_forward=reshard, **common_options)
-        fully_shard(model, reshard_after_forward=False, **common_options)
+            _shard_unit(
+                module, fully_shard, reshard_after_forward=reshard, **common_options
+            )
+        _shard_unit(model, fully_shard, reshard_after_forward=False, **common_options)
         if self.parallel_config.sharding_strategy == "NO_SHARD":
             self._replica_group = mesh.get_group("replicate")
             _broadcast_replicas(model, self._replica_group)
@@ -664,6 +672,63 @@ def _broadcast_replicas(program: nn.Module, group) -> None:
     with torch.no_grad():
         for tensor in [*program.parameters(), *program.buffers()]:
             dist.broadcast(local_tensor(tensor), src=source, group=group)
+
+
+def _shard_unit(
+    module: nn.Module, shard_fn: Callable[..., Any], **options: Any
+) -> None:
+    """Shard one module and, on PyTorch < 2.12, expose boundary dataclasses to pytree."""
+    if not _NEEDS_PYTREE_DATACLASS_HOOKS:
+        shard_fn(module, **options)
+        return
+    # Attach the output hook before fully_shard so it runs after user hooks and
+    # immediately before FSDPState._post_forward; prepend the input hook after
+    # fully_shard so it runs immediately before FSDPState._pre_forward.
+    module.register_forward_hook(_register_output_dataclasses, prepend=False)
+    shard_fn(module, **options)
+    module.register_forward_pre_hook(
+        _register_input_dataclasses, prepend=True, with_kwargs=True
+    )
+
+
+def _register_input_dataclasses(
+    module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> None:
+    if torch.is_grad_enabled():
+        _register_grad_dataclasses((args, kwargs))
+
+
+def _register_output_dataclasses(module: nn.Module, inputs: Any, output: Any) -> None:
+    if torch.is_grad_enabled():
+        _register_grad_dataclasses(output)
+
+
+def _register_grad_dataclasses(value: Any) -> bool:
+    """Register any dataclass enclosing a grad-requiring tensor as a pytree node."""
+    if torch.is_tensor(value):
+        return bool(value.requires_grad)
+    if isinstance(value, dict):
+        has_grad = False
+        for item in value.values():
+            if _register_grad_dataclasses(item):
+                has_grad = True
+        return has_grad
+    if isinstance(value, (list, tuple)):
+        has_grad = False
+        for item in value:
+            if _register_grad_dataclasses(item):
+                has_grad = True
+        return has_grad
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        has_grad = False
+        for field in dataclasses.fields(value):
+            if field.init and _register_grad_dataclasses(getattr(value, field.name)):
+                has_grad = True
+        cls = type(value)
+        if has_grad and cls not in SUPPORTED_NODES:
+            torch.export.register_dataclass(cls)
+        return has_grad
+    return False
 
 
 __all__ = ["FSDP2TrainingBackend"]
