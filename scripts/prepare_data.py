@@ -12,7 +12,9 @@ import hashlib
 import json
 import os
 import random
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import sys
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +40,8 @@ SUPPORTED_DATASETS = (
     "nebius-llama31-8b-infinity-instruct",
 )
 UNSUPPORTED_VLM_DATASETS = frozenset({"sharegpt4v", "allava4v"})
-DEFAULT_OUTPUT_DIRECTORY = Path(__file__).resolve().parent.parent / "cache" / "dataset"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_OUTPUT_DIRECTORY = REPO_ROOT / "cache" / "dataset"
 SUPPORTED_DATA_PATH_SUFFIXES = {".json", ".jsonl"}
 OPC_SUBSETS = (
     "largescale_diverse_instruct",
@@ -53,6 +56,9 @@ ROLE_MAPPING = {
     "bing": "assistant",
     "bard": "assistant",
 }
+PASSTHROUGH_SHAREGPT_ROLES = frozenset(
+    {"system", "developer", "user", "assistant", "tool"}
+)
 
 ProcessedRow = tuple[dict[str, Any] | None, int]
 RowProcessor = Callable[[Mapping[str, Any], str | None], ProcessedRow]
@@ -160,23 +166,85 @@ def process_ultrachat_row(
     }, 0
 
 
+def _normalize_sharegpt_message(
+    message: Mapping[str, Any], *, preserve_extra: bool
+) -> dict[str, Any] | None:
+    has_sharegpt = "from" in message or "value" in message
+    has_openai = "role" in message or "content" in message
+    if has_sharegpt and has_openai:
+        raise ValueError(
+            "Message cannot mix ShareGPT ('from'/'value') and "
+            "OpenAI ('role'/'content') keys"
+        )
+    if not preserve_extra:
+        role = ROLE_MAPPING.get(message["from"])
+        if role is None:
+            return None
+        return {"role": role, "content": message["value"]}
+
+    if has_sharegpt:
+        raw_role = message.get("from")
+        role = ROLE_MAPPING.get(raw_role) or (
+            raw_role if raw_role in PASSTHROUGH_SHAREGPT_ROLES else None
+        )
+        if role is None:
+            raise ValueError(f"Unsupported ShareGPT role {raw_role!r}")
+        content = message.get("value")
+    elif has_openai:
+        raw_role = message.get("role")
+        if not isinstance(raw_role, str) or not raw_role:
+            raise ValueError("Conversation message must define a non-empty 'role'")
+        if raw_role in ("function_call", "observation"):
+            raise ValueError(f"Unsupported ShareGPT role {raw_role!r}")
+        role = ROLE_MAPPING.get(raw_role, raw_role)
+        content = message.get("content")
+    else:
+        raise ValueError(
+            "Conversation message must define ShareGPT ('from'/'value') or "
+            "OpenAI ('role'/'content') keys"
+        )
+    extra = {
+        k: v
+        for k, v in message.items()
+        if k not in ("from", "value", "role", "content")
+    }
+    return {"role": role, "content": content or "", **extra}
+
+
 def process_sharegpt_row(
-    row: Mapping[str, Any], dataset_name: str | None = None
+    row: Mapping[str, Any],
+    dataset_name: str | None = None,
+    *,
+    preserve_extra: bool = False,
 ) -> ProcessedRow:
     del dataset_name
     conversations = []
     skipped_count = 0
     for message in row["conversations"]:
-        role = ROLE_MAPPING.get(message["from"])
-        if role is None:
+        normalized = _normalize_sharegpt_message(message, preserve_extra=preserve_extra)
+        if normalized is None:
             skipped_count += 1
             continue
-        conversations.append({"role": role, "content": message["value"]})
+        conversations.append(normalized)
 
+    if not preserve_extra:
+        return {
+            "id": str(row["id"]),
+            "conversations": conversations,
+        }, skipped_count
+
+    raw_id = row.get("id")
+    row_id = (
+        str(raw_id)
+        if raw_id is not None and str(raw_id)
+        else _stable_id(json.dumps(conversations, ensure_ascii=False, sort_keys=True))
+    )
+    top_extra = {k: v for k, v in row.items() if k not in ("id", "conversations")}
     return {
-        "id": str(row["id"]),
+        "id": row_id,
+        **top_extra,
         "conversations": conversations,
-    }, skipped_count
+    }, 0
 
 
 def process_nebius_infinity_instruct(
@@ -347,13 +415,67 @@ def add_index(row: Mapping[str, Any], index: int) -> dict[str, Any]:
     return indexed
 
 
-def load_dataset_from_path(data_path: Path) -> Any:
+def _iter_local_records(
+    data_path: Path, *, max_records: int | None = None
+) -> Iterator[dict[str, Any]]:
+    try:
+        from specforge.data.jsonl import iter_json_records
+    except ModuleNotFoundError:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from specforge.data.jsonl import iter_json_records
+
+    for _, record in iter_json_records(data_path, max_records=max_records):
+        yield record
+
+
+class _JsonRecordStream:
+    """Re-iterable streaming view over a local JSON or JSONL file."""
+
+    def __init__(self, path: Path, *, max_records: int | None = None) -> None:
+        self._path = path
+        self._max_records = max_records
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        return _iter_local_records(self._path, max_records=self._max_records)
+
+
+def load_dataset_from_path(
+    data_path: Path, *, max_records: int | None = None
+) -> Iterable[dict[str, Any]]:
     suffix = data_path.suffix.lower()
     if suffix not in SUPPORTED_DATA_PATH_SUFFIXES:
         raise ValueError(
             f"Unsupported ShareGPT data file {data_path}; expected .json or .jsonl"
         )
-    return _load_hf_dataset("json", data_files=str(data_path), split="train")
+    return _JsonRecordStream(data_path, max_records=max_records)
+
+
+def _split_local_dataset(
+    records: Iterable[dict[str, Any]],
+    *,
+    test_size: float = 0.05,
+    seed: int = 42,
+) -> tuple[Iterator[dict[str, Any]], Iterator[dict[str, Any]]]:
+    test_indices: frozenset[int] | None = None
+
+    def resolve_test_indices() -> frozenset[int]:
+        nonlocal test_indices
+        if test_indices is None:
+            total = sum(1 for _ in records)
+            num_test = max(1, round(total * test_size)) if total > 1 else 0
+            order = list(range(total))
+            random.Random(seed).shuffle(order)
+            test_indices = frozenset(order[:num_test])
+        return test_indices
+
+    def iter_split(*, is_eval: bool) -> Iterator[dict[str, Any]]:
+        selected = resolve_test_indices()
+        for idx, row in enumerate(records):
+            if (idx in selected) is is_eval:
+                yield row
+
+    return iter_split(is_eval=False), iter_split(is_eval=True)
 
 
 def _train_split(*args: Any, **kwargs: Any) -> Any:
@@ -385,15 +507,18 @@ def load_dataset_preset(
             process_ultrachat_row,
         )
     if dataset_name == "sharegpt":
-        dataset = (
-            load_dataset_from_path(data_path)
-            if data_path is not None
-            else _load_hf_dataset(
+        if data_path is not None:
+            return (
+                load_dataset_from_path(data_path),
+                partial(process_sharegpt_row, preserve_extra=True),
+            )
+        return (
+            _load_hf_dataset(
                 "Aeala/ShareGPT_Vicuna_unfiltered",
                 split="train",
-            )
+            ),
+            process_sharegpt_row,
         )
-        return dataset, process_sharegpt_row
     if dataset_name == "eaglechat":
         return _train_split("zhaode/EagleChat"), _identity_row
     if dataset_name == "perfectblend":
@@ -603,15 +728,23 @@ def main(argv: Sequence[str] | None = None) -> None:
         opc_subset=args.opc_subset,
     )
 
-    if args.sample_size is not None and args.sample_size < len(dataset):
-        dataset = dataset.select(range(args.sample_size))
-        print(f"Processing {args.sample_size} samples from {args.dataset}.")
-
     eval_dataset = None
-    if args.split_eval:
-        split = dataset.train_test_split(test_size=0.05, seed=42)
-        dataset = split["train"]
-        eval_dataset = split["test"]
+    if args.data_path is not None:
+        if args.sample_size is not None:
+            print(f"Processing {args.sample_size} samples from {args.dataset}.")
+            dataset = load_dataset_from_path(
+                args.data_path, max_records=args.sample_size
+            )
+        if args.split_eval:
+            dataset, eval_dataset = _split_local_dataset(dataset)
+    else:
+        if args.sample_size is not None and args.sample_size < len(dataset):
+            dataset = dataset.select(range(args.sample_size))
+            print(f"Processing {args.sample_size} samples from {args.dataset}.")
+        if args.split_eval:
+            split = dataset.train_test_split(test_size=0.05, seed=42)
+            dataset = split["train"]
+            eval_dataset = split["test"]
 
     process_and_save_dataset(
         dataset,

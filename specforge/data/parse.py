@@ -357,18 +357,17 @@ class Parser(ABC):
         return cleaned
 
     def _normalize_message(self, message: dict) -> dict:
-        role = message.get("role", message.get("from", ""))
-        content = message.get("content") or message.get("value") or ""
-
-        if role in ("human", "user"):
-            role = "user"
-        elif role in ("gpt", "assistant"):
-            role = "assistant"
-
-        normalized = {**message, "role": role, "content": content}
-        normalized.pop("from", None)
-        normalized.pop("value", None)
-        return normalized
+        if "from" in message or "value" in message:
+            raise ValueError(
+                "ShareGPT 'from'/'value' message keys are not supported. "
+                "Convert the dataset to OpenAI 'role'/'content' format with "
+                "'python scripts/prepare_data.py --dataset sharegpt "
+                "--data-path <input.jsonl> --output-path <output_dir>'"
+            )
+        role = message.get("role")
+        if not isinstance(role, str) or not role:
+            raise ValueError("conversation message must define a non-empty 'role'")
+        return {**message, "content": message.get("content") or ""}
 
 
 class GeneralParser(Parser):
@@ -679,6 +678,7 @@ class HarmonyParser(Parser):
         if not preformatted:
             prompt_text = ""
             for j, message in enumerate(conversation):
+                message = self._normalize_message(message)
                 if j == 0 and (
                     message["role"] != "system"
                     and message["role"] != "assistant_reasoning_effort"

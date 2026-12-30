@@ -1,5 +1,7 @@
 import io
 import json
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -81,26 +83,209 @@ class TestPrepareData(unittest.TestCase):
                 ["--dataset", "sharegpt", "--data-path", "custom.csv"]
             )
 
-    def test_custom_json_and_jsonl_use_the_hugging_face_json_loader(self):
-        sentinel_dataset = object()
-        for suffix in (".json", ".jsonl"):
-            data_path = Path(f"custom{suffix}")
-            with (
-                self.subTest(suffix=suffix),
-                patch.object(
-                    prepare_data,
-                    "_load_hf_dataset",
-                    return_value=sentinel_dataset,
-                ) as load_dataset,
-            ):
-                dataset = prepare_data.load_dataset_from_path(data_path)
+    def test_custom_json_and_jsonl_stream_bom_and_preserve_fields(self):
+        raw_rows = [
+            {
+                "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                "reasoning_effort": "high",
+                "conversations": [
+                    {"from": "system", "value": "Be concise."},
+                    {"from": "human", "value": "Check weather."},
+                    {
+                        "from": "gpt",
+                        "value": [],
+                        "reasoning_content": "Calling lookup.",
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    {
+                        "from": "tool",
+                        "value": '{"temp": 22}',
+                        "tool_call_id": "c1",
+                        "name": "lookup",
+                    },
+                    {"from": "gpt", "value": "22C."},
+                ],
+            },
+            {
+                "id": "row-2",
+                "conversations": [
+                    {
+                        "from": "human",
+                        "value": [{"type": "text", "text": "structured"}],
+                    },
+                    {"from": "chatgpt", "value": "ok"},
+                ],
+            },
+        ]
+        layouts = (
+            ("array.json", json.dumps(raw_rows), "utf-8"),
+            ("bom_array.json", json.dumps(raw_rows), "utf-8-sig"),
+            ("lines.json", "".join(json.dumps(r) + "\n" for r in raw_rows), "utf-8"),
+            ("lines.jsonl", "".join(json.dumps(r) + "\n" for r in raw_rows), "utf-8"),
+            (
+                "bom_lines.jsonl",
+                "".join(json.dumps(r) + "\n" for r in raw_rows),
+                "utf-8-sig",
+            ),
+            ("array.jsonl", json.dumps(raw_rows), "utf-8"),
+        )
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for filename, text, encoding in layouts:
+                with self.subTest(filename=filename):
+                    src_path = root / filename
+                    out_dir = root / f"out_{filename.replace('.', '_')}"
+                    src_path.write_bytes(text.encode(encoding))
+                    prepare_data.main(
+                        [
+                            "--dataset",
+                            "sharegpt",
+                            "--data-path",
+                            str(src_path),
+                            "--output-path",
+                            str(out_dir),
+                            "--split-eval",
+                        ]
+                    )
+                    converted = [
+                        json.loads(line)
+                        for name in ("sharegpt_train.jsonl", "sharegpt_test.jsonl")
+                        for line in (out_dir / name)
+                        .read_text(encoding="utf-8")
+                        .splitlines()
+                    ]
+                    self.assertEqual(len(converted), 2)
+                    first, second = sorted(converted, key=lambda r: r["id"] == "row-2")
+                    self.assertTrue(first["id"])
+                    self.assertEqual(first["reasoning_effort"], "high")
+                    self.assertEqual(first["tools"][0]["function"]["name"], "lookup")
+                    self.assertEqual(
+                        [m["role"] for m in first["conversations"]],
+                        ["system", "user", "assistant", "tool", "assistant"],
+                    )
+                    self.assertEqual(first["conversations"][2]["content"], "")
+                    self.assertEqual(
+                        first["conversations"][2]["reasoning_content"],
+                        "Calling lookup.",
+                    )
+                    self.assertEqual(first["conversations"][3]["tool_call_id"], "c1")
+                    self.assertEqual(
+                        second["conversations"][0]["content"],
+                        [{"type": "text", "text": "structured"}],
+                    )
+                    self.assertEqual(second["conversations"][1]["role"], "assistant")
 
-                self.assertIs(sentinel_dataset, dataset)
-                load_dataset.assert_called_once_with(
-                    "json",
-                    data_files=str(data_path),
-                    split="train",
+            # Streaming --sample-size stops after N records without reading trailing lines.
+            capped_src = root / "capped.jsonl"
+            capped_out = root / "out_capped"
+            capped_src.write_text(
+                json.dumps(raw_rows[1]) + "\nNOT VALID JSON BEYOND SAMPLE CAP\n",
+                encoding="utf-8",
+            )
+            prepare_data.main(
+                [
+                    "--dataset",
+                    "sharegpt",
+                    "--data-path",
+                    str(capped_src),
+                    "--output-path",
+                    str(capped_out),
+                    "--sample-size",
+                    "1",
+                ]
+            )
+            capped_rows = [
+                json.loads(line)
+                for line in (capped_out / "sharegpt_train.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual([r["id"] for r in capped_rows], ["row-2"])
+
+            # Direct script execution works even without PYTHONPATH / editable install.
+            cli_out = root / "out_cli"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(Path(prepare_data.__file__).resolve()),
+                    "--dataset",
+                    "sharegpt",
+                    "--data-path",
+                    str(capped_src),
+                    "--output-path",
+                    str(cli_out),
+                    "--sample-size",
+                    "1",
+                ],
+                check=True,
+            )
+            self.assertTrue((cli_out / "sharegpt_train.jsonl").exists())
+
+            # load_dataset_from_path returns a re-iterable stream without mutating sys.path when installed.
+            before_sys_path = list(sys.path)
+            stream = prepare_data.load_dataset_from_path(capped_src, max_records=1)
+            self.assertEqual([r["id"] for r in stream], ["row-2"])
+            self.assertEqual([r["id"] for r in stream], ["row-2"])
+            self.assertEqual(sys.path, before_sys_path)
+
+        for unsupported in ("mystery", "function_call", "observation", None):
+            with self.subTest(unsupported=unsupported):
+                msg = (
+                    {"value": "hi"}
+                    if unsupported is None
+                    else {"from": unsupported, "value": "hi"}
                 )
+                with self.assertRaisesRegex(
+                    ValueError, f"Unsupported ShareGPT role {unsupported!r}"
+                ):
+                    prepare_data.process_sharegpt_row(
+                        {"conversations": [msg]}, preserve_extra=True
+                    )
+
+        semi_converted, _ = prepare_data.process_sharegpt_row(
+            {
+                "id": "semi-1",
+                "conversations": [
+                    {"role": "human", "content": "hi"},
+                    {"role": "gpt", "content": "hello"},
+                    {"role": "latest_reminder", "content": "note"},
+                ],
+            },
+            preserve_extra=True,
+        )
+        self.assertEqual(
+            [m["role"] for m in semi_converted["conversations"]],
+            ["user", "assistant", "latest_reminder"],
+        )
+        for bad_openai_role in ("function_call", "observation"):
+            with self.subTest(bad_openai_role=bad_openai_role):
+                with self.assertRaisesRegex(
+                    ValueError, f"Unsupported ShareGPT role {bad_openai_role!r}"
+                ):
+                    prepare_data.process_sharegpt_row(
+                        {"conversations": [{"role": bad_openai_role, "content": "{}"}]},
+                        preserve_extra=True,
+                    )
+
+        for mixed in (
+            {"from": "human", "content": "hello"},
+            {"role": "user", "value": "hello"},
+            {"from": "human", "role": "user", "value": "hello"},
+        ):
+            with self.subTest(mixed=mixed):
+                for preserve_extra in (False, True):
+                    with self.assertRaisesRegex(ValueError, "cannot mix ShareGPT"):
+                        prepare_data.process_sharegpt_row(
+                            {"id": "1", "conversations": [mixed]},
+                            preserve_extra=preserve_extra,
+                        )
 
     def test_sharegpt_conversion_normalizes_roles(self):
         row, skipped_count = prepare_data.process_sharegpt_row(

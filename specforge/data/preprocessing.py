@@ -158,8 +158,7 @@ def _reject_media_parts(conversation: Conversation) -> Conversation:
     """
     cleaned_messages: Optional[List[Dict[str, Any]]] = None
     for index, message in enumerate(conversation):
-        field = "content" if message.get("content") else "value"
-        content = message.get(field)
+        content = message.get("content")
         if not isinstance(content, list):
             if cleaned_messages is not None:
                 cleaned_messages.append(message)
@@ -188,7 +187,7 @@ def _reject_media_parts(conversation: Conversation) -> Conversation:
         if cleaned_parts is not None:
             if cleaned_messages is None:
                 cleaned_messages = list(conversation[:index])
-            cleaned_messages.append({**message, field: cleaned_parts})
+            cleaned_messages.append({**message, "content": cleaned_parts})
         elif cleaned_messages is not None:
             cleaned_messages.append(message)
     return conversation if cleaned_messages is None else cleaned_messages
@@ -239,7 +238,7 @@ def preprocess_conversations(
     **kwargs,
 ) -> Dict[str, List[torch.Tensor]]:
     """
-    Preprocess a batch of ShareGPT style conversations or pre-formatted text.
+    Preprocess a batch of OpenAI-format conversations or pre-formatted text.
 
     Args:
         tokenizer: The tokenizer to use for tokenization.
@@ -544,7 +543,7 @@ def build_eagle3_dataset_from_jsonl(
         cache_dir: Optional directory for persistent Arrow caching (requires ``cache_key``).
         cache_key: Optional deterministic cache key covering data fingerprint and options.
         is_preformatted: If True, reads ready-to-tokenize ``"text"`` strings rather than
-            ShareGPT ``"conversations"`` lists.
+            OpenAI-format ``"conversations"`` lists.
         train_only_last_turn: If True, supervises only the final assistant turn.
         minimum_valid_tokens: If set, drops samples with fewer trainable tokens.
         loss_mask_filter: Optional algorithm-owned predicate applied after truncation.
@@ -687,7 +686,7 @@ def build_eagle3_dataset(
                         Note that the chat_template still needs to be specified to determine
                         the assistant spans for loss mask generation.
                         If True, expects "text" column with ready-to-train text.
-                        If False, expects "conversations" column with ShareGPT format.
+                        If False, expects "conversations" column with OpenAI-format messages.
         train_only_last_turn: If True, only the last assistant turn contributes to the loss.
                              Useful for thinking models where history may not contain thoughts.
         minimum_valid_tokens: If set, drops samples with fewer trainable tokens.

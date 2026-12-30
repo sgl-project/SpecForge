@@ -747,7 +747,7 @@ with tempfile.TemporaryDirectory() as root:
                 "content": [text, {"type": "image_url", "image_url": {"url": "a.png"}}],
             },
             "untyped": {"role": "user", "content": [{"video": "a.mp4"}, text]},
-            "sharegpt": {"from": "human", "value": [{"type": "audio"}, text]},
+            "audio": {"role": "user", "content": [{"type": "audio"}, text]},
         }
         with tempfile.TemporaryDirectory() as root:
             for name, message in media_messages.items():
@@ -783,6 +783,77 @@ with tempfile.TemporaryDirectory() as root:
                         ) as ctx:
                             prepare()
                         self.assertIn("text-only", str(ctx.exception.__cause__))
+
+    def test_sharegpt_messages_fail_until_converted_by_prepare_data(self):
+        from scripts import prepare_data
+
+        tokenizer = _make_word_tokenizer()
+        sharegpt_row = {
+            "conversations": [
+                {"from": "system", "value": "hello"},
+                {"from": "human", "value": "hello"},
+                {"from": "gpt", "value": "ok done"},
+            ]
+        }
+        openai_row = {
+            "conversations": [
+                {"role": "system", "content": "hello"},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "ok done"},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as root:
+            raw_path = Path(root) / "sharegpt.jsonl"
+            expected_path = Path(root) / "openai.jsonl"
+            out_dir = Path(root) / "converted"
+            raw_path.write_text(json.dumps(sharegpt_row) + "\n", encoding="utf-8")
+            expected_path.write_text(json.dumps(openai_row) + "\n", encoding="utf-8")
+
+            def run_both(target: Path):
+                online = prepare_prompt_tasks(
+                    target,
+                    tokenizer,
+                    chat_template="qwen",
+                    max_length=64,
+                    is_preformatted=False,
+                    train_only_last_turn=False,
+                    cache_dir=None,
+                    cache_key=None,
+                    num_proc=1,
+                )
+                offline = build_eagle3_dataset_from_jsonl(
+                    target,
+                    tokenizer=tokenizer,
+                    chat_template="qwen",
+                    max_length=64,
+                    num_proc=1,
+                )
+                return list(online), offline
+
+            with self.assertRaises(datasets.exceptions.DatasetGenerationError) as ctx:
+                run_both(raw_path)
+            self.assertIsInstance(ctx.exception.__cause__, ValueError)
+            self.assertIn("scripts/prepare_data.py", str(ctx.exception.__cause__))
+
+            prepare_data.main(
+                [
+                    "--dataset",
+                    "sharegpt",
+                    "--data-path",
+                    str(raw_path),
+                    "--output-path",
+                    str(out_dir),
+                ]
+            )
+            converted_online, converted_offline = run_both(
+                out_dir / "sharegpt_train.jsonl"
+            )
+            expected_online, expected_offline = run_both(expected_path)
+            self.assertEqual(converted_online, expected_online)
+            self.assertEqual(
+                converted_offline[0]["input_ids"].tolist(),
+                expected_offline[0]["input_ids"].tolist(),
+            )
 
     def test_uncached_equal_length_rewrite_never_returns_stale_tokens_or_leaks_hf_cache(
         self,
