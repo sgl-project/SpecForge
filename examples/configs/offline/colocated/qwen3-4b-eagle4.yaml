@@ -22,7 +22,7 @@ draft: specforge/config/draft/presets/qwen3-4b-eagle4.yaml
 data:
   hidden_states_path: ./cache/hidden_states/qwen3-4b-eagle4
   max_length: 2048
-  chat_template: qwen
+  chat_template: qwen3-instruct
   cache_dir: ./cache
 training:
   num_epochs: 1

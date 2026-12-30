@@ -7,7 +7,7 @@ Start the capture service separately (see docs/sections/basic_usage/offline_capt
         --target-model-path Qwen/Qwen3-8B \
         --data-path ./cache/dataset/sharegpt_train.jsonl \
         --output-path ./cache/hidden_states/sharegpt_qwen3-8b \
-        --chat-template qwen --draft specforge/config/draft/presets/qwen3-8b-eagle3.yaml
+        --chat-template qwen3-instruct --draft specforge/config/draft/presets/qwen3-8b-eagle3.yaml
 
 Capture backends:
 - ``sglang`` (default): SGLang servers with ``specforge-sglang-capture`` and

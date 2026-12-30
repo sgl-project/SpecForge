@@ -14,7 +14,7 @@ initialization:
 data:
   train_data_path: ./cache/dataset/sharegpt_train.jsonl
   max_length: 4096
-  chat_template: qwen
+  chat_template: qwen3-instruct
   build_dataset_num_proc: 32
   cache_dir: cache
 
