@@ -26,3 +26,22 @@ def training_target_config(cfg):
     return read_target_config(
         cfg.model.target_model_path, cache_dir=cfg.model.cache_dir
     )
+
+
+def training_target_weights(cfg):
+    """Open target tensor metadata with configured embedding and LM-head keys."""
+    from specforge.checkpoint.target import TargetWeights
+    from specforge.config.schema import ModelConfig
+
+    return TargetWeights(
+        cfg.model.target_model_path,
+        cache_dir=cfg.model.cache_dir,
+        keys={
+            name: getattr(cfg.model, field)
+            for name, field in (
+                ("embed_tokens", "embedding_key"),
+                ("lm_head", "lm_head_key"),
+            )
+            if getattr(cfg.model, field) != ModelConfig.model_fields[field].default
+        },
+    )

@@ -55,6 +55,22 @@ logger = logging.getLogger(__name__)
 class Trainer:
     """Domain training lifecycle wrapping the runtime controller/core seam."""
 
+    @staticmethod
+    def build_backend(
+        runtime: TrainingRuntime, parallel: ParallelConfig, **options
+    ) -> FSDPTrainingBackend:
+        """The backend of the runtime a run chose, with that runtime's own options."""
+        if runtime.name == "fsdp":
+            backend_class = FSDPTrainingBackend
+        elif runtime.name == "fsdp2":
+            from specforge.training.backends.fsdp2 import FSDP2TrainingBackend
+
+            backend_class = FSDP2TrainingBackend
+            options["replica_check_interval"] = runtime.replica_check_interval
+        else:
+            raise ValueError(f"unknown training runtime {runtime.name!r}")
+        return backend_class(parallel, precision=runtime.precision, **options)
+
     def __init__(
         self,
         *,
@@ -593,24 +609,13 @@ class Trainer:
             sharding_strategy=fsdp_sharding,
             ddp_bucket_cap_mb=ddp_bucket_cap_mb,
         )
-        runtime_options: dict[str, object] = {}
-        if runtime.name == "fsdp":
-            backend_class = FSDPTrainingBackend
-        elif runtime.name == "fsdp2":
-            from specforge.training.backends.fsdp2 import FSDP2TrainingBackend
-
-            backend_class = FSDP2TrainingBackend
-            runtime_options["replica_check_interval"] = runtime.replica_check_interval
-        else:
-            raise ValueError(f"unknown training runtime {runtime.name!r}")
-        backend = backend_class(
+        backend = self.build_backend(
+            runtime,
             parallel,
-            precision=runtime.precision,
             optimizer_factory=optimizer_factory,
             optimizer_spec=optimizer_spec,
             scheduler_spec=scheduler_spec,
             max_grad_norm=max_grad_norm,
-            **runtime_options,
         )
         # FSDP-wrap the composite model and build the optimizer over the inner draft
         # AFTER wrapping; the runner MUST run forward through the wrapped module so
