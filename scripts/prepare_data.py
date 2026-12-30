@@ -297,7 +297,8 @@ def process_sciq_row(
         row["distractor2"],
         row["correct_answer"],
     ]
-    random.shuffle(answers)
+    # Seeded per row so reruns produce the same options and id.
+    random.Random(_stable_id(row["question"], *answers)).shuffle(answers)
     labels = ("a", "b", "c", "d")
     options = list(zip(labels, answers))
     correct_label = next(
