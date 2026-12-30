@@ -11,6 +11,9 @@ import torch
 import specforge.distributed as sf_dist
 from specforge.training.backend import FSDPTrainingBackend
 
+# Live multi-NPU test skips when < 2 NPUs are present; keep CUDA CI in parallel.
+CI_TIER = "parallel"
+
 
 class _Mesh:
     def __init__(self, name):
@@ -236,6 +239,114 @@ class NPUReductionTest(unittest.TestCase):
         values.to.assert_called_once_with(device)
         self.assertIs(reduced, values.to.return_value)
         self.assertIs(reduce.call_args.args[0], reduced)
+
+
+class NPUPinMemoryTest(unittest.TestCase):
+    def test_pin_memory_helpers_use_device_module_without_chip_branches(self):
+        import specforge.utils as sf_utils
+
+        accelerator = mock.Mock()
+        accelerator.is_available.return_value = True
+        accelerator.current_device.return_value = 2
+
+        with mock.patch.object(
+            sf_utils, "_device_module", return_value=accelerator
+        ) as get_mod:
+            self.assertTrue(sf_utils.supports_pin_memory("npu"))
+            self.assertTrue(sf_utils.supports_pin_memory("musa"))
+            self.assertFalse(sf_utils.supports_pin_memory("cpu"))
+            self.assertFalse(sf_utils.supports_pin_memory("tpu"))
+            self.assertEqual(sf_utils.resolve_pin_memory_device("npu"), ("npu", 2))
+            self.assertEqual(sf_utils.resolve_pin_memory_device(("npu", 5)), ("npu", 5))
+            sf_utils.bind_device_context(("npu", 5))
+
+        accelerator.set_device.assert_called_once_with(5)
+        self.assertIn(mock.call("npu"), get_mod.call_args_list)
+
+    @unittest.skipUnless(
+        hasattr(torch, "npu")
+        and torch.npu.is_available()
+        and torch.npu.device_count() >= 2,
+        "requires >= 2 Ascend NPUs",
+    )
+    def test_live_multi_npu_feature_dataloader_binds_non_zero_local_rank(self):
+        import threading
+
+        from specforge.runtime.data_plane.feature_dataloader import FeatureDataLoader
+        from specforge.runtime.data_plane.feature_store import LocalFeatureStore
+        from specforge.runtime.data_plane.sample_ref_queue import SampleRefQueue
+
+        previous_device = int(torch.npu.current_device())
+        target_rank = 1
+        torch.npu.set_device(target_rank)
+        try:
+            for mode in ("refs", "queue"):
+                for pin_device in (("npu", target_rank), None):
+                    with self.subTest(mode=mode, pin_memory_device=pin_device):
+                        observed_threads = []
+
+                        def record_worker_device(features):
+                            observed_threads.append(
+                                (
+                                    threading.current_thread().name,
+                                    int(torch.npu.current_device()),
+                                )
+                            )
+                            return features
+
+                        store = LocalFeatureStore("npu-pin")
+                        refs = [
+                            store.put(
+                                {
+                                    "hidden_state": torch.arange(8, dtype=torch.float32)
+                                    + index
+                                },
+                                sample_id=f"s{index}",
+                                metadata={"run_id": "run"},
+                            )
+                            for index in range(4)
+                        ]
+                        source = {"refs": refs}
+                        if mode == "queue":
+                            queue = SampleRefQueue()
+                            queue.put(refs)
+                            source = {"queue": queue}
+
+                        loader = FeatureDataLoader(
+                            store,
+                            **source,
+                            batch_size=2,
+                            num_workers=2,
+                            pin_memory=True,
+                            pin_memory_device=pin_device,
+                            per_sample_transform=record_worker_device,
+                        )
+                        try:
+                            batches = list(loader)
+                        finally:
+                            loader.close()
+
+                        self.assertEqual(len(batches), 2)
+                        self.assertEqual(len(observed_threads), 4)
+                        self.assertTrue(
+                            all(
+                                name.startswith(("feature-loader", "loader-fetch"))
+                                and dev == target_rank
+                                for name, dev in observed_threads
+                            ),
+                            f"expected worker threads bound to npu:{target_rank}, got {observed_threads}",
+                        )
+                        for batch in batches:
+                            host_tensor = batch.tensors["hidden_state"]
+                            self.assertEqual(host_tensor.device.type, "cpu")
+                            self.assertTrue(host_tensor.is_pinned())
+                            npu_tensor = host_tensor.to(
+                                f"npu:{target_rank}", non_blocking=True
+                            )
+                            self.assertEqual(npu_tensor.device.index, target_rank)
+                            self.assertTrue(torch.equal(npu_tensor.cpu(), host_tensor))
+        finally:
+            torch.npu.set_device(previous_device)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,13 @@ import torch
 from specforge.runtime.contracts import SampleRef, TrainBatch
 from specforge.runtime.data_plane.feature_store import FeatureStore
 from specforge.runtime.data_plane.sample_ref_queue import SampleRefQueue
+from specforge.utils import (
+    _PIN_MEMORY_DEVICE_TYPES,
+    _parse_device_spec,
+    bind_device_context,
+    resolve_pin_memory_device,
+    validate_pin_memory_device,
+)
 
 PerSampleTransform = Callable[[Dict[str, torch.Tensor]], Dict[str, torch.Tensor]]
 CollateFn = Callable[[List[Dict[str, torch.Tensor]]], Dict[str, Any]]
@@ -159,6 +166,9 @@ class FeatureDataLoader:
         gc_interval_s: Optional[float] = 15.0,
         num_workers: int = 0,
         pin_memory: bool = False,
+        pin_memory_device: Optional[
+            "torch.device | str | tuple[str, Optional[int]]"
+        ] = None,
     ) -> None:
         if (queue is None) == (refs is None):
             raise ValueError(
@@ -189,6 +199,26 @@ class FeatureDataLoader:
             raise ValueError("num_workers must be >= 0")
         self.num_workers = int(num_workers)
         self.pin_memory = bool(pin_memory)
+        if pin_memory_device is not None:
+            pin_device_type, pin_device_index = _parse_device_spec(pin_memory_device)
+            if pin_device_type == "cpu":
+                raise ValueError("pin_memory_device cannot be 'cpu'")
+            if pin_device_type not in _PIN_MEMORY_DEVICE_TYPES:
+                raise ValueError(
+                    f"unsupported pin_memory_device {pin_memory_device!r}: "
+                    f"device type {pin_device_type!r} does not support host memory "
+                    f"pinning (supported: {sorted(_PIN_MEMORY_DEVICE_TYPES)})"
+                )
+            if pin_device_index is not None and pin_device_index < 0:
+                raise ValueError(
+                    f"pin_memory_device index must be >= 0, got {pin_device_index}"
+                )
+            self.pin_memory_device: Optional[tuple[str, Optional[int]]] = (
+                pin_device_type,
+                pin_device_index,
+            )
+        else:
+            self.pin_memory_device = None
         self._seek_batches = 0
         # Remote stores defer a physical free while the get() read-lease is live
         # (Mooncake remove -> -706): release() parks it and gc() must retry.
@@ -362,13 +392,38 @@ class FeatureDataLoader:
         if cleanup_errors:
             raise RuntimeError(f"{reason}; cleanup errors={cleanup_errors}")
 
+    def _resolve_worker_device(self) -> Optional[tuple[str, int]]:
+        if self.pin_memory_device is not None:
+            return validate_pin_memory_device(self.pin_memory_device)
+        loader_device_type, loader_device_index = _parse_device_spec(self.device)
+        if loader_device_type != "cpu":
+            return resolve_pin_memory_device((loader_device_type, loader_device_index))
+        if not self.pin_memory:
+            return None
+        return resolve_pin_memory_device(None)
+
+    @staticmethod
+    def _worker_initializer_for(
+        worker_device: Optional[tuple[str, int]],
+    ) -> tuple[Optional[Callable[..., None]], tuple[Any, ...]]:
+        if worker_device is None:
+            return None, ()
+        return bind_device_context, (worker_device,)
+
     def __iter__(self) -> Iterator[TrainBatch]:
         if self._refs is not None:
-            yield from self._iter_refs()
+            worker_device = self._resolve_worker_device()
+            yield from self._iter_refs(worker_device)
         else:
-            yield from self._iter_queue()
+            with self._lifecycle_lock:
+                if self._queue_closed:
+                    return
+            worker_device = self._resolve_worker_device()
+            yield from self._iter_queue(worker_device)
 
-    def _iter_refs(self) -> Iterator[TrainBatch]:
+    def _iter_refs(
+        self, worker_device: Optional[tuple[str, int]] = None
+    ) -> Iterator[TrainBatch]:
         # Acking (the durable marker) is the trainer's job here, not the loader's.
         skip, self._seek_batches = self._seek_batches, 0
         chunks = []
@@ -378,23 +433,33 @@ class FeatureDataLoader:
                 break
             chunks.append(chunk)
         if self.num_workers > 0:
-            yield from self._iter_refs_prefetch(chunks)
+            yield from self._iter_refs_prefetch(chunks, worker_device)
             return
+        if (
+            self.pin_memory
+            and self.pin_memory_device is not None
+            and worker_device is not None
+        ):
+            bind_device_context(worker_device)
         for chunk in chunks:
             yield self._make_batch(chunk)
 
     def _iter_refs_prefetch(
-        self, chunks: List[List[SampleRef]]
+        self,
+        chunks: List[List[SampleRef]],
+        worker_device: Optional[tuple[str, int]] = None,
     ) -> Iterator[TrainBatch]:
         """Materialize fixed offline batches concurrently while preserving order."""
         from collections import deque
-        from concurrent.futures import ThreadPoolExecutor
 
         chunk_iter = iter(chunks)
         pending = deque()
-        with ThreadPoolExecutor(
+        initializer, initargs = self._worker_initializer_for(worker_device)
+        with futures.ThreadPoolExecutor(
             max_workers=self.num_workers,
             thread_name_prefix="feature-loader",
+            initializer=initializer,
+            initargs=initargs,
         ) as executor:
             for _ in range(self.num_workers):
                 try:
@@ -434,14 +499,22 @@ class FeatureDataLoader:
             )
         self._seek_batches = skip
 
-    def _iter_queue(self) -> Iterator[TrainBatch]:
+    def _iter_queue(
+        self, worker_device: Optional[tuple[str, int]] = None
+    ) -> Iterator[TrainBatch]:
         with self._lifecycle_lock:
             if self._queue_closed:
                 return
         depth = self.num_workers or int(os.environ.get("LOADER_PREFETCH", "0"))
         if depth > 0:
-            yield from self._iter_queue_prefetch(depth)
+            yield from self._iter_queue_prefetch(depth, worker_device)
             return
+        if (
+            self.pin_memory
+            and self.pin_memory_device is not None
+            and worker_device is not None
+        ):
+            bind_device_context(worker_device)
         while True:
             wait_started = time.perf_counter()
             refs = self.queue.get(self.batch_size, timeout_s=0.0)
@@ -462,7 +535,9 @@ class FeatureDataLoader:
             if self.ack:
                 self.queue.ack(refs)
 
-    def _iter_queue_prefetch(self, depth: int) -> Iterator[TrainBatch]:
+    def _iter_queue_prefetch(
+        self, depth: int, worker_device: Optional[tuple[str, int]] = None
+    ) -> Iterator[TrainBatch]:
         state = _QueuePrefetchState(depth)
         eos = object()
 
@@ -531,6 +606,7 @@ class FeatureDataLoader:
             daemon=True,
         )
         state.thread = worker
+        initializer, initargs = self._worker_initializer_for(worker_device)
         active = False
         try:
             with self._lifecycle_lock:
@@ -541,7 +617,10 @@ class FeatureDataLoader:
                         "FeatureDataLoader already has an active iterator"
                     )
                 state.pool = futures.ThreadPoolExecutor(
-                    max_workers=depth, thread_name_prefix="loader-fetch"
+                    max_workers=depth,
+                    thread_name_prefix="loader-fetch",
+                    initializer=initializer,
+                    initargs=initargs,
                 )
                 self._prefetch_state = state
                 active = True

@@ -139,10 +139,145 @@ def padding(tensor, left=True):
 
 
 _ACCELERATOR_DEVICE_TYPES = frozenset({"cuda", "npu", "xpu", "musa"})
+# Accelerators whose host allocator supports Tensor.pin_memory() and per-thread
+# set_device() context binding (excludes CPU and plugin backends like TPU).
+_PIN_MEMORY_DEVICE_TYPES = _ACCELERATOR_DEVICE_TYPES
 _EXTERNAL_DEVICE_MODULES = {
     "npu": "torch_npu",
     "musa": "torch_musa",
 }
+_EXTERNAL_DEVICE_PACKAGES = {
+    "npu": ("torch_npu", "torch-npu"),
+    "musa": ("torch_musa", "torch_musa"),
+}
+
+
+def _device_module(device_type: str):
+    """Return the active accelerator module, importing external backends lazily."""
+    external = _EXTERNAL_DEVICE_PACKAGES.get(device_type)
+    if external is not None and not hasattr(torch, device_type):
+        module_name, package_label = external
+        try:
+            importlib.import_module(module_name)
+        except ImportError as exc:
+            raise RuntimeError(
+                f"SPECFORGE_DEVICE={device_type} requires a compatible {package_label} package"
+            ) from exc
+    module = getattr(torch, device_type, None)
+    if module is None:
+        raise RuntimeError(
+            f"PyTorch does not expose the requested {device_type!r} device module"
+        )
+    return module
+
+
+def _parse_device_spec(
+    device: "torch.device | str | tuple[str, int | None]",
+) -> tuple[str, int | None]:
+    if isinstance(device, tuple):
+        if len(device) != 2:
+            raise ValueError(
+                f"device tuple must be (device_type, index), got {device!r}"
+            )
+        device_type, index = device
+        return str(device_type), (None if index is None else int(index))
+    if isinstance(device, torch.device) or (
+        hasattr(device, "type") and hasattr(device, "index")
+    ):
+        return str(device.type), (None if device.index is None else int(device.index))
+    if isinstance(device, str):
+        device_type, sep, raw_index = device.strip().partition(":")
+        if not device_type:
+            raise ValueError(f"invalid device specification {device!r}")
+        if not sep:
+            return device_type, None
+        try:
+            return device_type, int(raw_index)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid device index in specification {device!r}"
+            ) from exc
+    raise TypeError(f"unsupported device specification {device!r}")
+
+
+def supports_pin_memory(device_type: str) -> bool:
+    """Return True when ``device_type`` supports host pinning and its runtime is live."""
+    if device_type not in _PIN_MEMORY_DEVICE_TYPES:
+        return False
+    try:
+        module = _device_module(device_type)
+    except RuntimeError:
+        return False
+    is_available = getattr(module, "is_available", None)
+    return bool(callable(is_available) and is_available())
+
+
+def validate_pin_memory_device(
+    device: "torch.device | str | tuple[str, int | None]",
+) -> tuple[str, int]:
+    """Validate an explicit ``pin_memory_device`` and return ``(device_type, index)``."""
+    device_type, index = _parse_device_spec(device)
+    if device_type == "cpu":
+        raise ValueError("pin_memory_device cannot be 'cpu'")
+    if device_type not in _PIN_MEMORY_DEVICE_TYPES:
+        raise ValueError(
+            f"unsupported pin_memory_device {device!r}: device type "
+            f"{device_type!r} does not support host memory pinning "
+            f"(supported: {sorted(_PIN_MEMORY_DEVICE_TYPES)})"
+        )
+    if index is not None and index < 0:
+        raise ValueError(f"pin_memory_device index must be >= 0, got {index}")
+    module = _device_module(device_type)
+    is_available = getattr(module, "is_available", None)
+    if not (callable(is_available) and is_available()):
+        raise RuntimeError(
+            f"pin_memory_device {device!r} requested {device_type!r}, "
+            "but its accelerator runtime is not available"
+        )
+    device_count_fn = getattr(module, "device_count", None)
+    if callable(device_count_fn):
+        raw_count = device_count_fn()
+        if isinstance(raw_count, int):
+            if raw_count <= 0:
+                raise RuntimeError(
+                    f"pin_memory_device {device!r} requested {device_type!r}, "
+                    "but no devices are visible"
+                )
+            if index is not None and index >= raw_count:
+                raise ValueError(
+                    f"pin_memory_device index {index} is outside the "
+                    f"{raw_count} visible {device_type} devices"
+                )
+    if index is None:
+        index = int(module.current_device())
+    return (device_type, index)
+
+
+def resolve_pin_memory_device(
+    device: "torch.device | str | tuple[str, int | None] | None" = None,
+) -> tuple[str, int] | None:
+    """Resolve the ``(device_type, local_rank)`` context for host-pinning workers."""
+    if device is None:
+        device_type = get_device_type()
+        index = None
+    else:
+        device_type, index = _parse_device_spec(device)
+    if not supports_pin_memory(device_type):
+        return None
+    if index is None:
+        index = int(_device_module(device_type).current_device())
+    return (device_type, index)
+
+
+def bind_device_context(
+    device: "torch.device | str | tuple[str, int | None]",
+) -> None:
+    """Bind the current thread's active accelerator context via ``set_device``."""
+    device_type, index = _parse_device_spec(device)
+    if device_type == "cpu":
+        return
+    module = _device_module(device_type)
+    module.set_device(0 if index is None else index)
 
 
 def _maybe_import_external_device(device_type: str) -> None:

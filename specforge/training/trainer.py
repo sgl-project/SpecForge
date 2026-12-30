@@ -45,6 +45,7 @@ from specforge.training.contracts import (
 )
 from specforge.training.controller import TrainerController
 from specforge.training.runner import DataParallelRunner
+from specforge.utils import supports_pin_memory
 
 if TYPE_CHECKING:
     from specforge.distributed import Topology
@@ -138,6 +139,9 @@ class Trainer:
             resolved_device = consumer_device() if callable(consumer_device) else None
             if isinstance(resolved_device, torch.device):
                 loader_device = resolved_device
+        pin_memory = dataloader_num_workers > 0 and supports_pin_memory(
+            topology.device_type
+        )
         loader = FeatureDataLoader(
             store,
             **ref_source,
@@ -151,7 +155,10 @@ class Trainer:
             num_workers=dataloader_num_workers,
             # Pin in the existing loader workers so Domino's non-blocking H2D
             # copies do not add pinning work to the training thread.
-            pin_memory=dataloader_num_workers > 0 and torch.cuda.is_available(),
+            pin_memory=pin_memory,
+            pin_memory_device=(
+                (topology.device_type, topology.local_rank) if pin_memory else None
+            ),
         )
         if refs_for_epoch is not None:
             expected_refs = len(ref_source["refs"])
