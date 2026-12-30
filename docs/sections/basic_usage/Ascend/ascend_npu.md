@@ -76,21 +76,19 @@ To override it, set `training.attention_backend` in the recipe or on the command
 | `ascend` | Runs native FlashAttention on the prefix and draft blocks, then merges the results with AscendC. |
 | `sdpa` | Skips AscendC. The dense mask can use substantial memory for long contexts. |
 
-`ascend` supports DFlash, DFlash 2 and GQA-based DSpark with BF16 or FP16,
-zero attention dropout,
-1–64 query heads, equal Q/K/V head widths of 64 or 128, and blocks of 1–128
-tokens. The KV head count must divide the query head count. Each sample can
-have up to 65,536 draft query slots (anchors × block size, including padding).
-The padded output must fit 32-bit indexing.
+For DFlash, DFlash 2 and GQA-based DSpark, `auto` accounts for the device
+and attention shape. It can select `sdpa` for small workloads even when
+`ascend` supports the shape.
 
-`auto` normally requires 32–64 query heads and at least 4,096 draft slots.
-The minimum drops to 2,048 slots for 32 heads, 16-token blocks and at least
-1,024 context tokens.
+<details>
+<summary>Requirements for forcing <code>ascend</code></summary>
 
-For GLM-5.2 and DeepSeek-V4-Flash DSpark on A3, set
-`training.attention_backend=auto`. With dense 7-token blocks, the minimum
-is 256 anchors for 1,024–4,096 context tokens and 384 for 4,097–16,384.
-Other context lengths use the usual threshold.
+- BF16 or FP16, zero attention dropout and equal Q/K/V head dimensions of 64 or 128.
+- 1–64 query heads, divisible by the number of KV heads.
+- 1–128 tokens per block and at most 65,536 draft slots per sample, including padding.
+- The padded output must fit 32-bit indexing.
+
+</details>
 
 Source the CANN environment on each node. On first use, CANN's `bisheng`
 compiler builds the merge kernel for the detected NPU. The cache defaults to
