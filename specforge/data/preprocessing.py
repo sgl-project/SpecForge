@@ -728,7 +728,10 @@ def build_eagle3_dataset_from_jsonl(
             raise TypeError("is_pretokenized must be a bool or None")
         pretokenized = is_pretokenized
 
-    if not pretokenized:
+    if pretokenized:
+        if media_support is not None:
+            raise ValueError("pre-tokenized prompts cannot carry media references")
+    else:
         _resolve_dataset_template(
             tokenizer,
             chat_template,

@@ -370,6 +370,12 @@ class Parser(ABC):
             A list of tensors: [input_ids, loss_mask]
         """
 
+    def trim_conversation(self, conversation: "Conversation") -> List[dict]:
+        """Return the normalized message prefix that ``render`` formats."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not build one rendered string"
+        )
+
     def render_with_boundaries(
         self,
         conversation: "Conversation",

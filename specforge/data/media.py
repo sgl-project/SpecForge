@@ -10,7 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from numbers import Integral
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .parse import Parser
 
 #: Content-part keys, and ``type`` values, that carry media.
 _KIND_BY_PART_KEY = {
@@ -23,6 +27,8 @@ _KIND_BY_PART_KEY = {
     "video": "video",
     "video_url": "video",
 }
+_REPLY_ROLES = ("assistant", "gpt")
+_SYSTEM_ROLES = ("system", "developer")
 _REF_PREFIXES = ("/", "file://", "http://", "https://")
 #: Inline base64 would put media bytes on the control plane.
 _MAX_REF_CHARS = 4096
@@ -62,6 +68,16 @@ class MediaSupport:
 
     kinds: tuple[str, ...]
     placeholder_ids: tuple[tuple[str, int], ...]
+
+    def __post_init__(self) -> None:
+        if len(set(self.kinds)) != len(self.kinds):
+            raise ValueError(f"kinds repeats a media kind: {self.kinds!r}")
+        ids = [token_id for _, token_id in self.placeholder_ids]
+        if len(set(ids)) != len(ids):
+            raise ValueError(
+                "placeholder_ids must map each media kind to a distinct "
+                f"token ID, got {self.placeholder_ids!r}"
+            )
 
     @property
     def kind_by_placeholder_id(self) -> dict[int, str]:
@@ -119,10 +135,15 @@ def take_media(
     messages: list[dict[str, Any]] = []
     media: list[tuple[str, str]] = []
     for index, message in enumerate(conversation):
-        content = message.get("content") or message.get("value")
+        content = (
+            message["content"]
+            if message.get("content") is not None
+            else message.get("value")
+        )
         if not isinstance(content, list):
             messages.append(dict(message))
             continue
+        role = message.get("role") or message.get("from")
         parts = []
         for part in content:
             key = _find_media_key(part) if isinstance(part, Mapping) else None
@@ -142,10 +163,22 @@ def take_media(
                     "media. Enable the kind with data.media_kinds, or remove rows "
                     f"with it from the dataset. Content part: {str(part)[:100]}"
                 )
+            if role in _REPLY_ROLES:
+                raise ValueError(
+                    f"message {index} is an assistant reply and contains {key!r} "
+                    "content; media is supported in prompts only"
+                )
+            if role in _SYSTEM_ROLES:
+                raise ValueError(
+                    f"message {index} is a system message and contains {key!r} "
+                    "content; system messages cannot contain media"
+                )
             ref = read_media_ref(part, key, where=f"message {index} {kind}")
             media.append((kind, ref))
             parts.append({"type": kind})
-        messages.append({**message, "content": parts})
+        rewritten = {k: v for k, v in message.items() if k != "value"}
+        rewritten["content"] = parts
+        messages.append(rewritten)
     return messages, media
 
 
@@ -180,10 +213,47 @@ def bind_media(
     return slots
 
 
-def _build_qwen3_vl_rules(tokenizer: Any) -> dict[str, ExpansionRule]:
+_QWEN3_VL_SPECIAL_TOKENS = (
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+)
+
+
+def _require_special_token_ids(
+    tokenizer: Any, tokens: Sequence[str], *, model_type: str
+) -> list[int]:
+    ids = tokenizer.convert_tokens_to_ids(list(tokens))
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    missing = [
+        token
+        for token, token_id in zip(tokens, ids, strict=True)
+        if token_id is None
+        or isinstance(token_id, bool)
+        or not isinstance(token_id, Integral)
+        or token_id < 0
+        or (unk_id is not None and token_id == unk_id)
+        or tokenizer.encode(token, add_special_tokens=False) != [int(token_id)]
+    ]
+    if missing:
+        raise ValueError(
+            f"tokenizer is missing special media tokens {missing} required by "
+            f"target model_type {model_type!r}"
+        )
+    resolved = [int(token_id) for token_id in ids]
+    if len(set(resolved)) != len(resolved):
+        raise ValueError(
+            f"tokenizer maps special media tokens {list(tokens)} to duplicate "
+            f"IDs {resolved} for target model_type {model_type!r}"
+        )
+    return resolved
+
+
+def _build_qwen3_vl_rules(tokenizer: Any, model_type: str) -> dict[str, ExpansionRule]:
     """Qwen3-VL and Qwen3.5 write a timestamp before each group of video frames."""
-    image, video, start, end = tokenizer.convert_tokens_to_ids(
-        ["<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"]
+    image, video, start, end = _require_special_token_ids(
+        tokenizer, _QWEN3_VL_SPECIAL_TOKENS, model_type=model_type
     )
     timestamp_ids = sorted(
         {
@@ -210,7 +280,9 @@ def _build_qwen3_vl_rules(tokenizer: Any) -> dict[str, ExpansionRule]:
     }
 
 
-_RULE_BUILDER_BY_MODEL_TYPE: Mapping[str, Callable[[Any], dict[str, ExpansionRule]]] = {
+_RULE_BUILDER_BY_MODEL_TYPE: Mapping[
+    str, Callable[[Any, str], dict[str, ExpansionRule]]
+] = {
     "qwen3_vl": _build_qwen3_vl_rules,
     "qwen3_vl_moe": _build_qwen3_vl_rules,
     "qwen3_5": _build_qwen3_vl_rules,
@@ -228,7 +300,7 @@ def resolve_media_support(
             f"no media expansion rules for target model_type {model_type!r}; "
             f"supported: {sorted(_RULE_BUILDER_BY_MODEL_TYPE)}"
         )
-    rules = build_rules(tokenizer)
+    rules = build_rules(tokenizer, model_type)
     unsupported = sorted(set(kinds) - set(rules))
     if unsupported:
         raise ValueError(
@@ -244,13 +316,16 @@ def resolve_media_support(
     return support, {kind: rules[kind] for kind in kinds}
 
 
-def check_media_rendering(parser: Any, support: MediaSupport) -> None:
+def check_media_rendering(parser: Parser, support: MediaSupport) -> None:
     """Fail unless the chat template renders media and assistant turns.
 
     Some official templates build only an inference prompt and drop assistant
     turns. Every row would then be filtered out as unsupervised.
     """
     media = [(kind, f"/probe/{kind}") for kind in support.kinds]
+    reply: dict[str, Any] = {"role": "assistant", "content": "A probe."}
+    if parser.chat_template.enable_thinking:
+        reply["reasoning_content"] = "A probe."
     conversation = [
         {
             "role": "user",
@@ -259,7 +334,7 @@ def check_media_rendering(parser: Any, support: MediaSupport) -> None:
                 {"type": "text", "text": "What is this?"},
             ],
         },
-        {"role": "assistant", "content": "A probe."},
+        reply,
     ]
     try:
         text = parser.render(conversation)
