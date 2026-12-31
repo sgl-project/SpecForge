@@ -68,7 +68,7 @@ python scripts/prepare_hidden_states.py \
   --draft specforge/config/draft/presets/qwen3-8b-dflash.yaml \
   --data-path ./cache/dataset/sharegpt_train.jsonl \
   --output-path ./cache/hidden_states/qwen3-8b-dflash-sharegpt \
-  --chat-template qwen --max-length 3072 --batch-size 32
+  --chat-template qwen3-instruct --max-length 3072 --batch-size 32
 ```
 
 Add `--compress` for `.ckpt.gz`. The output retains the existing
@@ -133,7 +133,7 @@ python scripts/prepare_hidden_states.py --capture-backend vllm \
   --draft specforge/config/draft/presets/qwen3-4b-dflash.yaml \
   --data-path ./cache/dataset/sharegpt_train.jsonl \
   --output-path ./cache/hidden_states/qwen3-4b-dflash-sharegpt \
-  --chat-template qwen --max-length 3072 --batch-size 32
+  --chat-template qwen3-instruct --max-length 3072 --batch-size 32
 ```
 
 - `--served-model-name` must match `--target-model-path`. The client checks

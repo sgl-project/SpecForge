@@ -9,6 +9,8 @@ not select model code.
 draft: specforge/config/draft/presets/qwen3-8b-dflash.yaml
 model:
   target_model_path: Qwen/Qwen3-8B
+data:
+  chat_template: qwen3-instruct
 training:
   objective_options:
     num_anchors: 512

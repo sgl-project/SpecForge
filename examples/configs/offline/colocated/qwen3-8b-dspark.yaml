@@ -9,7 +9,7 @@ draft: specforge/config/draft/presets/qwen3-8b-dspark.yaml
 data:
   hidden_states_path: ./cache/hidden_states/qwen3-8b-dspark-sharegpt
   max_length: 3072
-  chat_template: qwen
+  chat_template: qwen3-instruct
   cache_dir: ./cache
 
 training:

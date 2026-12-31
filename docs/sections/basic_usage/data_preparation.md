@@ -228,6 +228,19 @@ You should prepare the dataset in JSONL format (one JSON object per line). A min
 }
 ```
 
+#### Qwen3 non-thinking conversations
+
+For plain answers with hybrid Qwen3 models such as Qwen3-4B and Qwen3-8B,
+use `data.chat_template: qwen3-instruct`. The tokenizer can insert an empty
+`<think>\n\n</think>\n\n` before the answer. This template keeps those tokens
+in the context, excludes them from the loss, and leaves the system prompt
+empty when the conversation omits it. For reasoning traces, see
+`qwen3-thinking`.
+
+For offline training, pass `--chat-template qwen3-instruct` during capture.
+When changing templates, regenerate the features in a fresh output directory
+because the saved features already include the loss masks.
+
 #### Multi-turn reasoning, tool calling, and per-row controls (e.g., Qwen4)
 
 In addition to `conversations`, each JSONL row may include optional top-level columns:
@@ -380,7 +393,7 @@ python scripts/prepare_hidden_states.py \
     --draft specforge/config/draft/presets/qwen3-8b-dflash.yaml \
     --data-path ./cache/dataset/sharegpt_train.jsonl \
     --output-path ./cache/hidden_states/qwen3-8b-dflash-sharegpt \
-    --chat-template qwen \
+    --chat-template qwen3-instruct \
     --max-length 3072 \
     --batch-size 32
 ```

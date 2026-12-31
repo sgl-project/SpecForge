@@ -102,7 +102,7 @@ model:
 data:
   train_data_path: ./cache/dataset/sharegpt_train.jsonl
   max_length: 4096
-  chat_template: qwen
+  chat_template: qwen3-instruct
   cache_dir: ./cache
 
 training:
