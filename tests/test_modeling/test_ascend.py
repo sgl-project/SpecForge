@@ -331,19 +331,37 @@ class TestAscendAttention(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "device error"):
                 prepare("auto", layout)
 
-            native.side_effect = None
-            native.return_value = ("native", layout.active_queries)
-            with patch.object(sdpa, "prepare", wraps=sdpa.prepare) as dense:
-                op, mask, _ = prepare("auto", layout)
-                dense.assert_not_called()
-                q = torch.randn(2, 8, 64, 64)
-                k = torch.randn(2, 8, 135, 64)
-                opts = dict(scale=0.125, dropout_p=0.0, training=True, return_lse=False)
-                for _ in range(2):
-                    y, _ = op.attend(q, k, k, mask=mask, **opts)
-                dense.assert_called_once()
-            ref, _ = sdpa.attend(q, k, k, mask=prepare("sdpa", layout)[1], **opts)
-            torch.testing.assert_close(y, ref)
+    def test_auto_unsupported_dtype_falls_back_to_sdpa(self):
+        from specforge.modeling.draft.layers.attention import backends
+
+        layout = layout_for(16, 71, "cpu")
+        ascend = resolve_attention_backend("ascend")
+        sdpa = resolve_attention_backend("sdpa")
+        q = torch.randn(2, 8, 64, 64, dtype=torch.float32)
+        k = torch.randn(2, 8, 135, 64, dtype=torch.float32)
+        opts = dict(scale=0.125, dropout_p=0.0, training=True, return_lse=False)
+        ref, _ = sdpa.attend(q, k, k, mask=prepare("sdpa", layout)[1], **opts)
+        with (
+            patch.object(backends, "auto_backend_for_device", return_value="auto"),
+            patch.object(backends, "_supported_device", return_value=True),
+            patch.object(backends, "_use_ascendc", return_value=True),
+            patch.object(backends, "toolchain_error", return_value=None),
+            patch.object(
+                ascend, "prepare", return_value=("native", layout.active_queries)
+            ),
+            patch.object(sdpa, "prepare", wraps=sdpa.prepare) as dense_mask,
+            patch.object(ascend, "attend") as native,
+            patch.object(sdpa, "attend", wraps=sdpa.attend) as dense,
+        ):
+            op, mask, _ = prepare("auto", layout)
+            self.assertIs(mask[0], ascend)
+            dense_mask.assert_not_called()
+            for _ in range(2):
+                y, _ = op.attend(q, k, k, mask=mask, **opts)
+                torch.testing.assert_close(y, ref)
+            native.assert_not_called()
+            dense_mask.assert_called_once()
+            self.assertEqual(dense.call_count, 2)
 
     @unittest.skipUnless(
         hasattr(torch, "npu") and torch.npu.is_available(), "Ascend required"

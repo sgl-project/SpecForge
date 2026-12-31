@@ -622,7 +622,7 @@
    "loss_chunk": 256
   },
   "online/disaggregated/external/qwen3.5-4b-dflash2-npu.yaml": {
-   "attention_backend": "sdpa",
+   "attention_backend": "auto",
    "dataloader_workers": 8,
    "fused_conv": true,
    "fused_loss": true,
