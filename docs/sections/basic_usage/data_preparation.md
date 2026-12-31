@@ -88,6 +88,8 @@ python scripts/regenerate_train_data.py \
     --output-file-path ./cache/dataset/sharegpt_train_regen.jsonl
 ```
 
+For an output file named `train.jsonl`, the script writes `train_error.jsonl`, `train_skipped.jsonl`, and `train_checkpoint.sqlite3` in the same directory. Use `--resume` with the same input order, generation settings, and output filename to reuse pending results. A fresh run overwrites these outputs and clears the checkpoint.
+
 For reasoning models, add `--reasoning save` to store `reasoning_content` in the regenerated dataset (forwarding `chat_template_kwargs={"enable_thinking": true, "thinking": true}`). To use a reasoning model with thinking disabled, add `--reasoning disable`, which forwards `chat_template_kwargs={"enable_thinking": false, "thinking": false}` to the SGLang server and does not save `reasoning_content`.
 
 ### Multi-turn structured reasoning
