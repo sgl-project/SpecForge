@@ -161,17 +161,6 @@ TEMPLATE_REGISTRY.register(
 )
 
 TEMPLATE_REGISTRY.register(
-    name="gpt-oss-naive",
-    template=ChatTemplate(
-        assistant_header="<|start|>assistant<|channel|>analysis<|message|>",
-        user_header="<|start|>user<|message|>",
-        system_prompt=None,
-        end_of_turn_token="<|end|>",
-    ),
-)
-
-
-TEMPLATE_REGISTRY.register(
     name="gpt-oss",
     template=ChatTemplate(
         assistant_header=None,  # the headers are not applicable to openai-harmony's channel tags
@@ -182,16 +171,17 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
-# DeepSeek-R1-Distill renders every assistant turn as
-# '<｜Assistant｜>' + answer + '<｜end▁of▁sentence｜>'; the end-of-sentence token
-# closes each supervised span, as it does for DeepSeek-V3.
+# DeepSeek-R1-Distill prefills '<｜Assistant｜><think>\n' as its generation
+# prompt while stripping reasoning from earlier history turns.
 TEMPLATE_REGISTRY.register(
     name="deepseek-r1-distill",
     template=ChatTemplate(
-        assistant_header="<｜Assistant｜>",
+        assistant_header="<｜Assistant｜><think>\n",
         user_header="<｜User｜>",
         end_of_turn_token="<｜end▁of▁sentence｜>",
         system_prompt=None,
+        parser_type="thinking",
+        assistant_pattern_type="deepseek_r1_distill",
     ),
 )
 
@@ -235,10 +225,11 @@ TEMPLATE_REGISTRY.register(
     name="kimi-k2-thinking",
     template=ChatTemplate(
         assistant_header="<|im_assistant|>assistant<|im_middle|>",
-        user_header="<|im_start|>user\n",
-        system_prompt="You are a helpful assistant.",
+        user_header="<|im_user|>user<|im_middle|>",
+        system_prompt=None,
         end_of_turn_token="<|im_end|>",
         parser_type="thinking",
+        assistant_pattern_type="kimi_k2_thinking",
         enable_thinking=True,
     ),
 )
@@ -247,8 +238,8 @@ TEMPLATE_REGISTRY.register(
     name="kimi-k2-instruct",
     template=ChatTemplate(
         assistant_header="<|im_assistant|>assistant<|im_middle|>",
-        user_header="<|im_start|>user\n",
-        system_prompt="You are a helpful assistant.",
+        user_header="<|im_user|>user<|im_middle|>",
+        system_prompt=None,
         end_of_turn_token="<|im_end|>",
     ),
 )
@@ -297,6 +288,7 @@ TEMPLATE_REGISTRY.register(
         user_header="<｜User｜>",
         system_prompt="You are a helpful assistant.",
         end_of_turn_token="<｜end▁of▁sentence｜>",
+        assistant_pattern_type="deepseek_v3",
     ),
 )
 
@@ -358,14 +350,29 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+# DeepSeek-V3.2 ships no Jinja chat_template and encodes conversations with
+# encoding_dsv32.py, emitting '</think>' (chat / history) or '<think>' (active
+# thinking) as part of the prompt transition.
 TEMPLATE_REGISTRY.register(
     name="deepseek-v32",
     template=ChatTemplate(
-        assistant_header="<｜Assistant｜>",
+        assistant_header="<｜Assistant｜></think>",
         user_header="<｜User｜>",
-        system_prompt="",
+        system_prompt=None,
         end_of_turn_token="<｜end▁of▁sentence｜>",
-        parser_type="thinking",
+        parser_type="deepseek-v32",
+        enable_thinking=False,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
+    name="deepseek-v32-thinking",
+    template=ChatTemplate(
+        assistant_header="<｜Assistant｜><think>",
+        user_header="<｜User｜>",
+        system_prompt=None,
+        end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="deepseek-v32",
         enable_thinking=True,
     ),
 )
@@ -495,6 +502,19 @@ TEMPLATE_REGISTRY.register(
         end_of_turn_token="<|im_end|>\n",
         parser_type="thinking",
         enable_thinking=True,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
+    name="qwen3.5-non-thinking",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n",
+        user_header="<|im_start|>user\n",
+        system_prompt="",
+        end_of_turn_token="<|im_end|>\n",
+        parser_type="thinking",
+        enable_thinking=False,
+        ignore_token=["<think>\n\n</think>\n\n"],
     ),
 )
 
