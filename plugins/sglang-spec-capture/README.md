@@ -200,6 +200,66 @@ Servers with this support report `spec_capture_expand_mask: true` in
 to accept `text`. Send each media prompt in its own request: SGLang fails a
 whole batch when it cannot load one input or the prompt exceeds the context.
 
+## SGLang-Omni
+
+The plugin also captures from single-rank (`tp_size=1`), decoder-only speech
+recognition pipelines of [SGLang-Omni](https://github.com/sgl-project/sglang-omni),
+without changes to it. Install the plugin into SGLang-Omni's environment and
+start the server through it:
+
+```bash
+python -m specforge_sglang_capture.omni_server --layer-ids 2,8,14,20,25 \
+  serve --model-path Qwen/Qwen3-ASR-1.7B --port 30000 --mps off
+```
+
+Arguments after the capture options go to `sgl-omni`. The normal API remains
+available, though the server runs eager without a draft, prefix cache, CUDA
+graphs or `torch.compile` and captures full aux hidden states on every forward.
+`GET /model_info` reports `spec_capture_reply_mask: true` for the stage. Set the
+same `MOONCAKE_*` variables as for an SGLang capture server. When
+`--admin-api-key` or `SGLANG_OMNI_ADMIN_KEY` is configured, `POST /spec_capture`
+requires the same `Authorization: Bearer <key>` header as `/model_info`.
+
+`POST /spec_capture` captures one clip:
+
+```json
+{
+  "audio": "/data/clip.wav",
+  "language": "English",
+  "prompt": "SpecForge, DFlash",
+  "reply": "Hello.",
+  "spec_capture": {
+    "store_id": "...", "sample_id": "...", "gen": 1, "replace": false,
+    "features": {"aux": "hidden_states"},
+    "reply_mask": {
+      "max_length": 2048, "min_loss_tokens": 2, "min_anchor": 0, "anchor_span": 2,
+      "features": {"input_ids": "input_ids", "loss_mask": "loss_mask"}
+    }
+  }
+}
+```
+
+- `language` and `prompt` mean the same as in `/v1/audio/transcriptions`. The
+  pipeline builds the prompt from them, so capture and serving use the same one.
+- Without `reply`, the server transcribes the clip greedily first and captures
+  those exact tokens (skipping clips whose greedy transcription hits
+  `max_new_tokens`). An explicit `reply` must be the exact continuation after
+  the pipeline's prompt (for example, `Qwen3-ASR` puts
+  `language English<asr_text>` in the prompt when `language` is set and
+  generates it in the reply when `language` is omitted), followed by the end
+  token.
+- The loss mask covers the reply only. The result has the same fields as for a
+  [media prompt](#media-prompts), including `skipped`.
+- Clips longer than the pipeline's `max_audio_clip_s` are skipped, because the
+  server would split them.
+
+This works for single-rank decoder-only pipelines whose stage is built by
+SGLang-Omni's `AsrEngineBuilder` and takes only audio (`Whisper` and other
+encoder-decoder pipelines are rejected at startup). Qwen3-ASR-1.7B,
+Fun-ASR-Nano-2512 and ARK-ASR-3B were checked. It relies on SGLang-Omni's
+internals and was tested with commit `cb19f90`. The server refuses to start when
+a method it needs is missing.
+
 ## Prefix reuse
 
 For a fixed text target with unchunked prefill,
