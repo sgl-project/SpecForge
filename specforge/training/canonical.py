@@ -389,6 +389,10 @@ def resolve_run(cfg, *, target_config=None):
         supports_trim_loss_positions=True,
         supports_compact_teacher=vocab,
         supports_liger_kernel=True,
+        # native MTP states depend on the embeddings of the whole prefix
+        supports_media=(
+            requirements.supports_media and draft.spec_config.mtp_conditioning is None
+        ),
     )
     spec = AlgorithmSpec(
         name=family,
@@ -767,6 +771,7 @@ def build_bundle(cfg, algorithm, topology):
         sequence_parallel=sequence_parallel,
         anchor_sampling=cfg.training.anchor_sampling,
         anchor_seed=cfg.training.seed,
+        has_media=bool(cfg.data.media_kinds),
     )
     options = objective_record(runtime.objective_name, asdict(runtime.objective))
     if runtime.statistics is not None:

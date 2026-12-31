@@ -1521,6 +1521,8 @@ def build_disagg_online_producer(
                             try:
                                 refs = future.result()
                             except Exception as exc:
+                                if getattr(exc, "fatal_run_error", False):
+                                    raise
                                 # The worker already failed this call's leases
                                 # retryable. Other active calls keep draining.
                                 failures += 1

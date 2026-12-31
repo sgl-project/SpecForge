@@ -120,6 +120,51 @@ def _validate_algorithm_capabilities(
         )
 
 
+def _validate_media(
+    cfg: Config,
+    algorithm: AlgorithmRegistration,
+    mode: FeatureMode,
+) -> None:
+    if not cfg.data.media_kinds:
+        return
+    if mode is not FeatureMode.STREAMING:
+        raise ValueError("data.media_kinds applies to online capture only")
+    if not algorithm.spec.capabilities.supports_media:
+        raise ValueError(
+            f"algorithm {algorithm.name!r} with this draft config does not support "
+            "data.media_kinds: the draft, or its spec_config.mtp conditioning, "
+            "depends on embeddings of the whole prompt, and media placeholders have "
+            "none"
+        )
+    if cfg.training.max_steps is None and cfg.training.total_steps is None:
+        raise ValueError(
+            "data.media_kinds requires training.max_steps or training.total_steps; "
+            "prompts can be skipped after their media expands, so the number of "
+            "prompts does not determine the schedule"
+        )
+    streaming = algorithm.providers.server_streaming_for(cfg.model.input_modality)
+    if streaming.build_input_adapter is not None:
+        raise ValueError(
+            f"algorithm {algorithm.name!r} uses a custom ServerInputAdapter, "
+            "which is incompatible with data.media_kinds"
+        )
+    disaggregated = cfg.deployment.disaggregated
+    if disaggregated:
+        if disaggregated.server_capture_prefix_cache is True:
+            raise ValueError(
+                "deployment.disaggregated.server_capture_prefix_cache=true is "
+                "incompatible with data.media_kinds"
+            )
+        if disaggregated.managed_local is not None and any(
+            (server.prefix_cache_bytes or 0) > 0
+            for server in disaggregated.managed_local.capture_servers
+        ):
+            raise ValueError(
+                "capture_servers[].prefix_cache_bytes > 0 is incompatible with "
+                "data.media_kinds"
+            )
+
+
 def _validate_training_topology(
     cfg: Config,
     mode: FeatureMode,
@@ -195,6 +240,7 @@ def validate_resolved_run(
     mode = _feature_mode(cfg)
     _validate_feature_provider(cfg, algorithm, mode)
     _validate_algorithm_capabilities(cfg, algorithm, mode)
+    _validate_media(cfg, algorithm, mode)
     _validate_training_topology(cfg, mode)
     _validate_vocab_mapping(cfg, algorithm, mode)
 

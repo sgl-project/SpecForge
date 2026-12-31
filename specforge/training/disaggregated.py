@@ -22,6 +22,7 @@ import os
 import time
 import uuid
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence
 
 from specforge.algorithms.registry import AlgorithmRegistration
@@ -677,6 +678,7 @@ def _build_online(
     topology: Optional[Topology],
     build_model_bundle: Callable,
     prepare_prompts: Callable,
+    resolve_media: Optional[Callable] = None,
     optimizer_factory: Optional[Callable] = None,
     training_runtime: Callable,
     logger: Callable,
@@ -740,13 +742,34 @@ def _build_online(
                 input_adapter=input_adapter,
             )
             draft_config = resolve_draft_config(cfg)
+            media_options = None
             if input_adapter is None:
-                prompts = prepare_prompts(
-                    cfg,
-                    input_tools,
-                    draft_config=draft_config,
-                )
+                if cfg.data.media_kinds:
+                    if resolve_media is None:
+                        raise ValueError(
+                            "data.media_kinds requires a media resolver from assembly"
+                        )
+                    media_support, media_options = resolve_media(
+                        cfg, draft_config, input_tools
+                    )
+                    prompts = prepare_prompts(
+                        cfg,
+                        input_tools,
+                        draft_config=draft_config,
+                        media_support=media_support,
+                    )
+                else:
+                    prompts = prepare_prompts(
+                        cfg,
+                        input_tools,
+                        draft_config=draft_config,
+                    )
             else:
+                if cfg.data.media_kinds:
+                    raise ValueError(
+                        f"algorithm {algorithm.name!r} uses a custom ServerInputAdapter, "
+                        "which is incompatible with data.media_kinds"
+                    )
                 prompts = input_adapter.prepare_prompts(
                     cfg,
                     input_tools,
@@ -780,6 +803,21 @@ def _build_online(
             )
             deployment = cfg.deployment.disaggregated
             server_urls = _server_urls(cfg)
+            make_adapter = SGLangServerCaptureAdapter
+            if media_options is not None:
+                from specforge.inference.adapters.media_capture import (
+                    MediaProcessingConsistency,
+                    MediaServerCaptureAdapter,
+                )
+
+                consistency = (
+                    MediaProcessingConsistency() if len(server_urls) > 1 else None
+                )
+                make_adapter = partial(
+                    MediaServerCaptureAdapter,
+                    media=media_options,
+                    media_processing=consistency,
+                )
             prompt_seed = _online_prompt_seed(cfg)
             prefix_mode = (
                 deployment.server_capture_prefix_cache if deployment else "auto"
@@ -799,7 +837,11 @@ def _build_online(
             effective_prefix_mode: bool | str = prefix_mode
             prefix_auto_plans = [None] * len(server_urls)
             if prefix_mode == "auto":
-                if input_adapter is not None or layout.mtp_hidden_feature is not None:
+                if (
+                    input_adapter is not None
+                    or media_options is not None
+                    or layout.mtp_hidden_feature is not None
+                ):
                     effective_prefix_mode = False
                 else:
                     from specforge.inference.prefix_cache import (
@@ -820,7 +862,7 @@ def _build_online(
                         for endpoint in range(len(server_urls))
                     ]
             adapters = [
-                SGLangServerCaptureAdapter(
+                make_adapter(
                     url,
                     store,
                     run_id=cfg.run_id,
@@ -873,6 +915,7 @@ def _build_online(
                     cfg.runtime.feature_store_max_resident_bytes
                 ),
                 peer_wait_timeout_s=peer_wait_timeout_s,
+                max_skipped_fraction=cfg.data.max_skipped_fraction,
             )
 
             def produce() -> int:
@@ -1029,6 +1072,7 @@ def build_disaggregated_run(
     topology: Optional[Topology],
     build_model_bundle: Callable,
     prepare_prompts: Callable,
+    resolve_media: Optional[Callable] = None,
     optimizer_factory: Optional[Callable] = None,
     training_runtime: Callable,
     logger: Callable,
@@ -1064,6 +1108,7 @@ def build_disaggregated_run(
             topology=topology,
             build_model_bundle=build_model_bundle,
             prepare_prompts=prepare_prompts,
+            resolve_media=resolve_media,
             optimizer_factory=optimizer_factory,
             training_runtime=training_runtime,
             logger=logger,

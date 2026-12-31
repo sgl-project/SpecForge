@@ -802,7 +802,8 @@ def _managed_local_services(
             argv.extend(("--download-dir", cfg.model.cache_dir))
         argv.extend(
             [
-                "--skip-tokenizer-init",
+                # prompts with media are sent as text
+                *(() if cfg.data.media_kinds else ("--skip-tokenizer-init",)),
                 "--tp-size",
                 str(server.tp_size),
                 "--chunked-prefill-size",

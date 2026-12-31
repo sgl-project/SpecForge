@@ -498,6 +498,17 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+# Qwen3-VL Instruct models render plain assistant turns without a default system prompt.
+TEMPLATE_REGISTRY.register(
+    name="qwen3-vl",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n",
+        user_header="<|im_start|>user\n",
+        system_prompt=None,
+        end_of_turn_token="<|im_end|>\n",
+    ),
+)
+
 # Qwen4 uses Qwen4Tokenizer's Python Qwen4ChatEncoder rather than a Jinja
 # template. Every assistant turn renders as
 #   '<|im_start|>assistant\n<think>' + reasoning + '</think>' + content + tool_calls + '<|im_end|>\n'

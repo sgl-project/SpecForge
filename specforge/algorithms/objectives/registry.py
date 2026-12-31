@@ -70,6 +70,9 @@ class TrainingRequirements:
     #: CUDA/ROCm trainer with a silu/swish draft. Only set where that
     #: combination was validated.
     liger_by_default: bool = False
+    #: Whether supervised predictions never depend on prompt embeddings at media
+    #: placeholders. ``spec_config.mtp`` turns this off for a single draft.
+    supports_media: bool = False
     #: Whether evaluation runs the objective's diagnostics, for an objective
     #: whose evaluation reports them.
     evaluation_diagnostics: bool = False
@@ -403,6 +406,7 @@ def build_objective_model(
     sequence_parallel: Optional[SequenceParallelGroups] = None,
     anchor_sampling="device",
     anchor_seed=None,
+    has_media: bool = False,
 ):
     """Compose a draft model with its objective and selected loss execution.
 
@@ -450,6 +454,15 @@ def build_objective_model(
     entry = replace(entry, inputs=resolved.required_inputs(draft_model.config.draft))
     # Before anything below changes the supplied draft (freezing).
     validate_anchor_sampling(name, entry.training, anchor_sampling, anchor_seed)
+    if type(has_media) is not bool:
+        raise TypeError("has_media must be a bool")
+    if has_media and (
+        not entry.training.supports_media
+        or draft_model.config.draft.spec_config.mtp_conditioning is not None
+    ):
+        raise ValueError(
+            f"objective {name!r} with this draft config does not support prompts with media"
+        )
     if (
         attention_backend is not None
         and attention_backend not in entry.training.attention_backends
@@ -553,6 +566,7 @@ def build_objective_model(
         sequence_parallel=sequence_parallel,
         anchor_sampling=anchor_sampling,
         anchor_seed=anchor_seed,
+        has_media=has_media,
         statistics=MoEBalancer.from_settings(
             draft_model,
             resolved.statistics_settings,
