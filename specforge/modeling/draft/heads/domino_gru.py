@@ -1,6 +1,7 @@
 """GRU correction over aligned token prefixes and decoder suffix states."""
 
 import math
+from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -25,13 +26,18 @@ class _PrefixGRU(nn.GRU):
 
 
 def _run_gru(gru: nn.GRU, inputs: Tensor, *, device_type: str) -> Tensor:
-    if device_type == "npu" and inputs.dtype in (torch.bfloat16, torch.float16):
-        # Ascend's fused DynamicGRUV2 forward has no FP32 engine and its FP16
-        # backward hits a tiling bug for several (lead-batch, seq) shapes
-        # (DynamicGRUV2Grad Autotiling failed). A manual single-layer GRU loop is
-        # numerically identical, avoids the fused kernel entirely, and works for
-        # every shape. The GRU here is single-layer (num_layers=1) and the bias
-        # may be absent.
+    if device_type != "npu":
+        return gru(inputs)[0]
+
+    # Ascend's DynamicGRUV2 has no FP32 forward engine and its FP16 backward
+    # can fail autotiling. Run the single-layer GRU explicitly for all NPU
+    # inputs, including FP32 embeddings, and keep autocast from rounding the
+    # input and recurrent projections back to lower precision.
+    with (
+        nullcontext()
+        if inputs.is_meta
+        else torch.autocast(device_type=inputs.device.type, enabled=False)
+    ):
         w_ih = gru.weight_ih_l0.to(torch.float32)
         w_hh = gru.weight_hh_l0.to(torch.float32)
         b_ih = gru.bias_ih_l0.to(torch.float32) if gru.bias else None
@@ -55,8 +61,7 @@ def _run_gru(gru: nn.GRU, inputs: Tensor, *, device_type: str) -> Tensor:
             h = (1.0 - z) * n + z * h
             outs.append(h)
         output = torch.stack(outs, dim=1)
-        return output.to(dtype=inputs.dtype)
-    return gru(inputs)[0]
+    return output.to(dtype=inputs.dtype)
 
 
 def _correction_logits(
