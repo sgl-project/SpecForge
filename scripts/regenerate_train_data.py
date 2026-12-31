@@ -52,12 +52,7 @@ import random
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import (
-    FIRST_COMPLETED,
-    Future,
-    ThreadPoolExecutor,
-    wait,
-)
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,10 +69,7 @@ else:
     _OPENAI_IMPORT_ERROR = None
 
 try:
-    from scripts.conversation_validation import (
-        has_think_marker,
-        validate_conversation,
-    )
+    from scripts.conversation_validation import has_think_marker, validate_conversation
 except ModuleNotFoundError:
     from conversation_validation import has_think_marker, validate_conversation
 
