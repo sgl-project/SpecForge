@@ -10,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 from specforge.inference.adapters.server_capture import (
     ServerCaptureFailure,
     ServerCaptureSchema,
+    ServerCaptureSkipped,
     SGLangServerCaptureAdapter,
     detect_server_capture,
 )
@@ -208,7 +209,11 @@ class OfflineCaptureClient:
                     reason="offline-finished",
                 )
             refs = adapter.produce_refs(tasks, capture=self.contract)
-            failures = [r for r in refs if isinstance(r, ServerCaptureFailure)]
+            failures = [
+                r
+                for r in refs
+                if isinstance(r, (ServerCaptureFailure, ServerCaptureSkipped))
+            ]
             if failures:
                 raise RuntimeError(f"offline server capture failed: {failures}")
             rows = []
@@ -225,6 +230,8 @@ class OfflineCaptureClient:
             self.store.discard_external_attempts()
             self.store.drain_pending_removals()
         finally:
+            for adapter in self.adapters:
+                adapter.close()
             self.store.close()
             self._closed = True
 

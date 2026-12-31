@@ -128,14 +128,9 @@ class _MediaServer(_StubCaptureServer):
             ),
         )
         spec = plugin.request_spec(req)
-        try:
-            spec = plugin.resolve_expand_mask(req, spec)
-        except plugin.ExpandMaskError as exc:
-            result = {**plugin.error_result(spec, str(exc)), "retryable": False}
-            return {"meta_info": {"spec_capture": [result]}}
-        except plugin.IneligibleSampleError as exc:
-            result = {"sample_id": spec["sample_id"], "skipped": str(exc)}
-            return {"meta_info": {"spec_capture": [result]}}
+        spec, failure = plugin._resolve_capture_spec(req, spec)
+        if failure is not None:
+            return {"meta_info": {"spec_capture": [failure]}}
         with self._lock:
             [row] = super().__call__(
                 url,
@@ -412,6 +407,249 @@ class TestSkippedPrompts(unittest.TestCase):
 
     def test_a_few_skips_do_not_stop_a_run(self):
         self.assertEqual(self._drive(["/huge.png"] * 20 + ["/a.png"] * 60), 60)
+
+    def test_small_run_below_warmup_sample_still_fails_when_mostly_skipped(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "50 of 50 captured prompts were skipped"
+        ):
+            self._drive(["/missing.png"] * 50)
+        with self.assertRaisesRegex(
+            RuntimeError, "30 of 40 captured prompts were skipped"
+        ):
+            self._drive(["/huge.png"] * 30 + ["/a.png"] * 10)
+
+    def test_mixed_run_stops_when_media_prompts_fail_despite_text_majority(self):
+        for text_count, media_count in ((60, 40), (200, 80)):
+            with self.subTest(text=text_count, media=media_count):
+                adapter, _, store = _make_adapter(
+                    {"/missing.png": _HTTPError(400, "no such file")}
+                )
+                directory = tempfile.TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                channel = StreamingRefChannel(
+                    os.path.join(directory.name, "refs.jsonl")
+                )
+                channel.publish_consumer_quantum(1)
+                prompts = [
+                    {"task_id": f"t{i}", "payload": _text_task("").payload}
+                    for i in range(text_count)
+                ] + [
+                    {
+                        "task_id": f"m{i}",
+                        "payload": _media_task("", "/missing.png").payload,
+                    }
+                    for i in range(media_count)
+                ]
+                _, drive = build_disagg_online_producer(
+                    algorithm=builtin_algorithm_registry().resolve("dflash"),
+                    feature_source=adapter,
+                    prompts=prompts,
+                    feature_store=store,
+                    channel=channel,
+                    run_id="run0",
+                    target_hidden_size=HIDDEN,
+                    aux_hidden_state_layer_ids=AUX_LAYERS,
+                    sleep=lambda _seconds: time.sleep(0.001),
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError, "captured media prompts were skipped.*no such file"
+                ):
+                    drive()
+
+    def test_mixed_run_allows_occasional_media_skips_when_media_count_is_small(self):
+        adapter, _, store = _make_adapter({"/a.png": 2, "/huge.png": 50})
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        channel = StreamingRefChannel(os.path.join(directory.name, "refs.jsonl"))
+        channel.publish_consumer_quantum(1)
+        prompts = [
+            {"task_id": f"t{i}", "payload": _text_task("").payload} for i in range(80)
+        ] + [
+            {"task_id": "m_ok", "payload": _media_task("", "/a.png").payload},
+            {"task_id": "m_big1", "payload": _media_task("", "/huge.png").payload},
+            {"task_id": "m_big2", "payload": _media_task("", "/huge.png").payload},
+        ]
+        _, drive = build_disagg_online_producer(
+            algorithm=builtin_algorithm_registry().resolve("dflash"),
+            feature_source=adapter,
+            prompts=prompts,
+            feature_store=store,
+            channel=channel,
+            run_id="run0",
+            target_hidden_size=HIDDEN,
+            aux_hidden_state_layer_ids=AUX_LAYERS,
+            sleep=lambda _seconds: time.sleep(0.001),
+        )
+        self.assertEqual(drive(), 81)
+        self.assertEqual(store._external_provisional, {})
+
+    def test_invalid_max_skipped_fraction_is_rejected(self):
+        adapter, _, store = _make_adapter({})
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        channel = StreamingRefChannel(os.path.join(directory.name, "refs.jsonl"))
+        for bad in (-0.1, 1.1, True, float("nan")):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, "max_skipped_fraction"):
+                    build_disagg_online_producer(
+                        algorithm=builtin_algorithm_registry().resolve("dflash"),
+                        feature_source=adapter,
+                        prompts=[],
+                        feature_store=store,
+                        channel=channel,
+                        run_id="run0",
+                        target_hidden_size=HIDDEN,
+                        aux_hidden_state_layer_ids=AUX_LAYERS,
+                        max_skipped_fraction=bad,
+                    )
+
+
+class TestMediaCaptureLifecycleAndContracts(unittest.TestCase):
+    def test_skipped_and_unwritten_failed_prompts_do_not_leak_provisional_entries(self):
+        adapter, _, store = _make_adapter(
+            {
+                "/ok.png": 2,
+                "/huge.png": 50,
+                "/missing.png": _HTTPError(400, "no such file"),
+                "/err.png": _HTTPError(500, "internal"),
+            }
+        )
+        self.addCleanup(adapter.close)
+        ok, huge, missing, err = adapter.produce_refs(
+            [
+                _media_task("ok", "/ok.png"),
+                _media_task("huge", "/huge.png"),
+                _media_task("missing", "/missing.png"),
+                _media_task("err", "/err.png"),
+            ],
+            capture=_dflash_contract(),
+        )
+        self.assertIsInstance(ok, SampleRef)
+        self.assertIsInstance(huge, ServerCaptureSkipped)
+        self.assertIsInstance(missing, ServerCaptureSkipped)
+        self.assertIsInstance(err, ServerCaptureFailure)
+        self.assertEqual(store._external_provisional, {})
+        self.assertEqual(store._freed, set())
+
+    def test_partial_lease_transport_error_reclaims_written_siblings_and_allows_retry(
+        self,
+    ):
+        backend = _FakeMooncakeStore()
+        server = _MediaServer(
+            backend, {"/ok.png": 2, "/flaky.png": ConnectionError("lost")}
+        )
+        store = MooncakeFeatureStore(store=backend, store_id="run0")
+        adapter = MediaServerCaptureAdapter(
+            "http://server:30000",
+            store,
+            run_id="run0",
+            algorithm="dflash",
+            schema=_SCHEMA,
+            post_fn=server,
+            server_info_fn=lambda url, timeout: _SERVER_INFO,
+            media=_MEDIA,
+        )
+        self.addCleanup(adapter.close)
+        tasks = [
+            _text_task("t0"),
+            _media_task("m_ok", "/ok.png"),
+            _media_task("m_flaky", "/flaky.png"),
+        ]
+        with self.assertRaisesRegex(ConnectionError, "lost"):
+            adapter.produce_refs(tasks, capture=_dflash_contract())
+        # Sibling tensors written by t0 and m_ok were reclaimed immediately;
+        # only the lost request remains tracked provisionally.
+        self.assertEqual(backend._d, {})
+        self.assertEqual(list(store._external_provisional), [("run0:m_flaky", 1)])
+
+        # Retry succeeds at generation 1 without triggering a false use-after-free.
+        server.image_tokens_by_ref["/flaky.png"] = 3
+        retried = [
+            PromptTask(
+                task_id=t.task_id,
+                run_id=t.run_id,
+                source_id=t.source_id,
+                payload=t.payload,
+                max_length=t.max_length,
+                attempt=1,
+            )
+            for t in tasks
+        ]
+        refs = adapter.produce_refs(retried, capture=_dflash_contract())
+        self.assertEqual(len(refs), 3)
+        for ref in refs:
+            tensors, handle = store.get(ref, device="cpu")
+            store.release(handle, reason="test")
+            self.assertIn("hidden_states", tensors)
+        self.assertEqual(store._external_provisional, {})
+
+    def test_server_info_is_probed_once_under_lock_and_pure_text_skips_executor(self):
+        calls = []
+
+        def get_info(url, timeout):
+            calls.append(url)
+            time.sleep(0.01)
+            return _SERVER_INFO
+
+        adapter, _, _ = _make_adapter(
+            {"/a.png": 2},
+            server_capture="auto",
+            server_info_fn=get_info,
+        )
+        self.addCleanup(adapter.close)
+        # Pure-text batches do not allocate the media ThreadPoolExecutor.
+        adapter.produce_refs(
+            [_text_task("t0"), _text_task("t1")], capture=_dflash_contract()
+        )
+        self.assertIsNone(adapter._executor)
+        self.assertEqual(len(calls), 1)
+
+        # Concurrent media batches reuse the single locked /server_info probe and pool.
+        threads = [
+            threading.Thread(
+                target=adapter.produce_refs,
+                args=(
+                    [_media_task(f"m{i}", "/a.png"), _media_task(f"n{i}", "/a.png")],
+                ),
+                kwargs={"capture": _dflash_contract()},
+            )
+            for i in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(calls), 1)
+        executor = adapter._executor
+        self.assertIsNotNone(executor)
+        adapter.close()
+        self.assertIsNone(adapter._executor)
+
+    def test_incompatible_adapter_and_media_options_fail_at_construction(self):
+        with self.assertRaisesRegex(ValueError, "prefix_cache=True"):
+            _make_adapter({}, prefix_cache=True)
+        with self.assertRaisesRegex(ValueError, "request_input_adapter"):
+            _make_adapter(
+                {},
+                request_input_adapter=SimpleNamespace(
+                    build_request_inputs=lambda tasks: {"input_ids": [[1]]}
+                ),
+            )
+        bad_schema = ServerCaptureSchema(
+            aux_feature="hidden_states",
+            last_hidden_feature=None,
+            passthrough=(("input_ids", "input_ids", ()),),
+        )
+        with self.assertRaisesRegex(ValueError, "input_ids and loss_mask"):
+            _make_adapter({}, schema=bad_schema)
+        with self.assertRaisesRegex(ValueError, "max_length"):
+            MediaCaptureOptions(
+                expansion_rules=_MEDIA.expansion_rules,
+                max_length=0,
+                min_loss_tokens=1,
+                min_anchor=0,
+                anchor_span=2,
+            )
 
 
 if __name__ == "__main__":
