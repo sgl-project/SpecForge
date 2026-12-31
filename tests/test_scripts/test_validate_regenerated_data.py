@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sqlite3
@@ -5,16 +6,26 @@ import subprocess
 import sys
 import threading
 import warnings
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from scripts.regenerate_train_data import build_query_kwargs, call_sglang
+from scripts.regenerate_train_data import (
+    OpenAIClientPool,
+    OrderedCheckpointWriter,
+    RegenOutcome,
+    ServerPool,
+    build_query_kwargs,
+    call_sglang,
+    compute_dataset_fingerprint,
+)
 from scripts.regenerate_train_data import main as regenerate_main
 from scripts.regenerate_train_data import (
     parse_arguments,
+    resolve_output_paths,
     set_skipped,
     validate_regen_input,
 )
@@ -42,7 +53,7 @@ class TestValidateRegeneratedData(TestCase):
             rows = [make_row(str(i)) for i in range(14)]
             source.write_text("".join(json.dumps(row) + "\n" for row in rows))
             output.write_text(json.dumps(rows[0]) + "\n")
-            with sqlite3.connect(staged) as db:
+            with closing(sqlite3.connect(staged)) as db, db:
                 db.execute(
                     "CREATE TABLE pending (idx INTEGER PRIMARY KEY, result TEXT NOT NULL)"
                 )
@@ -92,8 +103,10 @@ class TestValidateRegeneratedData(TestCase):
             self.assertEqual(
                 [json.loads(line) for line in output.read_text().splitlines()], rows
             )
-            self.assertEqual(db.execute("SELECT * FROM pending").fetchall(), [])
-            db.close()
+            with closing(sqlite3.connect(staged)) as check_db:
+                self.assertEqual(
+                    check_db.execute("SELECT * FROM pending").fetchall(), []
+                )
 
     def test_valid_non_reasoning_dataset_allows_duplicate_ids_with_warning(self):
         with TemporaryDirectory() as tmpdir:
@@ -658,10 +671,20 @@ class TestRegenerationGuards(TestCase):
 
             alias = Path(tmpdir) / "data_error_regenerated.jsonl"
             alias.symlink_to(input_path)
-            with self.assertRaisesRegex(ValueError, "same file as source") as error:
-                self._run_regeneration(input_path, alias)
-            self.assertIn(str(alias), str(error.exception))
-            self.assertIn(str(input_path), str(error.exception))
+            for colliding_output in (
+                input_path,
+                Path(tmpdir) / "." / "data_error.jsonl",
+                Path(tmpdir) / "data.jsonl",
+                alias,
+            ):
+                with self.assertRaisesRegex(ValueError, "same file as source"):
+                    self._run_regeneration(input_path, colliding_output)
+
+            # Conflict rejection must not prematurely create parent directories.
+            bad_nested = Path(tmpdir) / "should_not_exist" / "bad.txt"
+            with self.assertRaisesRegex(ValueError, "must end with '.jsonl'"):
+                resolve_output_paths(input_path, bad_nested)
+            self.assertFalse(bad_nested.parent.exists())
             self.assertEqual(input_path.read_text(encoding="utf-8"), original)
 
     def test_reports_both_conflicting_outputs(self):
@@ -821,3 +844,302 @@ os.execv(sys.executable, [sys.executable, *args])
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("did not account for every input row", result.stderr)
+
+
+class TestDecoupledRegenerationComponents(TestCase):
+    def test_server_pool_rotates_ties_and_routes_to_least_loaded_endpoint(self):
+        hold_s0 = threading.Event()
+        s0_started = threading.Event()
+
+        def worker(address, row):
+            if address == "s0" and row["id"] == "slow":
+                s0_started.set()
+                self.assertTrue(hold_s0.wait(timeout=5))
+            return RegenOutcome.from_record(
+                {
+                    "id": row["id"],
+                    "server": address,
+                    "status": "success",
+                    "conversations": [],
+                }
+            )
+
+        with ServerPool.open(
+            ["s0", "s1", "s0"], per_server_concurrency=2, worker=worker
+        ) as pool:
+            self.assertEqual(pool.addresses, ("s0", "s1"))
+            self.assertEqual(pool.submit(0, {"id": "slow"}), "s0")
+            self.assertTrue(s0_started.wait(timeout=5))
+            self.assertEqual(pool.submit(1, {"id": "fast-1"}), "s1")
+            done = []
+            while not done:
+                done = pool.collect_done(block=True)
+            self.assertEqual(done[0][0], 1)
+            self.assertEqual(pool.in_flight_count("s0"), 1)
+            self.assertEqual(pool.in_flight_count("s1"), 0)
+            self.assertEqual(pool.submit(2, {"id": "fast-2"}), "s1")
+            hold_s0.set()
+            remaining = []
+            while pool.has_in_flight():
+                remaining.extend(pool.collect_done(block=True))
+            self.assertEqual({idx for idx, _ in remaining}, {0, 2})
+
+    def test_ordered_writer_streams_in_order_without_staging_and_recovers_gaps(self):
+        out_buf, err_buf, skip_buf = io.StringIO(), io.StringIO(), io.StringIO()
+        progress_steps = []
+        with closing(sqlite3.connect(":memory:")) as db:
+            writer = OrderedCheckpointWriter(
+                db=db,
+                output_handle=out_buf,
+                error_handle=err_buf,
+                skipped_handle=skip_buf,
+                resume=False,
+                skip_lines=0,
+                source_fingerprint="fp-v1",
+                on_progress=progress_steps.append,
+            )
+            writer.record_completed(
+                [(0, RegenOutcome.from_record(make_row("0")))], submitted_end=1
+            )
+            writer.record_completed(
+                [(1, RegenOutcome.from_record(make_row("1")))], submitted_end=2
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 0
+            )
+            self.assertEqual(len(out_buf.getvalue().splitlines()), 2)
+
+            writer.record_completed(
+                [(3, RegenOutcome.from_record(make_row("3")))], submitted_end=4
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 1
+            )
+            self.assertEqual(len(out_buf.getvalue().splitlines()), 2)
+
+            writer.record_completed(
+                [(2, RegenOutcome.from_record(make_row("2")))], submitted_end=4
+            )
+            writer.finalize()
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 0
+            )
+            self.assertEqual(
+                [json.loads(line)["id"] for line in out_buf.getvalue().splitlines()],
+                ["0", "1", "2", "3"],
+            )
+            self.assertEqual(sum(progress_steps), 4)
+
+    def test_mid_checkpoint_resume_deduplicates_flushed_rows_and_checks_fingerprint(
+        self,
+    ):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "input.jsonl"
+            rows = [make_row(str(i)) for i in range(4)]
+            source.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            fp = compute_dataset_fingerprint(source)
+            paths = resolve_output_paths(source, root / "train.jsonl")
+
+            paths.output.write_text(
+                json.dumps(rows[0]) + "\n" + json.dumps(rows[1]) + "\n"
+            )
+            with closing(sqlite3.connect(paths.checkpoint)) as db, db:
+                db.execute(
+                    "CREATE TABLE pending (idx INTEGER PRIMARY KEY, result TEXT NOT NULL)"
+                )
+                db.execute(
+                    "CREATE TABLE checkpoint_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                )
+                db.execute(
+                    "INSERT INTO checkpoint_meta VALUES ('source_fingerprint', ?)",
+                    (fp,),
+                )
+                db.execute("INSERT INTO pending VALUES (1, ?)", (json.dumps(rows[1]),))
+                db.execute("INSERT INTO pending VALUES (2, ?)", (json.dumps(rows[2]),))
+
+            with self.assertRaisesRegex(ValueError, "changed across --resume"):
+                with OrderedCheckpointWriter.open(
+                    paths,
+                    resume=True,
+                    skip_lines=2,
+                    source_fingerprint="different-fingerprint",
+                ):
+                    pass
+
+            with OrderedCheckpointWriter.open(
+                paths, resume=True, skip_lines=2, source_fingerprint=fp
+            ) as writer:
+                self.assertFalse(writer.is_cached(1))
+                self.assertTrue(writer.is_cached(2))
+                writer.mark_reused(2)
+                writer.record_completed(
+                    [(3, RegenOutcome.from_record(rows[3]))], submitted_end=4
+                )
+
+            self.assertEqual(
+                [
+                    json.loads(line)["id"]
+                    for line in paths.output.read_text().splitlines()
+                ],
+                ["0", "1", "2", "3"],
+            )
+
+    def test_finalize_vacuums_sqlite_file_after_draining_large_stall(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "in.jsonl"
+            source.write_text("{}\n")
+            paths = resolve_output_paths(source, root / "out.jsonl")
+            big_text = "token " * 1024
+
+            with OrderedCheckpointWriter.open(
+                paths, resume=False, skip_lines=0
+            ) as writer:
+                writer.advance_submitted(150)
+                for idx in range(1, 150):
+                    writer.record_completed(
+                        [(idx, RegenOutcome.from_record(make_row(str(idx), big_text)))]
+                    )
+                stalled_bytes = paths.checkpoint.stat().st_size
+                self.assertGreater(stalled_bytes, 500 * 1024)
+                writer.record_completed(
+                    [(0, RegenOutcome.from_record(make_row("0", big_text)))]
+                )
+
+            final_bytes = paths.checkpoint.stat().st_size
+            self.assertLess(final_bytes, stalled_bytes // 10)
+
+    def test_num_samples_with_resume_preserves_exact_target_count(self):
+        class Preempted(Exception):
+            pass
+
+        class InterruptAfterThree:
+            enabled = True
+
+            def __init__(self, *args, **kwargs):
+                self.count = 0
+
+            def update(self, n=1):
+                self.count += n
+                if self.enabled and self.count >= 3:
+                    raise Preempted()
+
+            def close(self):
+                pass
+
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            source = root / "input.jsonl"
+            output = root / "regen.jsonl"
+            rows = []
+            for idx in range(8):
+                rows.append(
+                    {"id": str(idx), "conversations": []}
+                    if idx == 2
+                    else {
+                        "id": str(idx),
+                        "conversations": [{"role": "user", "content": f"q{idx}"}],
+                    }
+                )
+            source.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            release_row1 = threading.Event()
+            row0_done = threading.Event()
+
+            def fake_call(args, address, data, max_tokens=None):
+                if max_tokens is not None:
+                    return {"status": "success", "conversations": []}
+                if data["id"] == "1":
+                    self.assertTrue(row0_done.wait(timeout=5))
+                    release_row1.wait(timeout=5)
+                res = make_row(data["id"])
+                if data["id"] == "0":
+                    row0_done.set()
+                return res
+
+            base_argv = [
+                "regenerate_train_data.py",
+                "--model",
+                "Qwen/Qwen3-8B",
+                "--server-address",
+                "localhost:30000",
+                "--input-file-path",
+                str(source),
+                "--output-file-path",
+                str(output),
+                "--concurrency",
+                "2",
+                "--num-samples",
+                "4",
+            ]
+            with (
+                patch("scripts.regenerate_train_data.call_sglang", fake_call),
+                patch("scripts.regenerate_train_data.tqdm", InterruptAfterThree),
+            ):
+                try:
+                    with patch("sys.argv", base_argv), self.assertRaises(Preempted):
+                        regenerate_main()
+                finally:
+                    release_row1.set()
+
+                self.assertEqual(
+                    [json.loads(l)["id"] for l in output.read_text().splitlines()],
+                    ["0"],
+                )
+
+                InterruptAfterThree.enabled = False
+                with patch("sys.argv", [*base_argv, "--resume"]):
+                    regenerate_main()
+
+                self.assertEqual(
+                    [json.loads(l)["id"] for l in output.read_text().splitlines()],
+                    ["0", "1", "3", "4"],
+                )
+
+                with patch("sys.argv", [*base_argv, "--resume"]):
+                    regenerate_main()
+                self.assertEqual(
+                    [json.loads(l)["id"] for l in output.read_text().splitlines()],
+                    ["0", "1", "3", "4"],
+                )
+
+    def test_client_pool_reuses_one_client_per_endpoint_and_handles_empty_choices(self):
+        created = []
+        closed = []
+
+        def fake_openai(base_url, api_key):
+            created.append(base_url)
+            return SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(
+                        create=lambda **kw: SimpleNamespace(choices=[])
+                    )
+                ),
+                close=lambda: closed.append(base_url),
+            )
+
+        args = SimpleNamespace(
+            model="Qwen/Qwen3-8B",
+            max_tokens=16,
+            temperature=0.0,
+            top_p=None,
+            top_k=None,
+            repetition_penalty=None,
+            presence_penalty=None,
+            reasoning="none",
+            is_gpt_oss=False,
+        )
+        row = {"id": "0", "conversations": [{"role": "user", "content": "hi"}]}
+        with patch("scripts.regenerate_train_data.OpenAI", side_effect=fake_openai):
+            with OpenAIClientPool.activate():
+                r1 = call_sglang(args, "host-a:30000", row)
+                r2 = call_sglang(args, "host-a:30000", row)
+                r3 = call_sglang(args, "host-b:30000", row)
+
+        self.assertEqual(r1["status"], "error")
+        self.assertIn("no completion choices", r1["error"])
+        self.assertEqual(r2["status"], "error")
+        self.assertEqual(r3["status"], "error")
+        self.assertNotIn("status", row)
+        self.assertEqual(created, ["http://host-a:30000/v1", "http://host-b:30000/v1"])
+        self.assertEqual(closed, ["http://host-a:30000/v1", "http://host-b:30000/v1"])
