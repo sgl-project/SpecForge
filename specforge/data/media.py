@@ -112,6 +112,11 @@ def read_media_ref(part: Mapping[str, Any], key: str, *, where: str) -> str:
         )
     if nested:
         value = nested.get("url")
+    return validate_media_ref(value, where=where)
+
+
+def validate_media_ref(value: Any, *, where: str) -> str:
+    """Check that ``value`` is a path or URL reference rather than inline bytes."""
     if (
         not isinstance(value, str)
         or not value.startswith(_REF_PREFIXES)
@@ -359,4 +364,5 @@ __all__ = [
     "read_media_ref",
     "resolve_media_support",
     "take_media",
+    "validate_media_ref",
 ]

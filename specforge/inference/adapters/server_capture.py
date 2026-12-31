@@ -32,6 +32,7 @@ import logging
 import threading
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
 
 from specforge.inference.capture import (
@@ -70,10 +71,19 @@ def detect_server_capture(server_info: Mapping[str, Any], *, server_url: str) ->
     )
 
 
-def _get_server_info(url: str, timeout: float) -> Mapping[str, Any]:
+def _get_server_info(
+    url: str,
+    timeout: float,
+    *,
+    headers: Optional[Mapping[str, str]] = None,
+) -> Mapping[str, Any]:
     import requests
 
-    response = requests.get(url, timeout=timeout)
+    response = (
+        requests.get(url, headers=headers, timeout=timeout)
+        if headers is not None
+        else requests.get(url, timeout=timeout)
+    )
     response.raise_for_status()
     return response.json()
 
@@ -126,7 +136,8 @@ class _SessionPost:
     to the lease-level policy of :meth:`SGLangServerCaptureAdapter.produce_refs`.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, headers: Optional[Mapping[str, str]] = None) -> None:
+        self._headers = dict(headers) if headers else None
         self._local = threading.local()
         self._sessions: List[Any] = []
         self._lock = threading.Lock()
@@ -138,6 +149,8 @@ class _SessionPost:
             import requests
 
             session = requests.Session()
+            if self._headers:
+                session.headers.update(self._headers)
             with self._lock:
                 self._sessions.append(session)
             local.session = session
@@ -231,6 +244,7 @@ class SGLangServerCaptureAdapter:
         mtp_verified: bool = False,
         target_hidden_source: Optional[str] = None,
         aux_hidden_source_verified: bool = False,
+        headers: Optional[Mapping[str, str]] = None,
     ) -> None:
         if server_capture not in ("auto", *SERVER_CAPTURE_BACKENDS):
             raise ValueError(
@@ -267,12 +281,26 @@ class SGLangServerCaptureAdapter:
                 "request_input_adapter must expose build_request_inputs(tasks)"
             )
         self.request_input_adapter = request_input_adapter
+        if headers is not None:
+            if not isinstance(headers, Mapping) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+            ):
+                raise TypeError(
+                    "headers must be a mapping of string header names to values"
+                )
+            normalized_headers = dict(headers) or None
+        else:
+            normalized_headers = None
         self.timeout_s = timeout_s
-        self.post_fn = post_fn or _SessionPost()
+        self.post_fn = post_fn or _SessionPost(headers=normalized_headers)
         self.target_model_version = target_model_version
         #: ``auto`` until the first request reads the server's backend.
         self.server_capture = server_capture
-        self.server_info_fn = server_info_fn or _get_server_info
+        self.server_info_fn = server_info_fn or (
+            partial(_get_server_info, headers=normalized_headers)
+            if normalized_headers is not None
+            else _get_server_info
+        )
         self._mtp_verified = (
             bool(mtp_verified) or self.schema.mtp_hidden_feature is None
         )
@@ -320,11 +348,18 @@ class SGLangServerCaptureAdapter:
         )
         self._healthy = True
 
+    def _server_info_path(self) -> str:
+        return "/server_info"
+
     def _needs_server_info(self) -> bool:
         return False
 
     def _check_server_info(self, info: Mapping[str, Any]) -> None:
         del info
+
+    def _server_sizes_sample(self, task: PromptTask) -> bool:
+        del task
+        return False
 
     def _resolve_server_capture(self) -> str:
         with self._server_capture_lock:
@@ -340,15 +375,14 @@ class SGLangServerCaptureAdapter:
                 or needs_prefix
                 or needs_extra
             ):
+                info_url = f"{self.base_url}{self._server_info_path()}"
                 try:
-                    info = self.server_info_fn(
-                        f"{self.base_url}/server_info", _SERVER_INFO_TIMEOUT_S
-                    )
+                    info = self.server_info_fn(info_url, _SERVER_INFO_TIMEOUT_S)
                 except Exception as exc:
                     # Raised before any write: the lease is retried, as for a
                     # failed /generate. A later request detects again.
                     raise RuntimeError(
-                        f"cannot read {self.base_url}/server_info to detect its "
+                        f"cannot read {info_url} to detect its "
                         f"spec-capture backend: {exc}"
                     ) from exc
                 resolved = (
@@ -529,15 +563,15 @@ class SGLangServerCaptureAdapter:
                     }
             specs[name] = FeatureSpec(name=name, shape=shape, dtype=dtype, **extra)
             nbytes += _spec_nbytes(shape, dtype)
-        has_media_slots = bool(task.payload.get("slots"))
-        if has_media_slots and result.get("num_tokens") is None:
+        server_sized = self._server_sizes_sample(task)
+        if server_sized and result.get("num_tokens") is None:
             raise RuntimeError(
-                "spec-capture server omitted num_tokens for media task "
+                "spec-capture server omitted num_tokens for server-sized task "
                 f"{task.task_id}"
             )
-        if has_media_slots and result.get("valid_anchor_count") is None:
+        if server_sized and result.get("valid_anchor_count") is None:
             raise RuntimeError(
-                "spec-capture server omitted valid_anchor_count for media task "
+                "spec-capture server omitted valid_anchor_count for server-sized task "
                 f"{task.task_id}"
             )
         if result.get("num_tokens") is not None:
@@ -870,10 +904,12 @@ class SGLangServerCaptureAdapter:
         if isinstance(self.post_fn, _SessionPost):
             self.post_fn.close()
 
+    BACKEND_NAME = "sglang_server_capture"
+
     def health(self) -> Dict[str, Any]:
         return {
             "healthy": self._healthy,
-            "backend": "sglang_server_capture",
+            "backend": self.BACKEND_NAME,
             "base_url": self.base_url,
             "strategy": self.strategy,
         }
