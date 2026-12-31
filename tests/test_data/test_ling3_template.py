@@ -119,6 +119,7 @@ class TestLing3LossMask(unittest.TestCase):
             {"role": "assistant", "content": "It is 4."},
             {"role": "assistant", "reasoning_content": "  ", "content": "It is 4."},
             {"role": "assistant", "content": "<think> \n </think>It is 4."},
+            {"role": "assistant", "content": "<think>\n\n</think>\n\nIt is 4."},
         ):
             with self.subTest(assistant_msg=assistant_msg):
                 conversation = [
@@ -126,29 +127,120 @@ class TestLing3LossMask(unittest.TestCase):
                     assistant_msg,
                 ]
                 self.assertEqual(self._spans("ling-3.0-thinking", conversation), [])
-                self.assertEqual(
-                    self._spans("ling-3.0", conversation), ["It is 4.<|role_end|>"]
+                res = preprocess_conversations(
+                    tokenizer=self.tokenizer,
+                    conversations=[conversation],
+                    chat_template=TEMPLATE_REGISTRY.get("ling-3.0"),
+                    max_length=512,
                 )
+                rendered = self.tokenizer.decode(
+                    res["input_ids"][0].squeeze(), skip_special_tokens=False
+                )
+                self.assertIn(
+                    "<role>ASSISTANT</role>\n<think></think>It is 4.<|role_end|>",
+                    rendered,
+                )
+                self.assertEqual(
+                    _loss_spans(
+                        self.tokenizer,
+                        res["input_ids"][0].squeeze(),
+                        res["loss_mask"][0].squeeze(),
+                    ),
+                    ["It is 4.<|role_end|>"],
+                )
+
+        inline_with_blank_field = [
+            {"role": "user", "content": "What is 2+2?"},
+            {
+                "role": "assistant",
+                "reasoning_content": " \n ",
+                "content": "<think>add two and two</think>It is 4.",
+            },
+        ]
+        self.assertEqual(
+            self._spans("ling-3.0-thinking", inline_with_blank_field),
+            ["add two and two</think>It is 4.<|role_end|>"],
+        )
+        self.assertEqual(self._spans("ling-3.0", inline_with_blank_field), [])
 
     def test_train_only_last_turn_never_falls_back_to_earlier_mode(self):
         user = {"role": "user", "content": "Question"}
-        plain = {"role": "assistant", "content": "Plain"}
-        thinking = {
+        plain_1 = {"role": "assistant", "content": "Plain 1"}
+        plain_2 = {"role": "assistant", "content": "Plain 2"}
+        thinking_1 = {
             "role": "assistant",
-            "reasoning_content": "why",
-            "content": "Answer",
+            "reasoning_content": "why 1",
+            "content": "Answer 1",
         }
-        for template, first, last, expected in (
-            ("ling-3.0", plain, thinking, "Plain<|role_end|>"),
-            ("ling-3.0-thinking", thinking, plain, "why</think>Answer<|role_end|>"),
+        thinking_2 = {
+            "role": "assistant",
+            "reasoning_content": "why 2",
+            "content": "Answer 2",
+        }
+        for template, first, second, opposite, first_span, second_span in (
+            (
+                "ling-3.0",
+                plain_1,
+                plain_2,
+                thinking_2,
+                "Plain 1<|role_end|>",
+                "Plain 2<|role_end|>",
+            ),
+            (
+                "ling-3.0-thinking",
+                thinking_1,
+                thinking_2,
+                plain_2,
+                "why 1</think>Answer 1<|role_end|>",
+                "why 2</think>Answer 2<|role_end|>",
+            ),
         ):
             with self.subTest(template=template):
-                conversation = [user, first, user, last]
-                self.assertEqual(self._spans(template, conversation), [expected])
+                mismatch = [user, first, user, opposite]
+                self.assertEqual(self._spans(template, mismatch), [first_span])
                 self.assertEqual(
-                    self._spans(template, conversation, train_only_last_turn=True),
+                    self._spans(template, mismatch, train_only_last_turn=True),
                     [],
                 )
+                matched = [user, first, user, second]
+                self.assertEqual(
+                    self._spans(template, matched, train_only_last_turn=True),
+                    [second_span],
+                )
+
+    def test_tool_call_turns_respect_thinking_mode(self):
+        call = [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "calc", "arguments": {"x": 1}},
+            }
+        ]
+        expected_call = (
+            "<tool_call>calc\n<arg_key>x</arg_key>\n<arg_value>1</arg_value>"
+            "\n</tool_call><|role_end|>"
+        )
+        plain_tool = [
+            {"role": "user", "content": "Compute"},
+            {"role": "assistant", "content": "", "tool_calls": call},
+        ]
+        self.assertEqual(self._spans("ling-3.0", plain_tool), [expected_call])
+        self.assertEqual(self._spans("ling-3.0-thinking", plain_tool), [])
+
+        thinking_tool = [
+            {"role": "user", "content": "Compute"},
+            {
+                "role": "assistant",
+                "reasoning_content": "use calc",
+                "content": "",
+                "tool_calls": call,
+            },
+        ]
+        self.assertEqual(self._spans("ling-3.0", thinking_tool), [])
+        self.assertEqual(
+            self._spans("ling-3.0-thinking", thinking_tool),
+            [f"use calc</think>{expected_call}"],
+        )
 
     def test_thinking_flag_is_passed_explicitly(self):
         # The Bailing V3 template defaults its thinking option to on, so the

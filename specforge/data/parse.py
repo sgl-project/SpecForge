@@ -385,7 +385,7 @@ class GeneralParser(Parser):
     ):
         super().__init__(tokenizer, chat_template)
         self.system_prompt = chat_template.system_prompt
-        self.assistant_message_separator = f"{chat_template.assistant_header}"
+        self.assistant_message_separator = chat_template.assistant_header or ""
         self.set_assistant_pattern(chat_template)
 
     def apply_chat_template(self, messages, tool, **kwargs) -> str:
@@ -438,7 +438,7 @@ class GeneralParser(Parser):
                 + r"|<\|(?:assistant|system|observation)\|>|$)"
             )
         elif chat_template.assistant_pattern_type == "think_prefix":
-            header = self.assistant_message_separator or ""
+            header = self.assistant_message_separator
             if header.endswith("<think></think>"):
                 role_header = header[: -len("<think></think>")]
                 self._select_plain_think_turns = True
@@ -447,7 +447,7 @@ class GeneralParser(Parser):
                 self._select_plain_think_turns = False
             else:
                 role_header = ""
-            if not role_header:
+            if not role_header.strip():
                 raise ValueError(
                     "assistant_pattern_type='think_prefix' requires a non-empty "
                     "role prefix before '<think>' or '<think></think>'"
@@ -762,6 +762,8 @@ class ThinkingParser(GeneralParser):
             "tool_call_id",
         }
 
+    _EMPTY_INLINE_THINK_RE = re.compile(r"\A<think>\s*</think>\n*")
+
     def _sanitize_message(self, message: dict) -> dict:
         cleaned = super()._sanitize_message(message)
         reasoning = cleaned.get("reasoning_content")
@@ -771,6 +773,15 @@ class ThinkingParser(GeneralParser):
             and not reasoning.strip()
         ):
             cleaned.pop("reasoning_content", None)
+        if (
+            self._select_plain_think_turns is not None
+            and cleaned.get("role") == "assistant"
+            and "reasoning_content" not in cleaned
+            and isinstance(cleaned.get("content"), str)
+        ):
+            cleaned["content"] = self._EMPTY_INLINE_THINK_RE.sub(
+                "", cleaned["content"], count=1
+            )
         return cleaned
 
     def apply_chat_template(self, messages, tool, **kwargs) -> str:

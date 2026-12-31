@@ -140,7 +140,13 @@ class TestIQuestQ1TemplateRegistration(unittest.TestCase):
         self.assertTrue(t.enable_thinking)
 
     def test_think_prefix_requires_think_tag_header_and_chat_template(self):
-        for header in ("<|iquest_assistant|>", "<think>", "<think></think>"):
+        for header in (
+            None,
+            "<|iquest_assistant|>",
+            "<think>",
+            "<think></think>",
+            "\n<think>",
+        ):
             with self.subTest(header=header):
                 bad_header = ChatTemplate(
                     assistant_header=header,
@@ -362,8 +368,25 @@ class TestIQuestQ1LossMask(unittest.TestCase):
                     assistant_msg,
                 ]
                 self.assertEqual(self._spans("iquest-q1-thinking", conversation), [])
+                res = preprocess_conversations(
+                    tokenizer=self.tokenizer,
+                    conversations=[conversation],
+                    chat_template=TEMPLATE_REGISTRY.get("iquest-q1"),
+                    max_length=256,
+                )
+                rendered = self.tokenizer.decode(
+                    res["input_ids"][0].squeeze(), skip_special_tokens=False
+                )
+                self.assertIn(
+                    "<|iquest_assistant|><think></think>4<|iquest_end|>", rendered
+                )
                 self.assertEqual(
-                    self._spans("iquest-q1", conversation), ["4<|iquest_end|>"]
+                    _loss_spans(
+                        self.tokenizer,
+                        res["input_ids"][0].squeeze(),
+                        res["loss_mask"][0].squeeze(),
+                    ),
+                    ["4<|iquest_end|>"],
                 )
 
         preformatted = (
