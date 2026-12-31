@@ -130,6 +130,7 @@ class ObjectiveModel(nn.Module):
         sequence_parallel: Optional[SequenceParallelGroups] = None,
         anchor_sampling="device",
         anchor_seed=None,
+        has_media: bool = False,
         after_step_statistics=(),
         statistics=None,
     ):
@@ -192,6 +193,9 @@ class ObjectiveModel(nn.Module):
         # epoch). Also fixed for the model's lifetime.
         self.anchor_sampling = anchor_sampling
         self.anchor_seed = anchor_seed
+        if type(has_media) is not bool:
+            raise TypeError("has_media must be a bool")
+        self.has_media = has_media
         if target_head is not None:
             target_head.requires_grad_(False)
             target_head.eval()

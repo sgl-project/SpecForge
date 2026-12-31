@@ -142,12 +142,27 @@ def _validate_media(
             "prompts can be skipped after their media expands, so the number of "
             "prompts does not determine the schedule"
         )
-    disaggregated = cfg.deployment.disaggregated
-    if disaggregated and disaggregated.server_capture_prefix_cache is True:
+    streaming = algorithm.providers.server_streaming_for(cfg.model.input_modality)
+    if streaming.build_input_adapter is not None:
         raise ValueError(
-            "deployment.disaggregated.server_capture_prefix_cache=true is "
-            "incompatible with data.media_kinds"
+            f"algorithm {algorithm.name!r} uses a custom ServerInputAdapter, "
+            "which is incompatible with data.media_kinds"
         )
+    disaggregated = cfg.deployment.disaggregated
+    if disaggregated:
+        if disaggregated.server_capture_prefix_cache is True:
+            raise ValueError(
+                "deployment.disaggregated.server_capture_prefix_cache=true is "
+                "incompatible with data.media_kinds"
+            )
+        if disaggregated.managed_local is not None and any(
+            (server.prefix_cache_bytes or 0) > 0
+            for server in disaggregated.managed_local.capture_servers
+        ):
+            raise ValueError(
+                "capture_servers[].prefix_cache_bytes > 0 is incompatible with "
+                "data.media_kinds"
+            )
 
 
 def _validate_training_topology(

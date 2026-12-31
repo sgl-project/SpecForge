@@ -77,6 +77,7 @@ class DominoObjective:
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
+            prefix=runtime.has_media,
             sequence_parallel=runtime.sequence_parallel,
         )
         output = model(

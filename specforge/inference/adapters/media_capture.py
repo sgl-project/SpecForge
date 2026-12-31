@@ -21,7 +21,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 from specforge.inference.adapters.server_capture import (
     _SERVER_INFO_TIMEOUT_S,
@@ -76,6 +76,44 @@ class MediaCaptureOptions:
         _require_int_at_least(self.anchor_span, 1, name="anchor_span")
 
 
+class MediaProcessingMismatchError(ValueError):
+    """Capture servers disagree on ``--mm-process-config``."""
+
+    fatal_run_error = True
+
+
+def _canonical_mm_process_config(info: Mapping[str, Any]) -> Mapping[str, Any]:
+    config = info.get("mm_process_config")
+    if config is None:
+        return {}
+    if not isinstance(config, Mapping):
+        raise ValueError(
+            "/server_info mm_process_config must be a mapping, "
+            f"got {type(config).__name__}"
+        )
+    return config
+
+
+class MediaProcessingConsistency:
+    """Verify across capture adapters that every server shares ``mm_process_config``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_url: Dict[str, Tuple[str, Mapping[str, Any]]] = {}
+
+    def check(self, base_url: str, info: Mapping[str, Any]) -> None:
+        config = _canonical_mm_process_config(info)
+        encoded = json.dumps(config, sort_keys=True)
+        with self._lock:
+            self._by_url[base_url] = (encoded, config)
+            if len({entry[0] for entry in self._by_url.values()}) > 1:
+                observed = {url: entry[1] for url, entry in self._by_url.items()}
+                raise MediaProcessingMismatchError(
+                    "capture servers must share --mm-process-config for "
+                    f"data.media_kinds, got {observed}"
+                )
+
+
 def assert_same_media_processing(
     server_urls: List[str],
     *,
@@ -86,17 +124,13 @@ def assert_same_media_processing(
     ``mm_process_config`` decides how many tokens an input becomes, so servers
     that differ would train one draft on two versions of the same prompt.
     """
-    config_by_url = {
-        url: server_info_fn(f"{url}/server_info", _SERVER_INFO_TIMEOUT_S).get(
-            "mm_process_config"
-        )
-        or {}
-        for url in server_urls
-    }
-    if len({json.dumps(c, sort_keys=True) for c in config_by_url.values()}) > 1:
-        raise ValueError(
-            "capture servers must share --mm-process-config for data.media_kinds, "
-            f"got {config_by_url}"
+    normalized_urls = list(dict.fromkeys(url.rstrip("/") for url in server_urls))
+    if len(normalized_urls) <= 1:
+        return
+    consistency = MediaProcessingConsistency()
+    for url in normalized_urls:
+        consistency.check(
+            url, server_info_fn(f"{url}/server_info", _SERVER_INFO_TIMEOUT_S)
         )
 
 
@@ -109,12 +143,19 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
         store,
         *,
         media: MediaCaptureOptions,
+        media_processing: Optional[MediaProcessingConsistency] = None,
         max_media_concurrency: int = _DEFAULT_MAX_MEDIA_CONCURRENCY,
         **kwargs: Any,
     ) -> None:
         if not isinstance(media, MediaCaptureOptions):
             raise TypeError(
                 f"media must be a MediaCaptureOptions, got {type(media).__name__}"
+            )
+        if media_processing is not None and not isinstance(
+            media_processing, MediaProcessingConsistency
+        ):
+            raise TypeError(
+                "media_processing must be a MediaProcessingConsistency or None"
             )
         _require_int_at_least(max_media_concurrency, 1, name="max_media_concurrency")
         if kwargs.get("request_input_adapter") is not None:
@@ -129,6 +170,7 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
         if self.schema.mtp_hidden_feature is not None:
             raise ValueError("mtp_hidden capture does not support media prompts")
         self.media = media
+        self._media_processing = media_processing
         self._sample_requirements_payload = self._build_sample_requirements()
         self._server_checked = False
         self._max_media_concurrency = max_media_concurrency
@@ -155,6 +197,8 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
                 f"{self.base_url} runs with --skip-tokenizer-init; relaunch it "
                 "without the flag to capture prompts with media"
             )
+        if self._media_processing is not None:
+            self._media_processing.check(self.base_url, info)
         self._server_checked = True
 
     def _get_executor(self) -> ThreadPoolExecutor:
@@ -374,6 +418,8 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
 
 __all__ = [
     "MediaCaptureOptions",
+    "MediaProcessingConsistency",
+    "MediaProcessingMismatchError",
     "MediaServerCaptureAdapter",
     "assert_same_media_processing",
 ]

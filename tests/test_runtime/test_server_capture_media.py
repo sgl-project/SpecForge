@@ -29,6 +29,8 @@ from specforge_sglang_capture import capture as plugin  # noqa: E402
 
 from specforge.inference.adapters.media_capture import (  # noqa: E402
     MediaCaptureOptions,
+    MediaProcessingConsistency,
+    MediaProcessingMismatchError,
     MediaServerCaptureAdapter,
     assert_same_media_processing,
 )
@@ -340,11 +342,148 @@ class TestMediaCapture(unittest.TestCase):
         def get_info(url, timeout):
             return info_by_url[url]
 
-        assert_same_media_processing(["http://a", "http://b"], server_info_fn=get_info)
+        # A single endpoint (with or without trailing slash) needs no cross-server probe.
+        assert_same_media_processing(
+            ["http://only", "http://only/"],
+            server_info_fn=lambda url, timeout: (_ for _ in ()).throw(
+                AssertionError(f"unexpected single-server probe: {url}")
+            ),
+        )
+        assert_same_media_processing(["http://a/", "http://b"], server_info_fn=get_info)
         with self.assertRaisesRegex(ValueError, "--mm-process-config.*'fps': 1"):
             assert_same_media_processing(
-                ["http://a", "http://c"], server_info_fn=get_info
+                ["http://a/", "http://c/"], server_info_fn=get_info
             )
+
+    def test_multiserver_media_processing_checks_lazily_once_and_aborts_on_mismatch(
+        self,
+    ):
+        backend = _FakeMooncakeStore()
+        store = MooncakeFeatureStore(store=backend, store_id="run0")
+        server_a = _MediaServer(backend, {"/a.png": 2})
+        server_b = _MediaServer(backend, {"/a.png": 2})
+        calls = {"a": 0, "b": 0}
+
+        def info_a(url, timeout):
+            calls["a"] += 1
+            if calls["a"] == 1:
+                raise ConnectionError("server a still starting")
+            return {**_SERVER_INFO, "mm_process_config": {"video": {"fps": 2}}}
+
+        def info_b_same(url, timeout):
+            calls["b"] += 1
+            return {**_SERVER_INFO, "mm_process_config": {"video": {"fps": 2}}}
+
+        consistency = MediaProcessingConsistency()
+        adapters = [
+            MediaServerCaptureAdapter(
+                "http://a:30000/",
+                store,
+                run_id="run0",
+                algorithm="dflash",
+                schema=_SCHEMA,
+                post_fn=server_a,
+                server_info_fn=info_a,
+                media=_MEDIA,
+                media_processing=consistency,
+            ),
+            MediaServerCaptureAdapter(
+                "http://b:30000/",
+                store,
+                run_id="run0",
+                algorithm="dflash",
+                schema=_SCHEMA,
+                post_fn=server_b,
+                server_info_fn=info_b_same,
+                media=_MEDIA,
+                media_processing=consistency,
+            ),
+        ]
+        for adapter in adapters:
+            self.addCleanup(adapter.close)
+        # Construction made zero network probes.
+        self.assertEqual(calls, {"a": 0, "b": 0})
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        channel = StreamingRefChannel(os.path.join(directory.name, "refs.jsonl"))
+        channel.publish_consumer_quantum(1)
+        prompts = [
+            {"task_id": f"m{i}", "payload": _media_task("", "/a.png").payload}
+            for i in range(4)
+        ]
+        _, drive = build_disagg_online_producer(
+            algorithm=builtin_algorithm_registry().resolve("dflash"),
+            feature_source=adapters,
+            prompts=prompts,
+            feature_store=store,
+            channel=channel,
+            run_id="run0",
+            target_hidden_size=HIDDEN,
+            aux_hidden_state_layer_ids=AUX_LAYERS,
+            lease=1,
+            sleep=lambda _seconds: time.sleep(0.001),
+        )
+        # Server A failed its first /server_info while booting, retried, and then
+        # each server probed /server_info once after becoming reachable.
+        self.assertEqual(drive(), 4)
+        self.assertEqual(calls, {"a": 2, "b": 1})
+
+        # Mismatched server B aborts the entire multi-server producer immediately
+        # rather than dropping worker B and training silently on server A alone.
+        mismatch = MediaProcessingConsistency()
+        bad_adapters = [
+            MediaServerCaptureAdapter(
+                "http://a:30000",
+                store,
+                run_id="run1",
+                algorithm="dflash",
+                schema=_SCHEMA,
+                post_fn=server_a,
+                server_info_fn=lambda url, timeout: {
+                    **_SERVER_INFO,
+                    "mm_process_config": {"video": {"fps": 2}},
+                },
+                media=_MEDIA,
+                media_processing=mismatch,
+            ),
+            MediaServerCaptureAdapter(
+                "http://b:30000",
+                store,
+                run_id="run1",
+                algorithm="dflash",
+                schema=_SCHEMA,
+                post_fn=server_b,
+                server_info_fn=lambda url, timeout: {
+                    **_SERVER_INFO,
+                    "mm_process_config": {"video": {"fps": 1}},
+                },
+                media=_MEDIA,
+                media_processing=mismatch,
+            ),
+        ]
+        for adapter in bad_adapters:
+            self.addCleanup(adapter.close)
+        channel_bad = StreamingRefChannel(
+            os.path.join(directory.name, "refs_bad.jsonl")
+        )
+        channel_bad.publish_consumer_quantum(1)
+        _, drive_bad = build_disagg_online_producer(
+            algorithm=builtin_algorithm_registry().resolve("dflash"),
+            feature_source=bad_adapters,
+            prompts=prompts,
+            feature_store=store,
+            channel=channel_bad,
+            run_id="run1",
+            target_hidden_size=HIDDEN,
+            aux_hidden_state_layer_ids=AUX_LAYERS,
+            lease=1,
+            sleep=lambda _seconds: time.sleep(0.001),
+        )
+        with self.assertRaisesRegex(
+            MediaProcessingMismatchError, "--mm-process-config"
+        ):
+            drive_bad()
 
     def test_mtp_hidden_is_rejected_with_media(self):
         schema = ServerCaptureSchema(

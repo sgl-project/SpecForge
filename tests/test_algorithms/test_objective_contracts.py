@@ -868,3 +868,92 @@ class ObjectiveContractTest(unittest.TestCase):
             torch.testing.assert_close(
                 actual_grad, ref_param.grad, rtol=1e-6, atol=1e-7, msg=name
             )
+
+    def test_media_capable_block_objectives_isolate_unsupervised_placeholder_embeddings(
+        self,
+    ):
+        """Supervised block losses must have zero gradient wrt placeholder token embeddings."""
+        from specforge.config.draft.architecture.dspark import MarkovHeadSpec
+        from tests.test_algorithms.test_objectives import domino_config
+
+        configs = [
+            next(c for c in configurations() if c.architecture == "DFlashDraftModel"),
+            dflash2_config(),
+            domino_config(shifted=False),
+            domino_config(shifted=True),
+            dspark_config(),
+            replace(
+                dspark_config(),
+                spec_config=replace(
+                    dspark_config().spec_config,
+                    markov=MarkovHeadSpec(type="rnn", rank=8),
+                ),
+            ),
+        ]
+        for idx, config in enumerate(configs):
+            with self.subTest(idx=idx, architecture=config.architecture):
+                torch.manual_seed(0)
+                model = build_draft_model(config)
+                probe_embed = nn.Parameter(
+                    torch.randn(config.vocab_size, config.hidden_size)
+                )
+                probe_head = nn.Parameter(
+                    torch.randn(config.vocab_size, config.hidden_size)
+                )
+                if "embed_tokens" in config.target_bindings:
+                    model.embed_tokens.load_target_weight(probe_embed)
+                    model.embed_tokens.weight.requires_grad_(True)
+                if "lm_head" in config.target_bindings:
+                    model.lm_head.load_target_weight(probe_head)
+
+                batch = training_batch(config)
+                seq_len = max(12, batch["input_ids"].shape[1])
+                placeholder_id = config.vocab_size - 3
+                input_ids = torch.full((1, seq_len), 2, dtype=torch.long)
+                # Turn 1 reply [1..3] (supervised), Turn 2 media prompt [3..5] (unsupervised placeholder),
+                # Turn 2 reply [5..seq_len] (supervised): blocks anchored at 1 or 2 span across the gap.
+                input_ids[0, 3:5] = placeholder_id
+                loss_mask = torch.zeros((1, seq_len), dtype=torch.long)
+                loss_mask[0, 1:3] = 1
+                loss_mask[0, 5:] = 1
+                hidden_dim = batch["hidden_states"].shape[-1]
+                last_dim = batch["target_last_hidden_states"].shape[-1]
+                multi_turn_batch = {
+                    "input_ids": input_ids,
+                    "attention_mask": torch.ones_like(input_ids),
+                    "loss_mask": loss_mask,
+                    "hidden_states": torch.randn(1, seq_len, hidden_dim),
+                    "target_last_hidden_states": torch.randn(1, seq_len, last_dim),
+                }
+                runtime = build_objective_model(
+                    model,
+                    options={"num_anchors": 4},
+                    target_head=nn.Linear(last_dim, config.vocab_size, bias=False),
+                    has_media=True,
+                )
+                result = runtime(multi_turn_batch, step=1, total_steps=10)
+                self.assertGreater(result.denominator.item(), 0)
+                result.loss.backward()
+
+                embed_grad = model.embed_tokens.weight.grad
+                if embed_grad is not None:
+                    self.assertEqual(embed_grad[placeholder_id].abs().max().item(), 0.0)
+                if (
+                    hasattr(model, "candidate_selector")
+                    and model.candidate_selector is not None
+                ):
+                    sel_grad = model.candidate_selector.predecessor_codebook.grad
+                    if sel_grad is not None:
+                        self.assertEqual(
+                            sel_grad[placeholder_id].abs().max().item(), 0.0
+                        )
+                if hasattr(model, "markov_head") and model.markov_head is not None:
+                    markov_grad = model.markov_head.markov_w1.weight.grad
+                    if markov_grad is not None:
+                        self.assertEqual(
+                            markov_grad[placeholder_id].abs().max().item(), 0.0
+                        )
+
+        eagle_model = build_draft_model(eagle_config())
+        with self.assertRaisesRegex(ValueError, "does not support prompts with media"):
+            build_objective_model(eagle_model, has_media=True)

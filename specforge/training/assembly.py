@@ -325,8 +325,9 @@ def resolve_run_media(cfg: Config, algorithm, draft_config, tokenizer):
     target = resolve_directory(
         cfg.model.target_model_path, cache_dir=cfg.model.cache_dir, config_only=True
     )
+    canonical_kinds = sorted(cfg.data.media_kinds)
     support, rules = resolve_media_support(
-        read_json(target / "config.json")["model_type"], tokenizer, cfg.data.media_kinds
+        read_json(target / "config.json")["model_type"], tokenizer, canonical_kinds
     )
     check_media_rendering(build_parser(tokenizer, cfg.data.chat_template), support)
     return support, build_media_options(cfg, algorithm, draft_config, rules)
@@ -356,7 +357,11 @@ def _prompt_cache_key(
             "strategy": cfg.training.objective,
             "input_modality": cfg.model.input_modality,
             # left out for text-only runs, so their existing caches stay valid
-            **({"media_kinds": cfg.data.media_kinds} if cfg.data.media_kinds else {}),
+            **(
+                {"media_kinds": sorted(cfg.data.media_kinds)}
+                if cfg.data.media_kinds
+                else {}
+            ),
         },
     )
 
@@ -623,6 +628,9 @@ def build_training_run(
                     tokenizer,
                     algorithm=algorithm,
                     **kwargs,
+                ),
+                resolve_media=lambda run_cfg, draft_config, tokenizer: (
+                    resolve_run_media(run_cfg, algorithm, draft_config, tokenizer)
                 ),
                 training_runtime=_training_runtime,
                 logger=run_logger,

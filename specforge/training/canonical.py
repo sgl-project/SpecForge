@@ -771,6 +771,7 @@ def build_bundle(cfg, algorithm, topology):
         sequence_parallel=sequence_parallel,
         anchor_sampling=cfg.training.anchor_sampling,
         anchor_seed=cfg.training.seed,
+        has_media=bool(cfg.data.media_kinds),
     )
     options = objective_record(runtime.objective_name, asdict(runtime.objective))
     if runtime.statistics is not None:

@@ -678,6 +678,7 @@ def _build_online(
     topology: Optional[Topology],
     build_model_bundle: Callable,
     prepare_prompts: Callable,
+    resolve_media: Optional[Callable] = None,
     optimizer_factory: Optional[Callable] = None,
     training_runtime: Callable,
     logger: Callable,
@@ -689,7 +690,6 @@ def _build_online(
         _dataloader_num_workers,
         _load_input_tools,
         _profiling_options,
-        resolve_run_media,
     )
 
     modality = cfg.model.input_modality
@@ -744,16 +744,32 @@ def _build_online(
             draft_config = resolve_draft_config(cfg)
             media_options = None
             if input_adapter is None:
-                media_support, media_options = resolve_run_media(
-                    cfg, algorithm, draft_config, input_tools
-                )
-                prompts = prepare_prompts(
-                    cfg,
-                    input_tools,
-                    draft_config=draft_config,
-                    media_support=media_support,
-                )
+                if cfg.data.media_kinds:
+                    if resolve_media is None:
+                        raise ValueError(
+                            "data.media_kinds requires a media resolver from assembly"
+                        )
+                    media_support, media_options = resolve_media(
+                        cfg, draft_config, input_tools
+                    )
+                    prompts = prepare_prompts(
+                        cfg,
+                        input_tools,
+                        draft_config=draft_config,
+                        media_support=media_support,
+                    )
+                else:
+                    prompts = prepare_prompts(
+                        cfg,
+                        input_tools,
+                        draft_config=draft_config,
+                    )
             else:
+                if cfg.data.media_kinds:
+                    raise ValueError(
+                        f"algorithm {algorithm.name!r} uses a custom ServerInputAdapter, "
+                        "which is incompatible with data.media_kinds"
+                    )
                 prompts = input_adapter.prepare_prompts(
                     cfg,
                     input_tools,
@@ -790,12 +806,18 @@ def _build_online(
             make_adapter = SGLangServerCaptureAdapter
             if media_options is not None:
                 from specforge.inference.adapters.media_capture import (
+                    MediaProcessingConsistency,
                     MediaServerCaptureAdapter,
-                    assert_same_media_processing,
                 )
 
-                assert_same_media_processing(server_urls)
-                make_adapter = partial(MediaServerCaptureAdapter, media=media_options)
+                consistency = (
+                    MediaProcessingConsistency() if len(server_urls) > 1 else None
+                )
+                make_adapter = partial(
+                    MediaServerCaptureAdapter,
+                    media=media_options,
+                    media_processing=consistency,
+                )
             prompt_seed = _online_prompt_seed(cfg)
             prefix_mode = (
                 deployment.server_capture_prefix_cache if deployment else "auto"
@@ -1050,6 +1072,7 @@ def build_disaggregated_run(
     topology: Optional[Topology],
     build_model_bundle: Callable,
     prepare_prompts: Callable,
+    resolve_media: Optional[Callable] = None,
     optimizer_factory: Optional[Callable] = None,
     training_runtime: Callable,
     logger: Callable,
@@ -1085,6 +1108,7 @@ def build_disaggregated_run(
             topology=topology,
             build_model_bundle=build_model_bundle,
             prepare_prompts=prepare_prompts,
+            resolve_media=resolve_media,
             optimizer_factory=optimizer_factory,
             training_runtime=training_runtime,
             logger=logger,

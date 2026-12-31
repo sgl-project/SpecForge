@@ -498,7 +498,7 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
-# "qwen" adds a system prompt that Qwen3-VL's own chat template does not have.
+# Qwen3-VL Instruct models render plain assistant turns without a default system prompt.
 TEMPLATE_REGISTRY.register(
     name="qwen3-vl",
     template=ChatTemplate(

@@ -242,8 +242,8 @@ class AlgorithmCapabilities:
     supports_vocab_mapping: bool = False
     #: The draft builder wires ``model.use_liger_kernel`` into its modules.
     supports_liger_kernel: bool = False
-    #: The draft embeds only supervised tokens, so media placeholders in the
-    #: prompt never reach its embedding table.
+    #: Supervised predictions never depend on prompt embeddings at media
+    #: placeholders.
     supports_media: bool = False
     varlen_attention_backends: FrozenSet[str] = frozenset()
 
