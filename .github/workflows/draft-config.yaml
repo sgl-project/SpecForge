@@ -18,9 +18,9 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install configuration dependencies
-        run: python -m pip install 'pydantic>=2,<3' pyyaml pytest
+        run: python -m pip install 'pydantic>=2,<3' pyyaml 'pytest>=9,<10'
       - name: Test draft configuration without compute dependencies
-        run: python -m pytest -p no:cacheprovider -o python_files='test_draft_*.py' tests/test_config -v
+        run: python -m pytest -o python_files='test_draft_*.py' tests/test_config -v
 
   codec-parity:
     runs-on: ubuntu-latest
@@ -35,19 +35,19 @@ jobs:
       - name: Install CPU model dependencies
         run: |
           python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install transformers==5.19.0 'pydantic>=2,<3' pyyaml pytest
+          python -m pip install transformers==5.19.0 'pydantic>=2,<3' pyyaml 'pytest>=9,<10'
       - name: Test canonical model composition and rotary parity on CPU
         run: >-
-          python -m pytest -p no:cacheprovider
+          python -m pytest
           tests/test_modeling/test_canonical_eagle3.py
           tests/test_modeling/test_canonical_peagle.py
           tests/test_modeling/test_canonical_mtp.py
           tests/test_modeling/test_draft_scaled_rotary.py -v
       - name: Test checkpoint loading and publication on CPU
-        run: python -m pytest -p no:cacheprovider tests/test_checkpoint -v
+        run: python -m pytest tests/test_checkpoint -v
       - name: Test canonical training objectives on CPU
         run: >-
-          python -m pytest -p no:cacheprovider
+          python -m pytest
           tests/test_algorithms/test_objectives.py
           tests/test_algorithms/test_objective_contracts.py
           tests/test_algorithms/test_predictions.py

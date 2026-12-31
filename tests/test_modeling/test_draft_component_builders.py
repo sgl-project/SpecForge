@@ -29,10 +29,13 @@ from specforge.modeling.draft.layers.registry import _BUILDERS
 
 @dataclass(frozen=True, kw_only=True)
 class TestNormSpec(NormSpec):
+    __test__ = False
     type: ClassVar[str] = "test_builder_norm"
 
 
 class TestNorm(nn.Module):
+    __test__ = False
+
     def __init__(self, config: TestNormSpec, *, hidden_size: int):
         super().__init__()
         self.config = config

@@ -85,7 +85,7 @@ jobs:
           if [ ! -d "$CI_VENV_ROOT/sf" ]; then
             uv venv --relocatable "$CI_VENV_ROOT/sf" -p 3.11
           fi
-          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" wheel setuptools setuptools-rust setuptools-scm psutil packaging ninja pytest
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" wheel setuptools setuptools-rust setuptools-scm psutil packaging ninja 'pytest>=9,<10'
           uv pip install --python "$CI_VENV_ROOT/sf/bin/python" "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cu130
           uv pip install --python "$CI_VENV_ROOT/sf/bin/python" -v . --no-build-isolation --prerelease=allow \
             "sglang @ git+https://github.com/sgl-project/sglang.git@${SGLANG_COMMIT}#subdirectory=python"
@@ -134,7 +134,7 @@ jobs:
           export SPECFORGE_SERVER_CAPTURE=plugin
           export SPECFORGE_CAPTURE_GATE_SERVER_PYTHON="$PWD/sf-capture/bin/python"
           python -c 'import importlib.util, shutil, torch; assert torch.cuda.is_available(), "live capture gate requires CUDA"; assert importlib.util.find_spec("mooncake.store"), "live capture gate requires mooncake.store"; assert shutil.which("mooncake_master") or __import__("os").environ.get("MOONCAKE_MASTER_SERVER_ADDR"), "live capture gate requires mooncake_master"'
-          python -m pytest -p no:cacheprovider tests/test_runtime/test_server_capture_gate.py -v
+          python -m pytest -s tests/test_runtime/test_server_capture_gate.py -v
 
       - name: Validate canonical SGLang exports
         timeout-minutes: 10
@@ -145,16 +145,7 @@ jobs:
         run: |
           source sf/bin/activate
           export PYTHONPATH=$PWD
-          python -m pytest -p no:cacheprovider tests/test_checkpoint/test_native_presets.py tests/test_checkpoint/test_sglang_export.py tests/test_checkpoint/test_sglang_compatibility.py -v
-
-      - name: Run Liger kernel tests
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          source sf/bin/activate
-          export PYTHONPATH=$PWD
-          # test_training is not a package, so discovery does not collect it.
-          python -m pytest -p no:cacheprovider tests/test_training/test_liger_kernel.py -v
+          python -m pytest tests/test_checkpoint/test_native_presets.py tests/test_checkpoint/test_sglang_export.py tests/test_checkpoint/test_sglang_compatibility.py -v
 
       - name: Run test
         timeout-minutes: 45
@@ -170,7 +161,7 @@ jobs:
           source sf/bin/activate
           trap 'uv pip uninstall specforge-tpu >/dev/null 2>&1 || true' EXIT
           uv pip install --no-deps ./plugins/specforge-tpu
-          python -m pytest -p no:cacheprovider plugins/specforge-tpu/tests -v
+          python -m pytest -c pyproject.toml plugins/specforge-tpu/tests -v
 
       # Keep Docker's bridge network pool clear without a separate prerequisite
       # job (which previously caused double-queueing on the single GPU runner).

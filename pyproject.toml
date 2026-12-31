@@ -48,10 +48,16 @@ include = ["specforge*"]
 data = ["openai"]
 dev = [
     "pre-commit",
-    "pytest",
+    "pytest>=9,<10",
 ]
 fa = ["flash-attn", "ninja", "packaging"]
 liger = ["liger-kernel>=0.8.3,<0.9"]
 
 [tool.setuptools.dynamic]
 version = {file = "version.txt"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = [".*", "build", "dist", "cache", "sf", "sf-capture", "plugins"]
+strict_xfail = true
+addopts = ["-p", "no:cacheprovider"]

@@ -22,19 +22,19 @@ from __future__ import annotations
 import argparse
 import ast
 import concurrent.futures
+import json
 import os
 import queue
 import subprocess
 import sys
 import tempfile
 import time
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 VALID_TIERS = ("parallel", "exclusive_gpu", "multi_gpu")
-_PYTEST_NO_TESTS_COLLECTED = 5
+_CI_DIR = Path(__file__).resolve().parent
 
 # Trajectory recording is reused by conformance MutationTest when run in one process.
 _COLOCATED_MULTI_GPU = {
@@ -64,17 +64,38 @@ class ShardResult:
     output: str
 
 
+def _find_unpackaged_tests(directory: Path, pattern: str) -> list[Path]:
+    orphans: list[Path] = []
+    for item in sorted(directory.iterdir()):
+        if item.name.startswith(".") or item.name == "__pycache__":
+            continue
+        if item.is_dir():
+            orphans.extend(_find_unpackaged_tests(item, pattern))
+        elif item.is_file() and item.match(pattern):
+            orphans.append(item)
+    return orphans
+
+
 def discover_modules(tests_root: Path, pattern: str = "test_*.py") -> list[TestModule]:
-    """Discover test modules matching ``unittest discover -s tests -p test_*.py``."""
+    """Discover packaged test modules and fail if a non-package directory hides test files."""
     tests_root = tests_root.resolve()
     modules: list[TestModule] = []
 
     def walk(directory: Path, prefix: str) -> None:
         for entry in sorted(directory.iterdir()):
+            if entry.name.startswith(".") or entry.name == "__pycache__":
+                continue
             if entry.is_dir():
                 if (entry / "__init__.py").is_file():
                     sub_prefix = f"{prefix}.{entry.name}" if prefix else entry.name
                     walk(entry, sub_prefix)
+                else:
+                    orphans = _find_unpackaged_tests(entry, pattern)
+                    if orphans:
+                        raise ValueError(
+                            f"{entry}: contains test files ({orphans[0].name}) "
+                            "but is missing __init__.py"
+                        )
             elif entry.is_file() and entry.match(pattern):
                 stem = entry.stem
                 mod_name = f"{prefix}.{stem}" if prefix else stem
@@ -201,37 +222,36 @@ def _visible_gpus() -> list[str]:
         return []
 
 
-def _parse_junit_xml(junit_path: Path) -> tuple[int, int, int]:
-    """Extract (ran, skipped, expected_failures) from a pytest JUnit XML report."""
-    if not junit_path.is_file():
+def _read_summary(summary_path: Path) -> tuple[int, int, int]:
+    """Read top-level (ran, skipped, expected_failures) counts written by ``_pytest_summary``."""
+    if not summary_path.is_file():
         return 0, 0, 0
-    root = ET.parse(junit_path).getroot()
-    ran = sum(int(suite.attrib["tests"]) for suite in root.iter("testsuite"))
-    skipped = 0
-    xfail = 0
-    for tag in root.iter("skipped"):
-        if tag.attrib.get("type") == "pytest.xfail":
-            xfail += 1
-        else:
-            skipped += 1
-    return ran, skipped, xfail
+    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    return int(data["ran"]), int(data["skipped"]), int(data["expected_failures"])
 
 
 def _build_pytest_command(
     modules: Sequence[TestModule],
     *,
     repo_root: Path,
-    junit_path: Path,
+    basetemp: Path,
+    summary_path: Path,
     verbose: bool,
 ) -> list[str]:
     cmd = [
         sys.executable,
         "-m",
         "pytest",
+        "-s",
         "-p",
         "no:cacheprovider",
+        "-p",
+        "_pytest_summary",
+        "-o",
+        "strict_xfail=true",
         f"--rootdir={repo_root}",
-        f"--junitxml={junit_path}",
+        f"--basetemp={basetemp}",
+        f"--sf-summary={summary_path}",
     ]
     if verbose:
         cmd.append("-v")
@@ -248,22 +268,28 @@ def _run_shard(
     gpu: str | None,
     verbose: bool,
 ) -> ShardResult:
+    del tests_root
     start = time.monotonic()
     mod_names = tuple(m.name for m in modules)
+    resolved_repo = repo_root.resolve()
 
-    with tempfile.TemporaryDirectory(prefix=f"sf_ci_{label}_") as tmpdir:
-        junit_path = Path(tmpdir) / "junit.xml"
+    with tempfile.TemporaryDirectory(prefix=f"sf_ci_{label}_") as workspace_str:
+        workspace = Path(workspace_str)
+        child_tmp = workspace / "tmp"
+        child_tmp.mkdir()
+        basetemp = workspace / "pytest_tmp"
+        summary_path = workspace / "summary.json"
         cmd = _build_pytest_command(
             modules,
-            repo_root=repo_root,
-            junit_path=junit_path,
+            repo_root=resolved_repo,
+            basetemp=basetemp,
+            summary_path=summary_path,
             verbose=verbose,
         )
         env = os.environ.copy()
-        env["TMPDIR"] = tmpdir
-        # Keep both repo_root and tests_root on PYTHONPATH to match `unittest discover -s ./tests`.
+        env["TMPDIR"] = str(child_tmp)
+        pp_parts = [str(resolved_repo), str(_CI_DIR)]
         existing_pp = env.get("PYTHONPATH", "")
-        pp_parts = [str(repo_root), str(tests_root)]
         if existing_pp:
             pp_parts.append(existing_pp)
         env["PYTHONPATH"] = os.pathsep.join(pp_parts)
@@ -272,22 +298,21 @@ def _run_shard(
 
         proc = subprocess.run(
             cmd,
-            cwd=repo_root,
+            cwd=resolved_repo,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
         )
-        ran, skipped, xfail = _parse_junit_xml(junit_path)
+        ran, skipped, xfail = _read_summary(summary_path)
 
     elapsed = time.monotonic() - start
-    returncode = 0 if proc.returncode == _PYTEST_NO_TESTS_COLLECTED else proc.returncode
     return ShardResult(
         label=label,
         gpu=gpu if gpu is not None else "all",
         modules=mod_names,
-        returncode=returncode,
+        returncode=proc.returncode,
         duration=elapsed,
         ran=ran,
         skipped=skipped,

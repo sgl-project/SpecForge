@@ -363,7 +363,7 @@ class CIDependencyTest(unittest.TestCase):
         all_calls = self.calls()
         self.assertTrue(
             any(
-                "pytest" in args and f"{self.root}/sf/bin/python" in args
+                "pytest>=9,<10" in args and f"{self.root}/sf/bin/python" in args
                 for args in all_calls
             ),
             "Install dependencies must install pytest into the sf CI environment",
