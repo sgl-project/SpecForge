@@ -13,10 +13,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
-
-REASON_STEP_BY_STEP = (
-    "\nPlease reason step by step, and put your final answer within \\boxed{}."
-)
+from specforge.benchmarks.tasks.prompts import REASON_STEP_BY_STEP
 
 
 @TASKS.register

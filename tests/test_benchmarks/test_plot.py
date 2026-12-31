@@ -217,6 +217,16 @@ class BenchmarkPlotTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no benchmark named"):
             metric_rows(data, "other", "latency")
 
+        historical = self.current_report().to_dict()
+        historical["runs"][0]["metrics"]["accuracy"] = 0.85
+        historical["runs"][0]["metrics"]["num_scored"] = 3
+        self.assertEqual(
+            [v for _, v in metric_rows(historical, "mmlu", "output_throughput")],
+            [8.0, 16.0],
+        )
+        with self.assertRaisesRegex(ValueError, "unknown metric 'accuracy'"):
+            metric_rows(historical, "mmlu", "accuracy")
+
     def test_all_methods_custom_baseline_cross_concurrency_colors_and_sampling(self):
         """Pure-Python layout verification across all methods, custom baselines, and temperatures."""
         entries = [

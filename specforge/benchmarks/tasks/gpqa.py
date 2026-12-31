@@ -14,7 +14,7 @@ import random
 from typing import Iterable
 
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
-from specforge.benchmarks.tasks.mmlu import format_multiple_choice
+from specforge.benchmarks.tasks.prompts import format_multiple_choice
 
 
 @TASKS.register
@@ -33,8 +33,8 @@ class GPQATask(BenchmarkTask):
                 row["Incorrect Answer 2"],
                 row["Incorrect Answer 3"],
             ]
-            gold = rng.randint(0, 3)
-            choices.insert(gold, row["Correct Answer"])
+            insert_index = rng.randint(0, 3)
+            choices.insert(insert_index, row["Correct Answer"])
             yield Sample(
                 turns=[
                     format_multiple_choice(

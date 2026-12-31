@@ -127,7 +127,9 @@ class DatasetTaskTest(unittest.TestCase):
         with mock.patch("datasets.load_dataset", return_value=gpqa_rows):
             gpqa_a = GPQATask(seed=0).samples()
             gpqa_b = GPQATask(seed=0).samples()
+            gpqa_c = GPQATask(seed=1).samples()
         self.assertEqual(gpqa_a, gpqa_b)
+        self.assertNotEqual(gpqa_a, gpqa_c)
         self.assertIn("Physics Q?", gpqa_a[0].turns[0])
         self.assertIn(") right", gpqa_a[0].turns[0])
 

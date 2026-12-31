@@ -53,22 +53,6 @@ class SampleOutcome:
     requests: List[RequestStats] = field(default_factory=list)
     failed: bool = False
 
-    @property
-    def output_tokens(self) -> int:
-        return sum(req.completion_tokens for req in self.requests)
-
-    @property
-    def spec_verify_count(self) -> int:
-        return sum(
-            req.spec_verify_count
-            for req in self.requests
-            if req.spec_verify_count is not None and req.spec_verify_count > 0
-        )
-
-    @property
-    def num_requests(self) -> int:
-        return len(self.requests)
-
 
 @dataclass
 class TaskRunner:
@@ -93,7 +77,7 @@ class TaskRunner:
         start = time.perf_counter()
         outcomes = self._run_batch(samples, timed=True)
         elapsed = time.perf_counter() - start
-        return self._aggregate(samples, outcomes, elapsed)
+        return self._aggregate(outcomes, elapsed)
 
     def _run_batch(self, samples: List[Sample], timed: bool) -> List[SampleOutcome]:
         outcomes: List[Optional[SampleOutcome]] = [None] * len(samples)
@@ -187,9 +171,7 @@ class TaskRunner:
             outcome.failed = True
             return outcome
 
-    def _aggregate(
-        self, samples: List[Sample], outcomes: List[SampleOutcome], elapsed: float
-    ) -> TaskMetrics:
+    def _aggregate(self, outcomes: List[SampleOutcome], elapsed: float) -> TaskMetrics:
         num_failed = sum(1 for outcome in outcomes if outcome.failed)
         all_requests = [
             req
@@ -226,7 +208,7 @@ class TaskRunner:
         )
 
         return TaskMetrics(
-            num_samples=len(samples),
+            num_samples=len(outcomes),
             num_requests=len(all_requests),
             output_tokens=output_tokens,
             latency_seconds=elapsed,

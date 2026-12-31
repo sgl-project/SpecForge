@@ -10,25 +10,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable
+from typing import Iterable
 
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
-
-MULTIPLE_CHOICE_PROMPT = """\
-Answer the following multiple choice question. The last line of your response \
-should be of the following format: 'Answer: $LETTER' (without quotes) where \
-LETTER is one of ABCD. Think step by step before answering.
-
-{question}
-
-A) {A}
-B) {B}
-C) {C}
-D) {D}"""
-
-
-def format_multiple_choice(question: str, choices: Dict[str, Any]) -> str:
-    return MULTIPLE_CHOICE_PROMPT.format(question=question.strip(), **choices)
+from specforge.benchmarks.tasks.prompts import format_multiple_choice
 
 
 @TASKS.register

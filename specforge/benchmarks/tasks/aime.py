@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import Iterable
 
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
-from specforge.benchmarks.tasks.gsm8k import REASON_STEP_BY_STEP
+from specforge.benchmarks.tasks.prompts import REASON_STEP_BY_STEP
 
 
 @TASKS.register
