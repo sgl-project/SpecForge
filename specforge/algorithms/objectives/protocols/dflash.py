@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from specforge.algorithms.common.vlm_draft_alignment import VisionTokenOptions
+
 from ..base import check_options
 from ..configuration import LossDefinition
 from ..diagnostics import (
@@ -51,7 +53,7 @@ COMMON_MODULES = ("backbone", "fusion", "embed_tokens", "lm_head")
     trains=COMMON_MODULES + ("mtp_fusion", "input_adapter", "output_adapter"),
 )
 @dataclass
-class DFlashObjective:
+class DFlashObjective(VisionTokenOptions):
     num_anchors: int = 512
     teacher_metrics: bool = False
     metric_top_k: int = 16
@@ -76,6 +78,7 @@ class DFlashObjective:
         return decay_weighting(self.loss_decay_gamma)
 
     def __post_init__(self):
+        super().__post_init__()
         check_options(
             counts={"num_anchors": self.num_anchors, "metric_top_k": self.metric_top_k},
             positive={"loss_decay_gamma": self.loss_decay_gamma},

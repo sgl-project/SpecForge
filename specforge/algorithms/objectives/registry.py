@@ -274,6 +274,9 @@ def objective_record(name, options, *, training=None):
     if training is not None:
         options = _training_options(factory, options, training)
     logged = getattr(factory, "logging_options", ())
+    # Keep text-only runs compatible with checkpoints predating vision masking.
+    if name in ("dflash", "dspark") and not options.get("vision_token_ids"):
+        logged = (*logged, "vision_token_ids")
     return {key: value for key, value in options.items() if key not in logged}
 
 
