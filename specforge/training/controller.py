@@ -59,6 +59,7 @@ class _PerfWindow:
     started: float = field(default_factory=time.perf_counter)
     steps: int = 0
     samples: int = 0
+    planned: bool = False
     data_wait_s: float = 0.0
     #: Everything the training stream did between two batches: the wait for
     #: the next one and, at an epoch boundary, the loader's epoch setup.
@@ -517,9 +518,8 @@ class TrainerController:
                     log_metrics["perf/durable_ack_background_time_s"] = (
                         background_s / max(1, perf.steps)
                     )
-                token_parallel_size = (
-                    self.data_parallel_size * self.sequence_parallel_size
-                )
+                sample_scale = 1 if perf.planned else self.data_parallel_size
+                token_parallel_size = sample_scale * self.sequence_parallel_size
                 log_metrics.update(
                     {
                         "perf/optimizer_steps_per_hour": (
@@ -538,7 +538,7 @@ class TrainerController:
                             perf.durable_ack_s / max(1, perf.steps)
                         ),
                         "perf/global_samples_per_second": (
-                            perf.samples * self.data_parallel_size / perf_elapsed_s
+                            perf.samples * sample_scale / perf_elapsed_s
                         ),
                         # Useful tokens: padding excluded.
                         # Rank-local shard count × (data_parallel × sequence_parallel) estimate.
@@ -549,11 +549,6 @@ class TrainerController:
                         "perf/global_positions_per_second": (
                             perf.positions * token_parallel_size / perf_elapsed_s
                         ),
-                        "perf/global_supervised_tokens_per_second": (
-                            float(perf.supervised)
-                            * token_parallel_size
-                            / perf_elapsed_s
-                        ),
                         "perf/padding_fraction": (
                             1.0 - float(perf.tokens) / perf.positions
                             if perf.positions
@@ -562,6 +557,12 @@ class TrainerController:
                         **_peak_memory_metrics(),
                     }
                 )
+                # Loss-mask density on one replica cannot estimate the number
+                # of sampled prediction slots in a variable-size batch.
+                if not perf.planned:
+                    log_metrics["perf/global_supervised_tokens_per_second"] = (
+                        float(perf.supervised) * token_parallel_size / perf_elapsed_s
+                    )
                 # Loader wait attribution: producer bucket = capture or
                 # dispatch cannot keep up, fetch bucket = transfer is slow.
                 perf_snapshot = getattr(data, "perf_counters_snapshot", None)
@@ -667,14 +668,24 @@ class TrainerController:
                 except StopIteration:
                     break
                 self._perf.data_wait_s += time.perf_counter() - data_wait_started
-                self._perf.samples += len(batch.sample_ids)
-                if self.logger is not None:
+                # A planned DP round can have a different number of documents
+                # and tokens on each replica. Use its exact shared counts.
+                plan = batch.metadata.get("ref_batch")
+                samples = (
+                    plan.global_samples if plan is not None else len(batch.sample_ids)
+                )
+                self._perf.samples += samples
+                if plan is not None:
+                    self._perf.planned = True
+                    self._perf.tokens += plan.global_tokens
+                    self._perf.positions += plan.global_tokens
+                elif self.logger is not None:
                     tokens, positions, supervised = batch_token_counts(batch)
                     self._perf.tokens = self._perf.tokens + tokens
                     self._perf.positions += positions
                     self._perf.supervised = self._perf.supervised + supervised
                 self._epoch_batch += 1
-                self._epoch_samples += len(batch.sample_ids)
+                self._epoch_samples += samples
                 self.micro_step += 1
                 if self.ack_fn is not None:
                     self._pending_ack.extend(batch.sample_ids)

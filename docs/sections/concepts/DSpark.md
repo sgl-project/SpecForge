@@ -76,7 +76,7 @@ Other draft components stay independent of `spec_config`, including
 
 ## Training
 
-DSpark uses the `dspark` objective with `microbatch` reduction. Training needs
+DSpark uses the `dspark` objective with `window` reduction. Training needs
 teacher logits from `target_last_hidden_states` and the frozen `lm_head`:
 
 - **Token loss (`token`)**: defaults to joint CE and teacher L1 distillation
@@ -99,6 +99,93 @@ teacher logits from `target_last_hidden_states` and the frozen `lm_head`:
 DSpark supports `eager`, `sdpa`, `flex_attention`, and `usp` attention
 backends. If you use `deepseek_v4` attention, choose `eager`, `flex_attention`,
 or Ulysses `usp` (`sp_ring_size=1`).
+
+### Dynamic packing for offline training
+
+With one document per rank, a long record can leave other data-parallel
+ranks waiting at synchronization points. To give each rank a similar amount
+of context, set **`training.pack_max_tokens`** to a positive integer. Omit
+it or set it to `null` to keep ordinary training.
+
+Use [Prepare Hidden](../basic_usage/offline_capture.md) as usual. Keep one
+document per `.ckpt` or `.ckpt.gz` file and point `data.hidden_states_path`
+at the directory. For example, with captures for the Qwen3-4B offline recipe:
+
+```bash
+specforge train -c examples/configs/offline/colocated/qwen3-4b-dspark.yaml \
+  training.pack_max_tokens=6144
+```
+
+The recipe already uses `batch_size: 1`. Leave `training.batching` at its
+default. One micro-batch now contains **one packed row per rank**. This
+option supports offline `local_colocated` text training with a dense DSpark
+draft, GQA or MHA, no attention dropout, and `eager`, `sdpa` or
+`flex_attention`. Evaluation keeps the original single-document batches.
+Online capture, disaggregated training and sequence parallelism are outside
+this mode.
+
+#### What changes in a step
+
+- The budget counts real context tokens after each record is truncated to
+  `data.max_length` and right padding is removed. A record that is still too
+  long or has no tokens is an error. The budget excludes draft blocks and
+  attention workspace. Start small, especially with dense attention masks.
+- Ranks share a deterministic shuffle using `training.seed` plus the epoch.
+  Within a shuffled group, longer documents go to the least-loaded ranks
+  first. Documents that do not fit carry over to the next round. Every rank
+  gets a nonempty row. Fewer than one document per rank at the end of an
+  epoch are dropped without duplication. Accumulation spans epochs, and
+  only complete optimizer windows are retained at the end of the run.
+- Context attention, rotary positions, teacher rows, predecessors and
+  labels stay within a document. Rotary positions restart at zero.
+  With fixed anchors, the row computes the same supervised predictions
+  as the individual documents, up to floating-point rounding.
+- **Sampling changes.** `training.objective_options.num_anchors` caps
+  the entire row. Anchors are sampled uniformly without replacement from
+  eligible positions. Longer supervised spans offer more candidates.
+  Even a document with eligible anchors may receive none. Host draws use
+  the existing per-document seeds and compete for the same shared budget.
+- A document with no selected anchors contributes no loss weight. A row
+  with no eligible anchors runs a masked block so every rank participates.
+  A whole optimizer window with zero global weight fails before the update.
+  Default DSpark loss pools the weighted slot sums and their denominators
+  over ranks and accumulation steps. Overlapping predictions count
+  separately. Chain weighting retains its per-document normalization.
+
+For packed training, `perf/global_samples_per_second` counts document
+visits and `perf/global_tokens_per_second` counts real context tokens.
+`dspark/supervised_slots` counts valid prediction slots in the logged
+optimizer update across all ranks. Set `training.log_interval=1` to count
+every update. A raw loss-mask count cannot measure sampled supervision.
+Compare held-out loss and acceptance at matched training budgets before
+drawing conclusions about time to quality.
+
+#### Planning and resume
+
+All ranks must see the same immutable files in the same paths. At startup
+they divide the length scan and rebuild the plan for all epochs. Plain
+checkpoints use memory mapping. Gzip files require decompression during
+the scan and again at training time.
+
+Resume an optimizer-boundary checkpoint with `resume=/path/to/checkpoint`.
+Keep the same run ID, files, token and anchor budgets, seed, sampling mode,
+DP size, epoch count, accumulation and schedule. The checkpoint records
+the plan fingerprint, epoch, completed DP rounds and global document cursor.
+The fingerprint includes paths, sizes, modification times and lengths.
+It does not hash every feature tensor. Packed and ordinary checkpoints
+cannot resume each other. To interrupt a test early with `training.max_steps`,
+set `training.total_steps` to the full schedule before the first update.
+
+Run a tiny synthetic training and resume example from the repository root
+without a capture server or model download:
+
+```bash
+python -m pytest -q tests/test_runtime/test_dspark_packed_training.py::TestPackedTraining::test_offline_training_and_resume
+```
+
+This example trains on nine documents with a 16-token budget, accumulates
+two rounds per update and checks all five updates against an interrupted
+run that resumes after update three.
 
 ## Inference and serving export
 

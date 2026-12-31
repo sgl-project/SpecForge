@@ -128,6 +128,38 @@ def _validate_draft_attention_backend(draft, training) -> None:
                 )
 
 
+def _validate_token_packing(cfg, draft, resolved):
+    from specforge.config.draft.attention import GQASpec
+    from specforge.config.draft.mlp import DenseFFNSpec
+
+    training = cfg.training
+    if (
+        resolved.name != "dspark"
+        or cfg.mode != "offline"
+        or cfg.deployment.mode != "local_colocated"
+        or cfg.model.input_modality != "text"
+    ):
+        raise ValueError(
+            "training.pack_max_tokens requires offline local_colocated DSpark text training"
+        )
+    if (
+        training.batch_size != 1
+        or training.batching != "padded"
+        or training.attention_backend == "usp"
+    ):
+        raise ValueError(
+            "training.pack_max_tokens requires batch_size=1, the default "
+            "batching setting and data parallelism only"
+        )
+    if any(
+        not isinstance(attention, GQASpec) or attention.attention_dropout
+        for attention in draft.attention_configs.values()
+    ) or any(not isinstance(mlp, DenseFFNSpec) for mlp in draft.mlp_configs.values()):
+        raise ValueError(
+            "training.pack_max_tokens requires dense GQA or MHA without attention dropout"
+        )
+
+
 def resolve_run(cfg, *, target_config=None):
     """Reuse deployment/data ports while resolving structure and loss separately."""
     from specforge.algorithms.common.providers import (
@@ -269,6 +301,8 @@ def resolve_run(cfg, *, target_config=None):
             f"(training.sp_ring_size={cfg.training.sp_ring_size}); "
             "set training.sp_ring_size=1 to use Ulysses SP"
         )
+    if cfg.training.pack_max_tokens is not None:
+        _validate_token_packing(cfg, draft, resolved)
     _validate_draft_attention_backend(draft, cfg.training)
     refuse_chain_weighting_over_sequence_shards(resolved.weighting, sp_size=sp_size)
     # Retain the established strategy name for data/rendezvous identifiers.

@@ -109,6 +109,15 @@ class SampleRef:
 
 
 @dataclass(frozen=True)
+class RefBatch:
+    """Local indices into an offline manifest and totals for the whole DP round."""
+
+    indices: tuple[int, ...]
+    global_samples: int
+    global_tokens: int
+
+
+@dataclass(frozen=True)
 class FeatureHandle:
     """Lifetime token returned by ``FeatureStore.get``.
 
