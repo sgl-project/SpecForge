@@ -54,6 +54,16 @@ def _validate_algorithm_capabilities(
             f"{training.attention_backend!r}; supported: "
             f"{sorted(capabilities.attention_backends)}"
         )
+    if training.batching == "multipack" and (
+        algorithm.name != "dspark"
+        or mode is not FeatureMode.OFFLINE
+        or cfg.deployment.mode != "local_colocated"
+        or cfg.model.input_modality != "text"
+        or cfg.model.vocab_mapping_path
+    ):
+        raise ValueError(
+            "multipack requires colocated offline text DSpark with full vocabulary"
+        )
     varlen = training.batching == "varlen"
     if varlen:
         if not capabilities.varlen_attention_backends:

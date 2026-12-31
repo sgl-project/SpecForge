@@ -20,7 +20,9 @@ def accepted_length_tag(protocol) -> str:
     return "t1_conditioned_" if protocol.num_external_candidates else ""
 
 
-def _walk_terms(runtime, accepted, anchors, valid, *, step_offset=1):
+def _walk_terms(
+    runtime, accepted, anchors, valid, *, step_offset=1, document_counts=None
+):
     """Compute walk accepted length over the full sorted anchor sequence under SP."""
     from specforge.algorithms.metrics.blocks import compute_walk_accepted_length_terms
 
@@ -34,7 +36,11 @@ def _walk_terms(runtime, accepted, anchors, valid, *, step_offset=1):
         )
         return total / sp.size, visits / sp.size
     return compute_walk_accepted_length_terms(
-        accepted, anchors, valid, step_offset=step_offset
+        accepted,
+        anchors,
+        valid,
+        step_offset=step_offset,
+        document_counts=document_counts,
     )
 
 
@@ -337,6 +343,7 @@ def collect_prediction_metrics(
             blocks.anchors,
             valid,
             step_offset=step_offset,
+            document_counts=getattr(blocks, "document_counts", None),
         )
     return ratios, {}
 

@@ -659,6 +659,8 @@ def build_offline_runtime(
     algorithm: AlgorithmRegistration,
     modality: str = "text",
     hidden_states_path: str,
+    pack_max_tokens: Optional[int] = None,
+    pack_cache_dir: str = "./cache",
     draft_model,
     target_head,
     optimizer_factory=None,
@@ -714,7 +716,11 @@ def build_offline_runtime(
         enable_sample_queue=False,
     )
     source_refs = provider.build_reader(
-        hidden_states_path, run_id=run_id, ttt_length=ttt_length, max_len=max_len
+        hidden_states_path,
+        run_id=run_id,
+        ttt_length=ttt_length,
+        max_len=max_len,
+        **({"validate_files": False} if pack_max_tokens is not None else {}),
     ).read()
 
     def refs_for_epoch(epoch):
@@ -726,7 +732,51 @@ def build_offline_runtime(
             epoch=epoch,
         )
 
-    refs = refs_for_epoch(0)
+    checkpoint_extra = {
+        "offline_sampler_version": 1,
+        "sampler_seed": seed,
+        "source_dataset_size": len(source_refs),
+    }
+    if pack_max_tokens is None:
+        ref_source = {"refs": refs_for_epoch(0), "refs_for_epoch": refs_for_epoch}
+    else:
+        from specforge.training.multipack import build_pack_plan
+        from specforge.training.schedule import multipack_total_steps
+
+        if (
+            algorithm.name != "dspark"
+            or batch_size != 1
+            or modality != "text"
+            or use_usp_preprocess
+            or draft_model.anchor_sampling != "host"
+            or draft_model.attention_backend != "sdpa"
+        ):
+            raise ValueError(
+                "multipack requires offline DSpark, one pack per rank, host anchors and sdpa"
+            )
+        rank, replicas = _data_dp_layout(topology, False)
+        plan = build_pack_plan(
+            source_refs,
+            max_len=max_len,
+            cache_dir=pack_cache_dir,
+            capacity=pack_max_tokens,
+            replicas=replicas,
+            rank=rank,
+            seed=seed,
+            num_epochs=num_epochs,
+        )
+        ref_source = {"refs": source_refs, "pack_plan": plan}
+        checkpoint_extra.update(offline_sampler_version=2, multipack=plan.contract)
+        # Training alone shares anchors. Evaluation keeps the ordinary collator.
+        collate_fn = provider.build_collator(varlen=True)
+        per_sample_transform = provider.build_normalizer(max_len, loss_mask_filter=None)
+        horizon = multipack_total_steps(plan.rounds, accumulation_steps, max_steps)
+        if max_steps is not None:
+            max_steps = horizon
+        if total_steps is None:
+            total_steps = horizon
+            if scheduler_spec is not None:
+                scheduler_spec = replace(scheduler_spec, total_steps=horizon)
     store = LocalFeatureStore(run_id)
     if eval_hidden_states_path:
         if eval_data_factory is not None:
@@ -749,7 +799,7 @@ def build_offline_runtime(
         algorithm=algorithm,
         controller=controller,
         store=store,
-        ref_source={"refs": refs, "refs_for_epoch": refs_for_epoch},
+        ref_source=ref_source,
         model=draft_model,
         optimizer_factory=optimizer_factory,
         optimizer_spec=optimizer_spec,
@@ -773,11 +823,7 @@ def build_offline_runtime(
         per_sample_transform=per_sample_transform,
         durable_ack=False,
         resume_from=resume_from,
-        checkpoint_extra={
-            "offline_sampler_version": 1,
-            "sampler_seed": seed,
-            "source_dataset_size": len(source_refs),
-        },
+        checkpoint_extra=checkpoint_extra,
         max_checkpoints=max_checkpoints,
         topology=topology,
         fsdp_sharding=fsdp_sharding,

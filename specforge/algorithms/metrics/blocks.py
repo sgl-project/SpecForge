@@ -187,6 +187,7 @@ def compute_walk_accepted_length_terms(
     valid: torch.Tensor,
     *,
     step_offset: int = 1,
+    document_counts: tuple[int, ...] | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Sum accepted lengths and visits along sorted, possibly sparse anchors."""
     accepted_total = 0.0
@@ -196,6 +197,16 @@ def compute_walk_accepted_length_terms(
         accepted.detach().cpu().tolist(),
         valid.detach().cpu().tolist(),
     )
+    if document_counts is not None:
+        # A zero-anchor document simply contributes an empty slice.
+        from itertools import accumulate, pairwise
+
+        packed_positions, packed_counts, flags = next(rows)
+        bounds = accumulate(document_counts, initial=0)
+        rows = (
+            (packed_positions[a:b], packed_counts[a:b], flags[a:b])
+            for a, b in pairwise(bounds)
+        )
     for positions, counts, valid_blocks in rows:
         resume_at = 0
         for position, count, is_valid in zip(positions, counts, valid_blocks):

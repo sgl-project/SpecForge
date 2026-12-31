@@ -58,6 +58,9 @@ class ContextBlocks:
     context_valid: Tensor
     active_blocks: Tensor
     context_window: int | None = None
+    # (context rows, draft blocks) per document, in physical order.
+    # For these layouts context_lengths are local to the owning document.
+    documents: tuple[tuple[int, int], ...] | None = None
 
     def __post_init__(self):
         positive_int("block_size", self.block_size)
@@ -76,6 +79,13 @@ class ContextBlocks:
             raise ValueError("active_blocks must be boolean [batch, blocks]")
         if valid.shape[0] not in (1, lengths.shape[0]):
             raise ValueError("context_valid batch must broadcast to the blocks")
+        if self.documents is not None and (
+            lengths.shape[0] != 1
+            or any(n < 1 or b < 0 for n, b in self.documents)
+            or sum(n for n, _ in self.documents) != valid.shape[1]
+            or sum(b for _, b in self.documents) != lengths.shape[1]
+        ):
+            raise ValueError("documents must partition one context and its blocks")
         if not lengths.device == valid.device == active.device:
             raise ValueError("context blocks must share a device")
 
@@ -99,6 +109,8 @@ class ContextBlocks:
         return self.context_window
 
     def __call__(self, b, h, q, k):
+        if self.documents is not None:
+            raise ValueError("packed blocks require document-local SDPA")
         block_id = q // self.block_size
         b_blocks = b % self.context_lengths.shape[0]
         num_context = self.num_context_rows
@@ -121,6 +133,8 @@ class ContextBlocks:
 
     def compute_visibility(self) -> Tensor:
         """Boolean [batch, 1, queries, context rows + queries] mask."""
+        if self.documents is not None:
+            raise ValueError("packed blocks require document-local SDPA")
         batch, count = self.context_lengths.shape
         device = self.context_lengths.device
         rows = torch.arange(self.num_context_rows, device=device)
@@ -152,6 +166,8 @@ class ContextBlocks:
         quadrant; intra-block attention is merged afterwards by
         :func:`merge_context_and_block_attention`.
         """
+        if self.documents is not None:
+            raise ValueError("packed blocks require document-local SDPA")
         num_queries = self.num_queries
         num_context = self.num_context_rows
         block_size = self.block_size

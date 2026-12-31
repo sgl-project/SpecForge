@@ -18,6 +18,25 @@ from ..registry import TrainingRequirements, register_protocol
 from .dflash import COMMON_MODULES
 
 
+def validate_packed_draft(config):
+    from specforge.config.draft.attention import GQASpec
+    from specforge.config.draft.mlp import DenseFFNSpec
+
+    if (
+        config.architecture != "DSparkDraftModel"
+        or config.spec_config.mtp_conditioning is not None
+        or config.vocab_size != config.draft_vocab_size
+        or config.conv_configs
+        or any(type(node) is not GQASpec for node in config.attention_configs.values())
+        or any(
+            not isinstance(node, DenseFFNSpec) for node in config.mlp_configs.values()
+        )
+    ):
+        raise ValueError(
+            "multipack requires full-vocabulary dense GQA DSpark without MTP or convolution"
+        )
+
+
 @register_protocol(
     "dspark",
     training=TrainingRequirements(
@@ -76,11 +95,19 @@ class DSparkObjective:
         model = runtime.draft_model
         spec = model.config.draft.spec_config
         protocol = spec.protocol
+        shared = "sample_lengths" in batch
+        if shared:
+            validate_packed_draft(model.config.draft)
+        if shared and (
+            runtime.anchor_sampling != "host" or runtime.attention_backend != "sdpa"
+        ):
+            raise ValueError("packed DSpark requires host anchor sampling and sdpa")
         blocks = prepare_blocks(
             model.config.draft,
             batch,
             num_anchors=self.num_anchors,
             prefix=True,
+            shared_anchors=shared,
             context_window=spec.context_window,
             sequence_parallel=runtime.sequence_parallel,
         )
@@ -143,25 +170,40 @@ class DSparkObjective:
         )
         chunk_size = block_chunk_size(batch)
         aux_losses, statistics = runtime.collect_balancing(output, blocks.kept_tokens)
+        diagnostics = prediction_diagnostics(
+            runtime,
+            predictions,
+            blocks,
+            partial(
+                measure,
+                pred_slice=protocol.prediction_slice,
+                base_step=protocol.step_offset,
+                length_tag=accepted_length_tag(protocol),
+            ),
+            enabled=context.get("collect_detailed_metrics", True),
+            chunk_size=chunk_size,
+            slots=protocol.candidate_slice,
+            step_offset=protocol.step_offset,
+            length_tag=accepted_length_tag(protocol),
+        )
+        if shared and diagnostics is not None:
+            diagnostics = partial(
+                _packed_metrics, diagnostics, batch["pack_coverage"], blocks.weights
+            )
         return PredictionBatch(
             (predictions,),
             aux_losses=aux_losses,
             statistics=statistics,
-            diagnostics=prediction_diagnostics(
-                runtime,
-                predictions,
-                blocks,
-                partial(
-                    measure,
-                    pred_slice=protocol.prediction_slice,
-                    base_step=protocol.step_offset,
-                    length_tag=accepted_length_tag(protocol),
-                ),
-                enabled=context.get("collect_detailed_metrics", True),
-                chunk_size=chunk_size,
-                slots=protocol.candidate_slice,
-                step_offset=protocol.step_offset,
-                length_tag=accepted_length_tag(protocol),
-            ),
+            diagnostics=diagnostics,
             chunk_size=chunk_size,
         )
+
+
+def _packed_metrics(diagnostics, coverage, weights):
+    ratios, sums = diagnostics()
+    covered, total, short_covered, short = coverage.float().unbind()
+    ratios["pack/document_coverage"] = (covered, total)
+    ratios["pack/short_coverage"] = (short_covered, short)
+    sums["pack/anchors"] = weights.new_tensor(weights.shape[1])
+    sums["pack/supervised_slots"] = weights.sum()
+    return ratios, sums

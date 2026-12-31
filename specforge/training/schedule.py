@@ -36,6 +36,22 @@ def resolve_total_steps(
     return optimizer_steps
 
 
+def multipack_total_steps(rounds, accumulation_steps, max_steps):
+    """Accumulate across epoch boundaries, capping only complete updates."""
+    count = sum(rounds)
+    validate_fixed_accumulation_plan(
+        num_samples=count,
+        batch_size=1,
+        accumulation_steps=accumulation_steps,
+        num_epochs=1,
+        max_steps=max_steps,
+    )
+    available = count // accumulation_steps
+    if available < 1:
+        raise ValueError("multipack plan produces no optimizer step")
+    return available if max_steps is None else min(available, max_steps)
+
+
 def resolve_online_total_steps(
     *,
     num_prompts: int,

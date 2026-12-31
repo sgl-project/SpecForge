@@ -1,6 +1,7 @@
 """Alignment and visibility only: learned fusion stays in the draft model."""
 
 import hashlib
+import json
 from dataclasses import dataclass
 
 import torch
@@ -12,6 +13,8 @@ from specforge.modeling.draft.layers.attention.masks import (
     ContextBlocks,
 )
 from specforge.modeling.draft.layers.inputs import LayerInputs
+
+from .varlen import packed_row
 
 
 def gather(sequence: Tensor, positions: Tensor) -> Tensor:
@@ -101,6 +104,7 @@ class Blocks:
     layer_inputs: tuple[LayerInputs, ...]
     kept_tokens: Tensor  # [batch, blocks * slots]: every model token of a kept block
     mtp_features: Tensor | None = None
+    document_counts: tuple[int, ...] | None = None
 
 
 def prepare_anchor_capacity(batch, config):
@@ -108,10 +112,12 @@ def prepare_anchor_capacity(batch, config):
     if batch["loss_mask"].device.type != "cpu":
         return {}
     protocol = config.spec_config.protocol
+    row = packed_row(batch)
     count = batch_shapes.anchor_capacity(
         valid_tokens(batch),
         min_anchor=protocol.min_anchor,
         anchor_span=protocol.anchor_span,
+        document_ids=None if row is None else row.document_ids,
     )
     return {"anchor_capacity": torch.empty(count, dtype=torch.bool)}
 
@@ -175,6 +181,10 @@ def host_anchor_inputs(
     short row's unused slots are masked. Each generator first draws
     ``draws_per_anchor`` numbers per anchor, then one score per position.
 
+    On a packed DSpark row the ordered sample ids jointly key one draw.
+    The returned document sizes and anchor counts keep the local attention
+    loop on the host. The remaining indices address the physical packed row.
+
     The loss mask may already be on the training device (a pooled feature
     read); the draw reads it on the host.
 
@@ -190,8 +200,27 @@ def host_anchor_inputs(
         if name in batch:
             batch[name] = batch[name].cpu()
     supervised = valid_tokens(batch)
+    row = packed_row(batch)
+    if row is not None:
+        if row.document_ids.device.type != "cpu" or "position_ids" not in batch:
+            raise ValueError(
+                "packed anchors require a host row with local position_ids"
+            )
+        if (
+            row.num_samples != len(row.document_host)
+            or len(sample_ids) != row.num_samples
+        ):
+            raise ValueError("packed DSpark needs one sample id per document")
+        # A visit is a single ordered pack. The planner visits each id at
+        # most once per epoch. JSON preserves boundaries even for unusual ids.
+        sample_ids = [
+            json.dumps(["dspark-pack-v1", *sample_ids], separators=(",", ":"))
+        ]
     valid = batch_shapes.eligible_anchors(
-        supervised, min_anchor=min_anchor, anchor_span=anchor_span
+        supervised,
+        min_anchor=min_anchor,
+        anchor_span=anchor_span,
+        document_ids=None if row is None else row.document_ids,
     )
     if len(sample_ids) != valid.shape[0]:
         raise ValueError(
@@ -209,6 +238,27 @@ def host_anchor_inputs(
         valid, torch.from_numpy(np.stack(scores)), count, stable=True
     )
     inputs = {"anchors": anchors, "anchor_keep": keep}
+    if row is not None:
+        if not keep.all():
+            raise ValueError("packed DSpark has no eligible anchors")
+        inputs["anchor_documents"] = row.document_ids[anchors]
+        counts = torch.bincount(
+            inputs["anchor_documents"][0], minlength=row.num_samples
+        )
+        candidates = torch.bincount(
+            row.document_ids[:-1][valid[0]], minlength=row.num_samples
+        )
+        short = candidates <= 128
+        inputs["pack_coverage"] = torch.stack(
+            (
+                (counts > 0).sum(),
+                counts.new_tensor(row.num_samples),
+                ((counts > 0) & short).sum(),
+                short.sum(),
+            )
+        )
+        inputs["document_blocks"] = torch.stack((row.document_lengths, counts), dim=1)
+        inputs["anchor_ends"] = row.document_ends[anchors]
     if draws_per_anchor:
         inputs["anchor_draws"] = (
             torch.from_numpy(np.stack(draws))
@@ -224,6 +274,7 @@ def prepare_blocks(
     *,
     num_anchors=512,
     prefix=False,
+    shared_anchors=False,
     context_window=None,
     sequence_parallel=None,
 ):
@@ -250,7 +301,18 @@ def prepare_blocks(
     input_offset = protocol.input_offset
     local_ids = batch["input_ids"]
     local_supervised = valid_tokens(batch)
-    if "lengths" in batch and batch["lengths"].numel() > local_ids.shape[0]:
+    documents = None
+    if shared_anchors:
+        if (
+            sequence_parallel is not None and sequence_parallel.size > 1
+        ) or protocol.t1_input_slot is not None:
+            raise ValueError(
+                "packed DSpark does not support sequence parallelism or MTP"
+            )
+        if "document_blocks" not in batch or "anchors" not in batch:
+            raise ValueError("packed DSpark requires host-drawn anchors")
+        documents = tuple(map(tuple, batch["document_blocks"].tolist()))
+    elif "lengths" in batch and batch["lengths"].numel() > local_ids.shape[0]:
         raise ValueError("block objectives require unpacked sequences")
     local_padding = batch.get(
         "attention_mask", torch.ones_like(local_ids, dtype=torch.bool)
@@ -271,14 +333,14 @@ def prepare_blocks(
         supervised = local_supervised
         padding = local_padding
 
-    valid = batch_shapes.eligible_anchors(
-        supervised, min_anchor=protocol.min_anchor, anchor_span=protocol.anchor_span
-    )
     if "anchors" in batch:
         anchors, keep = batch["anchors"], batch["anchor_keep"]
         if anchors.shape != keep.shape or anchors.shape[0] != ids.shape[0]:
             raise ValueError("host anchors must be [batch, count] with their keep mask")
     else:
+        valid = batch_shapes.eligible_anchors(
+            supervised, min_anchor=protocol.min_anchor, anchor_span=protocol.anchor_span
+        )
         capacity = None if sp_active else batch.get("anchor_capacity")
         anchors, keep = sample_anchors(
             valid, num_anchors, None if capacity is None else capacity.numel()
@@ -296,11 +358,18 @@ def prepare_blocks(
 
     size = protocol.num_model_slots
     slots = torch.arange(size, device=ids.device)
-    global_positions = anchors[..., None] + input_offset + slots
+    if documents is None:
+        global_context = torch.arange(ids.shape[1], device=ids.device).expand(
+            ids.shape[0], -1
+        )
+        positions = anchors
+    else:
+        # Physical offsets still index ids and teacher rows. RoPE and the
+        # prefix length seen by each local SDPA start at zero per document.
+        global_context = batch["position_ids"]
+        positions = gather(global_context, anchors)
+    global_positions = positions[..., None] + input_offset + slots
     global_query = global_positions.flatten(1)
-    global_context = torch.arange(ids.shape[1], device=ids.device).expand(
-        ids.shape[0], -1
-    )
     global_keys = torch.cat((global_context, global_query), dim=1)
     layout = AttentionLayout(
         query_positions=global_query,
@@ -308,11 +377,12 @@ def prepare_blocks(
         context_blocks=ContextBlocks(
             block_size=size,
             context_lengths=(
-                anchors + input_offset + protocol.context_end_offset
+                positions + input_offset + protocol.context_end_offset
             ).clamp(0, ids.shape[1]),
             context_valid=padding,
             active_blocks=keep,
             context_window=context_window,
+            documents=documents,
         ),
     )
 
@@ -338,16 +408,19 @@ def prepare_blocks(
         rope_positions = global_keys
 
     label_positions = local_anchors[..., None] + protocol.label_offset + slots
+    if documents is None:
+        in_bounds = label_positions < ids.shape[1]
+    else:
+        end = batch["anchor_ends"][..., None]
+        in_bounds = label_positions < end
+        # Keep even unused label, Markov and teacher reads inside the document.
+        label_positions = label_positions.minimum(end - 1)
     labels = gather(ids, label_positions)
     predecessors = gather(ids, label_positions - 1)
     prediction = torch.zeros(size, dtype=torch.bool, device=ids.device)
     for position in protocol.prediction_positions:
         prediction |= slots == position
-    allowed = (
-        local_keep[..., None]
-        & (label_positions < ids.shape[1])
-        & gather(supervised, label_positions)
-    )
+    allowed = local_keep[..., None] & in_bounds & gather(supervised, label_positions)
     if prefix:
         # Do not bridge an unsupervised gap inside a rollout.
         allowed = (allowed | ~prediction).long().cumprod(-1).bool() & allowed
@@ -386,4 +459,5 @@ def prepare_blocks(
         entries,
         kept_tokens,
         mtp_features,
+        None if documents is None else tuple(n for _, n in documents),
     )

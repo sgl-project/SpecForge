@@ -24,6 +24,7 @@ class AttentionResult:
 
 class AttentionBackend(ABC):
     _uses_dense_visibility: bool = False
+    _supports_document_blocks: bool = False
 
     @property
     def sequence_parallel_size(self) -> int:
@@ -162,6 +163,10 @@ class AttentionPreparationScope:
         self, backend: AttentionBackend, layout: AttentionLayout
     ) -> AttentionLayout:
         blocks = layout.visibility
+        if isinstance(blocks, ContextBlocks) and blocks.documents is not None:
+            if not backend._supports_document_blocks:
+                raise ValueError("packed blocks require document-local SDPA")
+            return layout
         if not (backend._uses_dense_visibility and isinstance(blocks, ContextBlocks)):
             return layout
         visibility = self._context_visibility.get(blocks)

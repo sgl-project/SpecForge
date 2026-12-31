@@ -170,6 +170,14 @@ def resolve_run(cfg, *, target_config=None):
         )
         validate_target_initialization(draft, target, cfg.initialization.from_target)
     resolved = resolve_objective(draft.architecture, **_objective_settings(cfg))
+    if cfg.training.batching == "multipack":
+        from specforge.algorithms.objectives.protocols.dspark import (
+            validate_packed_draft,
+        )
+
+        validate_packed_draft(draft)
+        if resolved.name != "dspark":
+            raise ValueError("multipack requires the DSpark objective")
     from specforge.algorithms.objectives.base import validate_anchor_sampling
 
     # At resolution, before a producer ingests data for a run that cannot train.

@@ -373,9 +373,11 @@ class ObjectiveModel(nn.Module):
         if ordered_unit_chains:
             from .predictions import OrderedUnitChains
 
-            options["ordered_unit_chains"] = OrderedUnitChains(
-                batch["input_ids"].shape[0]
-            )
+            sequence_count = batch["input_ids"].shape[0]
+            if "anchor_documents" in batch:
+                sequence_count = batch["sample_lengths"].numel()
+                options["sequence_ids"] = batch["anchor_documents"][..., None]
+            options["ordered_unit_chains"] = OrderedUnitChains(sequence_count)
         slots = protocol.num_model_slots
         slot_ids = torch.arange(slots, device=blocks.labels.device)
         # compared, not indexed: a host index list is a synchronizing copy
@@ -405,7 +407,7 @@ class ObjectiveModel(nn.Module):
 
         Args:
             tensors: The batch tensors, on the host.
-            sample_ids: The batch's sample ids, one per row.
+            sample_ids: The original sample ids, in collation order.
             epoch: The epoch the batch belongs to.
         """
         training = self.registration.training if self.registration else None
@@ -417,6 +419,12 @@ class ObjectiveModel(nn.Module):
             # objective that samples anchors has (``validate_anchor_sampling``).
             from .inputs import host_anchor_inputs
 
+            if "sample_lengths" in tensors and (
+                self.objective_name != "dspark" or sp_active
+            ):
+                raise ValueError(
+                    "shared host anchors require DSpark without sequence parallelism"
+                )
             if epoch is None:
                 raise ValueError("host-drawn anchors need the batch's epoch")
             protocol = self.draft_model.config.draft.spec_config.protocol

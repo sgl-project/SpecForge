@@ -59,6 +59,7 @@ class _PerfWindow:
     started: float = field(default_factory=time.perf_counter)
     steps: int = 0
     samples: int = 0
+    global_counts: bool = False
     data_wait_s: float = 0.0
     #: Everything the training stream did between two batches: the wait for
     #: the next one and, at an epoch boundary, the loader's epoch setup.
@@ -518,7 +519,9 @@ class TrainerController:
                         background_s / max(1, perf.steps)
                     )
                 token_parallel_size = (
-                    self.data_parallel_size * self.sequence_parallel_size
+                    1
+                    if perf.global_counts
+                    else self.data_parallel_size * self.sequence_parallel_size
                 )
                 log_metrics.update(
                     {
@@ -538,7 +541,9 @@ class TrainerController:
                             perf.durable_ack_s / max(1, perf.steps)
                         ),
                         "perf/global_samples_per_second": (
-                            perf.samples * self.data_parallel_size / perf_elapsed_s
+                            perf.samples
+                            * (1 if perf.global_counts else self.data_parallel_size)
+                            / perf_elapsed_s
                         ),
                         # Useful tokens: padding excluded.
                         # Rank-local shard count × (data_parallel × sequence_parallel) estimate.
@@ -667,14 +672,24 @@ class TrainerController:
                 except StopIteration:
                     break
                 self._perf.data_wait_s += time.perf_counter() - data_wait_started
-                self._perf.samples += len(batch.sample_ids)
+                totals = batch.metadata.get("pack_totals")
+                if totals is not None:
+                    # Pack sizes differ by rank. The plan knows exact global
+                    # counts and the checkpoint must share one global cursor.
+                    samples, tokens, supervised = totals
+                    self._perf.global_counts = True
+                    positions = tokens
+                else:
+                    samples = len(batch.sample_ids)
+                    if self.logger is not None:
+                        tokens, positions, supervised = batch_token_counts(batch)
+                self._perf.samples += samples
                 if self.logger is not None:
-                    tokens, positions, supervised = batch_token_counts(batch)
                     self._perf.tokens = self._perf.tokens + tokens
                     self._perf.positions += positions
                     self._perf.supervised = self._perf.supervised + supervised
                 self._epoch_batch += 1
-                self._epoch_samples += len(batch.sample_ids)
+                self._epoch_samples += samples
                 self.micro_step += 1
                 if self.ack_fn is not None:
                     self._pending_ack.extend(batch.sample_ids)
