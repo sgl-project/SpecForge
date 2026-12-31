@@ -121,6 +121,8 @@ def _resolve_dataset_template(
     chat_template: Optional[str],
     minimum_valid_tokens: Optional[int],
     loss_mask_filter: Optional[Callable[[Sequence[int]], bool]],
+    *,
+    is_preformatted: bool = False,
 ) -> Tuple[ChatTemplate, Tuple[str, ...]]:
     if tokenizer is None:
         raise ValueError("tokenizer must be provided when tokenizing text records")
@@ -134,7 +136,11 @@ def _resolve_dataset_template(
             "you may need to register it first"
         )
     template: ChatTemplate = TEMPLATE_REGISTRY.get(chat_template)
-    return template, _accepted_dataset_columns(template)
+    parser_cls = _resolve_parser_class(template)
+    parser_cls(tokenizer, template).validate_tokenizer(
+        preformatted=bool(is_preformatted)
+    )
+    return template, tuple(sorted(parser_cls.accepted_dataset_columns))
 
 
 def _parse_tools_field(tool_item) -> List[Dict]:
@@ -641,7 +647,11 @@ def build_eagle3_dataset_from_jsonl(
 
     if not pretokenized:
         _resolve_dataset_template(
-            tokenizer, chat_template, minimum_valid_tokens, loss_mask_filter
+            tokenizer,
+            chat_template,
+            minimum_valid_tokens,
+            loss_mask_filter,
+            is_preformatted=is_preformatted,
         )
 
     shards = plan_json_shards(data_path, max_records=max_records)
@@ -805,7 +815,11 @@ def build_eagle3_dataset(
         The processed HF dataset.
     """
     template, accepted_columns = _resolve_dataset_template(
-        tokenizer, chat_template, minimum_valid_tokens, loss_mask_filter
+        tokenizer,
+        chat_template,
+        minimum_valid_tokens,
+        loss_mask_filter,
+        is_preformatted=is_preformatted,
     )
     original_cols = dataset.column_names
 
