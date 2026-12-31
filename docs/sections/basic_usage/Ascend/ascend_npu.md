@@ -77,8 +77,8 @@ To override it, set `training.attention_backend` in the recipe or on the command
 | `sdpa` | Skips AscendC. The dense mask can use substantial memory for long contexts. |
 
 For DFlash, DFlash 2 and GQA-based DSpark, `auto` accounts for the device
-and attention shape. It can select `sdpa` for small workloads even when
-`ascend` supports the shape.
+and attention shape. It also falls back to `sdpa` for unsupported dtypes or
+when the required Ascend kernels cannot be built or loaded.
 
 <details>
 <summary>Requirements for forcing <code>ascend</code></summary>
@@ -92,7 +92,8 @@ and attention shape. It can select `sdpa` for small workloads even when
 
 Source the CANN environment on each node. On first use, CANN's `bisheng`
 compiler builds the merge kernel for the detected NPU. The cache defaults to
-`~/.cache/specforge/ascend`. Build or load errors stop training.
+`~/.cache/specforge/ascend`. Explicit `ascend` reports build or load errors and
+stops training.
 
 - **Mask construction.** Install a compatible Triton-Ascend or set
   `SPECFORGE_ASCEND_MASK=torch` to build masks with PyTorch while keeping native FA.

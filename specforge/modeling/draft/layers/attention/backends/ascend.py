@@ -11,6 +11,27 @@ from .ascend_swa import PrefixPlan, dense_prefixes, plan_prefix
 from .base import AttentionBackend
 
 
+class AscendUnavailable(RuntimeError):
+    """A missing or incompatible dependency, not an NPU execution error."""
+
+
+@lru_cache(maxsize=16)
+def toolchain_error(device, needs_merge):
+    # Probe once per device, including failures, before launching attention.
+    try:
+        npu = import_module("torch_npu")
+        if not all(
+            callable(getattr(npu, op, None))
+            for op in ("npu_fusion_attention", "npu_fusion_attention_grad")
+        ):
+            return "torch-npu lacks native FA or its backward"
+        if needs_merge:
+            import_module(".ascend_merge", __package__)._merge_launcher(device)
+    except (ImportError, OSError, RuntimeError) as exc:
+        return str(exc)
+    return None
+
+
 def _mask_error(reason):
     def version(package):
         try:
@@ -18,7 +39,7 @@ def _mask_error(reason):
         except metadata.PackageNotFoundError:
             return "missing"
 
-    return RuntimeError(
+    return AscendUnavailable(
         f"Ascend attention mask: {reason}. Detected torch={torch.__version__}, "
         f"torch-npu={version('torch-npu')}, triton-ascend={version('triton-ascend')}, "
         f"triton={version('triton')}. Install Triton-Ascend matching your "

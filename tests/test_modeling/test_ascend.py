@@ -290,6 +290,7 @@ class TestAscendAttention(unittest.TestCase):
                 self.subTest(device=device, hip=hip, dim=dim),
                 patch.object(torch.version, "hip", hip, create=True),
                 patch.object(backends, "_supported_device", return_value=True),
+                patch.object(backends, "toolchain_error", return_value=None),
                 patch.object(backend, "prepare", return_value=("mask", None)),
                 patch.object(backend, "attend") as attend,
             ):
@@ -300,8 +301,118 @@ class TestAscendAttention(unittest.TestCase):
                     is_causal=False,
                     sliding_window=None,
                 )
-                auto.attend("q", "k", "v", mask=mask, scale=0.125)
-                attend.assert_called_once_with("q", "k", "v", mask="mask", scale=0.125)
+                q = torch.empty(1, dtype=torch.bfloat16)
+                auto.attend(q, "k", "v", mask=mask, scale=0.125)
+                attend.assert_called_once_with(q, "k", "v", mask="mask", scale=0.125)
+
+    def test_auto_ascend_fallback(self):
+        from specforge.modeling.draft.layers.attention import backends
+
+        layout = layout_for(16, 71, "cpu")
+        ascend = resolve_attention_backend("ascend")
+        sdpa = resolve_attention_backend("sdpa")
+        with (
+            patch.object(backends, "auto_backend_for_device", return_value="auto"),
+            patch.object(backends, "_supported_device", return_value=True),
+            patch.object(backends, "_use_ascendc", return_value=True),
+            patch.object(backends, "toolchain_error", return_value="no bisheng") as env,
+            patch.object(ascend, "prepare") as native,
+        ):
+            _, (selected, _), _ = prepare("auto", layout)
+            self.assertIs(selected, sdpa)
+            native.assert_not_called()
+            env.return_value = None
+            native.side_effect = backends.AscendUnavailable("no Triton")
+            _, (selected, _), _ = prepare("auto", layout)
+            self.assertIs(selected, sdpa)
+            with self.assertRaisesRegex(backends.AscendUnavailable, "no Triton"):
+                prepare("ascend", layout)
+            native.side_effect = RuntimeError("device error")
+            with self.assertRaisesRegex(RuntimeError, "device error"):
+                prepare("auto", layout)
+
+            native.side_effect = None
+            native.return_value = ("native", layout.active_queries)
+            with patch.object(sdpa, "prepare", wraps=sdpa.prepare) as dense:
+                op, mask, _ = prepare("auto", layout)
+                dense.assert_not_called()
+                q = torch.randn(2, 8, 64, 64)
+                k = torch.randn(2, 8, 135, 64)
+                opts = dict(scale=0.125, dropout_p=0.0, training=True, return_lse=False)
+                for _ in range(2):
+                    y, _ = op.attend(q, k, k, mask=mask, **opts)
+                dense.assert_called_once()
+            ref, _ = sdpa.attend(q, k, k, mask=prepare("sdpa", layout)[1], **opts)
+            torch.testing.assert_close(y, ref)
+
+    @unittest.skipUnless(
+        hasattr(torch, "npu") and torch.npu.is_available(), "Ascend required"
+    )
+    def test_auto_training_step(self):
+        from dataclasses import replace
+
+        from specforge.algorithms.objectives import build_objective_model
+        from specforge.modeling import build_draft_model
+        from specforge.modeling.draft.layers.attention.backends import _supported_device
+        from tests.test_modeling.test_canonical_dflash2 import dflash2_config
+        from tests.test_modeling.test_canonical_dspark import model_config
+
+        if not _supported_device(torch.npu.current_device(), a3_only=True):
+            self.skipTest("Seven-token DSpark auto threshold requires A3")
+        torch.manual_seed(1452)
+        device, dtype = "npu", torch.bfloat16
+        ascend = resolve_attention_backend("ascend")
+        for base, size, anchors in [
+            (model_config(), 7, 256),
+            (dflash2_config(), 16, 128),
+        ]:
+            with self.subTest(architecture=base.architecture):
+                attention = replace(
+                    base.attention_configs["full"],
+                    num_attention_heads=32,
+                    num_key_value_heads=8,
+                    head_dim=64,
+                )
+                spec = base.spec_config
+                config = replace(
+                    base,
+                    max_position_embeddings=2048,
+                    attention_configs={"full": attention},
+                    spec_config=replace(
+                        spec, block=replace(spec.block, block_size=size)
+                    ),
+                )
+                model = build_draft_model(
+                    config, device=device, dtype=dtype, backend="auto"
+                ).train()
+                objective = build_objective_model(
+                    model,
+                    options={"num_anchors": anchors},
+                    attention_backend="auto",
+                    target_head=torch.nn.Linear(
+                        32, config.vocab_size, bias=False, device=device, dtype=dtype
+                    ),
+                )
+                batch = dict(
+                    input_ids=torch.arange(1024, device=device)[None] % 63,
+                    attention_mask=torch.ones(1, 1024, device=device, dtype=torch.long),
+                    loss_mask=torch.ones(1, 1024, device=device, dtype=torch.long),
+                    hidden_states=torch.randn(1, 1024, 64, device=device, dtype=dtype),
+                    target_last_hidden_states=torch.randn(
+                        1, 1024, 32, device=device, dtype=dtype
+                    ),
+                )
+                optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+                with patch.object(ascend, "attend", wraps=ascend.attend) as native:
+                    loss = objective(batch, step=1, total_steps=2).loss
+                    self.assertTrue(native.called)
+                    self.assertTrue(torch.isfinite(loss))
+                    loss.backward()
+                grads = [p.grad for p in model.parameters() if p.requires_grad]
+                self.assertTrue(
+                    all(g is not None and g.isfinite().all() for g in grads)
+                )
+                optimizer.step()
 
     def test_prefix_mask(self):
         layout = layout_for(16, 71, "cpu")

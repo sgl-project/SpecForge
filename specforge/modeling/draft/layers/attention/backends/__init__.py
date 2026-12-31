@@ -1,12 +1,17 @@
 """Projection-independent runtime attention execution."""
 
-from functools import lru_cache
+from functools import cache, lru_cache, partial
 
 import torch
 from transformers.utils import logging
 
 from ..masks import PaddingMask
-from .ascend import AscendAttentionBackend, _use_ascendc
+from .ascend import (
+    AscendAttentionBackend,
+    AscendUnavailable,
+    _use_ascendc,
+    toolchain_error,
+)
 from .base import (
     AttentionBackend,
     AttentionPreparationScope,
@@ -72,21 +77,50 @@ class _AutoAttentionBackend(AttentionBackend):
             or not layout.key_positions.size(1)
         ):
             name = "sdpa"
-        backend = _BACKENDS[name]
-        mask, active = backend.prepare(
-            layout,
+        options = dict(
             batch_size=batch_size,
             num_heads=num_heads,
             is_causal=is_causal,
             sliding_window=sliding_window,
         )
+        if name == "ascend":
+            reason = toolchain_error(device, blocks.num_context_rows > 0)
+            if reason is None:
+                try:
+                    mask, active = _BACKENDS[name].prepare(layout, **options)
+                except AscendUnavailable as exc:
+                    reason = str(exc)
+                else:
+                    # The projected dtype is unknown until attend(). Only build
+                    # a dense mask if needed, and share it across layers.
+                    fallback = cache(
+                        partial(_BACKENDS["sdpa"].prepare, layout, **options)
+                    )
+                    return (_BACKENDS[name], (mask, fallback)), active
+            logger.warning_once("Attention auto falling back to sdpa: %s", reason)
+            name = "sdpa"
+        backend = _BACKENDS[name]
+        mask, active = backend.prepare(layout, **options)
         logger.info_once("Attention auto selected %s", name)
-        # Save the choice per layout. A single model may prepare several
-        # different shapes before any layer executes its attention.
         return (backend, mask), active
 
     def attend(self, query, key, value, *, mask, **options):
         backend, prepared = mask
+        if backend is _BACKENDS["ascend"]:
+            prepared, fallback = prepared
+            dtype = query.dtype
+            if (
+                dtype == torch.float32
+                and query.device.type == "npu"
+                and torch.is_autocast_enabled("npu")
+            ):
+                dtype = torch.get_autocast_dtype("npu")
+            if dtype not in (torch.float16, torch.bfloat16):
+                backend = _BACKENDS["sdpa"]
+                prepared, _ = fallback()
+                logger.info_once("Attention auto selected %s", "sdpa")
+            else:
+                logger.info_once("Attention auto selected %s", "ascend")
         return backend.attend(query, key, value, mask=prepared, **options)
 
 
