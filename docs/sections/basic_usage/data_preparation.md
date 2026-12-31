@@ -88,6 +88,8 @@ python scripts/regenerate_train_data.py \
     --output-file-path ./cache/dataset/sharegpt_train_regen.jsonl
 ```
 
+For an output file named `train.jsonl`, the script writes `train_error.jsonl`, `train_skipped.jsonl`, and `train_checkpoint.sqlite3` in the same directory. Use `--resume` with the same input order, generation settings, and output filename to reuse pending results. A fresh run overwrites these outputs and clears the checkpoint.
+
 For reasoning models, add `--reasoning save` to store `reasoning_content` in the regenerated dataset (forwarding `chat_template_kwargs={"enable_thinking": true, "thinking": true}`). To use a reasoning model with thinking disabled, add `--reasoning disable`, which forwards `chat_template_kwargs={"enable_thinking": false, "thinking": false}` to the SGLang server and does not save `reasoning_content`.
 
 ### Multi-turn structured reasoning
@@ -210,7 +212,7 @@ bash examples/data_regeneration/run_qwen_sharegpt_regeneration.sh
 
 ## Prepare your own dataset
 
-Besides the provided datasets, you can also prepare your own dataset. We support two formats:
+Besides the provided datasets, you can also prepare your own dataset. We support three formats:
 
 ### Option 1: Conversation Format
 
@@ -227,6 +229,19 @@ You should prepare the dataset in JSONL format (one JSON object per line). A min
     ]
 }
 ```
+
+#### Qwen3 non-thinking conversations
+
+For plain answers with hybrid Qwen3 models such as Qwen3-4B and Qwen3-8B,
+use `data.chat_template: qwen3-instruct`. The tokenizer can insert an empty
+`<think>\n\n</think>\n\n` before the answer. This template keeps those tokens
+in the context, excludes them from the loss, and leaves the system prompt
+empty when the conversation omits it. For reasoning traces, see
+`qwen3-thinking`.
+
+For offline training, pass `--chat-template qwen3-instruct` during capture.
+When changing templates, regenerate the features in a fresh output directory
+because the saved features already include the loss masks.
 
 #### Multi-turn reasoning, tool calling, and per-row controls (e.g., Qwen4)
 
@@ -331,21 +346,36 @@ If you already have conversations formatted with a specific chat template, you c
 }
 ```
 
-This format is useful when you have pre-formatted prompts that were used during training of the target model and have raw generations from the target model.
+Set `data.is_preformatted: true` and match `data.chat_template` to the
+format of the text. The ChatML example above uses `qwen`.
 
-To use preformatted datasets, set `data.is_preformatted: true` in the run
-config. `data.chat_template` is still required and must match the template used
-to create the text. SpecForge uses it to identify assistant spans and build the
-loss mask.
+Prefer structured `conversations` when messages quote chat markers.
+SpecForge can distinguish a quoted assistant header in a user message from
+the start of a real answer, and keep the text after a literal `<|im_end|>`
+in an answer. A preformatted `text` string loses that distinction.
+
+To rebuild cached samples affected by quoted markers without modifying the
+input file, clear the dataset cache directory or set a new `data.cache_key`
+(`--cache-key`).
 
 ```bash
 # After copying an online disaggregated example YAML, set these data fields:
 # data:
 #   train_data_path: ./your_preformatted_dataset.jsonl
 #   is_preformatted: true
-#   chat_template: llama3
+#   chat_template: qwen
 specforge train --config ./my-eagle3-disaggregated.yaml
 ```
+
+### Option 3: Pre-tokenized Format
+
+If you already captured exact token IDs and supervision masks (for example from an inference server or custom chat template), pass them directly as JSONL or a top-level JSON array:
+
+```json
+{"input_ids": [1, 2, 3], "loss_mask": [0, 0, 1]}
+```
+
+This format works both for online training (`data.prompts_path` / `data.train_data_path`) and offline feature capture (`scripts/prepare_hidden_states.py --data-path`). The first row determines the file format, so every row must provide equal-length `input_ids` (non-negative token IDs within `[0, vocab_size)`) and `loss_mask` (`0` or `1` per token). When a row includes both `input_ids`/`loss_mask` and `conversations` or `text`, `input_ids` and `loss_mask` take precedence. Token IDs are never re-rendered or re-tokenized: no registered `chat_template` is required, and `is_preformatted` / `train_only_last_turn` do not alter them. Rows are right-truncated to `max_length` and dropped when no supervised token remains.
 
 ## Prepare offline target features
 
@@ -370,7 +400,7 @@ python scripts/prepare_hidden_states.py \
     --draft specforge/config/draft/presets/qwen3-8b-dflash.yaml \
     --data-path ./cache/dataset/sharegpt_train.jsonl \
     --output-path ./cache/hidden_states/qwen3-8b-dflash-sharegpt \
-    --chat-template qwen \
+    --chat-template qwen3-instruct \
     --max-length 3072 \
     --batch-size 32
 ```
@@ -391,16 +421,16 @@ weighting). Capture layers and output feature names are resolved from that
 complete draft. Options that change the required teacher features, such as
 DFlash's `objective_options.teacher_metrics`, are set in the run file.
 
+To capture the preformatted ChatML example with the same Qwen3-8B server,
+override the input format and use a separate directory.
+
 ```bash
 python scripts/prepare_hidden_states.py \
+    -c examples/configs/offline/colocated/qwen3-8b-dflash.yaml \
     --server-urls http://127.0.0.1:30000 \
-    --target-model-path meta-llama/Llama-3.1-8B-Instruct \
-    --draft specforge/config/draft/presets/llama3-8B-eagle3.yaml \
     --data-path ./your_preformatted_dataset.jsonl \
-    --output-path ./cache/hidden_states/llama3.1-8b-eagle3 \
-    --chat-template llama3 \
-    --is-preformatted \
-    --max-length 2048
+    --output-path ./cache/hidden_states/qwen3-8b-dflash-preformatted \
+    --is-preformatted
 ```
 
 The preparation world size only parallelizes capture. The subsequent offline

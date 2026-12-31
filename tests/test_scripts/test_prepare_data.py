@@ -1,5 +1,6 @@
 import io
 import json
+import random
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -140,6 +141,39 @@ class TestPrepareData(unittest.TestCase):
         self.assertEqual("2", math_row["conversations"][1]["content"])
         self.assertEqual("return one", code_row["conversations"][0]["content"])
         self.assertEqual("return 1", code_row["conversations"][1]["content"])
+
+    def test_sciq_conversion_does_not_depend_on_the_global_random_state(self):
+        row = {
+            "question": "Which one is a gas?",
+            "correct_answer": "oxygen",
+            "distractor1": "iron",
+            "distractor2": "water",
+            "distractor3": "salt",
+            "support": "Oxygen is a gas.",
+        }
+        converted = []
+        for seed in range(8):
+            random.seed(seed)
+            converted.append(prepare_data.process_sciq_row(row)[0])
+
+        self.assertEqual([converted[0]] * 8, converted)
+
+    def test_sciq_conversion_still_shuffles_the_options_between_rows(self):
+        labels = set()
+        for index in range(100):
+            row, _ = prepare_data.process_sciq_row(
+                {
+                    "question": f"Question {index}?",
+                    "correct_answer": "right",
+                    "distractor1": "wrong 1",
+                    "distractor2": "wrong 2",
+                    "distractor3": "wrong 3",
+                    "support": "",
+                }
+            )
+            labels.add(row["conversations"][1]["content"].split("answer: ")[1][0])
+
+        self.assertEqual({"a", "b", "c", "d"}, labels)
 
     def test_codealpaca_conversion_keeps_the_non_empty_input(self):
         empty_input_row, _ = prepare_data.process_codealpaca_row(

@@ -36,7 +36,111 @@ class PrepareHiddenStatesCaptureLayersTest(unittest.TestCase):
         with mock.patch("sys.argv", argv + ["--draft", preset]):
             args = parse_args()
         self.assertEqual(args.draft, preset)
+        self.assertEqual((args.chat_template, args.max_length), ("llama3", 2048))
+        self.assertFalse(args.is_preformatted)
+        self.assertFalse(args.train_only_last_turn)
+        self.assertEqual(args.build_dataset_num_proc, 8)
+        self.assertIsNone(args.cache_key)
         self.assertFalse(hasattr(args, "strategy"))
+
+    def test_preprocessing_defaults_and_explicit_overrides(self):
+        import yaml
+
+        recipe = REPO_ROOT / "examples/configs/offline/colocated/qwen3-8b-dflash.yaml"
+        config = yaml.safe_load(recipe.read_text())
+        config["data"].update(
+            is_preformatted=True, train_only_last_turn=True, build_dataset_num_proc=2
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run.yaml"
+            path.write_text(yaml.safe_dump(config))
+            argv = [
+                "prepare_hidden_states.py",
+                "-c",
+                str(path),
+                "--server-urls",
+                "http://localhost:30000",
+                "--data-path",
+                "data.jsonl",
+            ]
+            with mock.patch("sys.argv", argv):
+                args = parse_args()
+            self.assertEqual(
+                (args.chat_template, args.max_length), ("qwen3-instruct", 3072)
+            )
+            self.assertTrue(args.is_preformatted)
+            self.assertTrue(args.train_only_last_turn)
+            self.assertEqual(args.build_dataset_num_proc, 2)
+            overrides = [
+                "--chat-template",
+                "llama3",
+                "--max-length",
+                "2048",
+                "--no-is-preformatted",
+                "--no-train-only-last-turn",
+                "--build-dataset-num-proc",
+                "1",
+            ]
+            with mock.patch("sys.argv", argv + overrides):
+                args = parse_args()
+            self.assertEqual((args.chat_template, args.max_length), ("llama3", 2048))
+            self.assertFalse(args.is_preformatted)
+            self.assertFalse(args.train_only_last_turn)
+            self.assertEqual(args.build_dataset_num_proc, 1)
+
+            qwen4_recipe = (
+                REPO_ROOT / "examples/configs/offline/colocated/qwen4-35b-a3b-dmtp.yaml"
+            )
+            qwen4_cfg = yaml.safe_load(qwen4_recipe.read_text())
+            qwen4_cfg["model"].update(
+                cache_dir="/tmp/model-cache", tokenizer_pad_token_id=7
+            )
+            qwen4_cfg["data"].update(
+                cache_dir="/tmp/data-cache", cache_key="yaml-cache-key"
+            )
+            qwen4_path = Path(tmp) / "qwen4.yaml"
+            qwen4_path.write_text(yaml.safe_dump(qwen4_cfg))
+            qwen4_argv = [
+                "prepare_hidden_states.py",
+                "-c",
+                str(qwen4_path),
+                "--server-urls",
+                "http://localhost:30000",
+                "--data-path",
+                "data.jsonl",
+            ]
+            with mock.patch("sys.argv", qwen4_argv):
+                qwen4_args = parse_args()
+            self.assertTrue(qwen4_args.trust_remote_code)
+            self.assertEqual(qwen4_args.chat_template, "qwen4")
+            self.assertEqual(qwen4_args.cache_dir, "/tmp/data-cache")
+            self.assertEqual(qwen4_args.cache_key, "yaml-cache-key")
+            self.assertEqual(qwen4_args.model_cache_dir, "/tmp/model-cache")
+            self.assertEqual(qwen4_args.tokenizer_pad_token_id, 7)
+
+            with mock.patch(
+                "sys.argv",
+                qwen4_argv
+                + [
+                    "--no-trust-remote-code",
+                    "--cache-dir",
+                    "/tmp/cli-cache",
+                    "--cache-key",
+                    "cli-cache-key",
+                ],
+            ):
+                cli_args = parse_args()
+            self.assertFalse(cli_args.trust_remote_code)
+            self.assertEqual(cli_args.cache_dir, "/tmp/cli-cache")
+            self.assertEqual(cli_args.cache_key, "cli-cache-key")
+            self.assertEqual(cli_args.model_cache_dir, "/tmp/cli-cache")
+
+            with (
+                mock.patch("sys.argv", qwen4_argv + ["--cache-key", "   "]),
+                mock.patch("sys.stderr"),
+                self.assertRaises(SystemExit),
+            ):
+                parse_args()
 
     def test_strategy_capture_plans_use_draft_owned_layers_and_schemas(self):
         expected = {
@@ -300,6 +404,13 @@ class CanonicalCaptureTest(unittest.TestCase):
                 plans["config"].layout.last_hidden_feature,
                 "target_last_hidden_states",
             )
+            minimal_plan = resolve_offline_capture_plan(
+                SimpleNamespace(config=str(run), output_path=None)
+            )
+            self.assertEqual(
+                minimal_plan.layout.last_hidden_feature,
+                "target_last_hidden_states",
+            )
             other = ["--target-model-path", str(root / "other")]
             with (
                 mock.patch("sys.argv", argv + selections["config"] + other),
@@ -404,6 +515,12 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
         num_samples=None,
         loss_mask_filter=None,
         tokenizer=None,
+        chat_template="qwen",
+        is_preformatted=False,
+        train_only_last_turn=False,
+        cache_key=None,
+        return_masks=False,
+        load_tokenizer_side_effect=None,
     ):
         from contextlib import nullcontext
 
@@ -414,6 +531,7 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             num_io_threads=1,
             output_path=str(Path(root) / "out"),
             cache_dir=str(Path(root) / "cache"),
+            cache_key=cache_key,
             target_model_path="target",
             dist_timeout=1,
             capture_backend="sglang",
@@ -421,9 +539,10 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             build_dataset_num_proc=1,
             num_samples=num_samples,
             trust_remote_code=False,
-            chat_template="qwen",
+            chat_template=chat_template,
             max_length=512,
-            is_preformatted=False,
+            train_only_last_turn=train_only_last_turn,
+            is_preformatted=is_preformatted,
             batch_size=1,
             num_workers=0,
             io_queue_size=1,
@@ -437,6 +556,7 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             capture_method="dflash" if loss_mask_filter is not None else "eagle3",
             capture_layers=(1,),
             loss_mask_filter=loss_mask_filter,
+            minimum_loss_tokens=1,
             layout=None,
         )
         captured = []
@@ -463,7 +583,15 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
                 script, "resolve_offline_capture_plan", return_value=plan
             ),
             mock.patch("specforge.config.draft.codec.encode_config", return_value={}),
-            mock.patch.object(script, "load_tokenizer", return_value=tok),
+            mock.patch.object(
+                script,
+                "load_tokenizer",
+                **(
+                    {"side_effect": load_tokenizer_side_effect}
+                    if load_tokenizer_side_effect is not None
+                    else {"return_value": tok}
+                ),
+            ),
             mock.patch.object(script, "_generate_shared_vocab_mapping"),
             mock.patch.object(
                 script, "build_capture_client", return_value=nullcontext()
@@ -472,7 +600,181 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
             mock.patch.dict("os.environ", {"WORLD_SIZE": "1"}),
         ):
             script.main()
+        if return_masks:
+            return [row["loss_mask"].flatten().tolist() for row in captured]
         return [row["input_ids"].flatten().tolist() for row in captured]
+
+    def test_qwen4_requires_segment_tokenizer_only_for_structured_input(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            path.write_text(
+                json.dumps(
+                    {
+                        "conversations": [
+                            {"role": "user", "content": "Q"},
+                            {"role": "assistant", "content": "A"},
+                        ],
+                        "text": "<|im_start|>assistant\n<think>why</think>A<|im_end|>",
+                    }
+                )
+                + "\n"
+            )
+            for template in ("qwen4", "qwen4-non-thinking"):
+                with self.subTest(template=template):
+                    with self.assertRaisesRegex(
+                        ValueError, "tokenize_segment.*--trust-remote-code"
+                    ):
+                        self._run_main_capture(root, str(path), chat_template=template)
+                    rows = self._run_main_capture(
+                        root, str(path), chat_template=template, is_preformatted=True
+                    )
+                    self.assertEqual(len(rows), 1)
+
+    def test_last_turn_changes_masks_even_with_a_warm_cache(self):
+        import json
+
+        tok = self._tokenizer(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+            "{{ m.content }}<|im_end|>\n{% endfor %}"
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            messages = [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "content": "answer one"},
+                {"role": "user", "content": "Q2"},
+                {"role": "assistant", "content": "answer two"},
+            ]
+            path.write_text(json.dumps({"conversations": messages}) + "\n")
+            masks = [
+                self._run_main_capture(
+                    root,
+                    str(path),
+                    tokenizer=tok,
+                    train_only_last_turn=last,
+                    return_masks=True,
+                )[0]
+                for last in (False, True, False)
+            ]
+            self.assertEqual(masks[0], masks[2])
+            self.assertGreater(sum(masks[1]), 0)
+            self.assertEqual(sum(masks[0]), 2 * sum(masks[1]))
+            final_start = masks[1].index(1)
+            self.assertEqual(masks[0][final_start:], masks[1][final_start:])
+
+    def test_skip_truncated_last_answer_before_sample_limit(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            rows = [
+                {
+                    "conversations": [
+                        {"role": "user", "content": "Q"},
+                        {"role": "assistant", "content": "first"},
+                        {"role": "user", "content": question},
+                        {"role": "assistant", "content": "last"},
+                    ]
+                }
+                for question in ("x" * 600, "short")
+            ]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            masks = self._run_main_capture(
+                root,
+                str(path),
+                num_samples=1,
+                train_only_last_turn=True,
+                return_masks=True,
+            )
+            self.assertEqual(len(masks), 1)
+            self.assertGreater(sum(masks[0]), 0)
+            self.assertLess(len(masks[0]), 512)
+
+    def test_explicit_cache_key_bypasses_auto_hash_and_hits_warm_cache(self):
+        import json
+
+        import scripts.prepare_hidden_states as script
+
+        tokenizer = self._tokenizer()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            path.write_text(
+                json.dumps(
+                    {
+                        "conversations": [
+                            {"role": "user", "content": "Q"},
+                            {"role": "assistant", "content": "Answer"},
+                        ]
+                    }
+                )
+                + "\n"
+            )
+            seen_keys = []
+            real_build = script.build_eagle3_dataset_from_jsonl
+
+            def spy_build(*args, **kwargs):
+                seen_keys.append(kwargs.get("cache_key"))
+                return real_build(*args, **kwargs)
+
+            with (
+                mock.patch.object(
+                    script,
+                    "_resolve_shared_data_fingerprint",
+                    side_effect=AssertionError(
+                        "explicit cache_key should not compute auto fingerprint"
+                    ),
+                ),
+                mock.patch.object(
+                    script,
+                    "tokenized_dataset_cache_key",
+                    side_effect=AssertionError(
+                        "explicit cache_key should not compute auto hash"
+                    ),
+                ),
+                mock.patch.object(
+                    script,
+                    "build_eagle3_dataset_from_jsonl",
+                    side_effect=spy_build,
+                ),
+            ):
+                first = self._run_main_capture(
+                    root, str(path), tokenizer=tokenizer, cache_key="fixed-key-v1"
+                )
+                with mock.patch(
+                    "specforge.data.preprocessing._tokenize_record",
+                    side_effect=AssertionError("warm cache hit must not retokenize"),
+                ):
+                    second = self._run_main_capture(
+                        root, str(path), tokenizer=tokenizer, cache_key="fixed-key-v1"
+                    )
+            self.assertEqual(seen_keys, ["fixed-key-v1", "fixed-key-v1"])
+            self.assertEqual(first, second)
+
+    def test_all_turn_capture_drops_truncated_zero_loss_rows(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "train.jsonl"
+            rows = [
+                {
+                    "conversations": [
+                        {"role": "user", "content": question},
+                        {"role": "assistant", "content": "answer"},
+                    ]
+                }
+                for question in ("x" * 600, "short")
+            ]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            masks = self._run_main_capture(
+                root,
+                str(path),
+                train_only_last_turn=False,
+                return_masks=True,
+            )
+            self.assertEqual(len(masks), 1)
+            self.assertGreater(sum(masks[0]), 0)
 
     def test_rewritten_data_file_is_reloaded_and_retokenized(self):
         import json
@@ -756,6 +1058,262 @@ class PrepareHiddenStatesDatasetCacheTest(unittest.TestCase):
                 self.assertRaises(SystemExit),
             ):
                 script.parse_args()
+
+    def _write_rows(self, root, rows):
+        import json
+
+        data_path = str(Path(root) / "rows.jsonl")
+        Path(data_path).write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+        return data_path
+
+    def test_capture_uses_pretokenized_ids_without_loading_tokenizer_or_template(self):
+        row = {
+            "conversations": [
+                {"role": "user", "content": "Where?"},
+                {"role": "assistant", "content": "Paris"},
+            ],
+            "text": "<|im_start|>user\nWhere?<|im_end|>\n",
+            "input_ids": [7, 3, 9, 4],
+            "loss_mask": [0, 0, 1, 1],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            data_path = self._write_rows(root, [row])
+            captured = self._run_main_capture(
+                root,
+                data_path,
+                chat_template="unregistered-custom-template",
+                is_preformatted=True,
+                load_tokenizer_side_effect=AssertionError(
+                    "pre-tokenized capture must not load a tokenizer"
+                ),
+            )
+            self.assertEqual(captured, [row["input_ids"]])
+
+            # Warm cache hit must remain insensitive to --chat-template / --is-preformatted.
+            with mock.patch(
+                "specforge.data.preprocessing.iter_json_shard_records",
+                side_effect=AssertionError("expected warm pre-tokenized cache hit"),
+            ):
+                warm = self._run_main_capture(
+                    root,
+                    data_path,
+                    chat_template="another-unregistered-template",
+                    is_preformatted=False,
+                    load_tokenizer_side_effect=AssertionError(
+                        "pre-tokenized capture must not load a tokenizer"
+                    ),
+                )
+            self.assertEqual(warm, [row["input_ids"]])
+
+    def test_pretokenized_rows_follow_online_prompt_preparation(self):
+        from specforge.data.loss_mask import has_consecutive_supervised_tokens
+        from specforge.data.preprocessing import build_eagle3_dataset_from_jsonl
+        from specforge.data.prompt_builder import prepare_prompt_tasks
+
+        rows = [
+            {"input_ids": [1, 2, 3], "loss_mask": [0, 1, 1]},
+            {"input_ids": [4, 5], "loss_mask": [0, 0]},  # nothing to train on
+            {"input_ids": [6, 7, 8, 9, 10], "loss_mask": [0, 1, 0, 1, 1]},  # cut
+            {"input_ids": [1, 2, 3, 4, 5], "loss_mask": [0, 0, 0, 0, 1]},  # cut away
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            data_path = self._write_rows(root, rows)
+            for predicate, expected in (
+                (None, [([1, 2, 3], [0, 1, 1]), ([6, 7, 8, 9], [0, 1, 0, 1])]),
+                (has_consecutive_supervised_tokens, [([1, 2, 3], [0, 1, 1])]),
+            ):
+                with self.subTest(predicate=predicate):
+                    offline = build_eagle3_dataset_from_jsonl(
+                        data_path,
+                        tokenizer=None,
+                        chat_template=None,
+                        max_length=4,
+                        num_proc=1,
+                        shuffle_seed=None,
+                        is_preformatted=True,  # does not apply to token ids
+                        loss_mask_filter=predicate,
+                    )
+                    online = prepare_prompt_tasks(
+                        data_path,
+                        tokenizer=None,
+                        chat_template=None,
+                        max_length=4,
+                        is_preformatted=False,
+                        train_only_last_turn=False,
+                        cache_dir=None,
+                        cache_key=None,
+                        num_proc=1,
+                        loss_mask_filter=predicate,
+                    )
+                    self.assertEqual(
+                        [
+                            (row["input_ids"][0].tolist(), row["loss_mask"][0].tolist())
+                            for row in offline
+                        ],
+                        expected,
+                    )
+                    self.assertEqual(
+                        [row["attention_mask"][0].tolist() for row in offline],
+                        [[1] * len(ids) for ids, _ in expected],
+                    )
+                    self.assertEqual(
+                        [
+                            (
+                                task["payload"]["input_ids"],
+                                task["payload"]["loss_mask"],
+                            )
+                            for task in online
+                        ],
+                        expected,
+                    )
+
+    def test_pretokenized_multishard_num_proc_preserves_order_without_dill(self):
+        import dill
+
+        from specforge.data.jsonl import plan_json_shards
+        from specforge.data.preprocessing import build_eagle3_dataset_from_jsonl
+
+        rows = [
+            {
+                "input_ids": [(idx % 64) + 1] * 24,
+                "loss_mask": [0] * 12 + [1] * 12,
+            }
+            for idx in range(2500)
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            data_path = self._write_rows(root, rows)
+            self.assertGreaterEqual(len(plan_json_shards(data_path)), 4)
+
+            with (
+                mock.patch(
+                    "specforge.data.preprocessing._uses_fork_multiprocessing",
+                    return_value=False,
+                ),
+                mock.patch.object(
+                    dill,
+                    "dump",
+                    side_effect=AssertionError(
+                        "pre-tokenized builds must not serialize a tokenizer"
+                    ),
+                ),
+            ):
+                dataset = build_eagle3_dataset_from_jsonl(
+                    data_path,
+                    tokenizer=None,
+                    chat_template=None,
+                    max_length=32,
+                    num_proc=4,
+                    shuffle_seed=None,
+                    vocab_size=128,
+                )
+
+            self.assertEqual(len(dataset), len(rows))
+            self.assertEqual(
+                [row["input_ids"][0].tolist() for row in dataset],
+                [row["input_ids"] for row in rows],
+            )
+
+    def test_pretokenized_file_rejects_incomplete_or_out_of_range_rows(self):
+        from datasets.exceptions import DatasetGenerationError
+
+        from specforge.data.preprocessing import build_eagle3_dataset_from_jsonl
+
+        tokens = {"input_ids": [1, 2], "loss_mask": [0, 1]}
+        conversation = {"conversations": [{"role": "user", "content": "Hi"}]}
+        with tempfile.TemporaryDirectory() as root:
+            # First-row schema error fails immediately before spinning up HF generators.
+            with self.assertRaisesRegex(ValueError, "missing loss_mask"):
+                build_eagle3_dataset_from_jsonl(
+                    self._write_rows(root, [{"input_ids": [1, 2]}]),
+                    num_proc=1,
+                )
+
+            # Subsequent malformed or out-of-range rows report exact byte offset and reason.
+            for rows, vocab_size, expected in (
+                (
+                    [tokens, conversation],
+                    None,
+                    ("byte offset", "must contain both input_ids and loss_mask"),
+                ),
+                (
+                    [{"input_ids": [-100, 5], "loss_mask": [0, 1]}],
+                    None,
+                    ("byte offset 0", "must be non-negative, got -100"),
+                ),
+                (
+                    [{"input_ids": [128, 5], "loss_mask": [0, 1]}],
+                    128,
+                    ("byte offset 0", "must be in [0, 128), got 128"),
+                ),
+            ):
+                with self.subTest(rows=rows, vocab_size=vocab_size):
+                    with self.assertRaises(DatasetGenerationError) as raised:
+                        build_eagle3_dataset_from_jsonl(
+                            self._write_rows(root, rows),
+                            num_proc=1,
+                            vocab_size=vocab_size,
+                        )
+                    cause = str(raised.exception.__cause__)
+                    for fragment in expected:
+                        self.assertIn(fragment, cause)
+
+            # Out-of-vocab token at loss_mask=0 in prepare_hidden_states.main() fails fast.
+            bad_capture_path = self._write_rows(
+                root, [{"input_ids": [128, 4], "loss_mask": [0, 1]}]
+            )
+            with self.assertRaises(DatasetGenerationError) as raised:
+                self._run_main_capture(root, bad_capture_path)
+            self.assertIn(
+                "must be in [0, 128), got 128", str(raised.exception.__cause__)
+            )
+
+            # Top-level JSON array works for valid rows and reports 1-based element index on error.
+            import json
+
+            from specforge.data.pretokenized import (
+                PretokenizedRecord,
+                normalize_pretokenized_record,
+            )
+
+            sample = normalize_pretokenized_record(
+                tokens, source="direct", max_length=8
+            )
+            self.assertEqual(
+                sample, PretokenizedRecord(input_ids=[1, 2], loss_mask=[0, 1])
+            )
+
+            array_path = str(Path(root) / "array_rows.json")
+            Path(array_path).write_text(
+                json.dumps([tokens, {"input_ids": [3, 4], "loss_mask": [1, 1]}]),
+                encoding="utf-8",
+            )
+            array_ds = build_eagle3_dataset_from_jsonl(
+                array_path, num_proc=2, shuffle_seed=None
+            )
+            self.assertEqual(
+                [row["input_ids"][0].tolist() for row in array_ds],
+                [[1, 2], [3, 4]],
+            )
+
+            bad_array_path = str(Path(root) / "bad_array_rows.json")
+            Path(bad_array_path).write_text(
+                json.dumps([tokens, conversation]), encoding="utf-8"
+            )
+            with self.assertRaises(DatasetGenerationError) as raised:
+                build_eagle3_dataset_from_jsonl(bad_array_path, num_proc=1)
+            self.assertIn(
+                f"{bad_array_path}:2 must contain both input_ids and loss_mask",
+                str(raised.exception.__cause__),
+            )
+
+            with self.assertRaisesRegex(
+                ValueError, "max_length must be a positive integer"
+            ):
+                normalize_pretokenized_record(
+                    tokens, source="direct", max_length=0, min_loss_tokens=0
+                )
 
 
 if __name__ == "__main__":

@@ -34,8 +34,9 @@ def quantized_frozen_head_ce_loss(
     Args:
         hidden: ``[..., hidden_size]`` CUDA FP16/BF16 hidden states.
         weight: ``[vocab_size, hidden_size]`` frozen, bias-free LM-head weight
-            on the same device and dtype. Its quantization is cached until
-            the tensor changes.
+            on the same device and dtype. Its quantization is cached weakly on
+            the ``weight`` tensor object until it changes (persist any view
+            such as ``w.t()`` across calls to reuse the cache).
         targets: Integer target IDs shaped ``hidden.shape[:-1]``.
         precision: ``"fp8"`` (FP8 forward and backward), ``"nvfp4_fwd"``
             (NVFP4 forward, FP8 backward) or ``"nvfp4"`` (NVFP4 both ways).

@@ -102,7 +102,7 @@ model:
 data:
   train_data_path: ./cache/dataset/sharegpt_train.jsonl
   max_length: 4096
-  chat_template: qwen
+  chat_template: qwen3-instruct
   cache_dir: ./cache
 
 training:
@@ -526,6 +526,29 @@ The default selection metric is `eval/simulated_acc_len`. An improvement writes
 a complete checkpoint and points `<run_id>-best` at it, even when
 `training.save_interval` is zero. `<run_id>-latest` continues to identify the
 newest complete checkpoint.
+
+### Score a checkpoint without training
+
+`specforge eval` computes the same `eval/*` metrics for one checkpoint, without
+loading the target model, building an optimizer or writing a checkpoint:
+
+```bash
+specforge eval --config run.yaml --checkpoint CHECKPOINT \
+    --hidden-states HELD_OUT_A --hidden-states HELD_OUT_B \
+    --output-json scores.json
+```
+
+`CHECKPOINT` is a training checkpoint, a run root or a canonical model directory,
+and must hold the draft's `config.json`. It supplies the draft's structure and
+weights (and, for a training checkpoint, any precision, objective, loss,
+anchor-sampling or kernel settings left unset in the config); the run config supplies the target,
+`data.max_length`, the batch size and any explicit evaluation overrides. The
+config's own data source and deployment are not used, so an online config works
+too.
+
+The last line of standard output is one JSON object, with the metrics of each
+feature directory under `results`. The command runs as one process; start it with
+`torchrun` to use several.
 
 ## Compact offline teacher
 

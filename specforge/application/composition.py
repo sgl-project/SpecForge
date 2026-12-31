@@ -31,6 +31,7 @@ class ResolvedOfflineCapture:
     capture_layers: tuple[int, ...]
     layout: OfflineCaptureLayout
     loss_mask_filter: Callable[[object], bool] | None
+    minimum_loss_tokens: int
 
 
 def bind_run(cfg: Config, algorithm: AlgorithmRegistration) -> ResolvedRun:
@@ -128,6 +129,9 @@ def resolve_offline_capture(
         capture_layers=layers,
         layout=offline.capture_layout,
         loss_mask_filter=model_provider.loss_mask_filter,
+        minimum_loss_tokens=model_provider.minimum_loss_tokens(
+            resolved.config, draft_config
+        ),
     )
 
 

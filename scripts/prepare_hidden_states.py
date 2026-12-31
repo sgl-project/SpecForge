@@ -7,7 +7,7 @@ Start the capture service separately (see docs/sections/basic_usage/offline_capt
         --target-model-path Qwen/Qwen3-8B \
         --data-path ./cache/dataset/sharegpt_train.jsonl \
         --output-path ./cache/hidden_states/sharegpt_qwen3-8b \
-        --chat-template qwen --draft specforge/config/draft/presets/qwen3-8b-eagle3.yaml
+        --chat-template qwen3-instruct --draft specforge/config/draft/presets/qwen3-8b-eagle3.yaml
 
 Capture backends:
 - ``sglang`` (default): SGLang servers with ``specforge-sglang-capture`` and
@@ -41,13 +41,15 @@ from tqdm import tqdm
 
 from specforge.algorithms.common.providers import OfflineCaptureLayout
 from specforge.application import resolve_offline_capture
-from specforge.config import Config
+from specforge.config import Config, DataConfig, ModelConfig, load_config
 from specforge.config.draft.architecture.features import TargetFeatureSpec
 from specforge.data.cache import data_file_fingerprint, tokenized_dataset_cache_key
+from specforge.data.jsonl import peek_first_json_record
 from specforge.data.preprocessing import (
     build_eagle3_dataset_from_jsonl,
     generate_vocab_mapping_file,
 )
+from specforge.data.pretokenized import is_pretokenized_record
 from specforge.offline_capture import (
     OfflineCaptureClient,
     VllmOfflineCaptureClient,
@@ -55,6 +57,16 @@ from specforge.offline_capture import (
     vllm_server_args,
 )
 from specforge.utils import load_tokenizer, print_args_with_dots
+
+_INHERITED_DATA_FIELDS = (
+    "chat_template",
+    "max_length",
+    "is_preformatted",
+    "train_only_last_turn",
+    "build_dataset_num_proc",
+    "cache_dir",
+    "cache_key",
+)
 
 
 @dataclass(frozen=True)
@@ -67,6 +79,7 @@ class OfflineCapturePlan:
     capture_layers: tuple[int, ...]
     layout: OfflineCaptureLayout
     loss_mask_filter: Optional[Callable[[object], bool]]
+    minimum_loss_tokens: int
 
 
 def parse_args():
@@ -95,20 +108,32 @@ def parse_args():
     )
     model_group.add_argument(
         "--trust-remote-code",
-        action="store_true",
-        help="Trust remote code when loading models",
+        action=argparse.BooleanOptionalAction,
+        help="Trust remote code when loading models (overrides model.trust_remote_code in --config).",
     )
-    data_group = parser.add_argument_group("data")
+    data_group = parser.add_argument_group(
+        "data",
+        "Preprocessing flags override the corresponding data fields in --config.",
+    )
     data_group.add_argument("--data-path", type=str, required=True)
-    data_group.add_argument("--max-length", type=int, default=2048)
-    data_group.add_argument("--chat-template", type=str, default="llama3")
+    data_group.add_argument("--max-length", type=int)
+    data_group.add_argument("--chat-template", type=str)
     data_group.add_argument(
         "--is-preformatted",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Whether the input data is preformatted text with the chat template already applied to the conversation messages.",
     )
+    data_group.add_argument(
+        "--train-only-last-turn", action=argparse.BooleanOptionalAction
+    )
     data_group.add_argument("--num-samples", type=int, default=None)
-    data_group.add_argument("--build-dataset-num-proc", type=int, default=8)
+    data_group.add_argument("--build-dataset-num-proc", type=int)
+    data_group.add_argument(
+        "--cache-key",
+        type=str,
+        default=None,
+        help="Optional dataset cache key (overrides data.cache_key in --config).",
+    )
 
     inference_group = parser.add_argument_group("inference")
     inference_group.add_argument("--server-urls", nargs="+", required=True)
@@ -132,7 +157,7 @@ def parse_args():
     inference_group.add_argument("--batch-size", type=int, default=32)
 
     others_group = parser.add_argument_group("others")
-    others_group.add_argument("--cache-dir", type=str, default="./cache")
+    others_group.add_argument("--cache-dir", type=str, default=None)
     others_group.add_argument("--output-path", type=str, default=None)
     others_group.add_argument(
         "--dist-timeout",
@@ -179,10 +204,10 @@ def parse_args():
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if args.num_samples is not None and args.num_samples <= 0:
         parser.error("--num-samples must be positive")
-    if args.config:
-        from specforge.config.schema import load_config
-
-        run_target = load_config(args.config).model.target_model_path
+    explicit_cache_dir = args.cache_dir is not None
+    run = load_config(args.config) if args.config else None
+    if run is not None:
+        run_target = run.model.target_model_path
         if args.target_model_path not in (None, run_target):
             parser.error(
                 f"--target-model-path {args.target_model_path!r} differs from "
@@ -191,6 +216,39 @@ def parse_args():
         args.target_model_path = run_target
     elif args.target_model_path is None:
         parser.error("--target-model-path is required without --config")
+    if args.trust_remote_code is None:
+        args.trust_remote_code = (
+            run.model.trust_remote_code
+            if run is not None
+            else ModelConfig.model_fields["trust_remote_code"].default
+        )
+    for field in _INHERITED_DATA_FIELDS:
+        if getattr(args, field) is None:
+            value = (
+                getattr(run.data, field)
+                if run is not None
+                else DataConfig.model_fields[field].default
+            )
+            setattr(args, field, value)
+    args.model_cache_dir = (
+        args.cache_dir
+        if explicit_cache_dir
+        else (
+            run.model.cache_dir
+            if run is not None and run.model.cache_dir is not None
+            else args.cache_dir
+        )
+    )
+    args.tokenizer_pad_token_id = (
+        run.model.tokenizer_pad_token_id if run is not None else None
+    )
+    args._run_config = run
+    if not args.cache_dir or not args.cache_dir.strip():
+        parser.error("--cache-dir must be non-empty")
+    if args.cache_key is not None and not args.cache_key.strip():
+        parser.error("--cache-key must be non-empty")
+    if args.max_length <= 0 or args.build_dataset_num_proc <= 0:
+        parser.error("--max-length and --build-dataset-num-proc must be positive")
     return args
 
 
@@ -318,38 +376,45 @@ def resolve_offline_capture_plan(
     """Resolve capture layers and output keys through training composition."""
 
     if getattr(args, "config", None):
-        from specforge.config.schema import load_config
-
-        cfg = load_config(args.config)
-        # offline capture mode; the run's other data settings do not shape the plan
-        data = cfg.data.model_copy(
-            update={"hidden_states_path": args.output_path or "__offline_capture__"}
+        cfg = getattr(args, "_run_config", None)
+        if cfg is None:
+            cfg = load_config(args.config)
+        model_updates = {}
+        if getattr(args, "trust_remote_code", None) is not None:
+            model_updates["trust_remote_code"] = args.trust_remote_code
+        if getattr(args, "model_cache_dir", None) is not None:
+            model_updates["cache_dir"] = args.model_cache_dir
+        data_updates = {
+            "hidden_states_path": getattr(args, "output_path", None)
+            or "__offline_capture__",
+        }
+        for field in _INHERITED_DATA_FIELDS:
+            value = getattr(args, field, None)
+            if value is not None:
+                data_updates[field] = value
+        cfg = cfg.model_copy(
+            update={
+                "model": cfg.model.model_copy(update=model_updates),
+                "data": cfg.data.model_copy(update=data_updates),
+            }
         )
-        resolved = resolve_offline_capture(
-            cfg.model_copy(update={"data": data}), target_config=target_config
+    else:
+        model = {
+            "target_model_path": args.target_model_path,
+            "trust_remote_code": args.trust_remote_code,
+            "cache_dir": getattr(
+                args, "model_cache_dir", getattr(args, "cache_dir", None)
+            ),
+        }
+        cfg = Config(
+            model=model,
+            data={
+                "hidden_states_path": args.output_path or "__offline_capture__",
+                "max_length": args.max_length,
+            },
+            draft=getattr(args, "draft", None),
+            training={"attention_backend": "eager"},
         )
-        return OfflineCapturePlan(
-            strategy=resolved.run.algorithm.name,
-            draft_config=resolved.draft_config,
-            capture_method=resolved.capture_method,
-            capture_layers=resolved.capture_layers,
-            layout=resolved.layout,
-            loss_mask_filter=resolved.loss_mask_filter,
-        )
-    model = {
-        "target_model_path": args.target_model_path,
-        "trust_remote_code": args.trust_remote_code,
-        "cache_dir": getattr(args, "cache_dir", None),
-    }
-    cfg = Config(
-        model=model,
-        data={
-            "hidden_states_path": args.output_path or "__offline_capture__",
-            "max_length": args.max_length,
-        },
-        draft=getattr(args, "draft", None),
-        training={"attention_backend": "eager"},
-    )
     resolved = resolve_offline_capture(cfg, target_config=target_config)
     return OfflineCapturePlan(
         strategy=resolved.run.algorithm.name,
@@ -358,6 +423,7 @@ def resolve_offline_capture_plan(
         capture_layers=resolved.capture_layers,
         layout=resolved.layout,
         loss_mask_filter=resolved.loss_mask_filter,
+        minimum_loss_tokens=resolved.minimum_loss_tokens,
     )
 
 
@@ -625,8 +691,9 @@ def main():
 
     from specforge.checkpoint.resolve import read_target_config
 
+    model_cache_dir = getattr(args, "model_cache_dir", args.cache_dir)
     target_model_config = read_target_config(
-        args.target_model_path, cache_dir=args.cache_dir
+        args.target_model_path, cache_dir=model_cache_dir
     )
     capture_plan = resolve_offline_capture_plan(args, target_model_config)
     draft_vocab_size = _resolve_draft_vocab_size(capture_plan.draft_config)
@@ -674,28 +741,57 @@ def main():
                 f"vocab_size={target_vocab_size}"
             )
 
-        # Fingerprint once on rank 0 so every worker uses identical cache keys
-        file_fingerprint = _resolve_shared_data_fingerprint(args.data_path)
+        first_record = peek_first_json_record(args.data_path)
+        pretokenized = first_record is not None and is_pretokenized_record(
+            first_record, args.data_path
+        )
+        # Enforce the objective's minimum supervised token count unconditionally,
+        # and scan past truncated rows before applying --num-samples when filtering.
+        minimum = capture_plan.minimum_loss_tokens
+        filtered = (
+            (args.train_only_last_turn and not pretokenized)
+            or capture_plan.loss_mask_filter is not None
+            or minimum > 1
+        )
+        preselected_samples = None if filtered else args.num_samples
+        if pretokenized:
+            tokenizer = None
+        else:
+            tokenizer = load_tokenizer(
+                args.target_model_path,
+                cache_dir=model_cache_dir,
+                trust_remote_code=args.trust_remote_code,
+            )
+            if getattr(args, "tokenizer_pad_token_id", None) is not None:
+                tokenizer.pad_token_id = args.tokenizer_pad_token_id
 
-        preselected_samples = (
-            args.num_samples
-            if args.num_samples is not None and capture_plan.loss_mask_filter is None
-            else None
-        )
-        tokenizer = load_tokenizer(
-            args.target_model_path, trust_remote_code=args.trust_remote_code
-        )
-        cache_key = tokenized_dataset_cache_key(
-            data_path=args.data_path,
-            file_fingerprint=file_fingerprint,
-            target_model_path=args.target_model_path,
-            chat_template=args.chat_template,
-            tokenizer=tokenizer,
-            max_length=args.max_length,
-            is_preformatted=args.is_preformatted,
-            preselected_samples=preselected_samples,
-            extra={"strategy": capture_plan.strategy},
-        )
+        configured_cache_key = getattr(args, "cache_key", None)
+        if configured_cache_key is not None:
+            cache_key = configured_cache_key
+        else:
+            # Fingerprint once on rank 0 so every worker uses identical cache keys
+            file_fingerprint = _resolve_shared_data_fingerprint(args.data_path)
+            cache_options = {
+                "strategy": capture_plan.strategy,
+                "minimum_valid_tokens": minimum,
+            }
+            if pretokenized:
+                cache_options["pretokenized"] = True
+                cache_options["target_vocab_size"] = target_vocab_size
+            cache_key = tokenized_dataset_cache_key(
+                data_path=args.data_path,
+                file_fingerprint=file_fingerprint,
+                target_model_path=args.target_model_path,
+                chat_template=None if pretokenized else args.chat_template,
+                tokenizer=tokenizer,
+                max_length=args.max_length,
+                is_preformatted=False if pretokenized else args.is_preformatted,
+                train_only_last_turn=(
+                    False if pretokenized else args.train_only_last_turn
+                ),
+                preselected_samples=preselected_samples,
+                extra=cache_options,
+            )
 
         # Build or load the tokenized Arrow cache once on rank 0, then memory-map on peers
         with rank_0_priority():
@@ -703,16 +799,22 @@ def main():
             eagle3_dataset = build_eagle3_dataset_from_jsonl(
                 args.data_path,
                 tokenizer=tokenizer,
-                chat_template=args.chat_template,
+                chat_template=None if pretokenized else args.chat_template,
                 max_length=args.max_length,
                 cache_dir=os.path.join(args.cache_dir, "processed_dataset"),
                 cache_key=cache_key,
-                is_preformatted=args.is_preformatted,
+                is_preformatted=False if pretokenized else args.is_preformatted,
+                train_only_last_turn=(
+                    False if pretokenized else args.train_only_last_turn
+                ),
+                minimum_valid_tokens=minimum,
                 num_proc=args.build_dataset_num_proc,
                 loss_mask_filter=capture_plan.loss_mask_filter,
                 max_records=preselected_samples,
+                vocab_size=target_vocab_size if pretokenized else None,
+                is_pretokenized=pretokenized,
             )
-        if capture_plan.loss_mask_filter is not None and args.num_samples is not None:
+        if filtered and args.num_samples is not None:
             eagle3_dataset = eagle3_dataset.select(
                 range(min(args.num_samples, len(eagle3_dataset)))
             )

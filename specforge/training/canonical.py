@@ -555,13 +555,11 @@ def build_bundle(cfg, algorithm, topology):
         objective_record,
         resolve_objective,
     )
-    from specforge.checkpoint.target import TargetWeights
     from specforge.config.draft.codec import encode_config
     from specforge.config.draft.codec.target import (
         bound_vocab_size,
         resolve_target_logits,
     )
-    from specforge.config.schema import ModelConfig
     from specforge.loading import initialize_draft, load_draft
     from specforge.modeling.draft.bindings import BoundLMHead
     from specforge.modeling.draft.fp8_backbone import configure_fp8_backbone
@@ -571,7 +569,10 @@ def build_bundle(cfg, algorithm, topology):
         liger_hidden_act,
     )
     from specforge.training.assembly import ModelBundle, _device
-    from specforge.training.model_loading import training_target_config
+    from specforge.training.model_loading import (
+        training_target_config,
+        training_target_weights,
+    )
 
     target = training_target_config(cfg)
     draft = resolve_config(cfg, target_config=target)
@@ -605,18 +606,7 @@ def build_bundle(cfg, algorithm, topology):
             use_split_context_attention = recorded.get(
                 "canonical_use_split_context_attention", False
             )
-    target_weights = TargetWeights(
-        cfg.model.target_model_path,
-        cache_dir=cfg.model.cache_dir,
-        keys={
-            name: getattr(cfg.model, field)
-            for name, field in (
-                ("embed_tokens", "embedding_key"),
-                ("lm_head", "lm_head_key"),
-            )
-            if getattr(cfg.model, field) != ModelConfig.model_fields[field].default
-        },
-    )
+    target_weights = training_target_weights(cfg)
     sequence_parallel = None
     model_backend = cfg.training.attention_backend
     if model_backend == "auto" and not any(
@@ -775,6 +765,8 @@ def build_bundle(cfg, algorithm, topology):
                 "vocab_mapping_path disagrees with the loaded draft vocabulary"
             )
         model.vocabulary.load_mapping(t2d=mapping["t2d"], d2t=mapping["d2t"])
+    if cfg.training.draft_gradient_checkpointing:
+        model.gradient_checkpointing_enable()
     runtime = build_objective_model(
         model,
         **_objective_settings(cfg),
@@ -801,6 +793,7 @@ def build_bundle(cfg, algorithm, topology):
         "canonical_use_fused_rmsnorm": cfg.model.use_fused_rmsnorm,
         "canonical_use_split_context_attention": use_split_context_attention,
         "canonical_fp8_backbone": cfg.model.fp8_backbone,
+        "canonical_draft_gradient_checkpointing": cfg.training.draft_gradient_checkpointing,
         # A resume keeps drawing anchors as the run did: the host draw keys on
         # the seed, so it is part of the record.
         "canonical_anchor_sampling": (

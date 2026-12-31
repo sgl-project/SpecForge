@@ -152,6 +152,7 @@ class OptimizerRegistryTest(unittest.TestCase):
         restore_optimizer_kernel_state(opt)
         for g in opt.param_groups:
             self.assertIsNone(g["fused"])
+            self.assertIsNone(g["foreach"])
         for st in opt.state.values():
             self.assertEqual(st["step"].device.type, "cpu")
 
@@ -165,6 +166,21 @@ class OptimizerRegistryTest(unittest.TestCase):
         sgd = torch.optim.SGD(model.parameters(), lr=0.1)
         restore_optimizer_kernel_state(sgd, fused=True)
         self.assertIsNone(sgd.param_groups[0].get("fused"))
+
+    def test_restore_optimizer_kernel_state_distinguishes_explicit_none(self):
+        from specforge.optimizer import restore_optimizer_kernel_state
+
+        opt = torch.optim.AdamW(_SmallModel().parameters(), lr=1e-3)
+        # Only an omitted flag should infer the backend capability.
+        with mock.patch(
+            "specforge.optimizer._adamw_fused_flag", return_value=True
+        ) as infer:
+            restore_optimizer_kernel_state(opt, fused=None)
+            infer.assert_not_called()
+            self.assertIsNone(opt.param_groups[0]["fused"])
+            restore_optimizer_kernel_state(opt)
+            infer.assert_called_once()
+            self.assertTrue(opt.param_groups[0]["fused"])
 
 
 class SchedulerRegistryTest(unittest.TestCase):

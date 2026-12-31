@@ -20,6 +20,10 @@ from __future__ import annotations
 import threading
 from typing import Any, Dict, List, Optional, Protocol
 
+from specforge.inference.adapters.server_capture import (
+    ServerCaptureSkipped,
+    SGLangServerCaptureAdapter,
+)
 from specforge.inference.capture import CaptureConfig
 from specforge.runtime.contracts import PromptTask, SampleRef
 
@@ -137,6 +141,11 @@ class RolloutWorker:
             if isinstance(result, SampleRef):
                 refs.append(result)
                 continue
+            if isinstance(result, ServerCaptureSkipped):
+                self.controller.skip_prompt_task(
+                    self.worker_id, result.task_id, reason=result.reason
+                )
+                continue
 
             task_id = getattr(result, "task_id", None)
             reason = getattr(
@@ -170,6 +179,10 @@ class RolloutWorker:
         """Stop leasing new work; in-flight is finished by the active run_once."""
         with self._health_lock:
             self._state = "draining"
+
+    def close(self) -> None:
+        if isinstance(self.feature_source, SGLangServerCaptureAdapter):
+            self.feature_source.close()
 
     # Draft-weight hot update (update_weights -> adapter) is not yet supported.
 

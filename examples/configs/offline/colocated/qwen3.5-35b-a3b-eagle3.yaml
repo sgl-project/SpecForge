@@ -8,7 +8,7 @@ draft: "specforge/config/draft/presets/qwen3.5-35b-a3b-eagle3.yaml"
 data:
   hidden_states_path: "./cache/hidden_states/qwen3.5-35b-a3b-ultrachat"
   max_length: 4096
-  chat_template: "qwen"
+  chat_template: "qwen3.5"
   cache_dir: "./cache"
 training:
   num_epochs: 10

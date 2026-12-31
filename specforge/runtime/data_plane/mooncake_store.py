@@ -65,7 +65,7 @@ import time
 import uuid
 import weakref
 from contextlib import contextmanager, nullcontext
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import torch
 
@@ -1124,29 +1124,52 @@ class MooncakeFeatureStore(FeatureStore):
                 self._cond.notify_all()
 
     def discard_external_attempts(
-        self, *, reason: str = "unadopted-external-capture"
+        self,
+        *,
+        attempts: Optional[Iterable[Tuple[str, int]]] = None,
+        written: bool = True,
+        mark_freed: bool = True,
+        reason: str = "unadopted-external-capture",
     ) -> int:
-        """Abort server writes that never produced an adoptable response.
+        """Abort or untrack external capture attempts that were not adopted.
 
-        The index belongs to the shared store rather than an adapter, so a retry
-        that succeeds through another capture server clears the provisional
-        entry in :meth:`adopt` and cannot be deleted by the failed adapter's
-        shutdown path. Physical-remove failures remain visible to
-        :meth:`drain_pending_removals`.
+        When ``attempts`` is ``None``, drains all provisional entries after
+        waiting for in-flight attempt registrations to finish. When ``attempts``
+        is given, operates only on those ``(sample_id, generation)`` keys:
+        ``written=False`` drops local provisional bookkeeping when the server
+        confirmed nothing was written; ``written=True, mark_freed=False``
+        deletes remote objects from a partial batch without tombstoning the
+        generation against a later retry.
         """
-        with self._cond:
-            while self._inflight_external_attempts > 0:
-                self._cond.wait()
-            if not self._external_provisional:
+        if attempts is None:
+            with self._cond:
+                while self._inflight_external_attempts > 0:
+                    self._cond.wait()
+                if not self._external_provisional:
+                    return 0
+                if self._closing or self._closed:
+                    raise RuntimeError("Mooncake feature store is closed")
+                self._inflight_ops += 1
+                targets = list(self._external_provisional.items())
+        else:
+            wanted = [(str(sid), int(gen)) for sid, gen in attempts]
+            if not wanted:
                 return 0
-            if self._closing or self._closed:
-                raise RuntimeError("Mooncake feature store is closed")
-            self._inflight_ops += 1
-            attempts = list(self._external_provisional.items())
+            with self._cond:
+                if self._closing or self._closed:
+                    raise RuntimeError("Mooncake feature store is closed")
+                targets = [
+                    (key, list(self._external_provisional[key]))
+                    for key in wanted
+                    if key in self._external_provisional
+                ]
+                if not targets:
+                    return 0
+                self._inflight_ops += 1
         try:
             errors: Dict[str, str] = {}
             discarded = 0
-            for (sample_id, generation), names in attempts:
+            for (sample_id, generation), names in targets:
                 with self._lock:
                     attempt_key = (sample_id, generation)
                     # A response can be adopted after the snapshot but before this
@@ -1155,6 +1178,35 @@ class MooncakeFeatureStore(FeatureStore):
                     if attempt_key not in self._external_provisional:
                         continue
                     current = self._generation.get(sample_id)
+                    if not written:
+                        if current is None:
+                            self._forget_keys_locked(
+                                self._tkey(sample_id, generation, name)
+                                for name in names
+                            )
+                            self._external_provisional.pop(attempt_key, None)
+                            discarded += 1
+                        continue
+                    if not mark_freed:
+                        if current is not None:
+                            continue
+                        remaining: List[str] = []
+                        for name in names:
+                            key = self._tkey(sample_id, generation, name)
+                            try:
+                                if self._store_remove(key) or not self._store_exists(
+                                    key
+                                ):
+                                    continue
+                            except BaseException:
+                                pass
+                            remaining.append(name)
+                        if remaining:
+                            self._external_provisional[attempt_key] = remaining
+                        else:
+                            self._external_provisional.pop(attempt_key, None)
+                            discarded += 1
+                        continue
                     if current is not None:
                         if current != generation:
                             errors[sample_id] = (

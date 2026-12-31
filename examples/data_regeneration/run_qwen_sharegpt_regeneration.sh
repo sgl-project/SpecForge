@@ -48,7 +48,7 @@ fi
 
 ERROR_FILE="${OUTPUT_FILE%.jsonl}_error.jsonl"
 SKIPPED_FILE="${OUTPUT_FILE%.jsonl}_skipped.jsonl"
-for path in "${OUTPUT_FILE}" "${ERROR_FILE}" "${SKIPPED_FILE}"; do
+for path in "${OUTPUT_FILE}" "${ERROR_FILE}" "${SKIPPED_FILE}" "${OUTPUT_FILE%.jsonl}_checkpoint.sqlite3"; do
     if [[ -e "${path}" ]]; then
         echo "Refusing to reuse an existing regeneration output: ${path}" >&2
         echo "Choose a fresh OUTPUT_FILE or remove the old run explicitly." >&2

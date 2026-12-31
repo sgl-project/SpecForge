@@ -122,10 +122,59 @@ def validate_step_scalars(
     return host_values
 
 
+@dataclass(frozen=True)
+class _AdamWFusedCapability:
+    dispatch_key: Optional[str]
+    dtypes: Optional[frozenset[torch.dtype]]
+    allow_dtensor: bool
+
+
+_ADAMW_FUSED_CAPABILITIES = {
+    "cuda": _AdamWFusedCapability(dispatch_key=None, dtypes=None, allow_dtensor=True),
+    "npu": _AdamWFusedCapability(
+        dispatch_key="PrivateUse1",
+        dtypes=frozenset({torch.float32}),
+        allow_dtensor=False,
+    ),
+}
+_UNSET = object()
+
+
+def _adamw_fused_flag(params: Sequence[torch.Tensor]) -> Optional[bool]:
+    """Select the live AdamW implementation at construction and after resume."""
+    if not params:
+        return None
+    device_type = params[0].device.type
+    dtypes = set()
+    has_dtensor = False
+    for param in params:
+        if param.device.type != device_type:
+            return None
+        dtypes.add(param.dtype)
+        has_dtensor |= isinstance(param, DTensor)
+
+    capability = _ADAMW_FUSED_CAPABILITIES.get(device_type)
+    if capability is None or (has_dtensor and not capability.allow_dtensor):
+        return None
+    if capability.dtypes is not None and not dtypes <= capability.dtypes:
+        return None
+    if (
+        capability.dispatch_key is not None
+        and not torch._C._dispatch_has_kernel_for_dispatch_key(
+            "aten::_fused_adamw_", capability.dispatch_key
+        )
+    ):
+        return None
+    return True
+
+
 def restore_optimizer_kernel_state(
-    optimizer: torch.optim.Optimizer, *, fused: Optional[bool] = None
+    optimizer: torch.optim.Optimizer, *, fused: Optional[bool] | object = _UNSET
 ) -> None:
     """Re-apply this run's AdamW fused/foreach flags after ``load_state_dict``.
+
+    Omit ``fused`` to infer support from the current AdamW parameters. Passing
+    ``None`` explicitly preserves the default unfused setting.
 
     ``Optimizer.load_state_dict`` adopts saved param-group flags, so loading a
     checkpoint from an unfused run would silently disable ``fused`` here (and a
@@ -134,19 +183,16 @@ def restore_optimizer_kernel_state(
     """
     restore = getattr(optimizer, "restore_kernel_state", None)
     if callable(restore):
-        restore(fused=fused)
+        restore(fused=None if fused is _UNSET else fused)
         return
     if not isinstance(optimizer, torch.optim.AdamW):
         return
-    if fused is None:
+    if fused is _UNSET:
         params = [p for group in optimizer.param_groups for p in group["params"]]
-        fused = (
-            True if params and all(local_tensor(p).is_cuda for p in params) else None
-        )
+        fused = _adamw_fused_flag(params)
     for group in optimizer.param_groups:
         group["fused"] = fused
-        if fused:
-            group["foreach"] = None
+        group["foreach"] = None
     for param, state in optimizer.state.items():
         step = state.get("step")
         if isinstance(step, torch.Tensor):
@@ -275,9 +321,7 @@ def _build_adamw(
     param_groups: List[Dict[str, Any]], spec: OptimizerSpec
 ) -> torch.optim.Optimizer:
     params = [p for group in param_groups for p in group["params"]]
-    # One fused kernel updates every CUDA parameter; CPU parameters keep the
-    # default AdamW implementation.
-    fused = True if params and all(local_tensor(p).is_cuda for p in params) else None
+    fused = _adamw_fused_flag(params)
     return torch.optim.AdamW(
         param_groups,
         lr=spec.lr,
@@ -585,11 +629,6 @@ class BF16Optimizer:
             if resolved_ndims
             else None
         )
-        self._adamw_fused = (
-            True
-            if self.fp32_params and all(mp.is_cuda for mp in self.fp32_params)
-            else None
-        )
         self.optimizer = build_optimizer(
             named_masters, opt_spec, param_ndims=master_ndims
         )
@@ -740,7 +779,7 @@ class BF16Optimizer:
         return self.last_grad_norm
 
     def _restore_adamw_implementation(self) -> None:
-        restore_optimizer_kernel_state(self.optimizer, fused=self._adamw_fused)
+        restore_optimizer_kernel_state(self.optimizer)
 
     def load_state_dict(self, state_dict):
         """Restore optimizer/scheduler state and, when present, the rank-local
