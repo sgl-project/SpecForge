@@ -6,7 +6,7 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""LiveCodeBench: competitive programming prompts, unscored."""
+"""LiveCodeBench: competitive programming prompts."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
 @TASKS.register
 class LiveCodeBenchTask(BenchmarkTask):
     name = "livecodebench"
-    description = "LiveCodeBench code generation; throughput and acceptance only"
+    description = "LiveCodeBench code generation prompts"
 
     def load(self) -> Iterable[Sample]:
         from datasets import load_dataset

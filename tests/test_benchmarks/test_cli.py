@@ -14,6 +14,7 @@ class BenchmarkCliTest(unittest.TestCase):
             self.assertEqual(main(["benchmark", "--help"]), 0)
         help_text = " ".join(output.getvalue().split())
         self.assertIn("SGLang server", help_text)
+        self.assertNotIn("accuracy", help_text)
         for algorithm in ("EAGLE3", "DFlash", "DSpark"):
             self.assertNotIn(algorithm, help_text)
 

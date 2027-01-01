@@ -6,7 +6,7 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""FinanceQA: financial questions with optional context, unscored."""
+"""FinanceQA: financial questions with optional context."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ Can you answer the following question?
 @TASKS.register
 class FinanceQATask(BenchmarkTask):
     name = "financeqa"
-    description = "FinanceQA test split; throughput and acceptance only"
+    description = "FinanceQA test split; financial QA prompts with context"
 
     def load(self) -> Iterable[Sample]:
         from datasets import load_dataset

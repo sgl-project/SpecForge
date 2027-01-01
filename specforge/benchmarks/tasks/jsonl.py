@@ -173,7 +173,7 @@ class JsonlTask(BenchmarkTask):
     name = "jsonl"
     description = (
         "Local JSONL file (single-turn prompts or OpenAI/ShareGPT multi-turn "
-        "conversations); throughput and acceptance only"
+        "conversations)"
     )
     supports_path = True
     valid_options = frozenset({"history_mode", "field"})

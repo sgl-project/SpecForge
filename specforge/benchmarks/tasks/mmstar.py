@@ -6,34 +6,22 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""MMStar: multiple-choice visual questions for vision-language models."""
+"""MMStar: multimodal visual question prompts for vision-language models."""
 
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import tempfile
 from typing import Iterable, Optional
 
-from specforge.benchmarks.tasks.answers import extract_choice
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
-
-_OPTION_LINE = re.compile(r"^([A-Z])[.:)]\s*(.*)$")
-
-
-def count_options(question: str) -> int:
-    """Number of ``A. ...`` style option lines after ``Options:``."""
-    if "Options:" not in question:
-        return 0
-    _, options = question.split("Options:", 1)
-    return sum(1 for line in options.splitlines() if _OPTION_LINE.match(line.strip()))
 
 
 @TASKS.register
 class MMStarTask(BenchmarkTask):
     name = "mmstar"
-    description = "MMStar val split; multiple-choice accuracy on image questions"
+    description = "MMStar val split; multimodal image-question prompts"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -47,8 +35,6 @@ class MMStarTask(BenchmarkTask):
         for index, row in enumerate(self.limit(rows)):
             path = os.path.join(self._image_dir, f"{index}.jpg")
             row["image"].convert("RGB").save(path, "JPEG")
-            question = row["question"]
-            choices = "ABCDEFGHIJ"[: max(count_options(question), 4)]
             yield Sample(
                 request_messages=[
                     [
@@ -56,20 +42,13 @@ class MMStarTask(BenchmarkTask):
                             "role": "user",
                             "content": [
                                 {"type": "image"},
-                                {"type": "text", "text": question},
+                                {"type": "text", "text": row["question"]},
                             ],
                         }
                     ]
                 ],
-                label={
-                    "answer": str(row["answer"]).strip().upper(),
-                    "choices": choices,
-                },
                 image=path,
             )
-
-    def score(self, output: str, label: dict) -> Optional[bool]:
-        return extract_choice(output, label["choices"]) == label["answer"]
 
     def cleanup(self) -> None:
         if self._image_dir and os.path.isdir(self._image_dir):

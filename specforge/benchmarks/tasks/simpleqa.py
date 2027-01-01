@@ -6,7 +6,7 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""SimpleQA: short factual questions, unscored (needs a judge model)."""
+"""SimpleQA: short factual question prompts."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
 @TASKS.register
 class SimpleQATask(BenchmarkTask):
     name = "simpleqa"
-    description = "SimpleQA test split; throughput and acceptance only"
+    description = "SimpleQA test split; short factual question prompts"
 
     def load(self) -> Iterable[Sample]:
         from datasets import load_dataset

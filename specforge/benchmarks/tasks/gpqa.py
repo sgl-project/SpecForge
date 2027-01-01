@@ -6,22 +6,21 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""GPQA (main): graduate-level science questions with shuffled choices."""
+"""GPQA (main): graduate-level science prompts with shuffled choices."""
 
 from __future__ import annotations
 
 import random
-from typing import Iterable, Optional
+from typing import Iterable
 
-from specforge.benchmarks.tasks.answers import extract_choice
 from specforge.benchmarks.tasks.base import TASKS, BenchmarkTask, Sample
-from specforge.benchmarks.tasks.mmlu import format_multiple_choice
+from specforge.benchmarks.tasks.prompts import format_multiple_choice
 
 
 @TASKS.register
 class GPQATask(BenchmarkTask):
     name = "gpqa"
-    description = "GPQA main; multiple-choice accuracy with seeded choice order"
+    description = "GPQA main; multiple-choice prompts with seeded choice order"
 
     def load(self) -> Iterable[Sample]:
         from datasets import load_dataset
@@ -34,8 +33,8 @@ class GPQATask(BenchmarkTask):
                 row["Incorrect Answer 2"],
                 row["Incorrect Answer 3"],
             ]
-            gold = rng.randint(0, 3)
-            choices.insert(gold, row["Correct Answer"])
+            insert_index = rng.randint(0, 3)
+            choices.insert(insert_index, row["Correct Answer"])
             yield Sample(
                 turns=[
                     format_multiple_choice(
@@ -45,9 +44,5 @@ class GPQATask(BenchmarkTask):
                             for letter, choice in zip("ABCD", choices)
                         },
                     )
-                ],
-                label="ABCD"[gold],
+                ]
             )
-
-    def score(self, output: str, label: Optional[str]) -> Optional[bool]:
-        return extract_choice(output) == label
