@@ -67,7 +67,30 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 ### Attention backends on Ascend
 
-Use `sdpa` for single-device attention. For offline EAGLE3 and EAGLE3.1
+The DFlash and DFlash 2 NPU recipes default to `training.attention_backend=auto`.
+For GQA-based DSpark, append `training.attention_backend=auto` to the
+`specforge train` command.
+
+`auto` selects `ascend` or `sdpa` based on the device and workload. It
+falls back to `sdpa` if the dtype or toolchain is unsupported.
+
+To use `ascend`, source CANN's `set_env.sh` on each node. SpecForge builds
+and caches the AscendC merge kernel on first use. Install Triton-Ascend
+for mask construction or set `SPECFORGE_ASCEND_MASK=torch` to use PyTorch.
+
+- Set `training.attention_backend=ascend` to require split FlashAttention.
+  Training stops if the backend is unavailable.
+- Set `training.attention_backend=sdpa` to skip the AscendC build.
+- For batches with uneven sequence lengths, `SPECFORGE_ASCEND_VARLEN=1`
+  trims context padding per sample in eager mode. Extra kernel launches
+  can offset the savings.
+
+The managed-local capture server uses `model.sglang_attention_backend`,
+which is independent of the training backend.
+
+### Sequence parallelism with USP
+
+For offline EAGLE3 and EAGLE3.1
 training, `usp` can split one sequence across several NPUs. The Ascend path
 uses HCCL for Ulysses all-to-all and Ring send/receive, and
 `torch_npu.npu_fusion_attention` for local attention blocks. It requires
@@ -110,11 +133,6 @@ depths, loss projection chunks of 512 positions and four logical sequences
 per update, peak allocated memory was 25.48 GiB per device for Ulysses 2
 and 15.30 GiB for Ulysses 2 × Ring 2. Single-device SDPA ran out of memory
 on that capture.
-
-For the **capture server**, the recipes set `model.sglang_attention_backend:
-ascend`. If a config leaves it at the flashinfer default, the launcher falls
-back to `ascend` automatically on Ascend hosts (flashinfer does not exist
-there).
 
 ---
 
@@ -274,33 +292,14 @@ curl --fail --json '{"text":"Hello","sampling_params":{"temperature":0,"max_new_
 
 ### Example 2: Train a DFlash 2 draft on Ascend
 
-DFlash 2 reuses the DFlash strategy and capture path end to end, so the
-external-server setup above carries over unchanged — including the
-`--return-aux-hidden-state-layer-ids 1 8 15 22 29` flags, which match
-`specforge/config/draft/presets/qwen3.5-4b-dflash2.yaml`. Use the checked-in
-[`qwen3.5-4b-dflash2-npu.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/external/qwen3.5-4b-dflash2-npu.yaml)
-recipe:
+Reuse the DFlash capture server with `--return-aux-hidden-state-layer-ids 1 8 15 22 29`.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=1,2,3,4,5,6,7,8 \
 specforge train -c examples/configs/online/disaggregated/external/qwen3.5-4b-dflash2-npu.yaml
 ```
 
-Notes specific to DFlash 2 on Ascend:
-
-- **`attention_backend: sdpa` is mandatory** (already set in the recipe). The
-  schema default `flex_attention` is rejected at the first training forward
-  with `flex_attention is not available on this device; use sdpa/eager`.
-- **`sdpa` and `eager` share the explicit boolean-mask path**; both implement
-  the same block-local draft visibility, and the grouped convolutions operate
-  inside each proposal block independently of the attention mask. The checked-in
-  4B draft uses `full_attention` layers only, so no sliding-window mask is
-  involved.
-- **Selector knobs keep their defaults** (`loss.terms.selector.coefficient: 1.0`,
-  zero warmup/ramp). The selector and convolutions are stock torch ops and need
-  no NPU-specific settings.
-- **Serving the export** still requires an SGLang build with DFlash 2 support
-  (SGLang PR #35371); training-side capture is unchanged.
+Serving the exported draft requires an SGLang build with DFlash 2 support.
 
 ---
 

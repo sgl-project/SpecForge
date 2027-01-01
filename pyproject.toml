@@ -17,6 +17,7 @@ dependencies = [
     "tqdm",
     "accelerate",
     "click>=8.0",
+    "filelock",
     "huggingface-hub",
     # DFlash drafts default to Liger RMSNorm/SwiGLU on CUDA. Its Triton
     # dependency ships only Linux wheels. The range matches LIGER_REQUIREMENT
@@ -39,6 +40,7 @@ dependencies = [
 specforge = "specforge.cli:main"
 
 [tool.setuptools.package-data]
+"specforge.modeling.draft.layers.attention.backends" = ["ascend_merge.asc"]
 "specforge.config.draft" = ["presets/**/*.yaml"]
 
 [tool.setuptools.packages.find]

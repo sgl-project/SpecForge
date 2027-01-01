@@ -58,8 +58,12 @@ class ContextBlocks:
     context_valid: Tensor
     active_blocks: Tensor
     context_window: int | None = None
+    # Set only by builders that use arange for prefix keys and identical,
+    # consecutive positions for draft queries and keys within each block.
+    contiguous_positions: bool = False
 
     def __post_init__(self):
+        boolean("contiguous_positions", self.contiguous_positions)
         positive_int("block_size", self.block_size)
         if self.context_window is not None:
             positive_int("context_window", self.context_window)

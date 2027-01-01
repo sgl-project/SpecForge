@@ -613,6 +613,17 @@ def build_bundle(cfg, algorithm, topology):
     target_weights = training_target_weights(cfg)
     sequence_parallel = None
     model_backend = cfg.training.attention_backend
+    if model_backend == "auto" and not any(
+        node.attention_dropout for node in draft.attention_configs.values()
+    ):
+        from specforge.modeling.draft.layers.attention.backends import (
+            auto_backend_for_device,
+        )
+
+        # Resolve before applying the existing Flex split and resume policy.
+        model_backend = auto_backend_for_device(device)
+        if model_backend != "auto":
+            logger.info_once("Attention auto selected %s", model_backend)
     # USP runs Flex locally except for EAGLE3 and on a CPU trainer.
     usp_flex = (
         model_backend == "usp"

@@ -312,7 +312,8 @@ class ModelConfig(StrictConfigModel):
     #: Split block attention into a context-only FlexAttention pass and a
     #: Triton intra-block merge. On by default: ``None`` (auto) uses it when
     #: ``training.attention_backend`` is ``flex_attention``, ``flex_flash`` or
-    #: ``usp`` with a Flex local backend on CUDA/ROCm; ``true`` requires such a
+    #: ``usp`` with a Flex local backend on CUDA/ROCm, or ``auto`` selecting Flex
+    #: on NVIDIA CUDA; ``true`` requires such a
     #: backend; ``false`` keeps the joint mask. It differs from the joint mask
     #: at rounding level (about one bf16 ULP); set ``false`` for main's exact
     #: numerics. On resume, unset follows the checkpoint.
@@ -1213,7 +1214,14 @@ class TrainingConfig(StrictConfigModel):
     #: the projection and loss checkpoint in training.loss.execution.
     draft_gradient_checkpointing: bool = False
     attention_backend: Literal[
-        "eager", "sdpa", "flex_attention", "flex_flash", "fa", "usp"
+        "eager",
+        "sdpa",
+        "ascend",
+        "auto",
+        "flex_attention",
+        "flex_flash",
+        "fa",
+        "usp",
     ] = "flex_attention"
     #: Trainer tensor parallelism. The unified runtime currently requires one;
     #: target-model TP belongs to external or managed capture servers.

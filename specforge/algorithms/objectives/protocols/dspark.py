@@ -25,7 +25,9 @@ from .dflash import COMMON_MODULES
         samples_anchors=True,
         supports_media=True,
         supports_sequence_parallel=True,
-        attention_backends=frozenset({"eager", "sdpa", "flex_attention", "usp"}),
+        attention_backends=frozenset(
+            {"eager", "sdpa", "flex_attention", "usp", "ascend", "auto"}
+        ),
         capture_method="dspark",
         dataloader_workers=8,
     ),

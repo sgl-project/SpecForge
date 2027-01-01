@@ -331,6 +331,11 @@ class KernelChoiceTest(unittest.TestCase):
                 self._choices(self._bundle(target, device_type="cuda")),
                 (True, True, True),
             )
+            if torch.version.hip is None:
+                auto = self._bundle(
+                    target, device_type="cuda", training={"attention_backend": "auto"}
+                )
+                self.assertEqual(self._choices(auto), (True, True, True))
             checkpoint = Path(temp) / "checkpoint"
             initialize_draft(draft_config(), target=target).save_pretrained(checkpoint)
             torch.save(
