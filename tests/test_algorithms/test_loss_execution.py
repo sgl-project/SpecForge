@@ -127,6 +127,163 @@ class LossExecutionTest(unittest.TestCase):
                             actual, expected, rtol=3e-4, atol=2e-5
                         )
 
+    def _teacher_checkpoint_result(self, *, device, force_fallback):
+        cuda = device == "cuda"
+        dtype = torch.bfloat16 if cuda else None
+        config, runtime = build_runtime(
+            "DSparkDraftModel", dtype=dtype, options={"num_anchors": 3}
+        )
+        runtime.execution = LossExecution(chunk_size=1, checkpoint=True)
+        if force_fallback:
+            runtime.target_head.register_forward_hook(lambda *_args: None)
+        if cuda:
+            runtime.draft_model.to(device=device, dtype=dtype)
+            runtime.target_head.to(device=device, dtype=dtype)
+        torch.manual_seed(0)
+        batch = training_batch(config, device=device)
+        if dtype is not None:
+            batch = {
+                key: value.to(dtype=dtype) if value.is_floating_point() else value
+                for key, value in batch.items()
+            }
+        with patch.object(
+            runtime.target_head, "forward", wraps=runtime.target_head.forward
+        ) as calls:
+            torch.manual_seed(19)
+            result = runtime(
+                batch,
+                step=1,
+                total_steps=10,
+                collect_detailed_metrics=False,
+            )
+            result.loss.backward()
+        if cuda:
+            torch.cuda.synchronize()
+        metrics = (result.loss.detach(), result.denominator, result.ratios)
+        gradients = {
+            name: parameter.grad.detach().clone()
+            for name, parameter in runtime.named_parameters()
+            if parameter.grad is not None
+        }
+        rng = (
+            torch.random.get_rng_state(),
+            torch.cuda.get_rng_state() if cuda else None,
+        )
+        return metrics, gradients, calls.call_count, rng
+
+    def test_frozen_teacher_is_not_replayed(self):
+        devices = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+        for device in devices:
+            with self.subTest(device=device):
+                expected, expected_grad, expected_calls, expected_rng = (
+                    self._teacher_checkpoint_result(device=device, force_fallback=True)
+                )
+                actual, actual_grad, calls, rng = self._teacher_checkpoint_result(
+                    device=device, force_fallback=False
+                )
+                # Three chunks retain checkpointing; only the frozen-head replay
+                # is removed. A hook forces the original fallback for comparison.
+                self.assertEqual(expected_calls, 6)
+                self.assertEqual(calls, 3)
+                tolerance = {"rtol": 5e-4, "atol": 3e-5} if device == "cuda" else {}
+                torch.testing.assert_close(actual, expected, **tolerance)
+                self.assertEqual(actual_grad.keys(), expected_grad.keys())
+                for name in actual_grad:
+                    torch.testing.assert_close(
+                        actual_grad[name], expected_grad[name], **tolerance
+                    )
+                for state, expected_state in zip(rng, expected_rng, strict=True):
+                    if state is None or expected_state is None:
+                        self.assertIs(state, expected_state)
+                    else:
+                        self.assertTrue(torch.equal(state, expected_state))
+
+    def test_frozen_teacher_checkpoint_fallbacks(self):
+        torch.manual_seed(23)
+        hidden = torch.randn(2, 1, 3, requires_grad=True)
+        draft = nn.Linear(3, 3, bias=False)
+        teacher = nn.Linear(3, 3, bias=False)
+        base = Predictions(
+            hidden=hidden,
+            projection=Projection(lambda value: {"logits": draft(value)}),
+            mask=torch.ones(2, 1),
+            positions=torch.zeros(2, 1, dtype=torch.long),
+            labels=torch.zeros(2, 1, dtype=torch.long),
+            teacher=Teacher(torch.randn(2, 1, 3), teacher),
+        )
+        cases = (
+            ("unused teacher", {}, 0),
+            (
+                "draft_to_target",
+                {
+                    "requires": frozenset({"teacher_logits"}),
+                    "draft_to_target": torch.zeros(3, dtype=torch.long),
+                },
+                4,  # Both chunks retain forward and replay projection.
+            ),
+        )
+        for name, overrides, expected_calls in cases:
+            with (
+                self.subTest(case=name),
+                patch.object(teacher, "forward", wraps=teacher.forward) as calls,
+            ):
+                result = execute_batch(
+                    PredictionBatch((replace(base, **overrides),)),
+                    TokenLoss("ce"),
+                    PositionWeighting(),
+                    training=True,
+                    execution=LossExecution(chunk_size=1, checkpoint=True),
+                )
+                result.loss.backward()
+            self.assertEqual(calls.call_count, expected_calls)
+
+    def test_vocabulary_mapping_and_compact_teacher_keep_their_fallbacks(self):
+        torch.manual_seed(23)
+        hidden = torch.randn(4, 2, 5, requires_grad=True)
+        captured = torch.randn(4, 2, 5)
+        draft = nn.Linear(5, 3, bias=False)
+        teacher = nn.Linear(5, 7, bias=False)
+        vocab_mask = torch.tensor([False, True, False, True, False, False, True])
+        predictions = Predictions(
+            hidden=hidden,
+            projection=Projection(lambda value: {"logits": draft(value)}),
+            mask=torch.ones(4, 2),
+            positions=torch.arange(2).expand(4, 2),
+            labels=torch.randint(7, (4, 2)),
+            teacher=Teacher(captured, teacher),
+            default_loss=TokenLoss("ce_l1"),
+            vocab_mask=vocab_mask,
+            draft_to_target=torch.tensor([1, 2, 3]),
+        )
+
+        def run(checkpoint, teacher_chunk_size):
+            with patch.object(teacher, "forward", wraps=teacher.forward) as calls:
+                result = execute_batch(
+                    PredictionBatch((predictions,)),
+                    None,
+                    PositionWeighting(),
+                    training=True,
+                    execution=LossExecution(
+                        chunk_size=2,
+                        checkpoint=checkpoint,
+                        teacher_chunk_size=teacher_chunk_size,
+                    ),
+                )
+                gradients = torch.autograd.grad(result.loss, (hidden, draft.weight))
+            return (
+                (result.loss.detach(), result.denominator, result.ratios),
+                gradients,
+                calls.call_count,
+            )
+
+        for compact in (None, 3):
+            with self.subTest(teacher_chunk_size=compact):
+                expected, expected_gradients, _ = run(False, compact)
+                actual, actual_gradients, calls = run(True, compact)
+                self.assertEqual(calls, 0 if compact else 4)
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(actual_gradients, expected_gradients)
+
     def test_empty_trim_and_fractional_weights(self):
         hidden = torch.randn(5, 1, 8, requires_grad=True)
         head = nn.Linear(8, 17, bias=False)
