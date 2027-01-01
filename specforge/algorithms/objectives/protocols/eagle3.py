@@ -63,14 +63,20 @@ class Eagle3Objective:
         return {"kind": "geometric", "factor": self.depth_decay}
 
     def __call__(self, runtime, batch, **context):
-        deferred = [] if context.get("collect_detailed_metrics", True) else None
+        collect = context.get("collect_detailed_metrics", True)
+        inline = collect and not runtime.weighting.is_chain
+        deferred = [] if collect and runtime.weighting.is_chain else None
         packed = packed_row(batch)
         samples = 1 if packed is None else packed.num_samples
         return PredictionBatch(
-            self.rollout(runtime, batch, deferred, packed),
+            self.rollout(runtime, batch, deferred, packed, collect_acceptance=inline),
             reduction="sum_means",
             samples=samples,
-            set_metrics=partial(depth_losses, runtime, sets_per_depth=samples),
+            set_metrics=partial(
+                depth_metrics if inline else depth_losses,
+                runtime,
+                sets_per_depth=samples,
+            ),
             diagnostics=(
                 None
                 if deferred is None
@@ -80,7 +86,9 @@ class Eagle3Objective:
             ),
         )
 
-    def rollout(self, runtime, batch, deferred=None, packed=None):
+    def rollout(
+        self, runtime, batch, deferred=None, packed=None, *, collect_acceptance=False
+    ):
         """Yield each depth's predictions as the rollout reaches it.
 
         A list passed as ``deferred`` receives one builder per prediction set:
@@ -207,6 +215,7 @@ class Eagle3Objective:
                 requires=frozenset({"teacher_logits"}),
                 default_loss=self.default_loss,
                 prediction_index=depth,
+                chunk_metric=expected_acceptance if collect_acceptance else None,
                 # every depth also counts toward the pooled ``acc``
                 accuracy_name=f"acc_{depth}",
                 reduce_statistics=groups.reduce_statistics if groups else None,
@@ -278,29 +287,43 @@ def depth_losses(runtime, results, sets_per_depth=1):
     return ratios
 
 
-def depth_acceptance(runtime, deferred, sets_per_depth=1):
-    """Measure the expected acceptance of every rollout depth.
+def depth_metrics(runtime, results, sets_per_depth=1):
+    """Report depth losses and acceptance after all chunks of each set merge."""
+    ratios = depth_losses(runtime, results, sets_per_depth)
+    statistics = (
+        (
+            result.partials["accepted"],
+            result.partials["supervised"],
+            result.terms[0].denominator,
+        )
+        for result in results
+    )
+    ratios.update(_acceptance_ratios(runtime, statistics, sets_per_depth))
+    return ratios
 
-    The wrappers reported each depth's mean over its supervised positions and
-    weighted it by the loss's token count wherever depths, micro-batches or
-    ranks are combined. The pairs returned here do the same, and a packed
-    row's per-sample sets of one depth combine like separate micro-batches.
-    """
+
+def depth_acceptance(runtime, deferred, sets_per_depth=1):
+    """Chain weighting bypasses set metrics, so measure these sets separately."""
+
+    def statistics():
+        for build in deferred:
+            predictions = build()
+            measured = measure_predictions(runtime, predictions, expected_acceptance)
+            yield measured["accepted"], measured["supervised"], predictions.denominator
+
+    return _acceptance_ratios(runtime, statistics(), sets_per_depth), {}
+
+
+def _acceptance_ratios(runtime, statistics, sets_per_depth):
+    """Combine shards before computing a rate, then weight each sample by length."""
+    groups = runtime.sequence_parallel if runtime.attention_backend == "usp" else None
     ratios, accepted, tokens = {}, 0, 0
-    for index, build in enumerate(deferred):
+    for index, (accepted_sum, count, denominator) in enumerate(statistics):
         depth = index // sets_per_depth
-        predictions = build()
-        measured = measure_predictions(runtime, predictions, expected_acceptance)
-        accepted_sum, count = measured["accepted"], measured["supervised"]
-        if (
-            runtime.attention_backend == "usp"
-            and predictions.reduce_statistics is not None
-        ):
-            accepted_sum, count, _ = predictions.reduce_statistics(
-                accepted_sum, count, None
-            )
+        if groups is not None:
+            accepted_sum, count, _ = groups.reduce_statistics(accepted_sum, count, None)
         rate = accepted_sum / count.clamp_min(1e-8)
-        pair = (rate * predictions.denominator, predictions.denominator)
+        pair = (rate * denominator, denominator)
         for key in (f"acceptance_rate_{depth}", f"expected_acceptance_{depth}"):
             previous = ratios.get(key)
             ratios[key] = (
@@ -310,4 +333,4 @@ def depth_acceptance(runtime, deferred, sets_per_depth=1):
             )
         accepted, tokens = accepted + pair[0], tokens + pair[1]
     ratios["acceptance_rate"] = ratios["expected_acceptance"] = (accepted, tokens)
-    return ratios, {}
+    return ratios

@@ -3,6 +3,7 @@
 import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
@@ -10,6 +11,9 @@ from torch import Tensor
 from .losses import TokenLoss
 from .plan import LossPlan
 from .projection import Projection
+
+if TYPE_CHECKING:
+    from .execution import Projected
 
 
 @dataclass(frozen=True)
@@ -109,6 +113,10 @@ class Predictions:
     procedure, all plan groups execute directly. Statistics retain gradients;
     the algorithm decides where supervision must be detached.
 
+    ``chunk_metric`` reads the loss projections under no_grad and returns
+    additive scalars. It may be replayed, so it must have no side effects or
+    collectives and must not require whole-set context.
+
     ``acceptance_slots`` (bool over a unit's positions) marks the slots the
     verifier accepts in order as one chain. ``ordered_unit_chains`` additionally
     certifies complete slot-ordered chains and their dense source-sequence count,
@@ -128,6 +136,10 @@ class Predictions:
     projection_inputs: dict[str, Tensor] = field(default_factory=dict)
     context_inputs: dict[str, Tensor] = field(default_factory=dict)
     compute: Callable | None = None
+    chunk_metric: (
+        Callable[["Predictions", dict[str, Tensor], "Projected"], dict[str, Tensor]]
+        | None
+    ) = None
     requires: frozenset[str] = frozenset()
     default_loss: TokenLoss = field(default_factory=lambda: TokenLoss(kind="ce"))
     plan: LossPlan = field(default_factory=LossPlan)

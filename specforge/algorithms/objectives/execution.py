@@ -104,6 +104,7 @@ def prepare_supervision(predictions, loss, weighting, execution, *, teacher_mass
                 if (
                     teacher_mass
                     or predictions.compute is not None
+                    or predictions.chunk_metric is not None
                     or any(
                         "teacher_mass"
                         in selected.context_statistics(fixed_denominator=True)
@@ -259,6 +260,9 @@ def evaluate_predictions(
         raise ValueError("Ordered-chain execution did not evaluate its raw-CE term")
     if set(computation.numerators) != set(range(len(p.plan.terms))):
         raise ValueError("Chunk computation must execute every declared loss term")
+    if p.chunk_metric is not None:
+        with torch.no_grad():
+            computation.partials.update(p.chunk_metric(p, outputs(), projected))
     numerators = computation.numerators
     predicted = computation.predicted
     ratios = computation.ratios
