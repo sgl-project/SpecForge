@@ -207,10 +207,13 @@ def _adopt_recorded_config(cfg: Config, recorded: Dict[str, Any]) -> Config:
 
     saved_anchor = recorded.get("canonical_anchor_sampling")
     if (
-        "anchor_sampling" not in fields_set
-        and isinstance(saved_anchor, (tuple, list))
+        isinstance(saved_anchor, (tuple, list))
         and len(saved_anchor) == 2
         and saved_anchor[0] == "host"
+        and (
+            "anchor_sampling" not in fields_set
+            or cfg.training.anchor_sampling == "host"
+        )
     ):
         training_updates["anchor_sampling"] = "host"
         if "seed" not in fields_set:
