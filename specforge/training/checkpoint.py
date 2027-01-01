@@ -208,23 +208,45 @@ class CheckpointManager:
         return self._bcast_flag(verdict)
 
     def update_best(self, step: int, eval_metrics: Dict[str, Any]) -> None:
-        """Record ``step`` as the tracked best unconditionally (callers gate with
-        ``is_better``); rank0 repoints ``{run_id}-best`` and persists the meta."""
-        self.best_score = self.score(eval_metrics)
-        self.best_step = step
-        if not self.is_rank0():
-            return
-        self._point(f"{self.run_id}-best", self.checkpoint_dir(step))
-        self._atomic_json(
-            {
-                "run_id": self.run_id,
-                "step": step,
-                "score": self.best_score,
-                "metric": self.best_metric,
-                "metrics": eval_metrics,
-            },
-            self._best_meta_path,
+        """Collectively record the best checkpoint after callers gate with ``is_better``."""
+        local_error = None
+        try:
+            score = self.score(eval_metrics)
+            if self.is_rank0():
+                self._atomic_json(
+                    {
+                        "run_id": self.run_id,
+                        "step": step,
+                        "score": score,
+                        "metric": self.best_metric,
+                        "metrics": eval_metrics,
+                    },
+                    self._best_meta_path,
+                )
+                self._point(f"{self.run_id}-best", self.checkpoint_dir(step))
+        except BaseException as exc:
+            local_error = exc
+
+        world = (
+            torch.distributed.get_world_size()
+            if torch.distributed.is_initialized()
+            else 1
         )
+        if world > 1:
+            self._sync_rank_error(
+                world,
+                local_error,
+                (
+                    None
+                    if local_error is None
+                    else f"{type(local_error).__name__}: {local_error}"
+                ),
+                failure_prefix="best checkpoint publication failed",
+            )
+        elif local_error is not None:
+            raise local_error
+        self.best_score = score
+        self.best_step = step
 
     def _load_best_meta(self) -> None:
         # Rehydrate so a restart neither rotates away the on-disk best nor lets
