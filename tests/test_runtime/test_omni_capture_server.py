@@ -760,6 +760,56 @@ class TestStageInstallationAndRoute(unittest.TestCase):
                 )
                 self.assertEqual(r_file.status_code, 403)
 
+    def test_main_parses_wrapper_flags_strictly_before_serve(self):
+        from unittest import mock
+
+        forwarded = []
+        cli_mod = types.ModuleType("sglang_omni.cli")
+        cli_mod.app = lambda: forwarded.append(list(sys.argv))
+        with (
+            mock.patch.object(omni_server, "install_hooks"),
+            mock.patch.dict(sys.modules, {"sglang_omni.cli": cli_mod}),
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(sys, "argv", ["omni_server"]),
+        ):
+            omni_server.main(
+                [
+                    "--layer-ids",
+                    "2,8,14",
+                    "--method",
+                    "DSPARK",
+                    "serve",
+                    "--model-path",
+                    "Qwen/Qwen3-ASR-1.7B",
+                    "--meth-passthrough",
+                    "1",
+                    "--help",
+                ]
+            )
+            self.assertEqual(os.environ[omni_server.LAYER_IDS_ENV], "2,8,14")
+            self.assertEqual(os.environ[omni_server.METHOD_ENV], "DSPARK")
+            self.assertEqual(
+                forwarded,
+                [
+                    [
+                        "sgl-omni",
+                        "serve",
+                        "--model-path",
+                        "Qwen/Qwen3-ASR-1.7B",
+                        "--meth-passthrough",
+                        "1",
+                        "--help",
+                    ]
+                ],
+            )
+            for abbreviated in (
+                ["--layer", "2,8", "serve"],
+                ["--layer-ids", "2,8", "--meth", "DSPARK", "serve"],
+            ):
+                with self.subTest(abbreviated=abbreviated):
+                    with self.assertRaises(SystemExit):
+                        omni_server.main(abbreviated)
+
 
 if __name__ == "__main__":
     unittest.main()

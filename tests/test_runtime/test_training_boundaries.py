@@ -275,6 +275,7 @@ RULES = (
         PROGRAM + ("specforge/training/**/*.py",),
         (
             "specforge.data.media",
+            "specforge.data.speech",
             "PIL",
             "av",
             "decord",

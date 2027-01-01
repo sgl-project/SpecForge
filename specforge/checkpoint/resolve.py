@@ -147,15 +147,16 @@ def read_target_config(source, *, cache_dir=None):
 
 
 def target_configuration(directory):
-    config = read_json(Path(directory) / "config.json")
+    root_config = read_json(Path(directory) / "config.json")
     # Qwen3-ASR and Qwen3-Omni keep the decoder that emits text under the thinker.
-    if isinstance(config.get("thinker_config"), dict):
-        config = config["thinker_config"]
+    thinker_section = root_config.get("thinker_config")
+    config = thinker_section if isinstance(thinker_section, dict) else root_config
     text_section = config.get("text_config")
     text = dict(text_section) if isinstance(text_section, dict) else dict(config)
-    # Composite wrappers (e.g. Qwen3.5 VL) own the top-level lm_head and tie flag.
-    if isinstance(config.get("tie_word_embeddings"), bool):
-        text["tie_word_embeddings"] = config["tie_word_embeddings"]
+    # Composite wrappers (e.g. Qwen3.5 VL, Qwen2.5-Omni) own the outer lm_head and tie flag.
+    for wrapper in (config, root_config):
+        if isinstance(wrapper.get("tie_word_embeddings"), bool):
+            text["tie_word_embeddings"] = wrapper["tie_word_embeddings"]
     # Some targets (LongCat) store their depth as num_layers only.
     if "num_hidden_layers" not in text and "num_layers" in text:
         text["num_hidden_layers"] = text["num_layers"]

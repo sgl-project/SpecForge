@@ -3413,8 +3413,11 @@ raise SystemExit(run_commands(plan))
                 self.assertEqual("--skip-tokenizer-init" in argv, skips_tokenizer)
 
     def test_speech_targets_are_captured_from_an_omni_server(self):
+        from dataclasses import replace
+
         raw = _managed_raw()
         raw["model"]["target_backend"] = "sglang_omni"
+        raw["model"]["cache_dir"] = "/models/hf-cache"
         raw["data"].update(
             prompts_path="", train_data_path="speech.jsonl", media_kinds=["audio"]
         )
@@ -3426,7 +3429,9 @@ raise SystemExit(run_commands(plan))
             probed.extend(modules)
             return []
 
-        argv = _build_managed(raw, capture_module_probe=probe).services[1].command.argv
+        plan = _build_managed(raw, capture_module_probe=probe)
+        capture_cmd = plan.services[1].command
+        argv = capture_cmd.argv
         self.assertEqual(
             argv[:3], ("/omni/bin/python", "-m", "specforge_sglang_capture.omni_server")
         )
@@ -3435,7 +3440,33 @@ raise SystemExit(run_commands(plan))
         self.assertLess(argv.index("--layer-ids"), argv.index("serve"))
         self.assertEqual(argv[-2:], ("--x", "1"))
         self.assertNotIn("--skip-tokenizer-init", argv)
+        self.assertNotIn("--download-dir", argv)
+        self.assertEqual(capture_cmd.env["HF_HUB_CACHE"], "/models/hf-cache")
         self.assertIn("sglang_omni", probed)
+
+        # Missing sglang_omni produces an Omni-specific install hint.
+        missing_plan = _build_managed(
+            raw, capture_module_probe=lambda _cmd, _mods: ["sglang_omni"]
+        )
+        self.assertRegex(
+            missing_plan.server_capture_error,
+            r"install sglang-omni and the specforge-sglang-capture plugin.*"
+            r"capture_servers\[\]\.python_executable",
+        )
+
+        # Contracts requesting target_hidden_source are refused for Omni servers.
+        with (
+            mock.patch(
+                "specforge.training.capture_contract.resolve_server_capture_contract",
+                return_value=replace(
+                    CAPTURE_CONTRACT, target_hidden_source="post_next_hc_mix"
+                ),
+            ),
+            self.assertRaisesRegex(ValueError, "target_hidden_source"),
+        ):
+            build_launch_plan(
+                Config.model_validate(raw), config_path="run.yaml", env={}
+            )
 
     def test_managed_capture_prefix_cache_bytes_rendering_and_validation(self):
         raw_default = _managed_raw()

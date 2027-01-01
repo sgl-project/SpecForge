@@ -120,7 +120,7 @@ def _validate_algorithm_capabilities(
         )
 
 
-def _validate_omni(cfg: Config) -> None:
+def _validate_omni(cfg: Config, *, role_projected: bool = False) -> None:
     is_omni = cfg.model.target_backend == "sglang_omni"
     if is_omni != ("audio" in cfg.data.media_kinds):
         raise ValueError(
@@ -139,15 +139,41 @@ def _validate_omni(cfg: Config) -> None:
             "model.target_backend=sglang_omni captures audio only, got "
             f"data.media_kinds={cfg.data.media_kinds}"
         )
+    target_features = (
+        cfg.draft.get("spec_config", {}).get("target_features")
+        if isinstance(cfg.draft, Mapping)
+        else None
+    )
+    hidden_source = (
+        target_features.get("hidden_source")
+        if isinstance(target_features, Mapping)
+        else None
+    )
+    if hidden_source is not None:
+        raise ValueError(
+            "model.target_backend=sglang_omni does not support "
+            f"draft.spec_config.target_features.hidden_source={hidden_source!r}"
+        )
     disaggregated = cfg.deployment.disaggregated
     managed = disaggregated.managed_local if disaggregated else None
     if managed is None:
+        # _config_for_role strips managed_local from worker children whose parent
+        # config already passed resolve_run, where sglang_mem_fraction_static is valid.
+        allowed = ("sglang_mem_fraction_static",) if role_projected else ()
+        unused = sorted(
+            f"model.{name}"
+            for name in cfg.model.model_fields_set
+            if name.startswith("sglang_") and name not in allowed
+        )
+        if unused:
+            raise ValueError(
+                f"{unused} configure SGLang and would be ignored by SGLang-Omni"
+            )
         return
     unused = sorted(
         f"model.{name}"
         for name in cfg.model.model_fields_set
-        if name.startswith("sglang_")
-        and name not in ("sglang_mem_fraction_static", "sglang_extra_args")
+        if name.startswith("sglang_") and name != "sglang_mem_fraction_static"
     )
     for index, server in enumerate(managed.capture_servers):
         unused += [
@@ -168,8 +194,10 @@ def _validate_media(
     cfg: Config,
     algorithm: AlgorithmRegistration,
     mode: FeatureMode,
+    *,
+    role_projected: bool = False,
 ) -> None:
-    _validate_omni(cfg)
+    _validate_omni(cfg, role_projected=role_projected)
     if not cfg.data.media_kinds:
         return
     if mode is not FeatureMode.STREAMING:
@@ -274,13 +302,15 @@ def _validate_vocab_mapping(
 def validate_resolved_run(
     cfg: Config,
     algorithm: AlgorithmRegistration,
+    *,
+    role_projected: bool = False,
 ) -> None:
     """Validate one config against its resolved pure contract and providers."""
 
     mode = _feature_mode(cfg)
     _validate_feature_provider(cfg, algorithm, mode)
     _validate_algorithm_capabilities(cfg, algorithm, mode)
-    _validate_media(cfg, algorithm, mode)
+    _validate_media(cfg, algorithm, mode, role_projected=role_projected)
     _validate_training_topology(cfg, mode)
     _validate_vocab_mapping(cfg, algorithm, mode)
 

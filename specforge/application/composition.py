@@ -39,7 +39,7 @@ def bind_run(cfg: Config, algorithm: AlgorithmRegistration) -> ResolvedRun:
 
     from specforge.application.planning import validate_resolved_run
 
-    validate_resolved_run(cfg, algorithm)
+    validate_resolved_run(cfg, algorithm, role_projected=True)
     return ResolvedRun(config=cfg, algorithm=algorithm)
 
 
@@ -51,6 +51,7 @@ def resolve_run(
 ) -> ResolvedRun:
     """Resolve and validate all algorithm-owned behavior exactly once."""
 
+    from specforge.application.planning import validate_resolved_run
     from specforge.training.canonical import resolve_run as resolve_canonical_run
 
     if registry is not None:
@@ -58,7 +59,8 @@ def resolve_run(
             "Register canonical objectives instead of a combined algorithm registry"
         )
     cfg, algorithm = resolve_canonical_run(cfg, target_config=target_config)
-    return bind_run(cfg, algorithm)
+    validate_resolved_run(cfg, algorithm)
+    return ResolvedRun(config=cfg, algorithm=algorithm)
 
 
 def resolve_offline_capture(
