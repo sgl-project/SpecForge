@@ -84,12 +84,13 @@ class LossRoutingTest(unittest.TestCase):
         from tests.test_algorithms.test_loss_plan import run
 
         labels = torch.zeros(4, 1, dtype=torch.long)
-        for kind, vocabulary, calls in (
-            ("ce_l1", True, 4),
-            ("lk_tv", False, 4),
-            ("lk_tv", True, 8),
+        for kind, vocabulary, mapped, calls in (
+            ("ce_l1", True, False, 4),
+            ("lk_tv", False, False, 4),
+            ("lk_tv", False, True, 4),
+            ("lk_tv", True, True, 8),
         ):
-            with self.subTest(kind=kind, vocabulary=vocabulary):
+            with self.subTest(kind=kind, vocabulary=vocabulary, mapped=mapped):
                 head = Mock(side_effect=lambda hidden: hidden)
                 teacher = torch.zeros(4, 1, 6)
                 prediction = Predictions(
@@ -103,6 +104,11 @@ class LossRoutingTest(unittest.TestCase):
                     vocab_mask=(
                         torch.tensor([True] * 4 + [False] * 2) if vocabulary else None
                     ),
+                    draft_to_target=(
+                        torch.zeros(4 if vocabulary else 6, dtype=torch.long)
+                        if mapped
+                        else None
+                    ),
                     denominator=torch.tensor(4.0),
                     plan=LossPlan((LossTerm(loss=TokenLoss(kind)),)),
                 )
@@ -110,6 +116,10 @@ class LossRoutingTest(unittest.TestCase):
                     prediction, TokenLoss(kind), PositionWeighting(), LossExecution()
                 )
                 self.assertIsNone(supervision.teacher_mass)
+                if vocabulary or mapped:
+                    torch.testing.assert_close(supervision.teacher_ids, labels)
+                else:
+                    self.assertIsNone(supervision.teacher_ids)
                 head.reset_mock()
                 with torch.no_grad():
                     run(prediction, chunk=1)
