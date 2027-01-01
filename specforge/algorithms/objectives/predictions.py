@@ -109,6 +109,10 @@ class Predictions:
     procedure, all plan groups execute directly. Statistics retain gradients;
     the algorithm decides where supervision must be detached.
 
+    Without ``compute``, ``chunk_metrics`` returns ratios from the predictions,
+    draft token IDs, labels and first-term mask before vocabulary remapping.
+    Unlike ``compute``, it cannot request additional loss formulas.
+
     ``acceptance_slots`` (bool over a unit's positions) marks the slots the
     verifier accepts in order as one chain. ``ordered_unit_chains`` additionally
     certifies complete slot-ordered chains and their dense source-sequence count,
@@ -141,6 +145,7 @@ class Predictions:
     ordered_unit_chains: OrderedUnitChains | None = None
     chunk_safe: bool = True
     reduce_statistics: Callable | None = None
+    chunk_metrics: Callable | None = None
 
     def __post_init__(self):
         shape = self.hidden.shape[:2]

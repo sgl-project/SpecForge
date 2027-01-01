@@ -405,8 +405,16 @@ class LossRoutingTest(unittest.TestCase):
                 scope="positions",
                 context_statistics=("teacher_mass",),
             )(read_mass)
+            register_loss(
+                "mass_dynamic",
+                contextual=True,
+                scope="positions",
+                context_statistics=lambda options, *, fixed_denominator: (
+                    () if fixed_denominator else ("teacher_mass",)
+                ),
+            )(read_mass)
             # The protocol, not the loss, supplies the teacher.
-            for kind in ("mass_default", "mass_declared"):
+            for kind in ("mass_default", "mass_declared", "mass_dynamic"):
                 with self.subTest(kind=kind):
                     seen.clear()
                     loss = run(masked(LossPlan((LossTerm(loss=TokenLoss(kind)),))))
