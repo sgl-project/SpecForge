@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
@@ -52,8 +53,9 @@ def _require_int_at_least(value: Any, minimum: int, *, name: str) -> None:
 class MediaCaptureOptions:
     """What the server needs to align and check a prompt with media.
 
-    ``expansion_rules`` maps each accepted media kind to its rule. The rest are
-    the run's sample requirements, applied to the expanded prompt.
+    ``expansion_rules`` maps each client-expanded media kind to its rule (empty
+    when the server builds and expands prompts itself, as on SGLang-Omni). The
+    rest are the run's sample requirements, applied to the expanded prompt.
     """
 
     expansion_rules: Mapping[str, Mapping[str, Any]]
@@ -63,8 +65,11 @@ class MediaCaptureOptions:
     anchor_span: int
 
     def __post_init__(self) -> None:
-        if not isinstance(self.expansion_rules, Mapping) or not self.expansion_rules:
-            raise ValueError("expansion_rules must be a non-empty mapping")
+        if not isinstance(self.expansion_rules, Mapping):
+            raise TypeError(
+                "expansion_rules must be a mapping, "
+                f"got {type(self.expansion_rules).__name__}"
+            )
         unknown_kinds = sorted(set(self.expansion_rules) - set(_REQUEST_FIELD_BY_KIND))
         if unknown_kinds:
             raise ValueError(
@@ -134,8 +139,8 @@ def assert_same_media_processing(
         )
 
 
-class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
-    """Capture adapter for runs that accept media."""
+class ServerSizedCaptureAdapter(SGLangServerCaptureAdapter):
+    """Shared mechanics for capture servers that size and filter prompts per request."""
 
     def __init__(
         self,
@@ -143,19 +148,12 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
         store,
         *,
         media: MediaCaptureOptions,
-        media_processing: Optional[MediaProcessingConsistency] = None,
         max_media_concurrency: int = _DEFAULT_MAX_MEDIA_CONCURRENCY,
         **kwargs: Any,
     ) -> None:
         if not isinstance(media, MediaCaptureOptions):
             raise TypeError(
                 f"media must be a MediaCaptureOptions, got {type(media).__name__}"
-            )
-        if media_processing is not None and not isinstance(
-            media_processing, MediaProcessingConsistency
-        ):
-            raise TypeError(
-                "media_processing must be a MediaProcessingConsistency or None"
             )
         _require_int_at_least(max_media_concurrency, 1, name="max_media_concurrency")
         if kwargs.get("request_input_adapter") is not None:
@@ -170,7 +168,6 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
         if self.schema.mtp_hidden_feature is not None:
             raise ValueError("mtp_hidden capture does not support media prompts")
         self.media = media
-        self._media_processing = media_processing
         self._sample_requirements_payload = self._build_sample_requirements()
         self._server_checked = False
         self._max_media_concurrency = max_media_concurrency
@@ -179,27 +176,6 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
 
     def _needs_server_info(self) -> bool:
         return not self._server_checked
-
-    def _check_server_info(self, info: Mapping[str, Any]) -> None:
-        """Raise unless the server can capture prompts with media."""
-        states = info.get("internal_states")
-        if not states or not all(
-            isinstance(state, Mapping) and state.get("spec_capture_expand_mask") is True
-            for state in states
-        ):
-            raise RuntimeError(
-                f"{self.base_url} does not advertise spec_capture_expand_mask in "
-                "/server_info; install the current capture plugin to capture prompts "
-                "with media"
-            )
-        if info.get("skip_tokenizer_init"):
-            raise RuntimeError(
-                f"{self.base_url} runs with --skip-tokenizer-init; relaunch it "
-                "without the flag to capture prompts with media"
-            )
-        if self._media_processing is not None:
-            self._media_processing.check(self.base_url, info)
-        self._server_checked = True
 
     def _get_executor(self) -> ThreadPoolExecutor:
         with self._executor_lock:
@@ -218,7 +194,6 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
             executor.shutdown(wait=True)
         super().close()
 
-    # -- request construction -------------------------------------------------
     def _build_sample_requirements(self) -> Dict[str, Any]:
         """What the server checks and names once it knows the sample's length."""
         features: Dict[str, str] = {}
@@ -244,36 +219,6 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
             "features": features,
         }
 
-    def _prompt_fields(self, task: PromptTask) -> Dict[str, Any]:
-        slots = task.payload.get("slots")
-        if not slots:
-            return super()._prompt_fields(task)
-        expanded_slots = []
-        for slot in slots:
-            kind = slot["kind"]
-            rule = self.media.expansion_rules.get(kind)
-            if rule is None:
-                raise ValueError(
-                    f"task {task.task_id} has media kind {kind!r}, which is not "
-                    f"enabled in expansion_rules {sorted(self.media.expansion_rules)}"
-                )
-            expanded_slots.append(
-                {
-                    "kind": kind,
-                    "span": list(slot["span"]),
-                    "rule": rule,
-                }
-            )
-        return {
-            "expand_mask": {
-                "unexpanded_input_ids": list(task.payload["input_ids"]),
-                "unexpanded_loss_mask": list(task.payload["loss_mask"]),
-                "slots": expanded_slots,
-                **self._sample_requirements_payload,
-            }
-        }
-
-    # -- requests -------------------------------------------------------------
     def _capture_one(
         self, task: PromptTask, send: Callable[[], Any]
     ) -> Union[Any, ServerCaptureFailure, ServerCaptureSkipped]:
@@ -285,34 +230,19 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
             if response is None:
                 # The server is unreachable, so this is not about one prompt.
                 raise
-            reason = f"HTTP {response.status_code}: {response.text[:500]}"
-            if response.status_code == 400:
+            status = int(response.status_code)
+            reason = f"HTTP {status}: {response.text[:500]}"
+            if status == 400:
                 # Unreadable media, or a prompt that expands past the context.
                 return ServerCaptureSkipped(
                     task_id=task.task_id, reason=f"rejected by the server: {reason}"
                 )
+            retryable = status in (408, 429) or status >= 500
             return ServerCaptureFailure(
-                task_id=task.task_id, reason=f"server_capture: {reason}"
+                task_id=task.task_id,
+                reason=f"server_capture: {reason}",
+                retryable=retryable,
             )
-
-    def _capture_media(
-        self, task: PromptTask, capture_payload: Dict[str, Any]
-    ) -> Union[Any, ServerCaptureFailure, ServerCaptureSkipped]:
-        """Send one prompt with media; return its response row.
-
-        SGLang loads media and checks the context length before the capture
-        plugin runs, and fails the whole request if either goes wrong. A batch
-        would lose valid prompts along with a bad one.
-        """
-        body: Dict[str, Any] = {
-            "text": task.payload["text"],
-            "extra_key": uuid.uuid4().hex,
-            "sampling_params": self._capture_sampling_params(capture_payload),
-        }
-        for slot in task.payload["slots"]:
-            field = _REQUEST_FIELD_BY_KIND[slot["kind"]]
-            body.setdefault(field, []).append(slot["ref"])
-        return self._capture_one(task, lambda: self._post_capture(body, 1)[0])
 
     def _reclaim_partial_rows(
         self,
@@ -351,37 +281,46 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
                 mark_freed=False,
             )
 
-    def _capture_rows(
-        self, tasks: List[PromptTask], capture_payloads: List[Dict[str, Any]]
+    def _capture_parallel_rows(
+        self,
+        tasks: List[PromptTask],
+        capture_payloads: List[Dict[str, Any]],
+        indices: Sequence[int],
+        send_one: Callable[[PromptTask, Dict[str, Any]], Any],
+        *,
+        batch_indices: Sequence[int] = (),
+        send_batch: Optional[
+            Callable[[List[PromptTask], List[Dict[str, Any]]], List[Any]]
+        ] = None,
     ) -> List[Union[Any, ServerCaptureFailure, ServerCaptureSkipped]]:
-        media = [i for i, task in enumerate(tasks) if task.payload.get("slots")]
-        if not media:
-            return super()._capture_rows(tasks, capture_payloads)
-        text = [i for i, task in enumerate(tasks) if not task.payload.get("slots")]
-        if len(media) == 1 and not text:
-            return [self._capture_media(tasks[0], capture_payloads[0])]
+        if not tasks:
+            return []
+        if len(indices) == 1 and not batch_indices:
+            idx = indices[0]
+            return [send_one(tasks[idx], capture_payloads[idx])]
 
         rows: List[Any] = [None] * len(tasks)
         completed: Dict[int, Any] = {}
         first_exc: Optional[BaseException] = None
         executor = self._get_executor()
-        submitted_indices = media if text else media[1:]
+        submitted_indices = indices if batch_indices else indices[1:]
         futures = [
-            (i, executor.submit(self._capture_media, tasks[i], capture_payloads[i]))
+            (i, executor.submit(send_one, tasks[i], capture_payloads[i]))
             for i in submitted_indices
         ]
         try:
-            if text:
-                text_rows = super()._capture_rows(
-                    [tasks[i] for i in text],
-                    [capture_payloads[i] for i in text],
+            if batch_indices:
+                assert send_batch is not None
+                batch_rows = send_batch(
+                    [tasks[i] for i in batch_indices],
+                    [capture_payloads[i] for i in batch_indices],
                 )
-                for i, row in zip(text, text_rows, strict=True):
+                for i, row in zip(batch_indices, batch_rows, strict=True):
                     rows[i] = row
                     completed[i] = row
             else:
-                first_idx = media[0]
-                row = self._capture_media(tasks[first_idx], capture_payloads[first_idx])
+                first_idx = indices[0]
+                row = send_one(tasks[first_idx], capture_payloads[first_idx])
                 rows[first_idx] = row
                 completed[first_idx] = row
         except BaseException as exc:
@@ -402,6 +341,125 @@ class MediaServerCaptureAdapter(SGLangServerCaptureAdapter):
             raise first_exc
         return rows
 
+
+class MediaServerCaptureAdapter(ServerSizedCaptureAdapter):
+    """Capture adapter for SGLang runs that expand media placeholders."""
+
+    def __init__(
+        self,
+        base_url: str,
+        store,
+        *,
+        media: MediaCaptureOptions,
+        media_processing: Optional[MediaProcessingConsistency] = None,
+        max_media_concurrency: int = _DEFAULT_MAX_MEDIA_CONCURRENCY,
+        **kwargs: Any,
+    ) -> None:
+        if media_processing is not None and not isinstance(
+            media_processing, MediaProcessingConsistency
+        ):
+            raise TypeError(
+                "media_processing must be a MediaProcessingConsistency or None"
+            )
+        super().__init__(
+            base_url,
+            store,
+            media=media,
+            max_media_concurrency=max_media_concurrency,
+            **kwargs,
+        )
+        if not self.media.expansion_rules:
+            raise ValueError("expansion_rules must be a non-empty mapping")
+        self._media_processing = media_processing
+
+    def _server_sizes_sample(self, task: PromptTask) -> bool:
+        return bool(task.payload.get("slots"))
+
+    def _check_server_info(self, info: Mapping[str, Any]) -> None:
+        """Raise unless the server can capture prompts with media."""
+        states = info.get("internal_states")
+        if not states or not all(
+            isinstance(state, Mapping) and state.get("spec_capture_expand_mask") is True
+            for state in states
+        ):
+            raise RuntimeError(
+                f"{self.base_url} does not advertise spec_capture_expand_mask in "
+                "/server_info; install the current capture plugin to capture prompts "
+                "with media"
+            )
+        if info.get("skip_tokenizer_init"):
+            raise RuntimeError(
+                f"{self.base_url} runs with --skip-tokenizer-init; relaunch it "
+                "without the flag to capture prompts with media"
+            )
+        if self._media_processing is not None:
+            self._media_processing.check(self.base_url, info)
+        self._server_checked = True
+
+    def _prompt_fields(self, task: PromptTask) -> Dict[str, Any]:
+        slots = task.payload.get("slots")
+        if not slots:
+            return super()._prompt_fields(task)
+        expanded_slots = []
+        for slot in slots:
+            kind = slot["kind"]
+            rule = self.media.expansion_rules.get(kind)
+            if rule is None:
+                raise ValueError(
+                    f"task {task.task_id} has media kind {kind!r}, which is not "
+                    f"enabled in expansion_rules {sorted(self.media.expansion_rules)}"
+                )
+            expanded_slots.append(
+                {
+                    "kind": kind,
+                    "span": list(slot["span"]),
+                    "rule": rule,
+                }
+            )
+        return {
+            "expand_mask": {
+                "unexpanded_input_ids": list(task.payload["input_ids"]),
+                "unexpanded_loss_mask": list(task.payload["loss_mask"]),
+                "slots": expanded_slots,
+                **self._sample_requirements_payload,
+            }
+        }
+
+    def _capture_media(
+        self, task: PromptTask, capture_payload: Dict[str, Any]
+    ) -> Union[Any, ServerCaptureFailure, ServerCaptureSkipped]:
+        """Send one prompt with media; return its response row.
+
+        SGLang loads media and checks the context length before the capture
+        plugin runs, and fails the whole request if either goes wrong. A batch
+        would lose valid prompts along with a bad one.
+        """
+        body: Dict[str, Any] = {
+            "text": task.payload["text"],
+            "extra_key": uuid.uuid4().hex,
+            "sampling_params": self._capture_sampling_params(capture_payload),
+        }
+        for slot in task.payload["slots"]:
+            field = _REQUEST_FIELD_BY_KIND[slot["kind"]]
+            body.setdefault(field, []).append(slot["ref"])
+        return self._capture_one(task, lambda: self._post_capture(body, 1)[0])
+
+    def _capture_rows(
+        self, tasks: List[PromptTask], capture_payloads: List[Dict[str, Any]]
+    ) -> List[Union[Any, ServerCaptureFailure, ServerCaptureSkipped]]:
+        media = [i for i, task in enumerate(tasks) if task.payload.get("slots")]
+        if not media:
+            return super()._capture_rows(tasks, capture_payloads)
+        text = [i for i, task in enumerate(tasks) if not task.payload.get("slots")]
+        return self._capture_parallel_rows(
+            tasks,
+            capture_payloads,
+            media,
+            self._capture_media,
+            batch_indices=text,
+            send_batch=super()._capture_rows,
+        )
+
     def produce_refs(self, tasks: List[PromptTask], *, capture: CaptureConfig):
         """As the base class, and skip tasks that preparation gave a ``skip_reason``."""
         usable = [task for task in tasks if "skip_reason" not in task.payload]
@@ -421,5 +479,6 @@ __all__ = [
     "MediaProcessingConsistency",
     "MediaProcessingMismatchError",
     "MediaServerCaptureAdapter",
+    "ServerSizedCaptureAdapter",
     "assert_same_media_processing",
 ]
