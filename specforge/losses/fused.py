@@ -28,7 +28,9 @@ treated as constant), L the row loss:
     kl_div           dp - tp
     rkl              dp * (log dp - log tp - L)
     jsd              0.5 * dp * (log(dp / mix) - KL(dp || mix)),  mix = (dp + tp) / 2
-    tv               -dp * (1[dp <= tp] - s_s),  s_s = sum of dp where dp <= tp
+    overlap          dp * (take_d - s_s),  s_s = sum_j dp_j * take_d_j,
+                     take_d = 1[dp < tp] + 0.5 * 1[dp == tp]
+    tv               -grad(overlap)
     renyi_half       dp - sqrt(dp * tp) / sum_j sqrt(dp_j * tp_j)
     neg_log_overlap  dp * s_d - take_d * min(dp, tp) / sum_j min(dp_j, tp_j),
                      take_d = 1[dp < tp] + 0.5 * 1[dp == tp],
@@ -97,10 +99,11 @@ _OP_TV = 3
 _OP_SOFT_CE = 4
 _OP_RENYI_HALF = 5
 _OP_NEG_LOG_OVERLAP = 6
+_OP_OVERLAP = 7
 
 # stats [_N_STATS, n_rows]: [0]/[1] draft row max / sum-exp, [2]/[3] same for
 # targets, [4] per-OP -- kl_div/rkl/soft_ce: row loss L | jsd: KL(dp||mix) |
-# tv: s_s | renyi_half: log sum sqrt(pq) | neg_log_overlap: log sum min(p,q),
+# tv/overlap: s_s | renyi_half: log sum sqrt(pq) | neg_log_overlap: log sum min(p,q),
 # [5] neg_log_overlap: draft-side share of overlap mass.
 _N_STATS = 6
 
@@ -166,6 +169,11 @@ def _log_mix(ldp, ltp):
     return mx + tl.log(tl.exp(ldp - mx) + tl.exp(ltp - mx)) - _LOG2
 
 
+def _minimum_draft_grad(draft, target):
+    """Match torch.minimum's equal split at ties."""
+    return tl.where(draft < target, 1.0, tl.where(draft == target, 0.5, 0.0))
+
+
 def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per instance
     logits_ptr,
     targets_ptr,
@@ -221,9 +229,9 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
             lmp = _log_mix(ldp, ltp)
             acc += tl.sum(tl.where(mask, dp * (ldp - lmp), 0.0))
             extra += tl.sum(tl.where(mask, tp * (ltp - lmp), 0.0))
-        elif OP == _OP_TV:
+        elif OP == _OP_TV or OP == _OP_OVERLAP:
             acc += tl.sum(tl.where(mask, tl.minimum(dp, tp), 0.0))
-            extra += tl.sum(tl.where(mask & (dp <= tp), dp, 0.0))
+            extra += tl.sum(tl.where(mask, dp * _minimum_draft_grad(dp, tp), 0.0))
         elif OP == _OP_RENYI_HALF:
             a = 0.5 * (ldp + ltp)
             tile_max = tl.max(tl.where(mask, a, float("-inf")))
@@ -240,7 +248,7 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
             shift = tl.where(m_new == -float("inf"), 0.0, m_new)
             rescale = tl.exp(acc - shift)
             w = tl.where(mask, tl.exp(b - shift), 0.0)
-            take_d = tl.where(ldp < ltp, 1.0, tl.where(ldp == ltp, 0.5, 0.0))
+            take_d = _minimum_draft_grad(ldp, ltp)
             extra = extra * rescale + tl.sum(w)
             extra2 = extra2 * rescale + tl.sum(w * take_d)
             acc = m_new
@@ -252,8 +260,8 @@ def loss_forward_kernel(  # noqa: C901 -- constexpr OP branches, pruned per inst
     elif OP == _OP_JSD:
         tl.store(loss_ptr + pid, 0.5 * (acc + extra))
         tl.store(stats_ptr + 4 * stats_row + pid, acc)
-    elif OP == _OP_TV:
-        tl.store(loss_ptr + pid, 1.0 - acc)
+    elif OP == _OP_TV or OP == _OP_OVERLAP:
+        tl.store(loss_ptr + pid, 1.0 - acc if OP == _OP_TV else acc)
         tl.store(stats_ptr + 4 * stats_row + pid, extra)
     elif OP == _OP_RENYI_HALF:
         log_bc = acc + tl.log(extra)
@@ -318,13 +326,15 @@ def loss_backward_kernel(
             grad = dp * (ldp - ltp - extra)
         elif OP == _OP_JSD:
             grad = 0.5 * dp * (ldp - _log_mix(ldp, ltp) - extra)
-        elif OP == _OP_TV:
-            grad = -dp * ((dp <= tp).to(tl.float32) - extra)
+        elif OP == _OP_TV or OP == _OP_OVERLAP:
+            grad = dp * (_minimum_draft_grad(dp, tp) - extra)
+            if OP == _OP_TV:
+                grad = -grad
         elif OP == _OP_RENYI_HALF:
             grad = dp - tl.exp(0.5 * (ldp + ltp) - extra)
         elif OP == _OP_NEG_LOG_OVERLAP:
             b = tl.minimum(ldp, ltp)
-            take_d = tl.where(ldp < ltp, 1.0, tl.where(ldp == ltp, 0.5, 0.0))
+            take_d = _minimum_draft_grad(ldp, ltp)
             grad = dp * extra2 - take_d * tl.exp(b - extra)
         tl.store(grad_in_ptr + offsets, go * grad, mask=mask)
 
@@ -359,11 +369,13 @@ def _require_triton():
     module_globals["_OP_RKL"] = tl.constexpr(_OP_RKL)
     module_globals["_OP_JSD"] = tl.constexpr(_OP_JSD)
     module_globals["_OP_TV"] = tl.constexpr(_OP_TV)
+    module_globals["_OP_OVERLAP"] = tl.constexpr(_OP_OVERLAP)
     module_globals["_OP_SOFT_CE"] = tl.constexpr(_OP_SOFT_CE)
     module_globals["_OP_RENYI_HALF"] = tl.constexpr(_OP_RENYI_HALF)
     module_globals["_OP_NEG_LOG_OVERLAP"] = tl.constexpr(_OP_NEG_LOG_OVERLAP)
     module_globals["_online_stats"] = triton.jit(_online_stats)
     module_globals["_log_mix"] = triton.jit(_log_mix)
+    module_globals["_minimum_draft_grad"] = triton.jit(_minimum_draft_grad)
     module_globals["loss_forward_kernel"] = triton.jit(loss_forward_kernel)
     module_globals["loss_backward_kernel"] = triton.jit(loss_backward_kernel)
     _TRITON_READY = True
@@ -469,8 +481,12 @@ def fused_tv_loss(logits, targets):
 
 
 def fused_nla_loss(logits, targets):
-    """Per-position negative-log-acceptance ``[1, T] = -log(alpha)``; composes on TV."""
-    return -torch.log((1.0 - fused_tv_loss(logits, targets)).clamp_min(_NLA_EPS))
+    """Per-position negative-log-acceptance ``[1, T] = -log(alpha)``; uses the overlap directly."""
+    _require_triton()
+    # Rounding 1 - alpha to fp32 and subtracting again can cross the clamp
+    # threshold and give a nonzero gradient on a clamped row.
+    overlap = _FusedLoss.apply(logits, targets, _OP_OVERLAP.value)
+    return -torch.log(overlap.clamp_min(_NLA_EPS))
 
 
 def fused_renyi_half_loss(logits, targets):
