@@ -18,6 +18,8 @@ from specforge.modeling.draft.layers.residual import ResidualStreams, StandardRe
 
 
 class TestLayer(nn.Module):
+    __test__ = False
+
     def __init__(self, width=4):
         super().__init__()
         self.proj = nn.Linear(width, width)
@@ -34,6 +36,8 @@ class TestLayer(nn.Module):
 
 
 class TestRotary(nn.Module):
+    __test__ = False
+
     def __init__(self, scale):
         super().__init__()
         self.scale = scale

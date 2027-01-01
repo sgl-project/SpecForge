@@ -1,14 +1,12 @@
 """Lossless parallel test runner for SpecForge CI.
 
-Discovers test modules with the exact same package-walk contract as
-``python -m unittest discover -s ./tests -p "test_*.py"`` and schedules them
-across available GPUs without changing any test's CUDA visibility, arguments,
-or assertions:
+Discovers packaged modules with pytest's default filename patterns. Each shard
+runs both ``unittest.TestCase`` and native pytest tests under the same scheduler.
 
 - ``exclusive_gpu``: heavy single-GPU modules (e.g., launching a full SGLang
   server with ``--mem-frac=0.8``) run alone on a dedicated GPU.
 - ``parallel``: lightweight unit/CPU/single-GPU modules run in size-balanced,
-  alphabetically-ordered ``unittest`` shards across worker processes.
+  alphabetically-ordered ``pytest`` shards across worker processes.
 - ``multi_gpu``: modules calling ``device_count()`` or importing multi-rank CUDA
   trajectories run in Wave 2 across balanced concurrent shards with all GPUs
   visible (keeping co-located trajectory/conformance modules in one shard).
@@ -22,9 +20,9 @@ from __future__ import annotations
 import argparse
 import ast
 import concurrent.futures
+import json
 import os
 import queue
-import re
 import subprocess
 import sys
 import tempfile
@@ -34,9 +32,7 @@ from pathlib import Path
 from typing import Sequence
 
 VALID_TIERS = ("parallel", "exclusive_gpu", "multi_gpu")
-_RAN_RE = re.compile(r"^Ran (\d+) tests? in ([0-9.]+)s", re.MULTILINE)
-_SKIP_RE = re.compile(r"skipped=(\d+)")
-_XFAIL_RE = re.compile(r"expected failures=(\d+)")
+_CI_DIR = Path(__file__).resolve().parent
 
 # Trajectory recording is reused by conformance MutationTest when run in one process.
 _COLOCATED_MULTI_GPU = {
@@ -66,18 +62,45 @@ class ShardResult:
     output: str
 
 
-def discover_modules(tests_root: Path, pattern: str = "test_*.py") -> list[TestModule]:
-    """Discover test modules matching ``unittest discover -s tests -p test_*.py``."""
+def _matches_test_file(path: Path, pattern: str | None) -> bool:
+    if pattern is not None:
+        return path.match(pattern)
+    return path.match("test_*.py") or path.match("*_test.py")
+
+
+def _find_unpackaged_tests(directory: Path, pattern: str | None) -> list[Path]:
+    orphans: list[Path] = []
+    for item in sorted(directory.iterdir()):
+        if item.name.startswith(".") or item.name == "__pycache__":
+            continue
+        if item.is_dir():
+            orphans.extend(_find_unpackaged_tests(item, pattern))
+        elif item.is_file() and _matches_test_file(item, pattern):
+            orphans.append(item)
+    return orphans
+
+
+def discover_modules(tests_root: Path, pattern: str | None = None) -> list[TestModule]:
+    """Discover packaged test modules and fail if a non-package directory hides test files."""
     tests_root = tests_root.resolve()
     modules: list[TestModule] = []
 
     def walk(directory: Path, prefix: str) -> None:
         for entry in sorted(directory.iterdir()):
+            if entry.name.startswith(".") or entry.name == "__pycache__":
+                continue
             if entry.is_dir():
                 if (entry / "__init__.py").is_file():
                     sub_prefix = f"{prefix}.{entry.name}" if prefix else entry.name
                     walk(entry, sub_prefix)
-            elif entry.is_file() and entry.match(pattern):
+                else:
+                    orphans = _find_unpackaged_tests(entry, pattern)
+                    if orphans:
+                        raise ValueError(
+                            f"{entry}: contains test files ({orphans[0].name}) "
+                            "but is missing __init__.py"
+                        )
+            elif entry.is_file() and _matches_test_file(entry, pattern):
                 stem = entry.stem
                 mod_name = f"{prefix}.{stem}" if prefix else stem
                 modules.append(
@@ -203,11 +226,41 @@ def _visible_gpus() -> list[str]:
         return []
 
 
-def _parse_unittest_summary(output: str) -> tuple[int, int, int]:
-    ran = sum(int(m.group(1)) for m in _RAN_RE.finditer(output))
-    skipped = sum(int(m.group(1)) for m in _SKIP_RE.finditer(output))
-    xfail = sum(int(m.group(1)) for m in _XFAIL_RE.finditer(output))
-    return ran, skipped, xfail
+def _read_summary(summary_path: Path) -> tuple[int, int, int]:
+    """Read top-level (ran, skipped, expected_failures) counts written by ``_pytest_summary``."""
+    if not summary_path.is_file():
+        return 0, 0, 0
+    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    return int(data["ran"]), int(data["skipped"]), int(data["expected_failures"])
+
+
+def _build_pytest_command(
+    modules: Sequence[TestModule],
+    *,
+    repo_root: Path,
+    basetemp: Path,
+    summary_path: Path,
+    verbose: bool,
+) -> list[str]:
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-s",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "_pytest_summary",
+        "-o",
+        "strict_xfail=true",
+        f"--rootdir={repo_root}",
+        f"--basetemp={basetemp}",
+        f"--sf-summary={summary_path}",
+    ]
+    if verbose:
+        cmd.append("-v")
+    cmd.extend(str(m.path) for m in modules)
+    return cmd
 
 
 def _run_shard(
@@ -219,18 +272,30 @@ def _run_shard(
     gpu: str | None,
     verbose: bool,
 ) -> ShardResult:
+    del tests_root
     start = time.monotonic()
     mod_names = tuple(m.name for m in modules)
-    cmd = [sys.executable, "-m", "unittest", *mod_names]
-    if verbose:
-        cmd.append("-v")
+    resolved_repo = repo_root.resolve()
 
-    with tempfile.TemporaryDirectory(prefix=f"sf_ci_{label}_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix=f"sf_ci_{label}_") as workspace_str:
+        workspace = Path(workspace_str)
+        child_tmp = workspace / "tmp"
+        child_tmp.mkdir()
+        basetemp = workspace / "pytest_tmp"
+        summary_path = workspace / "summary.json"
+        cmd = _build_pytest_command(
+            modules,
+            repo_root=resolved_repo,
+            basetemp=basetemp,
+            summary_path=summary_path,
+            verbose=verbose,
+        )
         env = os.environ.copy()
-        env["TMPDIR"] = tmpdir
-        # Match `unittest discover -s ./tests`: both repo root and tests_root on PYTHONPATH.
+        # The scheduler owns test selection, including when run from a developer shell.
+        env.pop("PYTEST_ADDOPTS", None)
+        env["TMPDIR"] = str(child_tmp)
+        pp_parts = [str(resolved_repo), str(_CI_DIR)]
         existing_pp = env.get("PYTHONPATH", "")
-        pp_parts = [str(repo_root), str(tests_root)]
         if existing_pp:
             pp_parts.append(existing_pp)
         env["PYTHONPATH"] = os.pathsep.join(pp_parts)
@@ -239,25 +304,32 @@ def _run_shard(
 
         proc = subprocess.run(
             cmd,
-            cwd=repo_root,
+            cwd=resolved_repo,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
         )
+        ran, skipped, xfail = _read_summary(summary_path)
+
+    returncode = proc.returncode
+    output = proc.stdout
+    if returncode == 0 and ran == 0:
+        returncode = 1
+        output += "\npytest exited successfully but reported no test results.\n"
+
     elapsed = time.monotonic() - start
-    ran, skipped, xfail = _parse_unittest_summary(proc.stdout)
     return ShardResult(
         label=label,
         gpu=gpu if gpu is not None else "all",
         modules=mod_names,
-        returncode=proc.returncode,
+        returncode=returncode,
         duration=elapsed,
         ran=ran,
         skipped=skipped,
         expected_failures=xfail,
-        output=proc.stdout,
+        output=output,
     )
 
 

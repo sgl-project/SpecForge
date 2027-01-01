@@ -12,7 +12,7 @@ REPO_TESTS = Path(__file__).resolve().parents[1]
 
 
 class CIRunSuiteTest(unittest.TestCase):
-    def test_discovery_matches_unittest_package_contract(self):
+    def test_discovery_covers_both_pytest_filename_patterns_in_packages(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # Package with __init__.py is discovered; plain directory is skipped.
@@ -20,14 +20,25 @@ class CIRunSuiteTest(unittest.TestCase):
             pkg.mkdir()
             (pkg / "__init__.py").touch()
             (pkg / "test_alpha.py").write_text("import unittest\n")
+            (pkg / "beta_test.py").write_text("def test_beta(): pass\n")
             (pkg / "helper.py").write_text("x = 1\n")
+
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+            (fixtures / "helper_data.py").write_text("x = 2\n")
+
+            found = rs.discover_modules(root)
+            self.assertEqual(
+                [m.name for m in found], ["pkg_a.beta_test", "pkg_a.test_alpha"]
+            )
+            filtered = rs.discover_modules(root, pattern="test_*.py")
+            self.assertEqual([m.name for m in filtered], ["pkg_a.test_alpha"])
 
             no_init = root / "not_a_pkg"
             no_init.mkdir()
-            (no_init / "test_ignored.py").write_text("import unittest\n")
-
-            found = rs.discover_modules(root)
-            self.assertEqual([m.name for m in found], ["pkg_a.test_alpha"])
+            (no_init / "orphan_test.py").write_text("def test_x(): pass\n")
+            with self.assertRaisesRegex(ValueError, "missing __init__.py"):
+                rs.discover_modules(root)
 
     def test_classify_module_tiers_and_explicit_override(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -90,8 +101,13 @@ class CIRunSuiteTest(unittest.TestCase):
         self.assertEqual(
             modules["test_runtime.test_trajectory_topologies"].tier, "parallel"
         )
-        # Non-package test_training is excluded just like `unittest discover -s ./tests`.
-        self.assertNotIn("test_training.test_liger_kernel", modules)
+        for name in (
+            "test_training.test_ddp_accumulation",
+            "test_training.test_dflash_strategy_ddp",
+            "test_training.test_kernel_defaults",
+            "test_training.test_liger_kernel",
+        ):
+            self.assertIn(name, modules)
 
     def test_build_shards_balances_size_and_preserves_alphabetical_order(self):
         mods = [
@@ -249,6 +265,199 @@ class CIRunSuiteTest(unittest.TestCase):
                     root, workers=2, shards_per_worker=2, multi_gpu_workers=2
                 )
             self.assertEqual(rc, 1)
+
+    def test_shard_ignores_inherited_pytest_selection_and_collection_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            root = repo / "tests"
+            root.mkdir()
+            (root / "test_pair.py").write_text(
+                "def test_ok(): pass\ndef test_bad(): assert False\n"
+            )
+            for options in ("--collect-only", "-k test_ok"):
+                with (
+                    self.subTest(options=options),
+                    mock.patch.dict("os.environ", PYTEST_ADDOPTS=options),
+                ):
+                    shard = rs._run_shard(
+                        "pair",
+                        rs.discover_modules(root),
+                        tests_root=root,
+                        repo_root=repo,
+                        gpu=None,
+                        verbose=False,
+                    )
+                    self.assertEqual(shard.ran, 2, shard.output)
+                    self.assertEqual(shard.returncode, 1, shard.output)
+
+    def test_run_shard_executes_mixed_unittest_and_pytest_with_exact_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            root = repo / "tests"
+            pkg = root / "pkg"
+            pkg.mkdir(parents=True)
+            (root / "__init__.py").touch()
+            (pkg / "__init__.py").touch()
+
+            u_file = pkg / "test_unit_style.py"
+            u_file.write_text(
+                "import os, unittest\n"
+                "class UnitCases(unittest.TestCase):\n"
+                "    def test_ok_and_subtests_and_clean_tmpdir(self):\n"
+                "        self.assertEqual(__name__, 'tests.pkg.test_unit_style')\n"
+                "        self.assertEqual(os.listdir(os.environ['TMPDIR']), [])\n"
+                "        for i in range(5):\n"
+                "            with self.subTest(i=i):\n"
+                "                self.assertEqual(i * 2, i + i)\n"
+                "    def test_dynamic_skip(self):\n"
+                "        self.skipTest('runtime skip')\n"
+                "    @unittest.skip('unit skip')\n"
+                "    def test_skip(self): pass\n"
+                "    @unittest.expectedFailure\n"
+                "    def test_xfail(self): self.assertEqual(1, 2)\n"
+            )
+            p_file = pkg / "test_pytest_style.py"
+            p_file.write_text(
+                "import pytest\n"
+                "@pytest.mark.parametrize('val', [10, 20])\n"
+                "def test_param_and_fixture(val, tmp_path):\n"
+                "    p = tmp_path / f'{val}.txt'\n"
+                "    p.write_text(str(val))\n"
+                "    assert int(p.read_text()) == val\n"
+                "@pytest.mark.skip(reason='pytest skip')\n"
+                "def test_p_skip(): pass\n"
+                "@pytest.mark.xfail(reason='pytest xfail')\n"
+                "def test_p_xfail(): assert False\n"
+            )
+
+            modules = rs.discover_modules(root)
+            res = rs._run_shard(
+                "shard-mixed",
+                modules,
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=True,
+            )
+            self.assertEqual(res.returncode, 0, res.output)
+            self.assertEqual(res.ran, 8)
+            self.assertEqual(res.skipped, 3)
+            self.assertEqual(res.expected_failures, 2)
+
+    def test_run_shard_fails_on_empty_module_xpass_subtest_import_or_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            root = repo / "tests"
+            pkg = root / "pkg"
+            pkg.mkdir(parents=True)
+            (root / "__init__.py").touch()
+            (pkg / "__init__.py").touch()
+
+            # Empty module (pytest exit code 5) must fail rather than pass silently.
+            empty = pkg / "test_empty.py"
+            empty.write_text("import unittest\nclass Empty(unittest.TestCase): pass\n")
+            empty_res = rs._run_shard(
+                "shard-empty",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertEqual(empty_res.returncode, 5)
+            self.assertEqual(
+                (empty_res.ran, empty_res.skipped, empty_res.expected_failures),
+                (0, 0, 0),
+            )
+            empty.unlink()
+
+            # Multiple failing subtests in one method still count as 1 failed test.
+            sub_fail = pkg / "test_subtest_fail.py"
+            sub_fail.write_text(
+                "import unittest\n"
+                "class SubFail(unittest.TestCase):\n"
+                "    def test_many(self):\n"
+                "        for i in range(3):\n"
+                "            with self.subTest(i=i):\n"
+                "                self.assertEqual(i, -1)\n"
+            )
+            sub_res = rs._run_shard(
+                "shard-sub-fail",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertNotEqual(sub_res.returncode, 0)
+            self.assertEqual(sub_res.ran, 1)
+            sub_fail.unlink()
+
+            # Strict xfail: unexpected pass must fail the shard.
+            xpass = pkg / "test_xpass.py"
+            xpass.write_text(
+                "import pytest\n"
+                "@pytest.mark.xfail(reason='should fail if passing')\n"
+                "def test_unexpectedly_green():\n"
+                "    assert True\n"
+            )
+            xpass_res = rs._run_shard(
+                "shard-xpass",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertNotEqual(xpass_res.returncode, 0)
+            self.assertEqual(xpass_res.ran, 1)
+            xpass.unlink()
+
+            # Abrupt process crash (missing summary.json) preserves unbuffered output.
+            crash = pkg / "test_crash.py"
+            crash.write_text(
+                "import os, sys\n"
+                "def test_hard_exit():\n"
+                "    sys.stderr.write('FATAL_CUDA_CRASH_MARKER\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    os._exit(137)\n"
+            )
+            crash_res = rs._run_shard(
+                "shard-crash",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertEqual(crash_res.returncode, 137)
+            self.assertEqual(crash_res.ran, 0)
+            self.assertIn("FATAL_CUDA_CRASH_MARKER", crash_res.output)
+            crash.write_text("import os\ndef test_early_exit(): os._exit(0)\n")
+            early_exit = rs._run_shard(
+                "shard-early-exit",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertNotEqual(early_exit.returncode, 0, early_exit.output)
+            self.assertIn("no test results", early_exit.output)
+            crash.unlink()
+
+            # Collection ImportError (pytest exit code 2) must fail the shard.
+            broken = pkg / "test_broken_import.py"
+            broken.write_text("import missing_module_for_ci_test_xyz\n")
+            err_res = rs._run_shard(
+                "shard-import-error",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertNotEqual(err_res.returncode, 0)
 
 
 if __name__ == "__main__":
