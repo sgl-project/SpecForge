@@ -109,16 +109,16 @@ class Predictions:
     procedure, all plan groups execute directly. Statistics retain gradients;
     the algorithm decides where supervision must be detached.
 
-    Without ``compute``, ``chunk_metrics`` returns ratios from the predictions,
-    draft token IDs, labels and first-term mask before vocabulary remapping.
-    Unlike ``compute``, it cannot request additional loss formulas.
-
     ``acceptance_slots`` (bool over a unit's positions) marks the slots the
     verifier accepts in order as one chain. ``ordered_unit_chains`` additionally
     certifies complete slot-ordered chains and their dense source-sequence count,
     allowing chain loss execution to avoid generic ID canonicalization.
     Objectives whose chains span prediction units (EAGLE3, P-EAGLE) leave both
     as None and report per-depth ``acc_<depth>`` pairs instead.
+
+    When ``compute`` is absent, ``token_id_ratios`` receives the chunk, draft
+    token IDs, labels and first-term mask before vocabulary remapping. It
+    returns additive numerator and denominator pairs without requesting logits.
     """
 
     hidden: Tensor
@@ -145,7 +145,12 @@ class Predictions:
     ordered_unit_chains: OrderedUnitChains | None = None
     chunk_safe: bool = True
     reduce_statistics: Callable | None = None
-    chunk_metrics: Callable | None = None
+    token_id_ratios: (
+        Callable[
+            ["Predictions", Tensor, Tensor, Tensor], dict[str, tuple[Tensor, Tensor]]
+        ]
+        | None
+    ) = None
 
     def __post_init__(self):
         shape = self.hidden.shape[:2]

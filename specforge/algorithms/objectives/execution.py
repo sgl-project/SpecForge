@@ -272,8 +272,10 @@ def evaluate_predictions(
     prediction = predicted.get("logits")
     if prediction is None:
         prediction = outputs()["logits"].argmax(-1)
-    if p.compute is None and p.chunk_metrics is not None:
-        ratios.update(p.chunk_metrics(p, prediction, projected.labels, inputs[0].mask))
+    if p.compute is None and p.token_id_ratios is not None:
+        ratios.update(
+            p.token_id_ratios(p, prediction, projected.labels, inputs[0].mask)
+        )
     metric_weights, target = projected.mask.float(), projected.labels
     if p.draft_to_target is not None:
         prediction = prediction + p.draft_to_target[prediction]

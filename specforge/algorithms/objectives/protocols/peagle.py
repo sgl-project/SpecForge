@@ -158,7 +158,7 @@ class PEagleObjective:
             vocab_mask=model.vocabulary.t2d,
             vocab_columns=model.vocabulary.target_ids(),
             draft_to_target=model.vocabulary.d2t,
-            chunk_metrics=depth_metrics,
+            token_id_ratios=depth_metrics,
             requires=frozenset({"teacher_logits"}),
             default_loss=self.default_loss,
             prediction_index=0,
