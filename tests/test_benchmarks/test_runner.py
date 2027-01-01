@@ -131,6 +131,10 @@ def _runner(task, client, concurrency=2, warmup=True):
 
 
 class TaskRunnerTest(unittest.TestCase):
+    def test_outcome_rejects_positional_output_text(self):
+        with self.assertRaises(TypeError):
+            runner_module.SampleOutcome("answer", [runner_module.RequestStats(1)])
+
     def test_warmup_is_excluded_from_totals_and_flushes_cache(self):
         samples = [Sample(turns=["q"]) for _ in range(3)]
         client = FakeClient()
@@ -1135,6 +1139,10 @@ class PromptRendererBosTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
+    def test_metrics_reject_positional_accuracy_as_failure_count(self):
+        with self.assertRaises(TypeError):
+            TaskMetrics(4, 4, 50, 1.0, 50.0, None, None, None, 0, 0.75)
+
     def test_summary_table_and_json_round_trip(self):
         report = BenchmarkReport(
             model="m", draft_model=None, sampling={}, concurrency=1

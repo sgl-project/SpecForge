@@ -36,7 +36,7 @@ class TaskMetrics:
     spec_verify_count: Optional[int] = None
     num_requests_with_acceptance_stats: int = 0
     #: Samples that failed due to an HTTP/request error and were excluded from totals.
-    num_failed: int = 0
+    num_failed: int = field(default=0, kw_only=True)
 
 
 @dataclass

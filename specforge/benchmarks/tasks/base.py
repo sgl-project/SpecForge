@@ -46,7 +46,7 @@ class Sample:
     request_messages: Optional[List[List[Dict[str, Any]]]] = None
     #: Local image path for multimodal tasks (paired with ``{"type": "image"}``
     #: content parts in ``request_messages``).
-    image: Optional[str] = None
+    image: Optional[str] = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if isinstance(self.turns, str):

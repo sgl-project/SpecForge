@@ -464,6 +464,11 @@ class RegistryTest(unittest.TestCase):
             self.assertEqual(task.samples(), [])
         self.assertEqual(cleaned, [True])
 
+    def test_sample_rejects_a_positional_label_in_the_image_slot(self):
+        prefixes = [[{"role": "user", "content": "Which option?"}]]
+        with self.assertRaises(TypeError):
+            Sample([], None, prefixes, "A")
+
     def test_sample_requires_exactly_one_prompt_representation(self):
         with self.assertRaisesRegex(ValueError, "exactly one"):
             Sample()

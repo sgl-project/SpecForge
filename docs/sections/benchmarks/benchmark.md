@@ -156,6 +156,11 @@ Subclass `BenchmarkTask`, yield `Sample` objects from `load`, and register the
 class. Built-in tasks live in `specforge/benchmarks/tasks/`; external ones are
 imported through `plugins`.
 
+When migrating a plugin that scored answers, remove the `label` argument from
+`Sample` and move `score()` to your evaluator. Pass images by keyword with
+`Sample(request_messages=prefixes, image=path)`. New reports omit `accuracy`
+and `num_scored`, and the plot command no longer accepts `--metric accuracy`.
+
 ```python
 from specforge.benchmarks.tasks import TASKS, BenchmarkTask, Sample
 

@@ -46,7 +46,7 @@ class RequestStats:
     spec_accept_length: Optional[float] = None
 
 
-@dataclass
+@dataclass(kw_only=True)
 class SampleOutcome:
     """Per-sample request telemetry and failure status across turns."""
 
