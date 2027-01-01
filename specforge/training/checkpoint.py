@@ -465,7 +465,8 @@ class CheckpointManager:
     def resolve_resume_dir(cls, path: str) -> str:
         from specforge.checkpoint.resolve import resolve_run_directory
 
-        return resolve_run_directory(path)
+        # Pin direct *-latest paths before reading the shared state and rank shard.
+        return os.path.realpath(resolve_run_directory(path), strict=True)
 
     def latest_dir(self) -> Optional[str]:
         """Directory of the newest complete checkpoint, or None."""

@@ -265,6 +265,37 @@ class TestBestApi(unittest.TestCase):
 
 
 class TestReadResumeState(unittest.TestCase):
+    def test_resume_pins_latest_before_loading_rank_state(self):
+        from specforge.training.checkpoint import STATE_FILE
+
+        for suffix in ("", STATE_FILE):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as out:
+                mgr = _mgr(out)
+
+                def publish(step):
+                    mgr.save(
+                        _state(step),
+                        step,
+                        rank_state={"optimizer": {"step": step}, "rng": {"seed": step}},
+                    )
+
+                publish(1)
+                load = torch.load
+
+                def load_then_publish(path, **kwargs):
+                    state = load(path, **kwargs)
+                    if os.path.basename(path) == STATE_FILE:
+                        publish(2)
+                    return state
+
+                target = os.path.join(out, "run-latest", suffix)
+                with mock.patch.object(torch, "load", load_then_publish):
+                    state = mgr.read_resume_state(target)
+                self.assertEqual(mgr.load()["global_step"], 2)
+                self.assertEqual(state["global_step"], 1)
+                self.assertEqual(state["backend"]["optimizer"]["step"], 1)
+                self.assertEqual(state["backend"]["rng"]["seed"], 1)
+
     def test_replicated_optimizer_is_restored_from_shared_state(self):
         from specforge.training.checkpoint import CheckpointManager
 
