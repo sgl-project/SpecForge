@@ -948,9 +948,19 @@ def main() -> None:
     ):
         existing_success = count_lines(paths.output) if paths.output.exists() else 0
         existing_error = count_lines(paths.error) if paths.error.exists() else 0
-        existing_skipped = count_lines(paths.skipped) if paths.skipped.exists() else 0
-        skip_lines = existing_success + existing_error + existing_skipped
         submitted_samples = existing_success + existing_error
+        existing_skipped = 0
+        if paths.skipped.exists():
+            with paths.skipped.open(encoding="utf-8") as skipped:
+                for line in skipped:
+                    existing_skipped += 1
+                    # Rejected responses retain the valid input that consumed a sample.
+                    if (
+                        args.num_samples is not None
+                        and validate_regen_input(json.loads(line)) is None
+                    ):
+                        submitted_samples += 1
+        skip_lines = existing_success + existing_error + existing_skipped
         print("Resume mode enabled:")
         print(f"  Found {existing_success} successful samples in output file")
         print(f"  Found {existing_error} error samples in error file")

@@ -580,6 +580,8 @@ class TestRegenerationGuards(TestCase):
         def fake_call(args, server_address, data, max_tokens=None):
             if max_tokens is not None:
                 return {"status": "success", "conversations": []}
+            if data["id"] == "rejected":
+                return set_skipped(data, "Residual thinking marker")
             if data["id"] == "error":
                 return {**data, "status": "error", "error": "server error"}
             return {
@@ -631,6 +633,46 @@ class TestRegenerationGuards(TestCase):
     @staticmethod
     def _ids(path):
         return [json.loads(line)["id"] for line in path.read_text().splitlines()]
+
+    def test_resume_counts_rejected_responses_but_not_invalid_inputs(self):
+        with TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "input.jsonl"
+            output = Path(tmpdir) / "output.jsonl"
+            paths = resolve_output_paths(source, output)
+            self._write_rows(source, ["skip", "rejected", "error", "extra"])
+            self._run_regeneration(source, output, ["--num-samples", "1"])
+            self.assertEqual(self._ids(paths.skipped), ["skip", "rejected"])
+
+            for _ in range(2):
+                self._run_regeneration(
+                    source, output, ["--resume", "--num-samples", "2"]
+                )
+                self.assertEqual(self._ids(paths.error), ["error"])
+                self.assertEqual(self._ids(output), [])
+
+    def test_resume_counts_staged_rejection_once_after_flush(self):
+        with TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "input.jsonl"
+            output = Path(tmpdir) / "output.jsonl"
+            paths = resolve_output_paths(source, output)
+            self._write_rows(source, ["first", "cached", "extra"])
+            cached = json.loads(source.read_text().splitlines()[1])
+            rejected = RegenOutcome.from_record(set_skipped(cached, "Thinking marker"))
+            with (
+                self.assertRaises(InterruptedError),
+                OrderedCheckpointWriter.open(
+                    paths, resume=False, skip_lines=0
+                ) as writer,
+            ):
+                writer.record_completed([(1, rejected)], submitted_end=2)
+                raise InterruptedError()
+
+            for _ in range(2):
+                self._run_regeneration(
+                    source, output, ["--resume", "--num-samples", "2"]
+                )
+                self.assertEqual(self._ids(paths.skipped), ["cached"])
+                self.assertEqual(self._ids(output), ["first"])
 
     def test_creates_nested_output_directory(self):
         with TemporaryDirectory() as tmpdir:
