@@ -674,6 +674,43 @@ class TestRegenerationGuards(TestCase):
                 self.assertEqual(self._ids(paths.skipped), ["cached"])
                 self.assertEqual(self._ids(output), ["first"])
 
+    def test_completed_resume_checks_source_before_returning(self):
+        for args in ([], ["--num-samples", "1"]):
+            with self.subTest(args=args), TemporaryDirectory() as tmpdir:
+                source = Path(tmpdir) / "input.jsonl"
+                output = Path(tmpdir) / "output.jsonl"
+                paths = resolve_output_paths(source, output)
+                self._write_rows(source, ["original", "second"])
+                self._run_regeneration(source, output, args)
+                before = {path: path.read_bytes() for path in paths}
+
+                with patch("scripts.regenerate_train_data._probe_servers") as probe:
+                    self._run_regeneration(source, output, [*args, "--resume"])
+                    self._write_rows(source, ["modified", "second"])
+                    with self.assertRaisesRegex(ValueError, "changed across --resume"):
+                        self._run_regeneration(source, output, [*args, "--resume"])
+                    probe.assert_not_called()
+                self.assertEqual({path: path.read_bytes() for path in paths}, before)
+
+    def test_completed_resume_without_fingerprint_preserves_legacy_files(self):
+        with TemporaryDirectory() as tmpdir:
+            source = Path(tmpdir) / "input.jsonl"
+            output = Path(tmpdir) / "output.jsonl"
+            paths = resolve_output_paths(source, output)
+            self._write_rows(source, ["first"])
+            output.write_text(json.dumps(make_row("first")) + "\n")
+            self._run_regeneration(source, output, ["--resume"])
+            self.assertFalse(paths.checkpoint.exists())
+
+            with closing(sqlite3.connect(paths.checkpoint)) as db:
+                db.execute(
+                    "CREATE TABLE pending (idx INTEGER PRIMARY KEY, result TEXT)"
+                )
+            before = paths.checkpoint.read_bytes()
+            self._run_regeneration(source, output, ["--resume"])
+            self.assertEqual(paths.checkpoint.read_bytes(), before)
+            self.assertEqual(self._ids(output), ["first"])
+
     def test_creates_nested_output_directory(self):
         with TemporaryDirectory() as tmpdir:
             source = Path(tmpdir) / "train.v1.jsonl"
