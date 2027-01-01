@@ -1,9 +1,7 @@
 """Lossless parallel test runner for SpecForge CI.
 
-Discovers test modules with the same package-walk contract as
-``python -m unittest discover -s ./tests -p "test_*.py"`` and executes each
-shard through ``pytest`` so both ``unittest.TestCase`` suites and native
-``pytest`` tests run seamlessly under one scheduler:
+Discovers packaged modules with pytest's default filename patterns. Each shard
+runs both ``unittest.TestCase`` and native pytest tests under the same scheduler.
 
 - ``exclusive_gpu``: heavy single-GPU modules (e.g., launching a full SGLang
   server with ``--mem-frac=0.8``) run alone on a dedicated GPU.
@@ -64,19 +62,25 @@ class ShardResult:
     output: str
 
 
-def _find_unpackaged_tests(directory: Path, pattern: str) -> list[Path]:
+def _matches_test_file(path: Path, pattern: str | None) -> bool:
+    if pattern is not None:
+        return path.match(pattern)
+    return path.match("test_*.py") or path.match("*_test.py")
+
+
+def _find_unpackaged_tests(directory: Path, pattern: str | None) -> list[Path]:
     orphans: list[Path] = []
     for item in sorted(directory.iterdir()):
         if item.name.startswith(".") or item.name == "__pycache__":
             continue
         if item.is_dir():
             orphans.extend(_find_unpackaged_tests(item, pattern))
-        elif item.is_file() and item.match(pattern):
+        elif item.is_file() and _matches_test_file(item, pattern):
             orphans.append(item)
     return orphans
 
 
-def discover_modules(tests_root: Path, pattern: str = "test_*.py") -> list[TestModule]:
+def discover_modules(tests_root: Path, pattern: str | None = None) -> list[TestModule]:
     """Discover packaged test modules and fail if a non-package directory hides test files."""
     tests_root = tests_root.resolve()
     modules: list[TestModule] = []
@@ -96,7 +100,7 @@ def discover_modules(tests_root: Path, pattern: str = "test_*.py") -> list[TestM
                             f"{entry}: contains test files ({orphans[0].name}) "
                             "but is missing __init__.py"
                         )
-            elif entry.is_file() and entry.match(pattern):
+            elif entry.is_file() and _matches_test_file(entry, pattern):
                 stem = entry.stem
                 mod_name = f"{prefix}.{stem}" if prefix else stem
                 modules.append(
@@ -287,6 +291,8 @@ def _run_shard(
             verbose=verbose,
         )
         env = os.environ.copy()
+        # The scheduler owns test selection, including when run from a developer shell.
+        env.pop("PYTEST_ADDOPTS", None)
         env["TMPDIR"] = str(child_tmp)
         pp_parts = [str(resolved_repo), str(_CI_DIR)]
         existing_pp = env.get("PYTHONPATH", "")
@@ -307,17 +313,23 @@ def _run_shard(
         )
         ran, skipped, xfail = _read_summary(summary_path)
 
+    returncode = proc.returncode
+    output = proc.stdout
+    if returncode == 0 and ran == 0:
+        returncode = 1
+        output += "\npytest exited successfully but reported no test results.\n"
+
     elapsed = time.monotonic() - start
     return ShardResult(
         label=label,
         gpu=gpu if gpu is not None else "all",
         modules=mod_names,
-        returncode=proc.returncode,
+        returncode=returncode,
         duration=elapsed,
         ran=ran,
         skipped=skipped,
         expected_failures=xfail,
-        output=proc.stdout,
+        output=output,
     )
 
 

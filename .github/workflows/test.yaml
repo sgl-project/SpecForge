@@ -33,6 +33,7 @@ jobs:
     # instead of relying on the runner's environment. (Actions env keys are
     # case-insensitive, so no separate no_proxy; Python reads either case.)
     env:
+      PYTEST_ADDOPTS: ''
       NO_PROXY: localhost,127.0.0.1,::1
       # v2 deliberately ignores the legacy venv cache with stale dist-info files.
       SPECFORGE_CI_CACHE: /github/home/specforge-ci-v2

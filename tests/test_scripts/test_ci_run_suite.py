@@ -12,7 +12,7 @@ REPO_TESTS = Path(__file__).resolve().parents[1]
 
 
 class CIRunSuiteTest(unittest.TestCase):
-    def test_discovery_matches_unittest_package_contract(self):
+    def test_discovery_covers_both_pytest_filename_patterns_in_packages(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # Package with __init__.py is discovered; plain directory is skipped.
@@ -20,6 +20,7 @@ class CIRunSuiteTest(unittest.TestCase):
             pkg.mkdir()
             (pkg / "__init__.py").touch()
             (pkg / "test_alpha.py").write_text("import unittest\n")
+            (pkg / "beta_test.py").write_text("def test_beta(): pass\n")
             (pkg / "helper.py").write_text("x = 1\n")
 
             fixtures = root / "fixtures"
@@ -27,11 +28,15 @@ class CIRunSuiteTest(unittest.TestCase):
             (fixtures / "helper_data.py").write_text("x = 2\n")
 
             found = rs.discover_modules(root)
-            self.assertEqual([m.name for m in found], ["pkg_a.test_alpha"])
+            self.assertEqual(
+                [m.name for m in found], ["pkg_a.beta_test", "pkg_a.test_alpha"]
+            )
+            filtered = rs.discover_modules(root, pattern="test_*.py")
+            self.assertEqual([m.name for m in filtered], ["pkg_a.test_alpha"])
 
             no_init = root / "not_a_pkg"
             no_init.mkdir()
-            (no_init / "test_orphan.py").write_text("def test_x(): pass\n")
+            (no_init / "orphan_test.py").write_text("def test_x(): pass\n")
             with self.assertRaisesRegex(ValueError, "missing __init__.py"):
                 rs.discover_modules(root)
 
@@ -261,6 +266,30 @@ class CIRunSuiteTest(unittest.TestCase):
                 )
             self.assertEqual(rc, 1)
 
+    def test_shard_ignores_inherited_pytest_selection_and_collection_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            root = repo / "tests"
+            root.mkdir()
+            (root / "test_pair.py").write_text(
+                "def test_ok(): pass\ndef test_bad(): assert False\n"
+            )
+            for options in ("--collect-only", "-k test_ok"):
+                with (
+                    self.subTest(options=options),
+                    mock.patch.dict("os.environ", PYTEST_ADDOPTS=options),
+                ):
+                    shard = rs._run_shard(
+                        "pair",
+                        rs.discover_modules(root),
+                        tests_root=root,
+                        repo_root=repo,
+                        gpu=None,
+                        verbose=False,
+                    )
+                    self.assertEqual(shard.ran, 2, shard.output)
+                    self.assertEqual(shard.returncode, 1, shard.output)
+
     def test_run_shard_executes_mixed_unittest_and_pytest_with_exact_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -404,6 +433,17 @@ class CIRunSuiteTest(unittest.TestCase):
             self.assertEqual(crash_res.returncode, 137)
             self.assertEqual(crash_res.ran, 0)
             self.assertIn("FATAL_CUDA_CRASH_MARKER", crash_res.output)
+            crash.write_text("import os\ndef test_early_exit(): os._exit(0)\n")
+            early_exit = rs._run_shard(
+                "shard-early-exit",
+                rs.discover_modules(root),
+                tests_root=root,
+                repo_root=repo,
+                gpu=None,
+                verbose=False,
+            )
+            self.assertNotEqual(early_exit.returncode, 0, early_exit.output)
+            self.assertIn("no test results", early_exit.output)
             crash.unlink()
 
             # Collection ImportError (pytest exit code 2) must fail the shard.

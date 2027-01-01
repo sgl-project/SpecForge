@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTEST_ADDOPTS: ''
+
 jobs:
   draft-config:
     runs-on: ubuntu-latest
