@@ -1,6 +1,8 @@
 """The speculators layout that SGLang-Omni loads, and what it cannot carry."""
 
 import json
+import subprocess
+import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -14,12 +16,13 @@ from specforge.checkpoint import save_draft
 from specforge.checkpoint.formats.sglang import convert_config
 from specforge.checkpoint.formats.sglang.converters import serving_weights
 from specforge.checkpoint.formats.sglang_omni import convert_to_speculators
-from specforge.cli import main
+from specforge.checkpoint.tensors import TensorStore
+from specforge.cli import cli, main
 from specforge.config.draft.attention import MLASpec
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.layer import LayerSpec
 from specforge.config.draft.rope import DefaultRoPESpec
-from specforge.export import export_to_sglang_omni
+from specforge.export import CONVERTERS, EXPORT_MODES, export_to_sglang_omni
 from specforge.loading import read_draft
 from specforge.modeling import build_draft_model
 from tests.test_checkpoint.test_loading import write_target
@@ -227,7 +230,14 @@ class SGLangOmniExportTest(unittest.TestCase):
                 write_target(root / "target", extra={"lm_head.weight": head_tensor})
                 model = build_draft_model(config)
                 save_draft(model, root / "draft")
-                with self.assertRaisesRegex(ValueError, message):
+                with (
+                    patch.object(
+                        TensorStore,
+                        "read",
+                        side_effect=AssertionError("unexpected tensor read"),
+                    ),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
                     export_to_sglang_omni(
                         root / "draft", root / "omni", target_model=root / "target"
                     )
@@ -295,12 +305,32 @@ class SGLangOmniExportTest(unittest.TestCase):
                 fields["transformer_layer_config"]["is_causal"], expected_is_causal
             )
 
-    def test_a_dflash_draft_needs_its_target(self):
-        with (
-            TemporaryDirectory() as tmp,
-            self.assertRaisesRegex(ValueError, "requires --target-model"),
-        ):
-            _export(Path(tmp), draft_config())
+    def test_a_dflash_draft_needs_its_target_before_reading_weights(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_draft(build_draft_model(draft_config()), root / "draft")
+            with (
+                patch.object(
+                    TensorStore,
+                    "read",
+                    side_effect=AssertionError("unexpected tensor read"),
+                ),
+                self.assertRaisesRegex(ValueError, "requires --target-model"),
+            ):
+                export_to_sglang_omni(root / "draft", root / "omni")
+
+    def test_export_option_constants_share_cli_choices_without_heavy_imports(self):
+        params = {p.name: p for p in cli.commands["export"].params}
+        self.assertEqual(tuple(params["converter"].type.choices), CONVERTERS)
+        self.assertEqual(tuple(params["export_mode"].type.choices), EXPORT_MODES)
+        probe = (
+            "import sys; "
+            "from specforge.export import CONVERTERS, EXPORT_MODES; "
+            "assert 'torch' not in sys.modules, 'torch imported eagerly'; "
+            "assert 'transformers' not in sys.modules, 'transformers imported eagerly'; "
+            "assert 'sglang_omni' in CONVERTERS"
+        )
+        subprocess.run([sys.executable, "-c", probe], check=True)
 
     def test_settings_that_omni_would_ignore_are_rejected(self):
         for config, message in (

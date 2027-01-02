@@ -15,7 +15,7 @@ class _BindingMetadata:
     metadata: dict[str, TensorInfo]
 
 
-def read_export(checkpoint, *, target=None):
+def read_export(checkpoint, *, target=None, preflight=None):
     from specforge.checkpoint.resolve import resolve_checkpoint_path
 
     path = resolve_checkpoint_path(checkpoint)
@@ -33,6 +33,8 @@ def read_export(checkpoint, *, target=None):
     )
     bindings = {name: TensorRef(binding_store, name) for name in binding_store.metadata}
     plan = make_weight_plan(preview, checkpoint.weights, bindings=bindings)
+    if preflight is not None:
+        preflight(checkpoint)
     state, seen = {}, set()
     for name, ref in plan.weights:
         if ref not in seen:
