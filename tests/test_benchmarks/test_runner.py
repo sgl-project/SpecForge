@@ -194,6 +194,49 @@ class TaskRunnerTest(unittest.TestCase):
             ),
         )
 
+    def test_generate_zero_filled_spec_metrics_read_as_absent(self):
+        for meta in (
+            {"completion_tokens": 1, "spec_verify_ct": 0, "spec_accept_length": 0.0},
+            {"completion_tokens": 1, "spec_accept_length": 0.0},
+            {"completion_tokens": 1},
+        ):
+            gen = Generation.from_response({"text": "ok", "meta_info": meta})
+            self.assertIsNone(gen.spec_verify_count)
+            self.assertIsNone(gen.spec_accept_length)
+
+    def test_aggregate_ignores_zero_accept_length_without_verify_count(self):
+        samples = [Sample(turns=["q"])]
+        client = FakeClient(
+            responses=[
+                Generation(
+                    text="reply",
+                    completion_tokens=1,
+                    spec_verify_count=None,
+                    spec_accept_length=0.0,
+                )
+            ]
+        )
+        metrics = _runner(NumberTask(samples), client, warmup=False).run()
+        self.assertIsNone(metrics.accept_length_macro)
+        self.assertIsNone(metrics.accept_length_micro)
+        self.assertEqual(metrics.num_requests_with_acceptance_stats, 0)
+
+    def test_aggregate_falls_back_when_accept_length_is_zero_with_positive_verify(self):
+        samples = [Sample(turns=["q"])]
+        client = FakeClient(
+            responses=[
+                Generation(
+                    text="reply",
+                    completion_tokens=10,
+                    spec_verify_count=4,
+                    spec_accept_length=0.0,
+                )
+            ]
+        )
+        metrics = _runner(NumberTask(samples), client, warmup=False).run()
+        self.assertAlmostEqual(metrics.accept_length_macro, 2.5)
+        self.assertAlmostEqual(metrics.accept_length_micro, 2.5)
+
     def test_multi_turn_replays_history_with_system_prompt(self):
         client = FakeClient(reply="ok")
         metrics = _runner(ChatTask(), client, warmup=False).run()
