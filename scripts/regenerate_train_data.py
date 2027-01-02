@@ -265,6 +265,22 @@ def compute_dataset_fingerprint(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def verify_source_fingerprint(db: sqlite3.Connection, source_fingerprint: str) -> None:
+    """Check the recorded input, allowing legacy checkpoints without metadata."""
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkpoint_meta'"
+    ).fetchone():
+        return
+    row = db.execute(
+        "SELECT value FROM checkpoint_meta WHERE key = 'source_fingerprint'"
+    ).fetchone()
+    if row is not None and row[0] != source_fingerprint:
+        raise ValueError(
+            "Input file content changed across --resume; start a fresh run "
+            "without --resume or restore the original input file."
+        )
+
+
 def parse_arguments():
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
@@ -763,7 +779,8 @@ class OrderedCheckpointWriter:
         )
         with self.db:
             if resume:
-                self._verify_or_store_fingerprint(source_fingerprint)
+                if source_fingerprint is not None:
+                    verify_source_fingerprint(self.db, source_fingerprint)
                 deleted = self.db.execute(
                     "DELETE FROM pending WHERE idx < ?", (skip_lines,)
                 ).rowcount
@@ -774,33 +791,15 @@ class OrderedCheckpointWriter:
                 if deleted > 0:
                     self._had_staged_deletes = True
                 self.db.execute("DELETE FROM checkpoint_meta")
-                if source_fingerprint is not None:
-                    self.db.execute(
-                        "INSERT INTO checkpoint_meta VALUES ('source_fingerprint', ?)",
-                        (source_fingerprint,),
-                    )
+            if source_fingerprint is not None:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO checkpoint_meta VALUES ('source_fingerprint', ?)",
+                    (source_fingerprint,),
+                )
 
         self._staged_count: int = self.db.execute(
             "SELECT COUNT(*) FROM pending"
         ).fetchone()[0]
-
-    def _verify_or_store_fingerprint(self, source_fingerprint: str | None) -> None:
-        if source_fingerprint is None:
-            return
-        row = self.db.execute(
-            "SELECT value FROM checkpoint_meta WHERE key = 'source_fingerprint'"
-        ).fetchone()
-        if row is None:
-            self.db.execute(
-                "INSERT INTO checkpoint_meta VALUES ('source_fingerprint', ?)",
-                (source_fingerprint,),
-            )
-            return
-        if row[0] != source_fingerprint:
-            raise ValueError(
-                "Input file content changed across --resume; start a fresh run "
-                "without --resume or restore the original input file."
-            )
 
     def is_cached(self, index: int) -> bool:
         if not self.resume or self._staged_count == 0:
@@ -948,9 +947,19 @@ def main() -> None:
     ):
         existing_success = count_lines(paths.output) if paths.output.exists() else 0
         existing_error = count_lines(paths.error) if paths.error.exists() else 0
-        existing_skipped = count_lines(paths.skipped) if paths.skipped.exists() else 0
-        skip_lines = existing_success + existing_error + existing_skipped
         submitted_samples = existing_success + existing_error
+        existing_skipped = 0
+        if paths.skipped.exists():
+            with paths.skipped.open(encoding="utf-8") as skipped:
+                for line in skipped:
+                    existing_skipped += 1
+                    # Rejected responses retain the valid input that consumed a sample.
+                    if (
+                        args.num_samples is not None
+                        and validate_regen_input(json.loads(line)) is None
+                    ):
+                        submitted_samples += 1
+        skip_lines = existing_success + existing_error + existing_skipped
         print("Resume mode enabled:")
         print(f"  Found {existing_success} successful samples in output file")
         print(f"  Found {existing_error} error samples in error file")
@@ -961,6 +970,10 @@ def main() -> None:
         if skip_lines >= total_lines or (
             args.num_samples is not None and submitted_samples >= args.num_samples
         ):
+            if paths.checkpoint.exists():
+                uri = paths.checkpoint.absolute().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as db:
+                    verify_source_fingerprint(db, source_fingerprint)
             print(
                 f"Target samples already processed (flushed={skip_lines}). Nothing to do."
             )
