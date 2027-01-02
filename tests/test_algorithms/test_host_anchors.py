@@ -233,6 +233,130 @@ class BlocksTest(unittest.TestCase):
         for name in ("anchors", "keep", "labels", "label_positions", "weights"):
             self.assertTrue(torch.equal(getattr(actual, name), getattr(expected, name)))
 
+    def test_prepare_blocks_honors_2d_and_3d_mrope_batch_position_ids(self):
+        config, _ = build_runtime("DFlashDraftModel")
+        seq_len = 10
+        base_batch = {
+            "input_ids": torch.arange(seq_len)[None],
+            "loss_mask": torch.ones(1, seq_len),
+            "attention_mask": torch.ones(1, seq_len, dtype=torch.long),
+            "anchors": torch.tensor([[1, 8]]),
+            "anchor_keep": torch.tensor([[True, True]]),
+        }
+        slots = config.spec_config.protocol.num_model_slots
+
+        # 2D shifted position_ids, including monotonic overflow past seq_len - 1
+        pos2d = torch.arange(100, 100 + seq_len)[None]
+        blocks2d = prepare_blocks(
+            config, {**base_batch, "position_ids": pos2d}, num_anchors=2
+        )
+        rope2d = blocks2d.layer_inputs[0].position_ids
+        self.assertEqual(rope2d.shape, (1, seq_len + 2 * slots))
+        self.assertTrue(torch.equal(rope2d[:, :seq_len], pos2d))
+        self.assertEqual(
+            rope2d[0, seq_len : seq_len + slots].tolist(),
+            [101 + i for i in range(slots)],
+        )
+        self.assertEqual(
+            rope2d[0, seq_len + slots : seq_len + 2 * slots].tolist(),
+            [108 + i for i in range(slots)],
+        )
+        # Logical attention layout stays in 2D unshifted sequence coordinates
+        self.assertEqual(
+            blocks2d.layer_inputs[0]
+            .attention_layout.key_positions[0, :seq_len]
+            .tolist(),
+            list(range(seq_len)),
+        )
+
+        # 3D M-RoPE position_ids [3, batch, seq_len]
+        pos3d = torch.stack(
+            [
+                torch.tensor([[0, 1, 1, 1, 2, 3, 4, 5, 6, 7]]),
+                torch.arange(10, 20)[None],
+                torch.arange(20, 30)[None],
+            ],
+            dim=0,
+        )
+        blocks3d = prepare_blocks(
+            config, {**base_batch, "position_ids": pos3d}, num_anchors=2
+        )
+        rope3d = blocks3d.layer_inputs[0].position_ids
+        self.assertEqual(rope3d.shape, (3, 1, seq_len + 2 * slots))
+        self.assertTrue(torch.equal(rope3d[:, :, :seq_len], pos3d))
+        expected_axis0_first_block = [
+            pos3d[0, 0, min(1 + i, seq_len - 1)].item() + max(0, 1 + i - (seq_len - 1))
+            for i in range(slots)
+        ]
+        self.assertEqual(
+            rope3d[0, 0, seq_len : seq_len + slots].tolist(),
+            expected_axis0_first_block,
+        )
+        self.assertEqual(
+            blocks3d.layer_inputs[0].attention_layout.key_positions.ndim, 2
+        )
+
+    def test_prepare_blocks_honors_3d_mrope_position_ids_under_sequence_parallel(self):
+        config, _ = build_runtime("DFlashDraftModel")
+        seq_len = 8
+        half = seq_len // 2
+        full_ids = torch.arange(seq_len)[None]
+        full_pos3d = torch.stack(
+            [
+                torch.tensor([[0, 1, 1, 2, 3, 3, 4, 5]]),
+                torch.arange(10, 10 + seq_len)[None],
+                torch.arange(20, 20 + seq_len)[None],
+            ],
+            dim=0,
+        )
+        anchors = torch.tensor([[1, 5]])
+        keep = torch.tensor([[True, True]])
+        slots = config.spec_config.protocol.num_model_slots
+
+        class _FakeSP:
+            size = 2
+
+            def __init__(self, rank):
+                self.rank = rank
+
+            def all_gather_sequence(self, tensor, *, dim=1):
+                if tensor.ndim == 3 and tensor.shape[0] == 3:
+                    return full_pos3d
+                if tensor.dtype == torch.bool:
+                    return torch.ones((1, seq_len, 2), dtype=torch.bool)
+                return full_ids
+
+        for rank in (0, 1):
+            local_batch = {
+                "input_ids": full_ids[:, rank * half : (rank + 1) * half],
+                "loss_mask": torch.ones(1, half),
+                "attention_mask": torch.ones(1, half, dtype=torch.long),
+                "anchors": anchors,
+                "anchor_keep": keep,
+                "position_ids": full_pos3d[:, :, rank * half : (rank + 1) * half],
+            }
+            blocks = prepare_blocks(
+                config, local_batch, num_anchors=2, sequence_parallel=_FakeSP(rank)
+            )
+            rope = blocks.layer_inputs[0].position_ids
+            self.assertEqual(rope.shape, (3, 1, half + slots))
+            self.assertTrue(
+                torch.equal(
+                    rope[:, :, :half],
+                    full_pos3d[:, :, rank * half : (rank + 1) * half],
+                )
+            )
+            anchor = int(anchors[0, rank].item())
+            expected_blk = torch.stack(
+                [
+                    full_pos3d[:, :, min(anchor + i, seq_len - 1)]
+                    + max(0, anchor + i - (seq_len - 1))
+                    for i in range(slots)
+                ],
+                dim=-1,
+            )
+            self.assertTrue(torch.equal(rope[:, :, half:], expected_blk))
+
 
 class ObjectiveModelTest(unittest.TestCase):
     def test_host_sampling_is_for_block_objectives_only(self):
