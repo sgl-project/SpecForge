@@ -2,18 +2,23 @@
 
 import torch
 
+_DEVICE_LABELS = {"cuda": "CUDA/ROCm", "npu": "NPU"}
 
-def projection_ce_support(request, group):
+
+def projection_ce_support(request, group, *, devices=("cuda",)):
     """Return None or a rejection reason for the requested fused CE group."""
     if any(request.terms[i].reduction != "positions" for i in group):
         return "projection fusion requires per-position loss terms"
     p = request.predictions
-    if not p.hidden.is_cuda or p.hidden.dtype not in (
+    if p.hidden.device.type not in devices or p.hidden.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
     ):
-        return "requires CUDA FP16/BF16/FP32"
+        label = "/".join(
+            _DEVICE_LABELS.get(device, device.upper()) for device in devices
+        )
+        return f"requires {label} FP16/BF16/FP32"
     if not p.projection.chunk_safe or not p.projection.recompute_safe:
         return "projection does not permit chunked/recomputed fusion"
     if request.materialized:

@@ -76,7 +76,7 @@ class DominoCrossEntropyTest(unittest.TestCase):
             weights,
             block_size,
             suffix_start,
-            use_fused=device.type == "cuda",
+            use_fused=device.type in ("cuda", "npu"),
         )
         expected = _reference(
             expected_base,
@@ -158,8 +158,28 @@ domino_weighted_cross_entropy(
                 use_fused=False,
             )
 
-    def test_fused_path_requires_cuda(self):
-        with self.assertRaisesRegex(ValueError, "requires CUDA"):
+    def test_cpu_fallback_handles_empty_rows(self):
+        base = torch.empty(0, 8, requires_grad=True)
+        correction = torch.empty(0, 8, requires_grad=True)
+        final_loss, base_loss, final_pred, base_pred = domino_weighted_cross_entropy(
+            base,
+            correction,
+            torch.empty(0, dtype=torch.long),
+            torch.empty(0),
+            block_size=4,
+            suffix_start=1,
+            use_fused=False,
+        )
+        self.assertEqual(final_loss.item(), 0.0)
+        self.assertEqual(base_loss.item(), 0.0)
+        self.assertEqual(final_pred.shape, (0,))
+        self.assertEqual(base_pred.shape, (0,))
+        (final_loss + base_loss).backward()
+        self.assertEqual(base.grad.shape, (0, 8))
+        self.assertEqual(correction.grad.shape, (0, 8))
+
+    def test_fused_path_requires_cuda_or_npu(self):
+        with self.assertRaisesRegex(ValueError, "requires CUDA or NPU"):
             domino_weighted_cross_entropy(
                 torch.randn(4, 8),
                 torch.randn(3, 8),
@@ -169,6 +189,69 @@ domino_weighted_cross_entropy(
                 suffix_start=1,
                 use_fused=True,
             )
+
+    def test_launch_domino_rows_npu_chunking(self):
+        import types
+        from unittest.mock import patch
+
+        import specforge.losses as losses_pkg
+
+        fake_triton = types.ModuleType("triton")
+        fake_triton.jit = lambda fn: fn
+        fake_triton.next_power_of_2 = lambda n: (
+            1 << (n - 1).bit_length() if n > 1 else 1
+        )
+        fake_tl = types.ModuleType("triton.language")
+        fake_tl.constexpr = object
+        sentinel = object()
+        had_attr = getattr(losses_pkg, "_domino_triton", sentinel)
+        try:
+            with patch.dict(
+                sys.modules,
+                {"triton": fake_triton, "triton.language": fake_tl},
+            ):
+                sys.modules.pop("specforge.losses._domino_triton", None)
+                from specforge.losses import _domino_triton
+
+                calls = []
+
+                class _FakeKernel:
+                    def __getitem__(self, grid):
+                        def _launch(*args, **kwargs):
+                            calls.append((grid, kwargs["row_start"]))
+
+                        return _launch
+
+                npu = types.SimpleNamespace(type="npu")
+                cuda = types.SimpleNamespace(type="cuda")
+                _domino_triton._launch_domino_rows(_FakeKernel(), 0, npu)
+                self.assertEqual(calls, [])
+
+                _domino_triton._launch_domino_rows(_FakeKernel(), 65535, npu)
+                self.assertEqual(calls, [((65535,), 0)])
+
+                calls.clear()
+                _domino_triton._launch_domino_rows(_FakeKernel(), 65536, npu)
+                self.assertEqual(
+                    calls,
+                    [
+                        ((_domino_triton._NPU_ROW_CHUNK,), 0),
+                        (
+                            (65536 - _domino_triton._NPU_ROW_CHUNK,),
+                            _domino_triton._NPU_ROW_CHUNK,
+                        ),
+                    ],
+                )
+
+                calls.clear()
+                _domino_triton._launch_domino_rows(_FakeKernel(), 70000, cuda)
+                self.assertEqual(calls, [((70000,), 0)])
+        finally:
+            if had_attr is sentinel:
+                if hasattr(losses_pkg, "_domino_triton"):
+                    delattr(losses_pkg, "_domino_triton")
+            else:
+                losses_pkg._domino_triton = had_attr
 
     @unittest.skipUnless(torch.cuda.is_available(), "Triton loss requires CUDA")
     def test_fused_path_rejects_unsupported_logit_dtype(self):
@@ -218,6 +301,40 @@ domino_weighted_cross_entropy(
         )
         torch.testing.assert_close(actual[2], torch.zeros_like(actual[2]))
         torch.testing.assert_close(actual[3], torch.zeros_like(actual[3]))
+
+        # Leading all-(-inf) tiles must stay NaN-free under the scalar safe_max guard.
+        base_inf = torch.randn(8, 5003, device=device, requires_grad=True)
+        corr_inf = torch.randn(6, 5003, device=device, requires_grad=True)
+        with torch.no_grad():
+            base_inf[:, :4096] = float("-inf")
+            corr_inf[:, :4096] = 0.0
+        ref_base_inf = base_inf.detach().clone().requires_grad_(True)
+        ref_corr_inf = corr_inf.detach().clone().requires_grad_(True)
+        tgt_inf = torch.randint(4096, 5003, (8,), device=device)
+        w_inf = torch.ones(8, device=device)
+        w_inf[2] = 0.0
+        out_inf = domino_weighted_cross_entropy(
+            base_inf, corr_inf, tgt_inf, w_inf, 4, 1, use_fused=True
+        )
+        ref_inf = domino_weighted_cross_entropy(
+            ref_base_inf, ref_corr_inf, tgt_inf, w_inf, 4, 1, use_fused=False
+        )
+        torch.testing.assert_close(out_inf[0], ref_inf[0], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(out_inf[1], ref_inf[1], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(out_inf[2], ref_inf[2])
+        torch.testing.assert_close(out_inf[3], ref_inf[3])
+        (0.7 * out_inf[0] + 0.3 * out_inf[1]).backward()
+        (0.7 * ref_inf[0] + 0.3 * ref_inf[1]).backward()
+        self.assertTrue(torch.isfinite(base_inf.grad).all())
+        self.assertTrue(torch.isfinite(corr_inf.grad).all())
+        torch.testing.assert_close(
+            base_inf.grad, ref_base_inf.grad, rtol=1e-4, atol=1e-4
+        )
+        torch.testing.assert_close(
+            corr_inf.grad, ref_corr_inf.grad, rtol=1e-4, atol=1e-4
+        )
+        self.assertTrue((base_inf.grad[:, :4096] == 0).all())
+        self.assertTrue((corr_inf.grad[:, :4096] == 0).all())
 
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.is_bf16_supported(),

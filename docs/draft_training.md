@@ -445,10 +445,11 @@ separate `loss_execution`, old top-level loss flags, and loss coefficients in
 `loss.fused` has three settings. Unset (auto) uses an optimized implementation
 wherever one applies. Unsupported devices, dtypes and missing optional kernels
 use the reference formula. On Ascend, Triton Ascend supports FP16/BF16/FP32
-`ce` and `ce_l1`; when top-k candidates are requested (such as DFlash2 or
-DSpine), native `torch.topk` selects candidates and Triton fuses only their
-backward gradients with CE and teacher L1. `true` requires optimized execution
-and raises where a categorical loss cannot be optimized. `false` always
+`ce`, `ce_l1`, and Domino's fused suffix CE (`domino_suffix_ce`); when top-k
+candidates are requested (such as DFlash2 or DSpine), native `torch.topk`
+selects candidates and Triton fuses only their backward gradients with CE and
+teacher L1. `true` requires optimized execution and raises where a categorical
+loss cannot be optimized. `false` always
 evaluates the reference. The implementations chosen for
 each loss group are logged once and recorded for resume. On resume an unset
 `fused` takes the setting the checkpoint recorded, so a run written with the
@@ -558,7 +559,7 @@ entry chooses how to evaluate them:
 
 | Mode | Configuration | Selection |
 | --- | --- | --- |
-| Default | fused unset | A default-enabled optimization where one applies (CUDA/ROCm, plus Ascend NPU for Triton CE, teacher L1 and distillation kernels), otherwise the reference formula. Unsupported devices, dtypes, or missing kernel packages fall back silently. |
+| Default | fused unset | A default-enabled optimization where one applies (CUDA/ROCm, plus Ascend NPU for Triton CE, teacher L1, Domino suffix CE, and distillation kernels), otherwise the reference formula. Unsupported devices, dtypes, or missing kernel packages fall back silently. |
 | Reference | fused: false | Registered mathematical formulas |
 | Required | fused: true | Compatible joint or per-term optimization, including opt-in kernels such as `linear_ce`. Categorical losses require an optimized kernel on a supported device and FP16/BF16/FP32 dtype and raise otherwise; non-categorical losses fall back to their reference implementations. |
 

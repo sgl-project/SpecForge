@@ -377,12 +377,13 @@ class ExecutionSelection:
         key = f"{prediction_index}:" + ",".join(map(str, group))
         reasons = []
         # Honor checkpoints written before automatic-mode NPU kernels existed.
+        fallback = "split" if len(group) > 1 else "reference"
         effective_fused = (
             False
             if (
                 fused is None
                 and self._expected is not None
-                and self._expected.get(key) == "reference"
+                and self._expected.get(key) == fallback
                 and request.input_tensor.device.type == "npu"
             )
             else fused
@@ -390,7 +391,7 @@ class ExecutionSelection:
         entry = select_implementation(
             request, group, fused=effective_fused, rejections=reasons
         )
-        name = entry.name if entry else ("split" if len(group) > 1 else "reference")
+        name = entry.name if entry else fallback
         self.record(key, name, reasons=reasons)
         return entry
 

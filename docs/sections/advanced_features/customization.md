@@ -225,7 +225,8 @@ optimized implementation where one applies and the reference elsewhere.
 An explicit `fused: true` for a categorical loss raises if no kernel supports
 the device, dtype or requested outputs (see
 [loss execution](/draft_training.md#loss-execution)).
-Domino selects its specialized CE kernel under the same flag.
+Domino selects its specialized CE kernel under the same flag on CUDA/ROCm and
+Ascend NPU.
 
 `training.loss.execution.chunk_size` sets the chunk size, and
 `training.loss.execution.checkpoint` (default `true`) controls recomputation of
