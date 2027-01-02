@@ -339,13 +339,15 @@ TEMPLATE_REGISTRY.register(
         system_prompt=None,
         end_of_turn_token="<|role_end|>",
         parser_type="thinking",
+        assistant_pattern_type="think_prefix",
         enable_thinking=False,
     ),
 )
 
 # Thinking variant: reasoning is supervised together with the answer, so the
 # header stops right after the opening tag and the loss covers the closing
-# '</think>' the model itself emits.
+# '</think>' the model itself emits. Turns without reasoning render as
+# '<think></think>' and stay masked out.
 TEMPLATE_REGISTRY.register(
     name="ling-3.0-thinking",
     template=ChatTemplate(
@@ -354,6 +356,7 @@ TEMPLATE_REGISTRY.register(
         system_prompt=None,
         end_of_turn_token="<|role_end|>",
         parser_type="thinking",
+        assistant_pattern_type="think_prefix",
         enable_thinking=True,
     ),
 )
