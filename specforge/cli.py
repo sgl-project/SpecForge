@@ -186,16 +186,26 @@ def _config_for_role(cfg: Config, role: str) -> Config:
     consumer child.  The capture-only producer must ignore that state when the
     launcher derives its role from the shared config.
     """
-    raw = cfg.model_dump()
-    raw["training"]["role"] = role
-    disaggregated = raw["deployment"].get("disaggregated")
+    raw = cfg.model_dump(exclude_unset=True)
+    if cfg.draft is not None:
+        raw["draft"] = cfg.draft
+    training_raw = cfg.training.model_dump(exclude_unset=True)
+    if cfg.training.objective is not None:
+        training_raw["objective"] = cfg.training.objective
+    if cfg.training.objective_options:
+        training_raw["objective_options"] = dict(cfg.training.objective_options)
+    training_raw["role"] = role
+    raw["training"] = training_raw
+    disaggregated = raw.get("deployment", {}).get("disaggregated")
     if disaggregated is not None and disaggregated.get("managed_local") is not None:
         # This field describes services owned by the parent supervisor.  A role
         # child consumes the already-derived environment and must not attempt to
         # validate or own that stack again.
         disaggregated["managed_local"] = None
-    if role == "producer":
-        raw["profiling"]["enabled"] = False
+    if role == "producer" and cfg.profiling.enabled:
+        profiling_raw = cfg.profiling.model_dump(exclude_unset=True)
+        profiling_raw["enabled"] = False
+        raw["profiling"] = profiling_raw
     return Config.model_validate(raw)
 
 

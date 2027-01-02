@@ -661,10 +661,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         prog="python -m specforge_sglang_capture.omni_server",
         description="Serve an SGLang-Omni model with spec capture enabled.",
         epilog="Remaining arguments go to sgl-omni, starting with 'serve'.",
+        allow_abbrev=False,
     )
     parser.add_argument("--layer-ids", required=True, help="for example 1,8,15")
     parser.add_argument("--method", default="DFLASH", choices=("DFLASH", "DSPARK"))
-    args, omni_argv = parser.parse_known_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "serve" in raw_argv:
+        split_at = raw_argv.index("serve")
+        args = parser.parse_args(raw_argv[:split_at])
+        omni_argv = raw_argv[split_at:]
+    else:
+        args, omni_argv = parser.parse_known_args(raw_argv)
     _parse_layer_ids(args.layer_ids)
     # stage processes read these after spawn
     os.environ[LAYER_IDS_ENV] = args.layer_ids

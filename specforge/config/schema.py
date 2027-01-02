@@ -67,6 +67,23 @@ _SGLANG_UNSUPPORTED_FLAGS: Mapping[str, str] = {
     ),
     "--config": "SGLang merges that file unchecked; list its flags instead",
 }
+#: Flags the managed-local launcher renders for every SGLang-Omni capture server.
+OMNI_LAUNCHER_OWNED_FLAGS: Mapping[str, str] = {
+    "--layer-ids": "the algorithm's capture contract",
+    "--method": "the algorithm's capture contract",
+    "--model-path": "model.target_model_path",
+    "--host": "the capture launcher (loopback)",
+    "--port": "capture_servers[].port",
+    "--mem-fraction-static": (
+        "capture_servers[].mem_fraction_static or model.sglang_mem_fraction_static"
+    ),
+    "--mps": "the capture launcher (--mps off)",
+}
+_OMNI_UNSUPPORTED_FLAGS: Mapping[str, str] = {
+    "--api-key": "the capture adapter authenticates with SGLANG_OMNI_ADMIN_KEY only",
+    "--config": "SGLang-Omni merges that file unchecked; list its flags instead",
+}
+_OMNI_REPEATABLE_FLAGS = frozenset({"--allowed-media-domain"})
 #: Pinned SGLang CLI spellings that write the same option, checked against its
 #: parser in tests. Positive/negative boolean flags belong to one group too:
 #: they conflict under the no-overrides rule, but their argv is never rewritten.
@@ -195,6 +212,59 @@ def _as_string_tokens(value, *, field_name: str):
     return value
 
 
+def _validate_extra_args_tokens(tokens: List[str], *, field_name: str) -> None:
+    """Check backend-agnostic CLI token shape before backend-specific flag rules."""
+    if tokens and not tokens[0].startswith("--"):
+        raise ValueError(f"{field_name} must start with a --flag, got {tokens[0]!r}")
+    for token in tokens:
+        if not token.startswith("--"):
+            continue
+        flag = token.split("=", 1)[0]
+        if flag == "--" or any(character.isspace() for character in flag):
+            raise ValueError(
+                f"{field_name} entry {token!r} is not a single flag; list each "
+                "flag and each value as its own item"
+            )
+
+
+def _canonical_omni_flag(flag: str) -> str:
+    if "." in flag:
+        return flag
+    return "--" + flag[2:].replace("_", "-")
+
+
+def _validate_omni_extra_args(tokens: List[str], *, field_name: str) -> None:
+    """Validate passthrough CLI flags for ``sgl-omni serve``.
+
+    Unlike SGLang's ``argparse``, SGLang-Omni uses Typer/Click with dotted stage
+    overrides (``--asr.engine.max_running_requests``) and repeatable options
+    (``--allowed-media-domain``), and does not expand abbreviated flag prefixes.
+    """
+    _validate_extra_args_tokens(tokens, field_name=field_name)
+    seen = set()
+    for token in tokens:
+        if token.startswith("-") and not token.startswith("--"):
+            if len(token) > 1 and token[1].isalpha():
+                raise ValueError(f"{field_name} must use long --flags, got {token!r}")
+            continue
+        if not token.startswith("--"):
+            continue
+        flag = token.split("=", 1)[0]
+        canonical = _canonical_omni_flag(flag)
+        if canonical in OMNI_LAUNCHER_OWNED_FLAGS:
+            raise ValueError(
+                f"{field_name} must not set {flag}; it is rendered from "
+                f"{OMNI_LAUNCHER_OWNED_FLAGS[canonical]}"
+            )
+        if canonical in _OMNI_UNSUPPORTED_FLAGS:
+            raise ValueError(
+                f"{field_name} must not set {flag}; {_OMNI_UNSUPPORTED_FLAGS[canonical]}"
+            )
+        if canonical not in _OMNI_REPEATABLE_FLAGS and canonical in seen:
+            raise ValueError(f"{field_name} repeats {flag}")
+        seen.add(canonical)
+
+
 def _validate_sglang_extra_args(
     tokens: List[str],
     *,
@@ -210,8 +280,7 @@ def _validate_sglang_extra_args(
     unsupported, or secret flags are rejected too. Exact options that happen
     to be prefixes remain valid.
     """
-    if tokens and not tokens[0].startswith("--"):
-        raise ValueError(f"{field_name} must start with a --flag, got {tokens[0]!r}")
+    _validate_extra_args_tokens(tokens, field_name=field_name)
     supplied = _with_aliases(
         {
             token.split("=", 1)[0]: field_name
@@ -280,7 +349,9 @@ class ModelConfig(StrictConfigModel):
     #: Online capture always runs on an external SGLang server; the in-process
     #: HF/custom target backends were removed with the server-only cutover, so
     #: configs naming them fail at load instead of being silently ignored.
-    target_backend: Literal["sglang"] = "sglang"
+    #: ``sglang_omni`` captures a speech recognition model from an SGLang-Omni
+    #: server, which builds the prompts itself.
+    target_backend: Literal["sglang", "sglang_omni"] = "sglang"
     #: Retained for offline/config migration only. The server-only online path
     #: transports complete feature records and does not shard target outputs in
     #: the trainer.
@@ -414,6 +485,14 @@ class ModelConfig(StrictConfigModel):
 
     @model_validator(mode="after")
     def _check_sglang_extra_args(self):
+        if self.target_backend == "sglang_omni":
+            if self.sglang_extra_args:
+                raise ValueError(
+                    "model.sglang_extra_args configures SGLang and would be "
+                    "ignored by SGLang-Omni; pass sgl-omni options in "
+                    "capture_servers[].extra_args instead"
+                )
+            return self
         _validate_sglang_extra_args(
             self.sglang_extra_args,
             field_name="model.sglang_extra_args",
@@ -459,7 +538,11 @@ class DataConfig(StrictConfigModel):
     max_prompts: Optional[int] = Field(default=None, ge=0)
     #: Media that conversations in ``train_data_path`` may contain. A row with
     #: any other media is an error. Capture servers then run with a tokenizer.
-    media_kinds: list[Literal["image", "video"]] = Field(default_factory=list)
+    #: ``audio`` requires ``model.target_backend: sglang_omni`` and speech rows.
+    media_kinds: list[Literal["audio", "image", "video"]] = Field(default_factory=list)
+    #: Speech rows only. ``target`` trains on what the target itself transcribes;
+    #: ``dataset`` uses each row's transcript as the target's literal reply.
+    speech_reply_source: Literal["target", "dataset"] = "target"
     #: Stop when the server skips more than this fraction of prompts, for example
     #: because their media expands past ``max_length``.
     max_skipped_fraction: float = Field(default=0.5, ge=0, le=1)
@@ -835,11 +918,10 @@ class ManagedLocalCaptureServerConfig(StrictConfigModel):
 
     @model_validator(mode="after")
     def _validate_passthrough(self):
-        # Rendered model-level flags are checked by Config, which sees both.
-        _validate_sglang_extra_args(
+        # Backend-specific flag ownership is checked by Config, which sees target_backend.
+        _validate_extra_args_tokens(
             self.extra_args,
             field_name="managed_local.capture_servers[].extra_args",
-            reserved=_with_aliases(SGLANG_LAUNCHER_OWNED_FLAGS),
         )
         for name in self.env:
             if not _ENV_NAME.fullmatch(name):
@@ -1380,11 +1462,6 @@ class Config(StrictConfigModel):
                 "online training requires deployment.mode=disaggregated; "
                 "colocated online training is no longer supported"
             )
-        if mode == "online" and self.model.target_backend != "sglang":
-            raise ValueError(
-                "online training uses an external SGLang capture server and "
-                "requires model.target_backend=sglang"
-            )
         if role != "all" and deployment != "disaggregated":
             raise ValueError(
                 "training.role=auto/producer/consumer requires "
@@ -1501,17 +1578,6 @@ class Config(StrictConfigModel):
                 )
             if self.resume_path is not None:
                 raise ValueError("managed_local does not support resume")
-            if (
-                self.deployment.disaggregated.server_capture_prefix_cache is True
-                or any(
-                    (server.prefix_cache_bytes or 0) > 0
-                    for server in managed_local.capture_servers
-                )
-            ) and self.model.sglang_disable_radix_cache:
-                raise ValueError(
-                    "managed_local prefix caching requires "
-                    "model.sglang_disable_radix_cache=false"
-                )
             mooncake = managed_local.mooncake
             if mooncake.protocol in ARENA_PROTOCOLS:
                 arenas = mooncake.arena_bytes * len(managed_local.capture_servers)
@@ -1522,33 +1588,6 @@ class Config(StrictConfigModel):
                         "capture-server HBM (arena_bytes per server); set "
                         "runtime.resident_high_watermark_bytes no higher"
                     )
-            minimum_context_length = (
-                self.data.max_length + SGLANG_CAPTURE_CONTEXT_HEADROOM
-            )
-            if (
-                self.model.sglang_context_length is not None
-                and self.model.sglang_context_length < minimum_context_length
-            ):
-                raise ValueError(
-                    "managed_local model.sglang_context_length must be at least "
-                    "data.max_length + "
-                    f"{SGLANG_CAPTURE_CONTEXT_HEADROOM} for SGLang capture "
-                    "request headroom "
-                    f"({minimum_context_length})"
-                )
-            unsupported_dp_options = [
-                name
-                for name in (
-                    "sglang_enable_dp_attention",
-                    "sglang_enable_dp_lm_head",
-                )
-                if getattr(self.model, name)
-            ]
-            if unsupported_dp_options:
-                raise ValueError(
-                    "managed_local capture servers do not support SGLang DP "
-                    f"options: {unsupported_dp_options}"
-                )
             if (
                 len(managed_local.trainer_cuda_visible_devices)
                 != self.deployment.trainer.nproc_per_node
@@ -1557,36 +1596,81 @@ class Config(StrictConfigModel):
                     "managed_local trainer_cuda_visible_devices count must equal "
                     "deployment.trainer.nproc_per_node"
                 )
-            ep_size = self.model.sglang_ep_size
-            incompatible_tp_sizes = sorted(
-                {
-                    server.tp_size
-                    for server in managed_local.capture_servers
-                    if ep_size > server.tp_size or server.tp_size % ep_size
+            if self.model.target_backend == "sglang_omni":
+                for index, server in enumerate(managed_local.capture_servers):
+                    _validate_omni_extra_args(
+                        server.extra_args,
+                        field_name=f"managed_local.capture_servers[{index}].extra_args",
+                    )
+            else:
+                if (
+                    self.deployment.disaggregated.server_capture_prefix_cache is True
+                    or any(
+                        (server.prefix_cache_bytes or 0) > 0
+                        for server in managed_local.capture_servers
+                    )
+                ) and self.model.sglang_disable_radix_cache:
+                    raise ValueError(
+                        "managed_local prefix caching requires "
+                        "model.sglang_disable_radix_cache=false"
+                    )
+                minimum_context_length = (
+                    self.data.max_length + SGLANG_CAPTURE_CONTEXT_HEADROOM
+                )
+                if (
+                    self.model.sglang_context_length is not None
+                    and self.model.sglang_context_length < minimum_context_length
+                ):
+                    raise ValueError(
+                        "managed_local model.sglang_context_length must be at least "
+                        "data.max_length + "
+                        f"{SGLANG_CAPTURE_CONTEXT_HEADROOM} for SGLang capture "
+                        "request headroom "
+                        f"({minimum_context_length})"
+                    )
+                unsupported_dp_options = [
+                    name
+                    for name in (
+                        "sglang_enable_dp_attention",
+                        "sglang_enable_dp_lm_head",
+                    )
+                    if getattr(self.model, name)
+                ]
+                if unsupported_dp_options:
+                    raise ValueError(
+                        "managed_local capture servers do not support SGLang DP "
+                        f"options: {unsupported_dp_options}"
+                    )
+                ep_size = self.model.sglang_ep_size
+                incompatible_tp_sizes = sorted(
+                    {
+                        server.tp_size
+                        for server in managed_local.capture_servers
+                        if ep_size > server.tp_size or server.tp_size % ep_size
+                    }
+                )
+                if incompatible_tp_sizes:
+                    raise ValueError(
+                        "model.sglang_ep_size must be no larger than and evenly "
+                        "divide every managed capture-server tp_size; incompatible "
+                        f"tp sizes: {incompatible_tp_sizes}"
+                    )
+                # A flag is set in exactly one place on each server command line.
+                rendered = self.model.rendered_sglang_flags()
+                reserved = dict(rendered)
+                global_flags = {
+                    token.split("=", 1)[0]: "model.sglang_extra_args"
+                    for token in self.model.sglang_extra_args
+                    if token.startswith("--")
                 }
-            )
-            if incompatible_tp_sizes:
-                raise ValueError(
-                    "model.sglang_ep_size must be no larger than and evenly "
-                    "divide every managed capture-server tp_size; incompatible "
-                    f"tp sizes: {incompatible_tp_sizes}"
-                )
-            # A flag is set in exactly one place on each server command line.
-            rendered = self.model.rendered_sglang_flags()
-            reserved = dict(rendered)
-            global_flags = {
-                token.split("=", 1)[0]: "model.sglang_extra_args"
-                for token in self.model.sglang_extra_args
-                if token.startswith("--")
-            }
-            for flag, owner in _with_aliases(global_flags).items():
-                reserved.setdefault(flag, owner)
-            for index, server in enumerate(managed_local.capture_servers):
-                _validate_sglang_extra_args(
-                    server.extra_args,
-                    field_name=f"managed_local.capture_servers[{index}].extra_args",
-                    reserved=reserved,
-                )
+                for flag, owner in _with_aliases(global_flags).items():
+                    reserved.setdefault(flag, owner)
+                for index, server in enumerate(managed_local.capture_servers):
+                    _validate_sglang_extra_args(
+                        server.extra_args,
+                        field_name=f"managed_local.capture_servers[{index}].extra_args",
+                        reserved=reserved,
+                    )
         sp_size = self.training.sp_ulysses_size * self.training.sp_ring_size
         if (
             self.deployment.disaggregated is not None

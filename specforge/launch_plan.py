@@ -702,6 +702,114 @@ def _capture_flags(server_capture: str, contract) -> tuple[str, ...]:
     return tuple(flags)
 
 
+def _omni_server_argv(cfg: Config, server, contract) -> list[str]:
+    """Arguments of an SGLang-Omni server that captures through the plugin."""
+    if contract is None:
+        raise ValueError("an SGLang-Omni capture server needs a capture contract")
+    if contract.target_hidden_source is not None:
+        raise ValueError(
+            "SGLang-Omni capture does not support "
+            f"target_hidden_source={contract.target_hidden_source!r}"
+        )
+    mem_fraction_static = (
+        server.mem_fraction_static
+        if server.mem_fraction_static is not None
+        else cfg.model.sglang_mem_fraction_static
+    )
+    return [
+        server.python_executable or sys.executable,
+        "-m",
+        _OMNI_SERVER_MODULE,
+        "--layer-ids",
+        ",".join(str(layer) for layer in contract.aux_layer_ids),
+        "--method",
+        contract.method.upper(),
+        "serve",
+        "--model-path",
+        cfg.model.target_model_path,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(server.port),
+        "--mem-fraction-static",
+        str(mem_fraction_static),
+        # several replicas would share one GPU through CUDA MPS
+        "--mps",
+        "off",
+        *server.extra_args,
+    ]
+
+
+def _sglang_server_argv(
+    cfg: Config,
+    server,
+    contract,
+    *,
+    server_capture: Optional[str],
+    capture_context_length: int,
+    device_visibility_env: str,
+) -> list[str]:
+    """Arguments of a managed SGLang server that captures through the plugin."""
+    argv = [
+        server.python_executable or sys.executable,
+        "-m",
+        "sglang.launch_server",
+        "--model-path",
+        cfg.model.target_model_path,
+        "--dtype",
+        cfg.model.torch_dtype,
+    ]
+    if cfg.model.trust_remote_code:
+        argv.append("--trust-remote-code")
+    if cfg.model.cache_dir:
+        argv.extend(("--download-dir", cfg.model.cache_dir))
+    argv.extend(
+        [
+            # prompts with media are sent as text
+            *(() if cfg.data.media_kinds else ("--skip-tokenizer-init",)),
+            "--tp-size",
+            str(server.tp_size),
+            "--chunked-prefill-size",
+            "-1",
+            *(
+                _capture_flags(server_capture, contract)
+                if server_capture is not None
+                else ()
+            ),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(server.port),
+        ]
+    )
+    attention_backend = server.attention_backend or cfg.model.sglang_attention_backend
+    if (
+        server.attention_backend is None
+        and attention_backend == "flashinfer"
+        and device_visibility_env == "ASCEND_RT_VISIBLE_DEVICES"
+    ):
+        # flashinfer does not exist on Ascend; default to the NPU backend.
+        attention_backend = "ascend"
+    argv.extend(
+        _sglang_argv(
+            cfg.model,
+            overrides={
+                "sglang_context_length": capture_context_length,
+                "sglang_mem_fraction_static": (
+                    server.mem_fraction_static
+                    if server.mem_fraction_static is not None
+                    else cfg.model.sglang_mem_fraction_static
+                ),
+                "sglang_attention_backend": attention_backend,
+            },
+        )
+    )
+    # The schema rejects passthrough flags that repeat any flag above.
+    argv.extend(cfg.model.sglang_extra_args)
+    argv.extend(server.extra_args)
+    return argv
+
+
 def _managed_local_services(
     cfg: Config,
     *,
@@ -785,75 +893,35 @@ def _managed_local_services(
             ),
         )
 
+    is_omni = cfg.model.target_backend == "sglang_omni"
     capture_services = []
     for index, server in enumerate(managed.capture_servers):
-        argv = [
-            server.python_executable or sys.executable,
-            "-m",
-            "sglang.launch_server",
-            "--model-path",
-            cfg.model.target_model_path,
-            "--dtype",
-            cfg.model.torch_dtype,
-        ]
-        if cfg.model.trust_remote_code:
-            argv.append("--trust-remote-code")
-        if cfg.model.cache_dir:
-            argv.extend(("--download-dir", cfg.model.cache_dir))
-        argv.extend(
-            [
-                # prompts with media are sent as text
-                *(() if cfg.data.media_kinds else ("--skip-tokenizer-init",)),
-                "--tp-size",
-                str(server.tp_size),
-                "--chunked-prefill-size",
-                "-1",
-                *(
-                    _capture_flags(server_capture, contract)
-                    if server_capture is not None
-                    else ()
-                ),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(server.port),
-            ]
-        )
-        attention_backend = (
-            server.attention_backend or cfg.model.sglang_attention_backend
-        )
-        if (
-            server.attention_backend is None
-            and attention_backend == "flashinfer"
-            and device_visibility_env == "ASCEND_RT_VISIBLE_DEVICES"
-        ):
-            # flashinfer does not exist on Ascend; default to the NPU backend.
-            attention_backend = "ascend"
-        argv.extend(
-            _sglang_argv(
-                cfg.model,
-                overrides={
-                    "sglang_context_length": capture_context_length,
-                    "sglang_mem_fraction_static": (
-                        server.mem_fraction_static
-                        if server.mem_fraction_static is not None
-                        else cfg.model.sglang_mem_fraction_static
-                    ),
-                    "sglang_attention_backend": attention_backend,
-                },
+        argv = (
+            _omni_server_argv(cfg, server, contract)
+            if is_omni
+            else _sglang_server_argv(
+                cfg,
+                server,
+                contract,
+                server_capture=server_capture,
+                capture_context_length=capture_context_length,
+                device_visibility_env=device_visibility_env,
             )
         )
-        # The schema rejects passthrough flags that repeat any flag above.
-        argv.extend(cfg.model.sglang_extra_args)
-        argv.extend(server.extra_args)
         gpu_put = server.gpu_put if server.gpu_put is not None else default_gpu_put
         python_env: dict[str, Optional[str]] = {}
         if server.python_executable:
             python_env = {"PYTHONPATH": None, "VIRTUAL_ENV": None}
             if directory := os.path.dirname(server.python_executable):
                 python_env["PATH"] = directory + os.pathsep + os.environ.get("PATH", "")
+        cache_env = (
+            {"HF_HUB_CACHE": cfg.model.cache_dir}
+            if is_omni and cfg.model.cache_dir
+            else {}
+        )
         service_env = {
             **python_env,
+            **cache_env,
             # Validated not to overlap the keys below, which win regardless.
             **server.env,
             **shared_env,
@@ -1100,10 +1168,6 @@ def build_launch_plan(
             raise ValueError(
                 "online launch planning requires disaggregated producer/consumer "
                 "mode; colocated online training is no longer supported"
-            )
-        if cfg.model.target_backend != "sglang":
-            raise ValueError(
-                "online launch planning requires an external SGLang capture server"
             )
     base_env = os.environ if env is None else env
     distributed = _distributed_state(base_env)
@@ -1413,6 +1477,7 @@ _SERVER_CAPTURE_REQUIREMENTS = {
         "sglang.srt.managers.deferred_output:ResponseCompletion",
     ),
 }
+_OMNI_SERVER_MODULE = "specforge_sglang_capture.omni_server"
 _MTP_CAPTURE_REQUIREMENTS = ("sglang.srt.state_capturer.mtp_hidden:MTPHiddenCapturer",)
 _SERVER_CAPTURE_INSTALL = {
     "plugin": (
@@ -1423,15 +1488,29 @@ _SERVER_CAPTURE_INSTALL = {
 }
 
 
-def _capture_requirements(backend: str, *, mtp_hidden: bool = False) -> tuple[str, ...]:
+def _capture_requirements(
+    backend: str, command: CommandSpec, *, mtp_hidden: bool = False
+) -> tuple[str, ...]:
     requirements = _SERVER_CAPTURE_REQUIREMENTS[backend]
+    if _OMNI_SERVER_MODULE in command.argv:
+        return (*requirements, _OMNI_SERVER_MODULE, "sglang_omni")
     if mtp_hidden:
         return (*requirements, *_MTP_CAPTURE_REQUIREMENTS)
     return requirements
 
 
-def _capture_install_hint(backend: str, *, mtp_hidden: bool = False) -> str:
+def _capture_install_hint(
+    backend: str,
+    command: Optional[CommandSpec] = None,
+    *,
+    mtp_hidden: bool = False,
+) -> str:
     hint = _SERVER_CAPTURE_INSTALL[backend]
+    if command is not None and _OMNI_SERVER_MODULE in command.argv:
+        return (
+            f"sglang-omni and {hint} (set capture_servers[].python_executable "
+            "to the SGLang-Omni Python environment)"
+        )
     if mtp_hidden:
         return f"{hint} and --enable-return-mtp-hidden-states support"
     return hint
@@ -1530,12 +1609,12 @@ def _detect_server_capture(
     mtp_hidden: bool = False,
 ) -> tuple[str, Optional[str]]:
     """Resolve ``auto`` only when every capture server supports the plugin."""
-    requirements = _capture_requirements("plugin", mtp_hidden=mtp_hidden)
     detected = False
     for service in services:
         command = service.command
         if not command.label.startswith("capture-server-"):
             continue
+        requirements = _capture_requirements("plugin", command, mtp_hidden=mtp_hidden)
         try:
             missing = probe(command, requirements)
         except RuntimeError as exc:
@@ -1544,7 +1623,7 @@ def _detect_server_capture(
             return "auto", (
                 "deployment.disaggregated.server_capture=auto found no capture "
                 f"backend for {command.label} using {command.argv[0]!r}; "
-                f"install {_capture_install_hint('plugin', mtp_hidden=mtp_hidden)}; "
+                f"install {_capture_install_hint('plugin', command, mtp_hidden=mtp_hidden)}; "
                 f"missing {missing}"
             )
         detected = True
@@ -1649,12 +1728,14 @@ def _managed_preflight(plan: LaunchPlan) -> None:
         mtp_hidden = "--enable-return-mtp-hidden-states" in service.command.argv
         missing = _missing_capture_modules(
             service.command,
-            _capture_requirements(plan.server_capture, mtp_hidden=mtp_hidden),
+            _capture_requirements(
+                plan.server_capture, service.command, mtp_hidden=mtp_hidden
+            ),
         )
         if missing:
             raise RuntimeError(
                 "managed_local requires "
-                f"{_capture_install_hint(plan.server_capture, mtp_hidden=mtp_hidden)} "
+                f"{_capture_install_hint(plan.server_capture, service.command, mtp_hidden=mtp_hidden)} "
                 f"for {service.command.label} using {service.command.argv[0]!r}; "
                 f"missing {missing}"
             )

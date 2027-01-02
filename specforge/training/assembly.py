@@ -161,6 +161,8 @@ def _load_input_tools(
         input_adapter = streaming.create_input_adapter(cfg)
     if input_adapter is not None:
         return input_adapter.load_input_tools(cfg)
+    if cfg.model.target_backend == "sglang_omni":
+        return None
     return _load_text_tokenizer(cfg)
 
 
@@ -318,6 +320,10 @@ def resolve_run_media(cfg: Config, algorithm, draft_config, tokenizer):
     """Return ``(MediaSupport, MediaCaptureOptions)``, or Nones for a text-only run."""
     if not cfg.data.media_kinds:
         return None, None
+    if cfg.model.target_backend == "sglang_omni":
+        return None, build_media_options(
+            cfg, algorithm, draft_config, expansion_rules={}
+        )
     from specforge.checkpoint.resolve import read_json, resolve_directory
     from specforge.data.media import check_media_rendering, resolve_media_support
     from specforge.data.preprocessing import build_parser
@@ -331,6 +337,44 @@ def resolve_run_media(cfg: Config, algorithm, draft_config, tokenizer):
     )
     check_media_rendering(build_parser(tokenizer, cfg.data.chat_template), support)
     return support, build_media_options(cfg, algorithm, draft_config, rules)
+
+
+def build_capture_adapter_factory(
+    cfg: Config,
+    *,
+    server_urls: Sequence[str],
+    media_options,
+) -> Callable[..., Any]:
+    """Select the server-capture client constructor for one online producer."""
+    from functools import partial
+
+    if cfg.model.target_backend == "sglang_omni":
+        from specforge.inference.adapters.omni_capture import (
+            OmniModelConsistency,
+            OmniServerCaptureAdapter,
+        )
+
+        consistency = OmniModelConsistency() if len(server_urls) > 1 else None
+        return partial(
+            OmniServerCaptureAdapter,
+            media=media_options,
+            model_consistency=consistency,
+        )
+    if media_options is not None:
+        from specforge.inference.adapters.media_capture import (
+            MediaProcessingConsistency,
+            MediaServerCaptureAdapter,
+        )
+
+        consistency = MediaProcessingConsistency() if len(server_urls) > 1 else None
+        return partial(
+            MediaServerCaptureAdapter,
+            media=media_options,
+            media_processing=consistency,
+        )
+    from specforge.inference.adapters.server_capture import SGLangServerCaptureAdapter
+
+    return SGLangServerCaptureAdapter
 
 
 def _prompt_cache_key(
@@ -387,12 +431,20 @@ def _prepare_prompts(
             f"algorithm {algorithm.name!r} must provide a ServerInputAdapter "
             f"for {cfg.model.input_modality!r}"
         )
-    from specforge.data.prompt_builder import prepare_prompt_tasks
-
     configured_path = cfg.data.prompts_path or cfg.data.train_data_path
     source_path = path or configured_path
     if not source_path:
         raise ValueError("prompt preparation requires a non-empty data path")
+    if cfg.model.target_backend == "sglang_omni":
+        from specforge.data.speech import read_speech_prompts
+
+        return read_speech_prompts(
+            source_path,
+            reply_source=cfg.data.speech_reply_source,
+            max_prompts=cfg.data.max_prompts,
+        )
+    from specforge.data.prompt_builder import prepare_prompt_tasks
+
     if cache_key is None:
         cache_key = (
             cfg.data.cache_key

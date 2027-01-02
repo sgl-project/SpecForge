@@ -12,6 +12,7 @@ _TARGET_KEYS = {
         "model.language_model.embed_tokens.weight",
         "model.embed_tokens.weight",
         "embed_tokens.weight",
+        "thinker.model.embed_tokens.weight",
     ),
     "lm_head": (
         "language_model.lm_head.weight",
@@ -20,6 +21,7 @@ _TARGET_KEYS = {
         "model.language_model.lm_head.weight",
         "model.lm_head.weight",
         "lm_head.weight",
+        "thinker.lm_head.weight",
     ),
 }
 

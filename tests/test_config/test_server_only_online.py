@@ -99,7 +99,7 @@ class ServerOnlyOnlineConfigTest(unittest.TestCase):
                 continue
             online_recipes.append(path.name)
             self.assertEqual(payload["deployment"]["mode"], "disaggregated")
-            self.assertEqual(payload["model"]["target_backend"], "sglang")
+            self.assertIn(payload["model"]["target_backend"], ("sglang", "sglang_omni"))
             self.assertFalse(payload["model"].get("shard_target_output", False))
             self.assertEqual(
                 payload["deployment"]["disaggregated"]["backend"], "mooncake"
