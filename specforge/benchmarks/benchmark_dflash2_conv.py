@@ -28,6 +28,14 @@ from specforge.algorithms.objectives.inputs import prepare_blocks
 from specforge.config.draft.codec import parse_draft
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.layers.conv import GroupedCausalConv
+from specforge.utils import get_device_type
+
+
+def _device_and_module():
+    device_type = get_device_type()
+    if device_type == "npu":
+        return torch.device("npu"), torch.npu
+    return torch.device("cuda"), torch.cuda
 
 
 @contextlib.contextmanager
@@ -64,19 +72,20 @@ def randomize_convs(model, generator_seed=0):
 
 def time_fwd_bwd(step, warmup, iters):
     """Return mean milliseconds and peak extra allocated GiB for ``step``."""
+    _, device_mod = _device_and_module()
     for _ in range(warmup):
         step()
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    baseline = torch.cuda.memory_allocated()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
+    device_mod.synchronize()
+    device_mod.reset_peak_memory_stats()
+    baseline = device_mod.memory_allocated()
+    start = device_mod.Event(enable_timing=True)
+    end = device_mod.Event(enable_timing=True)
     start.record()
     for _ in range(iters):
         step()
     end.record()
-    torch.cuda.synchronize()
-    peak = (torch.cuda.max_memory_allocated() - baseline) / 1024**3
+    device_mod.synchronize()
+    peak = (device_mod.max_memory_allocated() - baseline) / 1024**3
     return start.elapsed_time(end) / iters, peak
 
 
@@ -105,20 +114,21 @@ def convolve_step(conv, inputs, delta, grad_output):
 
 
 def report_numerics(conv, batch_size, num_tokens):
+    device, _ = _device_and_module()
     hidden = conv.base_kernel.shape[-1]
     shape = (batch_size, num_tokens, hidden)
-    inputs = torch.randn(shape, device="cuda").bfloat16()
+    inputs = torch.randn(shape, device=device).bfloat16()
     delta = (
         torch.randn(
             batch_size,
             num_tokens,
             conv.config.kernel_size,
             conv.num_groups,
-            device="cuda",
+            device=device,
         )
         * 0.1
     ).bfloat16()
-    grad_output = torch.randn(shape, device="cuda").bfloat16()
+    grad_output = torch.randn(shape, device=device).bfloat16()
 
     with conv_mode(conv, "fused"):
         fused = convolve_step(conv, inputs, delta, grad_output)
@@ -167,13 +177,14 @@ def report_numerics(conv, batch_size, num_tokens):
 
 def benchmark_layer_convs(layer, batch_size, num_tokens, warmup, iters):
     """Time a decoder layer's four convolution calls in isolation."""
+    device, _ = _device_and_module()
     hidden = layer.attention_conv.base_kernel.shape[-1]
     shape = (batch_size, num_tokens, hidden)
     tensors = [
-        torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        torch.randn(shape, device=device, dtype=torch.bfloat16, requires_grad=True)
         for _ in range(4)
     ]
-    grads = [torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(4)]
+    grads = [torch.randn(shape, device=device, dtype=torch.bfloat16) for _ in range(4)]
     convs = (layer.attention_conv, layer.mlp_conv)
     deltas = [
         (
@@ -182,7 +193,7 @@ def benchmark_layer_convs(layer, batch_size, num_tokens, warmup, iters):
                 num_tokens,
                 conv.config.kernel_size,
                 conv.num_groups,
-                device="cuda",
+                device=device,
                 dtype=torch.bfloat16,
             )
             * 0.1
@@ -232,7 +243,7 @@ def benchmark_layer_convs(layer, batch_size, num_tokens, warmup, iters):
 
 def benchmark_draft(model, config, args):
     """Time the full draft forward+backward on DFlash training-shaped inputs."""
-    device = torch.device("cuda")
+    device, _ = _device_and_module()
     batch_size, seq_len = args.batch_size, args.context_length
     block_size = config.spec_config.block.block_size
     input_ids = torch.randint(config.vocab_size, (batch_size, seq_len), device=device)
@@ -289,16 +300,19 @@ def main():
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=10)
     parser.add_argument("--skip-draft", action="store_true")
+    parser.add_argument("--backend", default=None)
     args = parser.parse_args()
 
-    print("PyTorch:", torch.__version__, "GPU:", torch.cuda.get_device_name())
+    device, device_mod = _device_and_module()
+    backend = args.backend or ("sdpa" if device.type == "npu" else "flex_attention")
+    print("PyTorch:", torch.__version__, "Device:", device_mod.get_device_name())
     config = parse_draft(
         yaml.safe_load(Path(args.config).read_text()), target_config=None
     )
     config = replace(config, target_bindings=(), target_logit_transform=None)
     torch.manual_seed(0)
     model = build_draft_model(
-        config, backend="flex_attention", device="cuda", dtype=torch.bfloat16
+        config, backend=backend, device=device, dtype=torch.bfloat16
     )
     randomize_convs(model)
     num_tokens = args.num_anchors * config.spec_config.block.block_size

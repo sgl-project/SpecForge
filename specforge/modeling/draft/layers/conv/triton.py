@@ -38,8 +38,27 @@ __all__ = ["dflash2_grouped_conv_fused", "supports_group_size"]
 _TILE_ELEMENTS = 4096
 _FORWARD_BLOCK_H = 128
 _BACKWARD_BLOCK_H = 64
+_NPU_FWD_TILE_ELEMENTS = 8192
+_NPU_BWD_TILE_ELEMENTS = 4096
+_NPU_TARGET_BLOCK_H = 512
+_NPU_MAX_BLOCK_M = 16
 _NUM_WARPS = 2
 _MAX_GROUP_SIZE = 1024
+_MAX_NPU_GRID = 65535
+
+
+def _iter_row_tile_chunks(num_row_tiles: int, num_h_tiles: int, device: torch.device):
+    """Yield ``(row_tile_offset, chunk_row_tiles)`` within Ascend's 65535 grid cap."""
+    if device.type != "npu" or num_row_tiles * num_h_tiles <= _MAX_NPU_GRID:
+        yield 0, num_row_tiles
+        return
+    if num_h_tiles > _MAX_NPU_GRID:
+        raise ValueError(
+            f"Ascend grid channel tiles {num_h_tiles} exceed {_MAX_NPU_GRID}"
+        )
+    chunk = _MAX_NPU_GRID // num_h_tiles
+    for offset in range(0, num_row_tiles, chunk):
+        yield offset, min(chunk, num_row_tiles - offset)
 
 
 def supports_group_size(group_size: int) -> bool:
@@ -96,27 +115,58 @@ class _DFlash2GroupedConv(torch.autograd.Function):
         base = base.contiguous()
         output = torch.empty_like(rows)
 
-        block_m, block_h, num_warps = _calculate_grouped_conv_settings(
-            group_size, _FORWARD_BLOCK_H
-        )
-        grid = (triton.cdiv(num_rows, block_m), triton.cdiv(hidden_size, block_h))
-        _dflash2_grouped_conv_forward_kernel[grid](
-            rows,
-            dynamic,
-            base,
-            output,
-            num_rows,
-            hidden_size,
-            num_groups,
-            dynamic.stride(0),
-            dynamic.stride(1),
-            BLOCK_SIZE=block_size,
-            TAPS=taps,
-            GROUP_SIZE=group_size,
-            BLOCK_M=block_m,
-            GROUPS_PER_TILE=block_h // group_size,
-            num_warps=num_warps,
-        )
+        if rows.device.type == "npu":
+            block_m, block_h = _calculate_npu_grouped_conv_settings(
+                group_size, hidden_size, _NPU_FWD_TILE_ELEMENTS
+            )
+            num_row_tiles = triton.cdiv(num_rows, block_m)
+            num_h_tiles = triton.cdiv(hidden_size, block_h)
+            for row_tile_offset, chunk_row_tiles in _iter_row_tile_chunks(
+                num_row_tiles, num_h_tiles, rows.device
+            ):
+                grid = (chunk_row_tiles, num_h_tiles)
+                _dflash2_grouped_conv_forward_npu_kernel[grid](
+                    rows,
+                    dynamic,
+                    base,
+                    output,
+                    num_rows,
+                    hidden_size,
+                    num_groups,
+                    dynamic.stride(0),
+                    dynamic.stride(1),
+                    row_tile_offset,
+                    BLOCK_SIZE=block_size,
+                    TAPS=taps,
+                    GROUP_SIZE=group_size,
+                    BLOCK_M=block_m,
+                    GROUPS_PER_TILE=block_h // group_size,
+                )
+        else:
+            block_m, block_h, num_warps = _calculate_grouped_conv_settings(
+                group_size, _FORWARD_BLOCK_H
+            )
+            grid = (
+                triton.cdiv(num_rows, block_m),
+                triton.cdiv(hidden_size, block_h),
+            )
+            _dflash2_grouped_conv_forward_kernel[grid](
+                rows,
+                dynamic,
+                base,
+                output,
+                num_rows,
+                hidden_size,
+                num_groups,
+                dynamic.stride(0),
+                dynamic.stride(1),
+                BLOCK_SIZE=block_size,
+                TAPS=taps,
+                GROUP_SIZE=group_size,
+                BLOCK_M=block_m,
+                GROUPS_PER_TILE=block_h // group_size,
+                num_warps=num_warps,
+            )
 
         ctx.block_size = block_size
         ctx.group_size = group_size
@@ -142,39 +192,77 @@ class _DFlash2GroupedConv(torch.autograd.Function):
             device=rows.device,
             dtype=dynamic.dtype,
         )
-        block_m, block_h, num_warps = _calculate_grouped_conv_settings(
-            group_size, _BACKWARD_BLOCK_H
-        )
-        num_row_tiles = triton.cdiv(num_rows, block_m)
-        grad_base_partials = torch.empty(
-            num_row_tiles,
-            taps,
-            hidden_size,
-            device=rows.device,
-            dtype=torch.float32,
-        )
-
-        grid = (num_row_tiles, triton.cdiv(hidden_size, block_h))
-        _dflash2_grouped_conv_backward_kernel[grid](
-            rows,
-            dynamic,
-            base,
-            grad_rows,
-            grad_hidden,
-            grad_delta,
-            grad_base_partials,
-            num_rows,
-            hidden_size,
-            num_groups,
-            dynamic.stride(0),
-            dynamic.stride(1),
-            BLOCK_SIZE=ctx.block_size,
-            TAPS=taps,
-            GROUP_SIZE=group_size,
-            BLOCK_M=block_m,
-            GROUPS_PER_TILE=block_h // group_size,
-            num_warps=num_warps,
-        )
+        if rows.device.type == "npu":
+            block_m, block_h = _calculate_npu_grouped_conv_settings(
+                group_size, hidden_size, _NPU_BWD_TILE_ELEMENTS
+            )
+            num_row_tiles = triton.cdiv(num_rows, block_m)
+            grad_base_partials = torch.empty(
+                num_row_tiles,
+                taps,
+                hidden_size,
+                device=rows.device,
+                dtype=torch.float32,
+            )
+            num_h_tiles = triton.cdiv(hidden_size, block_h)
+            for row_tile_offset, chunk_row_tiles in _iter_row_tile_chunks(
+                num_row_tiles, num_h_tiles, rows.device
+            ):
+                grid = (chunk_row_tiles, num_h_tiles)
+                _dflash2_grouped_conv_backward_npu_kernel[grid](
+                    rows,
+                    dynamic,
+                    base,
+                    grad_rows,
+                    grad_hidden,
+                    grad_delta,
+                    grad_base_partials,
+                    num_rows,
+                    hidden_size,
+                    num_groups,
+                    dynamic.stride(0),
+                    dynamic.stride(1),
+                    row_tile_offset,
+                    BLOCK_SIZE=ctx.block_size,
+                    TAPS=taps,
+                    GROUP_SIZE=group_size,
+                    BLOCK_M=block_m,
+                    GROUPS_PER_TILE=block_h // group_size,
+                    multibuffer=False,
+                )
+        else:
+            block_m, block_h, num_warps = _calculate_grouped_conv_settings(
+                group_size, _BACKWARD_BLOCK_H
+            )
+            num_row_tiles = triton.cdiv(num_rows, block_m)
+            grad_base_partials = torch.empty(
+                num_row_tiles,
+                taps,
+                hidden_size,
+                device=rows.device,
+                dtype=torch.float32,
+            )
+            grid = (num_row_tiles, triton.cdiv(hidden_size, block_h))
+            _dflash2_grouped_conv_backward_kernel[grid](
+                rows,
+                dynamic,
+                base,
+                grad_rows,
+                grad_hidden,
+                grad_delta,
+                grad_base_partials,
+                num_rows,
+                hidden_size,
+                num_groups,
+                dynamic.stride(0),
+                dynamic.stride(1),
+                BLOCK_SIZE=ctx.block_size,
+                TAPS=taps,
+                GROUP_SIZE=group_size,
+                BLOCK_M=block_m,
+                GROUPS_PER_TILE=block_h // group_size,
+                num_warps=num_warps,
+            )
 
         grad_base = grad_base_partials.sum(dim=0).to(base.dtype)
         return (
@@ -206,6 +294,192 @@ def _calculate_grouped_conv_settings(group_size, min_block_h):
         num_warps = num_warps * 32 // warp_size
 
     return block_m, block_h, max(num_warps, 1)
+
+
+def _calculate_npu_grouped_conv_settings(group_size, hidden_size, tile_elements):
+    """Choose wide 2D burst-DMA tiles that fit Ascend UB without spilling."""
+    max_pow2_h = 1 << (hidden_size.bit_length() - 1)
+    block_h = max(group_size, min(_NPU_TARGET_BLOCK_H, max_pow2_h))
+    block_m = max(1, min(_NPU_MAX_BLOCK_M, tile_elements // block_h))
+    return block_m, block_h
+
+
+@triton.jit
+def _dflash2_grouped_conv_forward_npu_kernel(
+    x_ptr,
+    delta_ptr,
+    base_ptr,
+    out_ptr,
+    num_rows,
+    hidden_size,
+    num_groups,
+    delta_row_stride,
+    delta_tap_stride,
+    row_tile_offset,
+    BLOCK_SIZE: tl.constexpr,
+    TAPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    GROUPS_PER_TILE: tl.constexpr,
+):
+    """2D burst-DMA forward kernel for Ascend NPU.
+
+    Clamps tapped source rows in-bounds and applies the causal block-boundary
+    mask in UB via ``tl.where`` so MTE2 issues contiguous 2D bursts instead of
+    scalar masked gathers.
+    """
+    BLOCK_H: tl.constexpr = GROUPS_PER_TILE * GROUP_SIZE
+    rows = (tl.program_id(0).to(tl.int64) + row_tile_offset) * BLOCK_M + tl.arange(
+        0, BLOCK_M
+    )
+    groups = tl.program_id(1).to(tl.int64) * GROUPS_PER_TILE + tl.arange(
+        0, GROUPS_PER_TILE
+    )
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+    row_mask = rows < num_rows
+    col_mask = cols < hidden_size
+    group_mask = groups < num_groups
+    positions = rows % BLOCK_SIZE
+
+    acc = tl.zeros((BLOCK_M, BLOCK_H), dtype=tl.float32)
+    for tap in tl.static_range(TAPS):
+        tap_rows = row_mask & (positions >= tap)
+        src_rows = tl.maximum(rows - tap, 0)
+        src = tl.load(
+            x_ptr + src_rows[:, None] * hidden_size + cols[None, :],
+            mask=row_mask[:, None] & col_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        src = tl.where(tap_rows[:, None], src, 0.0)
+        base = tl.load(
+            base_ptr + tap * hidden_size + cols,
+            mask=col_mask,
+            other=0.0,
+        ).to(tl.float32)
+        dyn = tl.load(
+            delta_ptr
+            + rows[:, None] * delta_row_stride
+            + tap * delta_tap_stride
+            + groups[None, :],
+            mask=row_mask[:, None] & group_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        dyn_2d = tl.reshape(
+            tl.broadcast_to(dyn[:, :, None], (BLOCK_M, GROUPS_PER_TILE, GROUP_SIZE)),
+            (BLOCK_M, BLOCK_H),
+        )
+        acc += (base[None, :] + dyn_2d) * src
+
+    tl.store(
+        out_ptr + rows[:, None] * hidden_size + cols[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=row_mask[:, None] & col_mask[None, :],
+    )
+
+
+@triton.jit
+def _dflash2_grouped_conv_backward_npu_kernel(
+    x_ptr,
+    delta_ptr,
+    base_ptr,
+    grad_out_ptr,
+    grad_x_ptr,
+    grad_delta_ptr,
+    grad_base_partial_ptr,
+    num_rows,
+    hidden_size,
+    num_groups,
+    delta_row_stride,
+    delta_tap_stride,
+    row_tile_offset,
+    BLOCK_SIZE: tl.constexpr,
+    TAPS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    GROUPS_PER_TILE: tl.constexpr,
+):
+    """2D burst-DMA backward kernel for Ascend NPU."""
+    BLOCK_H: tl.constexpr = GROUPS_PER_TILE * GROUP_SIZE
+    row_tile = tl.program_id(0).to(tl.int64) + row_tile_offset
+    rows = row_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+    groups = tl.program_id(1).to(tl.int64) * GROUPS_PER_TILE + tl.arange(
+        0, GROUPS_PER_TILE
+    )
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+    row_mask = rows < num_rows
+    col_mask = cols < hidden_size
+    group_mask = groups < num_groups
+    positions = rows % BLOCK_SIZE
+    tile_mask = row_mask[:, None] & col_mask[None, :]
+
+    go = tl.load(
+        grad_out_ptr + rows[:, None] * hidden_size + cols[None, :],
+        mask=tile_mask,
+        other=0.0,
+    ).to(tl.float32)
+    gx = tl.zeros((BLOCK_M, BLOCK_H), dtype=tl.float32)
+
+    for tap in tl.static_range(TAPS):
+        base = tl.load(
+            base_ptr + tap * hidden_size + cols,
+            mask=col_mask,
+            other=0.0,
+        ).to(tl.float32)
+
+        tgt_rows = row_mask & (positions + tap < BLOCK_SIZE)
+        tgt_r = tl.minimum(rows + tap, num_rows - 1)
+        tdyn = tl.load(
+            delta_ptr
+            + tgt_r[:, None] * delta_row_stride
+            + tap * delta_tap_stride
+            + groups[None, :],
+            mask=row_mask[:, None] & group_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        tdyn_2d = tl.reshape(
+            tl.broadcast_to(tdyn[:, :, None], (BLOCK_M, GROUPS_PER_TILE, GROUP_SIZE)),
+            (BLOCK_M, BLOCK_H),
+        )
+        if tap == 0:
+            tg = go
+        else:
+            tg = tl.load(
+                grad_out_ptr + tgt_r[:, None] * hidden_size + cols[None, :],
+                mask=tile_mask,
+                other=0.0,
+            ).to(tl.float32)
+            tg = tl.where(tgt_rows[:, None], tg, 0.0)
+        gx += (base[None, :] + tdyn_2d) * tg
+
+        src_rows = row_mask & (positions >= tap)
+        src_r = tl.maximum(rows - tap, 0)
+        src = tl.load(
+            x_ptr + src_r[:, None] * hidden_size + cols[None, :],
+            mask=tile_mask,
+            other=0.0,
+        ).to(tl.float32)
+        src = tl.where(src_rows[:, None], src, 0.0)
+        prod = go * src
+        prod_3d = tl.reshape(prod, (BLOCK_M, GROUPS_PER_TILE, GROUP_SIZE))
+        gd = tl.sum(prod_3d, axis=2)
+        tl.store(
+            grad_delta_ptr
+            + (rows[:, None] * TAPS + tap) * num_groups
+            + groups[None, :],
+            gd.to(grad_delta_ptr.dtype.element_ty),
+            mask=row_mask[:, None] & group_mask[None, :],
+        )
+        tl.store(
+            grad_base_partial_ptr + (row_tile * TAPS + tap) * hidden_size + cols,
+            tl.sum(prod, axis=0),
+            mask=col_mask,
+        )
+
+    tl.store(
+        grad_x_ptr + rows[:, None] * hidden_size + cols[None, :],
+        gx.to(grad_x_ptr.dtype.element_ty),
+        mask=tile_mask,
+    )
 
 
 @triton.jit

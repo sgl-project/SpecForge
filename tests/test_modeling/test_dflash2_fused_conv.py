@@ -2,6 +2,7 @@
 
 import copy
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -9,6 +10,15 @@ import torch
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.modeling.draft.layers.conv import GroupedCausalConv
 from specforge.modeling.draft.layers.kernels import configure_kernels
+
+
+def _accelerator_device():
+    if torch.cuda.is_available():
+        return "cuda"
+    npu = getattr(torch, "npu", None)
+    if npu is not None and npu.is_available():
+        return "npu"
+    return None
 
 
 class FusedConvTest(unittest.TestCase):
@@ -32,14 +42,33 @@ class FusedConvTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CUDA/ROCm"):
             configure_kernels(conv, use_fused_conv=True)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_npu_grid_chunking_respects_65535_limit(self):
+        try:
+            from specforge.modeling.draft.layers.conv.triton import (
+                _MAX_NPU_GRID,
+                _iter_row_tile_chunks,
+            )
+        except ImportError:
+            self.skipTest("requires Triton")
+        chunks = list(_iter_row_tile_chunks(2000, 64, SimpleNamespace(type="npu")))
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(sum(size for _, size in chunks), 2000)
+        for _, size in chunks:
+            self.assertLessEqual(size * 64, _MAX_NPU_GRID)
+        self.assertEqual(
+            list(_iter_row_tile_chunks(2000, 64, torch.device("cuda:0"))),
+            [(0, 2000)],
+        )
+
+    @unittest.skipUnless(_accelerator_device() is not None, "requires CUDA or NPU")
     def test_fused_outputs_and_gradients(self):
+        device = _accelerator_device()
         for dtype in (torch.float32, torch.bfloat16):
             torch.manual_seed(3)
-            eager = self.make_conv("cuda", dtype)
+            eager = self.make_conv(device, dtype)
             fused = copy.deepcopy(eager)
             configure_kernels(fused, use_fused_conv=True)
-            inputs = torch.randn(2, 8, 32, device="cuda", dtype=dtype)
+            inputs = torch.randn(2, 8, 32, device=device, dtype=dtype)
             results = []
             from specforge.modeling.draft.layers.conv import triton
 

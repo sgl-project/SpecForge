@@ -44,12 +44,15 @@ def load_liger_kernels():
 def fused_conv_unsupported(convolutions):
     """Why the Triton grouped convolution cannot run on these modules, or None."""
     for module in convolutions:
-        if not module.base_kernel.is_cuda or module.base_kernel.dtype not in (
+        if module.base_kernel.device.type not in (
+            "cuda",
+            "npu",
+        ) or module.base_kernel.dtype not in (
             torch.float16,
             torch.bfloat16,
             torch.float32,
         ):
-            return "requires CUDA/ROCm FP16/BF16/FP32 weights"
+            return "requires CUDA/ROCm/Ascend NPU FP16/BF16/FP32 weights"
     try:
         from .conv.triton import supports_group_size
     except ModuleNotFoundError as error:
