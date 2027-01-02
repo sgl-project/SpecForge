@@ -8,10 +8,18 @@ from unittest.mock import patch
 
 import torch
 
-from specforge.algorithms.objectives.losses import PositionWeighting
+from specforge.algorithms.metrics.rollout import expected_acceptance
+from specforge.algorithms.objectives import teacher
+from specforge.algorithms.objectives.execution import evaluate_chunks
+from specforge.algorithms.objectives.implementations.registry import GroupResult
+from specforge.algorithms.objectives.losses import PositionWeighting, TokenLoss
+from specforge.algorithms.objectives.predictions import Predictions, Teacher
+from specforge.algorithms.objectives.projection import Projection
+from specforge.algorithms.objectives.protocols.eagle3 import depth_metrics
 from specforge.runtime.contracts import TrainBatch
 from specforge.training.contracts import StepContext
 from specforge.training.frame import run_window
+from specforge.training.sequence_parallel import SequenceParallel
 from tests.test_algorithms.test_block_diagnostics import rng_states
 from tests.test_algorithms.test_metric_goldens import (
     ROLLOUT_CASES,
@@ -76,8 +84,8 @@ class RolloutDiagnosticsTest(unittest.TestCase):
                             if p.grad is not None
                         }
                     )
-                # Identical, not close: the report runs after the loss graph
-                # is built and may neither touch it nor draw random numbers.
+                # Identical, not close: diagnostics may neither change the loss
+                # graph nor draw random numbers.
                 exact = dict(rtol=0, atol=0)
                 torch.testing.assert_close(results[0].loss, results[1].loss, **exact)
                 torch.testing.assert_close(gradients[0], gradients[1], **exact)
@@ -117,24 +125,145 @@ class RolloutDiagnosticsTest(unittest.TestCase):
                         actual = run(runtime, tensors).ratios
                     torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-6)
 
-    def test_non_logging_step_does_not_project_a_second_time(self):
+    def test_rollout_metrics_reuse_loss_projections(self):
         for case in ROLLOUT_CASES:
             with self.subTest(case=case.name):
                 runtime, tensors = prepared_rollout(case)
                 model = runtime.draft_model
                 sets = ROLLOUT_DEPTHS if case.kind == "eagle3" else 1
-                for detailed, projections in (
-                    (False, sets),
-                    (True, sets if case.kind == "peagle" else 2 * sets),
-                ):
+                head = runtime.target_head
+                for detailed in (False, True):
                     with (
+                        patch.object(head, "forward", wraps=head.forward) as target,
                         patch.object(model, "project", wraps=model.project) as project,
                         patch.object(model, "forward", wraps=model.forward) as forward,
                     ):
                         run(runtime, tensors, detailed=detailed)
-                    self.assertEqual(project.call_count, projections)
+                    self.assertEqual(project.call_count, sets)
+                    self.assertEqual(target.call_count, sets)
                     # the diagnostics never run the draft again
                     self.assertEqual(forward.call_count, sets)
+
+    def test_chunk_projections_and_checkpoint_replay(self):
+        # 32 units split into four chunks per depth. Only contextual LK-TV
+        # needs a separate pass for the vocabulary-eligible supervised count.
+        for token, tile, checkpoint in (
+            (None, None, False),
+            (None, None, True),
+            (None, 24, True),
+            ("lk_tv", None, False),
+            ("lk_lambda", None, True),
+        ):
+            with self.subTest(token=token, tile=tile, checkpoint=checkpoint):
+                runtime, tensors = prepared_rollout(
+                    RolloutCase("eagle3", "eagle3", token)
+                )
+                runtime.execution = replace(
+                    runtime.execution,
+                    chunk_size=8,
+                    checkpoint=checkpoint,
+                    teacher_chunk_size=tile,
+                )
+                model, head = runtime.draft_model, runtime.target_head
+                chunks = ROLLOUT_DEPTHS * (1 if token == "lk_lambda" else 4)
+                with (
+                    patch.object(model, "forward", wraps=model.forward) as forward,
+                    patch.object(model, "project", wraps=model.project) as project,
+                    patch.object(head, "forward", wraps=head.forward) as target,
+                    patch.object(
+                        teacher,
+                        "tiled_logsumexp_argmax",
+                        wraps=teacher.tiled_logsumexp_argmax,
+                    ) as tiled,
+                    warnings.catch_warnings(),
+                ):
+                    warnings.filterwarnings("ignore", "Loss chunking is disabled")
+                    result = run(runtime, tensors)
+                    projections = tiled if tile else target
+                    self.assertEqual(forward.call_count, ROLLOUT_DEPTHS)
+                    self.assertEqual(project.call_count, chunks)
+                    before = projections.call_count
+                    self.assertEqual(before, chunks * (2 if token == "lk_tv" else 1))
+                    result.loss.backward()
+                    replay = chunks if checkpoint and token != "lk_lambda" else 0
+                    self.assertEqual(project.call_count - chunks, replay)
+                    self.assertEqual(projections.call_count - before, replay)
+                    self.assertEqual((target if tile else tiled).call_count, 0)
+
+    def test_argmax_only_loss_projects_on_demand_for_acceptance(self):
+        runtime, tensors = prepared_rollout(RolloutCase("eagle3", "eagle3"))
+        model = runtime.draft_model
+
+        def argmax_only(request, group, **kwargs):
+            return GroupResult(
+                {0: request.teacher.new_zeros(())}, {"logits": request.labels}
+            )
+
+        with (
+            patch(
+                "specforge.algorithms.objectives.computation.compute_loss", argmax_only
+            ),
+            patch.object(model, "project", wraps=model.project) as project,
+        ):
+            run(runtime, tensors, detailed=False)
+            project.assert_not_called()
+            result = run(runtime, tensors)
+            self.assertEqual(project.call_count, ROLLOUT_DEPTHS)
+            self.assertGreater(ratio(result, "expected_acceptance"), 0)
+
+    def test_usp_reduces_each_set_before_normalizing_acceptance(self):
+        runtime, _ = prepared_rollout(RolloutCase("eagle3", "eagle3"))
+        group = object()
+        runtime.sequence_parallel = SequenceParallel(object(), object(), group)
+
+        # A uniform draft keeps 0.5 + 0.2 of the teacher distribution.
+        # The second shard has only prompt tokens or an out-of-vocabulary top token.
+        def evaluate(probabilities, supervised):
+            predictions = Predictions(
+                hidden=torch.zeros(2, 1, 2, requires_grad=True),
+                projection=Projection(lambda hidden: {"logits": hidden}),
+                mask=torch.full((2, 1), supervised),
+                positions=torch.zeros(2, 1, dtype=torch.long),
+                teacher=Teacher(torch.tensor(probabilities).log().expand(2, 1, 3)),
+                vocab_mask=torch.tensor([True, True, False]),
+                denominator=torch.tensor(8.0),
+                chunk_metric=expected_acceptance,
+            )
+            return evaluate_chunks(
+                predictions, TokenLoss("soft_ce"), runtime.weighting, 1
+            )
+
+        full = torch.tensor([1.4, 2.0, 2.0])
+        empty = torch.zeros(3)
+        with patch("torch.distributed.all_reduce") as reduce:
+            active = evaluate([0.6, 0.2, 0.2], True)
+            prompt = evaluate([0.6, 0.2, 0.2], False)
+            oov = evaluate([0.1, 0.1, 0.8], True)
+            self.assertFalse(active.partials["accepted"].requires_grad)
+            runtime.attention_backend = "eager"
+            depth_metrics(runtime, [active])
+            reduce.assert_not_called()
+            runtime.attention_backend = "usp"
+            for results, local in (
+                ([active, oov], [full, empty]),
+                ([prompt, active], [empty, full]),
+            ):
+                calls = []
+                remote = iter(reversed(local))
+
+                def all_reduce(values, *, group):
+                    calls.append((values.clone(), group))
+                    values.add_(next(remote))
+
+                reduce.side_effect = all_reduce
+                ratios = depth_metrics(runtime, results)
+                self.assertEqual([g for _, g in calls], [group, group])
+                torch.testing.assert_close([v for v, _ in calls], local)
+                for key in ("acceptance_rate", "expected_acceptance"):
+                    for suffix, denominator in (("_0", 8), ("_1", 8), ("", 16)):
+                        n, d = ratios[key + suffix]
+                        self.assertEqual(d.item(), denominator)
+                        self.assertAlmostEqual((n / d).item(), 0.7)
 
     def test_peagle_counts_reuse_existing_accuracy(self):
         from specforge.algorithms.objectives.protocols.peagle import depth_counts
@@ -249,6 +378,9 @@ class RolloutDiagnosticsTest(unittest.TestCase):
         )
         self.assertIn("acceptance_rate_2", result.ratios)
         self.assertIn("acc_2", result.ratios)
+        quiet = run(runtime, tensors, detailed=False)
+        self.assertNotIn("acceptance_rate", quiet.ratios)
+        torch.testing.assert_close(result.loss, quiet.loss)
 
     def test_only_the_objective_that_reports_them_measures_in_evaluation(self):
         from specforge.algorithms.objectives import objective_registrations

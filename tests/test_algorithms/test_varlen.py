@@ -25,6 +25,7 @@ from specforge.algorithms.objectives import (
     registry,
 )
 from specforge.algorithms.objectives.protocols.dflash import DFlashObjective
+from specforge.algorithms.objectives.protocols.eagle3 import depth_acceptance
 from specforge.algorithms.objectives.registry import protocol_registrations
 from specforge.algorithms.objectives.varlen import packed_row
 from specforge.application.composition import resolve_run
@@ -825,6 +826,65 @@ class Eagle3VarlenTest(unittest.TestCase):
         for backend, model_backend, rollout in self.backends():
             with self.subTest(backend=backend, model=model_backend, rollout=rollout):
                 self.assert_equivalent(backend, model_backend, rollout, samples)
+
+    def test_acceptance_weights_each_packed_sample_by_its_own_length(self):
+        config = eagle_config()
+        samples = make_samples(config, lengths=(3, 7))
+        samples[0]["loss_mask"][:] = torch.tensor([0, 1, 0])
+        samples[1]["loss_mask"][:] = torch.tensor([0, 1, 1, 1, 1, 0, 1])
+        runtime = make_runtime(config, "eager", options={"ttt_length": 3})
+        # Make all teacher top tokens eligible, including the short sample's
+        # only supervised position. Its later depths still contribute length 3.
+        for sample in samples:
+            sample["target_last_hidden_states"].zero_()
+
+        objective = runtime.objective
+
+        def deferred(model, batch, **context):
+            prepared = objective(
+                model, batch, collect_detailed_metrics=False, **context
+            )
+            builds = []
+            return replace(
+                prepared,
+                predictions=objective.rollout(model, batch, builds, packed_row(batch)),
+                diagnostics=lambda: depth_acceptance(model, builds, len(samples)),
+            )
+
+        expected = run_reference(runtime, samples)
+        rng = torch.get_rng_state()
+        self.assertEqual(expected[2]["acceptance_rate_2"][1].item(), 10)
+        for chunk, trim, tile in (
+            (0, False, None),
+            (7, False, None),
+            (3, False, None),
+            (1, False, None),
+            (2, True, None),
+            (3, True, 8),
+        ):
+            for checkpoint in (False, True):
+                with self.subTest(
+                    chunk=chunk, trim=trim, tile=tile, checkpoint=checkpoint
+                ):
+                    runtime.execution = replace(
+                        runtime.execution,
+                        chunk_size=chunk,
+                        checkpoint=checkpoint,
+                        trim=trim,
+                        teacher_chunk_size=tile,
+                    )
+                    runtime.zero_grad(set_to_none=True)
+                    actual = run_packed(runtime, samples)
+                    torch.testing.assert_close(torch.get_rng_state(), rng)
+                    assert_matches(self, actual, expected)
+                    torch.testing.assert_close(
+                        actual[2], expected[2], rtol=2e-4, atol=2e-5
+                    )
+                    runtime.zero_grad(set_to_none=True)
+                    with patch.object(runtime, "objective", deferred):
+                        previous = run_packed(runtime, samples)
+                    torch.testing.assert_close(torch.get_rng_state(), rng)
+                    torch.testing.assert_close(actual, previous, rtol=2e-4, atol=2e-5)
 
     def test_matches_with_contextual_losses_dpace_and_chunking(self):
         samples = make_samples(eagle_config())
