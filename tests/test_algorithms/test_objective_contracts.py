@@ -322,6 +322,25 @@ class ObjectiveContractTest(unittest.TestCase):
                 {**batch, "lengths": torch.tensor([4, 5])}, step=0, total_steps=None
             )
 
+    def test_eagle_acceptance_counts_out_of_vocabulary_teacher_tokens(self):
+        config = eagle_config()
+        model = build_draft_model(config)
+        install_mapping(model)
+        with torch.no_grad():
+            model.lm_head.weight.zero_()  # uniform over the draft vocabulary
+        batch = training_batch(config)
+        # Supervised targets 2..7: a uniform teacher on 2..4 keeps half its
+        # mass in the even-ID draft vocabulary and accepts with probability
+        # 1/2; 5..7 put all but ~1e-11 of it on token 1, outside it.
+        batch["target_logits"] = torch.zeros(1, 9, config.vocab_size)
+        batch["target_logits"][0, 5:, 1] = 30
+        runtime = build_objective_model(model, options={"ttt_length": 1})
+        result = runtime(batch, step=0, total_steps=None)
+        accepted, tokens = result.ratios["acceptance_rate_0"]
+        torch.testing.assert_close(accepted / tokens, torch.tensor(0.25))
+        # the loss still skips the three out-of-vocabulary positions
+        self.assertEqual(result.ratios["acc_0"][1].item(), 6)
+
     def test_option_bounds(self):
         for config, options in (
             (peagle_config(), {"down_sample_ratio": 0}),
