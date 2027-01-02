@@ -95,19 +95,25 @@ def prepare_supervision(predictions, loss, weighting, execution, *, teacher_mass
             )
         else:
             teacher = predictions.teacher.logits()
-            teacher_ids = teacher.argmax(-1)
+            if (
+                predictions.vocab_mask is not None
+                or predictions.draft_to_target is not None
+            ):
+                teacher_ids = teacher.argmax(-1)
             if predictions.vocab_mask is not None:
                 columns = predictions.vocab_columns
                 if columns is None:
                     columns = predictions.vocab_mask.nonzero().flatten()
-                # A callback may request a formula that reads the mass.
+                # Callbacks can request undeclared formulas. For declared terms,
+                # a chain may override the denominator after supervision is built.
                 if (
                     teacher_mass
                     or predictions.compute is not None
                     or any(
                         "teacher_mass"
-                        in selected.context_statistics(fixed_denominator=True)
+                        in selected.context_statistics(fixed_denominator=fixed)
                         for selected in losses
+                        for fixed in (True, False)
                     )
                 ):
                     mass = teacher.float().softmax(-1).index_select(-1, columns).sum(-1)
@@ -266,6 +272,10 @@ def evaluate_predictions(
     prediction = predicted.get("logits")
     if prediction is None:
         prediction = outputs()["logits"].argmax(-1)
+    if p.compute is None and p.token_id_ratios is not None:
+        ratios.update(
+            p.token_id_ratios(p, prediction, projected.labels, inputs[0].mask)
+        )
     metric_weights, target = projected.mask.float(), projected.labels
     if p.draft_to_target is not None:
         prediction = prediction + p.draft_to_target[prediction]

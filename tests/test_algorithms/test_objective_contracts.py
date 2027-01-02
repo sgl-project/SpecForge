@@ -400,6 +400,40 @@ class ObjectiveContractTest(unittest.TestCase):
         torch.testing.assert_close(result.loss, ce[:, [0, 1, 3, 4]].mean())
         self.assertEqual(result.denominator.item(), 1)
 
+    def test_peagle_only_projects_teacher_once_per_chunk(self):
+        from specforge.algorithms.objectives.execution import (
+            evaluate_chunks,
+            prepare_supervision,
+        )
+        from specforge.algorithms.objectives.execution_options import LossExecution
+
+        config, runtime = build_runtime("PEagleDraftModel", options={"num_depths": 1})
+        batch = training_batch(config)
+        (predictions,) = runtime.objective(runtime, batch).predictions
+        execution = LossExecution(checkpoint=False, trim=False)
+        weighting = PositionWeighting()
+        predictions = replace(predictions, plan=LossPlan())
+        soft_ce = TokenLoss("soft_ce")
+        teacher_tv = TokenLoss("lk_tv", {"target": "teacher"})
+        fixed = replace(predictions, denominator=torch.tensor(4.0))
+        opaque = replace(predictions, compute=lambda calc: calc.run())
+        for p, loss, needs_mass, passes in (
+            (predictions, soft_ce, False, 1),
+            (predictions, teacher_tv, True, 1),
+            (fixed, teacher_tv, True, 2),
+            (opaque, soft_ce, True, 2),
+        ):
+            with self.subTest(loss=loss.kind, custom=p is opaque, fixed=p is fixed):
+                supervision = prepare_supervision(p, loss, weighting, execution)
+                self.assertEqual(supervision.teacher_mass is not None, needs_mass)
+                rows = []
+                with runtime.target_head.register_forward_hook(
+                    lambda _, args, out: rows.append(out.shape[0])
+                ):
+                    evaluate_chunks(p, loss, weighting, 1, execution=execution)
+                self.assertGreater(p.hidden.shape[0], 1)
+                self.assertEqual(sum(rows), passes * p.hidden.shape[0])
+
     def test_peagle_accuracy_counts_out_of_vocabulary_teacher_tokens(self):
         config = peagle_config()
         model = build_draft_model(config)
