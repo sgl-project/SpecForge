@@ -1,6 +1,7 @@
 """Aligned Domino heads retain GRU numerics, gradients and HF loading."""
 
 import unittest
+from itertools import product
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -8,6 +9,7 @@ import torch
 
 from specforge.config.draft.architecture.domino import GRUHeadSpec
 from specforge.modeling.draft.heads import DominoGRUHead
+from specforge.modeling.draft.heads.domino_gru import _run_gru
 from specforge.modeling.draft.pretrained import DraftPreTrainedModel
 from tests.test_modeling.test_draft_pretrained import model_config
 
@@ -237,8 +239,6 @@ class ManualLoopGRUTest(unittest.TestCase):
     def _assert_matches_nn_gru(self, input_size, hidden_size, seq_len, batch, bias):
         import copy
 
-        from specforge.modeling.draft.heads.domino_gru import _run_gru
-
         gru = torch.nn.GRU(
             input_size, hidden_size, num_layers=1, bias=bias, batch_first=True
         ).to(torch.bfloat16)
@@ -269,8 +269,6 @@ class ManualLoopGRUTest(unittest.TestCase):
     def test_manual_loop_matches_nn_gru_in_fp16(self):
         import copy
 
-        from specforge.modeling.draft.heads.domino_gru import _run_gru
-
         gru = torch.nn.GRU(16, 32, num_layers=1, bias=True, batch_first=True).to(
             torch.float16
         )
@@ -283,34 +281,81 @@ class ManualLoopGRUTest(unittest.TestCase):
     def test_manual_loop_matches_nn_gru_gradients(self):
         import copy
 
-        from specforge.modeling.draft.heads.domino_gru import _run_gru
-
-        for dtype in (torch.bfloat16, torch.float16):
-            for bias in (False, True):
-                with self.subTest(dtype=dtype, bias=bias):
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            for bias, autocast in product((False, True), repeat=2):
+                with self.subTest(dtype=dtype, bias=bias, autocast=autocast):
                     gru = torch.nn.GRU(16, 32, bias=bias, batch_first=True).to(dtype)
                     reference = copy.deepcopy(gru).float()
                     inputs = torch.randn(4, 8, 16, dtype=dtype, requires_grad=True)
                     ref_inputs = inputs.detach().float().requires_grad_()
 
-                    actual = _run_gru(gru, inputs, device_type="npu")
+                    with (
+                        torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast),
+                        patch.object(gru, "forward", wraps=gru.forward) as forward,
+                    ):
+                        actual = _run_gru(gru, inputs, device_type="npu")
+                    forward.assert_not_called()
                     expected = reference(ref_inputs)[0]
+                    self.assertEqual(actual.dtype, inputs.dtype)
+                    torch.testing.assert_close(actual, expected.to(dtype))
+
                     upstream = torch.randn_like(actual)
                     actual.backward(upstream)
                     expected.backward(upstream.float())
 
+                    tol = {} if dtype == torch.float32 else dict(rtol=1e-2, atol=1e-4)
                     torch.testing.assert_close(
-                        inputs.grad, ref_inputs.grad.to(dtype), rtol=1e-2, atol=1e-4
+                        inputs.grad, ref_inputs.grad.to(dtype), **tol
                     )
                     ref_params = dict(reference.named_parameters())
                     for name, param in gru.named_parameters():
                         torch.testing.assert_close(
                             param.grad,
                             ref_params[name].grad.to(dtype),
-                            rtol=1e-2,
-                            atol=1e-4,
                             msg=lambda msg: f"{name}: {msg}",
+                            **tol,
                         )
+
+    def test_manual_loop_keeps_projections_in_fp32_under_autocast(self):
+        linear = torch.nn.functional.linear
+
+        def check_linear(x, weight, bias=None):
+            result = linear(x, weight, bias)
+            self.assertEqual(x.dtype, torch.float32)
+            self.assertEqual(result.dtype, torch.float32)
+            return result
+
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                gru = torch.nn.GRU(4, 3, batch_first=True, dtype=dtype)
+                inputs = torch.randn(2, 5, 4, dtype=dtype)
+                with (
+                    torch.autocast("cpu", dtype=torch.bfloat16),
+                    patch(
+                        "torch.nn.functional.linear", side_effect=check_linear
+                    ) as project,
+                ):
+                    output = _run_gru(gru, inputs, device_type="npu")
+                # One input projection and one recurrent projection per step.
+                self.assertEqual(project.call_count, inputs.size(1) + 1)
+                self.assertEqual(output.dtype, dtype)
+
+    def test_manual_loop_on_meta(self):
+        gru = torch.nn.GRU(4, 3, batch_first=True, device="meta")
+        inputs = torch.empty(2, 5, 4, device="meta", dtype=torch.bfloat16)
+        output = _run_gru(gru, inputs, device_type="npu")
+        self.assertTrue(output.is_meta)
+        self.assertEqual(output.shape, (2, 5, 3))
+        self.assertEqual(output.dtype, inputs.dtype)
+
+    def test_cpu_uses_native_gru(self):
+        gru = torch.nn.GRU(4, 3, batch_first=True)
+        inputs = torch.randn(2, 5, 4)
+        expected = gru(inputs)[0]
+        with patch.object(gru, "forward", wraps=gru.forward) as forward:
+            actual = _run_gru(gru, inputs, device_type="cpu")
+        forward.assert_called_once_with(inputs)
+        torch.testing.assert_close(actual, expected)
 
 
 if __name__ == "__main__":
