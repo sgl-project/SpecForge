@@ -23,7 +23,7 @@ def read_artifact_metadata(config):
         raise ValueError(
             "native artifacts are target checkpoints; load the canonical draft checkpoint"
         )
-    if metadata.get("format") == "sglang":
+    if metadata.get("format") in ("sglang", "sglang_omni"):
         raise ValueError(
             "SGLang artifacts are serving-only; load the canonical checkpoint"
         )
