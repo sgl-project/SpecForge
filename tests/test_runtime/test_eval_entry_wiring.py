@@ -1,6 +1,7 @@
 # coding=utf-8
 """CPU wiring gates for configured eval on the one ``specforge train`` path."""
 
+import os
 import types
 import unittest
 from unittest import mock
@@ -152,8 +153,10 @@ class TestEvalLaunch(unittest.TestCase):
                 dataloader_num_workers=3,
             )
 
-        first_wrapper = factory()
-        second_wrapper = factory()
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CLONE_ON_FETCH", None)
+            first_wrapper = factory()
+            second_wrapper = factory()
         first = first_wrapper.loader
         second = second_wrapper.loader
         self.assertIsNot(first, second)
@@ -162,6 +165,7 @@ class TestEvalLaunch(unittest.TestCase):
         self.assertEqual(first._refs, refs)
         self.assertIs(first.collate_fn, collate)
         self.assertIs(first.per_sample_transform, transform)
+        self.assertFalse(first.clone_on_fetch)
         self.assertFalse(first.drop_last)
         self.assertEqual(first.num_workers, 3)
         self.assertEqual(
@@ -318,6 +322,7 @@ class TestEvalLaunch(unittest.TestCase):
         self.assertTrue(
             callable(assemble.call_args.kwargs["ref_source"]["refs_for_epoch"])
         )
+        self.assertFalse(assemble.call_args.kwargs["ref_source"]["clone_on_fetch"])
         self.assertEqual(
             assemble.call_args.kwargs["checkpoint_extra"]["sampler_seed"], 31
         )
