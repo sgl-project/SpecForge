@@ -265,6 +265,37 @@ class TestBestApi(unittest.TestCase):
 
 
 class TestReadResumeState(unittest.TestCase):
+    def test_resume_pins_latest_before_loading_rank_state(self):
+        from specforge.training.checkpoint import STATE_FILE
+
+        for suffix in ("", STATE_FILE):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as out:
+                mgr = _mgr(out)
+
+                def publish(step):
+                    mgr.save(
+                        _state(step),
+                        step,
+                        rank_state={"optimizer": {"step": step}, "rng": {"seed": step}},
+                    )
+
+                publish(1)
+                load = torch.load
+
+                def load_then_publish(path, **kwargs):
+                    state = load(path, **kwargs)
+                    if os.path.basename(path) == STATE_FILE:
+                        publish(2)
+                    return state
+
+                target = os.path.join(out, "run-latest", suffix)
+                with mock.patch.object(torch, "load", load_then_publish):
+                    state = mgr.read_resume_state(target)
+                self.assertEqual(mgr.load()["global_step"], 2)
+                self.assertEqual(state["global_step"], 1)
+                self.assertEqual(state["backend"]["optimizer"]["step"], 1)
+                self.assertEqual(state["backend"]["rng"]["seed"], 1)
+
     def test_replicated_optimizer_is_restored_from_shared_state(self):
         from specforge.training.checkpoint import CheckpointManager
 
@@ -584,7 +615,43 @@ def _dist_worker(rank, world, port, out_dir, results_dir):
     dist.destroy_process_group()
 
 
+def _dist_best_failure_worker(rank, out):
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{out}/init",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mgr = _mgr(out)
+        mgr.save(_state(1), 1)
+        mgr.update_best(1, {METRIC: 1.0})
+        mgr.save(_state(2), 2)
+        if rank == 0:
+            os.mkdir(mgr._best_meta_path + ".tmp")
+        try:
+            mgr.update_best(2, {METRIC: 2.0})
+        except RuntimeError as exc:
+            assert "rank 0" in str(exc) and "IsADirectoryError" in str(exc)
+        else:
+            raise AssertionError(f"rank {rank} missed the best metadata failure")
+        assert mgr.best_step == 1
+        assert mgr.best_score == 1.0
+        assert mgr.is_better({METRIC: 2.0})
+    finally:
+        dist.destroy_process_group()
+
+
 class TestDistributedSaveAndResume(unittest.TestCase):
+    def test_best_metadata_failure_reaches_both_ranks(self):
+        import torch.multiprocessing as mp
+
+        with tempfile.TemporaryDirectory() as out:
+            mp.spawn(_dist_best_failure_worker, args=(out,), nprocs=2)
+
     def test_two_rank_save_and_per_rank_resume(self):
         import torch.multiprocessing as mp
 
