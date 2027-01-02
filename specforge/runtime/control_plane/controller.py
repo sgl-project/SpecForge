@@ -142,9 +142,9 @@ class DataFlowController:
         with self._lock:
             for task_id in task_ids:
                 owner = self._prompt_leased.get(task_id)
-                if owner is not None and owner != worker_id:
+                if owner != worker_id:
                     continue
-                self._prompt_leased.pop(task_id, None)
+                del self._prompt_leased[task_id]
                 task = self._prompts.get(task_id)
                 if task is None:
                     continue
@@ -201,9 +201,14 @@ class DataFlowController:
         with self._lock:
             for ref in fresh:
                 if ref.source_task_id is not None:
-                    self._prompt_leased.pop(ref.source_task_id, None)
+                    owner = self._prompt_leased.pop(ref.source_task_id, None)
                     task = self._prompts.pop(ref.source_task_id, None)
                     if task is not None:
+                        if owner is None:
+                            try:
+                                self._prompt_pending.remove(ref.source_task_id)
+                            except ValueError:
+                                pass
                         self._prompts_completed += 1
                         if _is_media_payload(task.payload):
                             self._media_prompts_completed += 1
