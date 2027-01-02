@@ -8,13 +8,14 @@ import inspect
 import json
 import os
 import shutil
-import socket
 import tempfile
 import unittest
 from datetime import timedelta
 from unittest import mock
 
 import torch
+
+from tests.rendezvous import spawn_ranks
 
 METRIC = "eval/simulated_acc_len"
 LOGGER = "specforge.training.checkpoint"
@@ -32,12 +33,6 @@ def _state(step, **extra):
 
 def _steps(mgr):
     return sorted(step for step, _ in mgr._all_checkpoints())
-
-
-def _free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class TestLayoutAndAtomicity(unittest.TestCase):
@@ -586,15 +581,11 @@ def _dist_worker(rank, world, port, out_dir, results_dir):
 
 class TestDistributedSaveAndResume(unittest.TestCase):
     def test_two_rank_save_and_per_rank_resume(self):
-        import torch.multiprocessing as mp
-
         from specforge.training.checkpoint import STATE_FILE
 
         out = tempfile.mkdtemp(prefix="ckpt_dist_")
         results = tempfile.mkdtemp(prefix="ckpt_dist_res_")
-        mp.spawn(
-            _dist_worker, args=(2, _free_port(), out, results), nprocs=2, join=True
-        )
+        spawn_ranks(_dist_worker, 2, out, results)
 
         loaded = []
         for r in range(2):
@@ -613,8 +604,6 @@ class TestDistributedSaveAndResume(unittest.TestCase):
             self.assertEqual(res["best_step"], 3)
 
     def test_two_rank_resume_fails_symmetrically_when_one_rank_shard_missing(self):
-        import torch.multiprocessing as mp
-
         out = tempfile.mkdtemp(prefix="ckpt_dist_missing_")
         ckpt = _mgr(out, "dist").save(
             {"global_step": 3, "world_size": 2, "run_id": "dist", "strategy": "eagle3"},
@@ -622,12 +611,7 @@ class TestDistributedSaveAndResume(unittest.TestCase):
             rank_state={"optimizer": {"rank": 0}, "rng": {}},
         )
         results = tempfile.mkdtemp(prefix="ckpt_dist_missing_res_")
-        mp.spawn(
-            _dist_missing_shard_worker,
-            args=(2, _free_port(), ckpt, results),
-            nprocs=2,
-            join=True,
-        )
+        spawn_ranks(_dist_missing_shard_worker, 2, ckpt, results)
         for rank in range(2):
             with open(os.path.join(results, f"rank{rank}.json")) as fh:
                 outcome = json.load(fh)

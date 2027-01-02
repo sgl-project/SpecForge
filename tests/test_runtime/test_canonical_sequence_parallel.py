@@ -657,11 +657,10 @@ class SequenceParallelTest(unittest.TestCase):
     def test_online_usp_2rank_consumer_fit_matches_1rank_reference(self):
         import json
 
-        import torch.multiprocessing as mp
         from safetensors.torch import save_file
         from transformers import Qwen3Config
 
-        from tests.utils import get_available_port
+        from tests.rendezvous import spawn_ranks
 
         with TemporaryDirectory() as temp:
             work = Path(temp)
@@ -684,18 +683,8 @@ class SequenceParallelTest(unittest.TestCase):
                 target / "model.safetensors",
             )
 
-            mp.spawn(
-                _online_usp_consumer_worker,
-                nprocs=1,
-                args=(1, get_available_port(), str(work), 1, 2, "ref1"),
-                join=True,
-            )
-            mp.spawn(
-                _online_usp_consumer_worker,
-                nprocs=2,
-                args=(2, get_available_port(), str(work), 2, 1, "usp2"),
-                join=True,
-            )
+            spawn_ranks(_online_usp_consumer_worker, 1, str(work), 1, 2, "ref1")
+            spawn_ranks(_online_usp_consumer_worker, 2, str(work), 2, 1, "usp2")
 
             ref_metrics = json.loads((work / "ref1_metrics.json").read_text())
             usp_metrics = json.loads((work / "usp2_metrics.json").read_text())

@@ -7,16 +7,15 @@ accuracy is weighted by its own denominator, and zero batches globally returns
 
 import json
 import os
-import socket
 import tempfile
 import unittest
-from contextlib import closing
 from datetime import timedelta
 
 import torch
 
 from specforge.algorithms.objectives.base import ObjectiveResult
 from specforge.runtime.contracts import TrainBatch
+from tests.rendezvous import spawn_ranks
 from tests.test_runtime._fixtures import FakeProgram, fake_spec
 
 
@@ -437,13 +436,6 @@ class TestEvaluatorAggregation(unittest.TestCase):
         )
 
 
-def _free_port():
-    # A fixed rendezvous port collides with parallel suite runs.
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def _dp_worker(rank, world_size, port, results_dir):
     import torch.distributed as dist
 
@@ -548,10 +540,8 @@ def _dp_worker(rank, world_size, port, results_dir):
 
 class TestEvaluatorDataParallel(unittest.TestCase):
     def test_dp_reduction_and_ragged_shards(self):
-        import torch.multiprocessing as mp
-
         results_dir = tempfile.mkdtemp(prefix="eval_dp_")
-        mp.spawn(_dp_worker, args=(2, _free_port(), results_dir), nprocs=2, join=True)
+        spawn_ranks(_dp_worker, 2, results_dir)
 
         results = []
         for r in range(2):

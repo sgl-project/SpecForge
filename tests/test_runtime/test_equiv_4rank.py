@@ -180,9 +180,7 @@ def _worker(rank: int, world_size: int, port: int, workdir: str) -> None:
 )
 class TestEquiv4Rank(unittest.TestCase):
     def test_dp2_sp2_trainer_loss_matches_full_sequence_reference(self):
-        import torch.multiprocessing as mp
-
-        from tests.utils import get_available_port
+        from tests.rendezvous import spawn_ranks
 
         with tempfile.TemporaryDirectory(prefix="equiv_4rank_") as work:
             fx.write_draft_config(os.path.join(work, "draft.json"))
@@ -191,12 +189,7 @@ class TestEquiv4Rank(unittest.TestCase):
             fx.write_offline_files(os.path.join(work, "features"), n=4, seq=64, seed=23)
             os.makedirs(os.path.join(work, "results"))
 
-            mp.spawn(
-                _worker,
-                nprocs=WORLD_SIZE,
-                args=(WORLD_SIZE, get_available_port(), work),
-                join=True,
-            )
+            spawn_ranks(_worker, WORLD_SIZE, work)
 
             for rank in range(WORLD_SIZE):
                 with open(os.path.join(work, "results", f"rank{rank}.json")) as src:

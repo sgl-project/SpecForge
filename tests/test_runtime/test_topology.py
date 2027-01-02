@@ -5,7 +5,6 @@ import dataclasses
 import json
 import multiprocessing
 import os
-import socket
 import tempfile
 import time
 import traceback
@@ -14,6 +13,7 @@ import unittest
 import torch.distributed as dist
 
 from specforge.distributed import Topology
+from tests.rendezvous import rendezvous_port
 
 WORLD_SIZE = 2
 
@@ -205,10 +205,10 @@ def _failed_init_worker(port, results_dir):
 )
 class InitDistributedTest(unittest.TestCase):
     def test_a_failed_init_leaves_no_default_group(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        with tempfile.TemporaryDirectory(prefix="topology_failed_") as results_dir:
+        with (
+            rendezvous_port() as port,
+            tempfile.TemporaryDirectory(prefix="topology_failed_") as results_dir,
+        ):
             process = multiprocessing.get_context("spawn").Process(
                 target=_failed_init_worker, args=(port, results_dir)
             )
@@ -225,10 +225,10 @@ class InitDistributedTest(unittest.TestCase):
         self.assertEqual(result["retried_world_size"], 1)
 
     def test_two_gloo_ranks_read_what_torch_distributed_reports(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        with tempfile.TemporaryDirectory(prefix="topology_init_") as results_dir:
+        with (
+            rendezvous_port() as port,
+            tempfile.TemporaryDirectory(prefix="topology_init_") as results_dir,
+        ):
             context = multiprocessing.get_context("spawn")
             processes = [
                 context.Process(target=_init_worker, args=(rank, port, results_dir))
