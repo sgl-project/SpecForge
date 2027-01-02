@@ -134,6 +134,22 @@ def _take(items: List[TrainBatch]) -> Iterator[TrainBatch]:
         yield items.pop()
 
 
+def _active_accelerator_device() -> Optional[tuple[Any, int]]:
+    """Return ``(device_module, current_device)`` for an initialized accelerator."""
+    for device_type in ("cuda", "npu", "xpu", "musa"):
+        module = getattr(torch, device_type, None)
+        if module is None:
+            continue
+        is_available = getattr(module, "is_available", None)
+        is_initialized = getattr(module, "is_initialized", None)
+        if not callable(is_available) or not is_available():
+            continue
+        if callable(is_initialized) and not is_initialized():
+            continue
+        return module, module.current_device()
+    return None
+
+
 class _AsyncAckRunner:
     """Run optimizer-boundary durable acks on ONE background thread, in order.
 
@@ -152,20 +168,16 @@ class _AsyncAckRunner:
         self._closed = False
         self._error: Optional[BaseException] = None
         self._exec_s = 0.0
-        # CUDA's current device is per thread; pin the ack thread to the
+        # Accelerator current device is per thread; pin the ack thread to the
         # trainer's so nothing it touches lands on device 0 by default.
-        self._device = (
-            torch.cuda.current_device()
-            if torch.cuda.is_available() and torch.cuda.is_initialized()
-            else None
-        )
+        self._accelerator = _active_accelerator_device()
         self._thread = threading.Thread(
             target=self._run, name="specforge-durable-ack", daemon=True
         )
         self._thread.start()
 
     def _run(self) -> None:
-        device = self._device
+        accelerator = self._accelerator
         while True:
             with self._cv:
                 while self._job is None and not self._closed:
@@ -177,9 +189,10 @@ class _AsyncAckRunner:
             error = None
             try:
                 # Bind once, inside the same failure path as the first ack.
-                if device is not None:
-                    torch.cuda.set_device(device)
-                    device = None
+                if accelerator is not None:
+                    device_module, device_index = accelerator
+                    device_module.set_device(device_index)
+                    accelerator = None
                 self._ack_fn(sample_ids, step)
             except BaseException as exc:
                 exc.add_note(
