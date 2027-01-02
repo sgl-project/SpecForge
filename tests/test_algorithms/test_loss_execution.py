@@ -86,6 +86,122 @@ class LossExecutionTest(unittest.TestCase):
                                 actual, expected, rtol=5e-4, atol=3e-5
                             )
 
+    def test_chunked_eligibility_only_needs_the_teacher_argmax(self):
+        head = nn.Linear(2, 5, bias=False)
+        with torch.no_grad():
+            # Tokens 0 and 4 tie across tiles. Only the earlier one is eligible.
+            head.weight.copy_(torch.tensor([[2, 0], [0, 2], [1, 0], [0, 1], [2, 1]]))
+        # The last two positions have later winners, one with all scores negative.
+        target = torch.tensor(
+            [[[1.0, 0.0]], [[0.0, 1.0]], [[1.0, 1.0]], [[-1.0, -1.0]]]
+        )
+        hidden = target.clone().requires_grad_()
+        columns = torch.tensor([0, 1])
+        predictions = Predictions(
+            hidden=hidden,
+            projection=Projection(lambda h: {"logits": h}),
+            teacher=Teacher(target, head),
+            labels=head(target).argmax(-1),
+            mask=torch.ones(4, 1),
+            denominator=torch.tensor(4.0),
+            positions=torch.zeros(4, 1, dtype=torch.long),
+            vocab_mask=torch.tensor([True, True, False, False, False]),
+            draft_to_target=columns,
+            requires=frozenset({"teacher_logits"}),
+        )
+
+        def run(tile, checkpoint=False):
+            result = execute_batch(
+                PredictionBatch((predictions,)),
+                TokenLoss(kind="lk_tv", options={"target": "teacher"}),
+                PositionWeighting(),
+                training=True,
+                execution=LossExecution(
+                    chunk_size=2,
+                    teacher_chunk_size=tile,
+                    checkpoint=checkpoint,
+                    fused=False,
+                ),
+            )
+            return result.loss, torch.autograd.grad(result.loss, hidden)[0]
+
+        expected = run(None)
+        from specforge.algorithms.objectives import teacher
+
+        for checkpoint, calls in ((False, 2), (True, 4)):
+            with self.subTest(checkpoint=checkpoint):
+                with patch.object(
+                    teacher,
+                    "tiled_logsumexp_argmax",
+                    wraps=teacher.tiled_logsumexp_argmax,
+                ) as normalizer:
+                    actual = run(2, checkpoint=checkpoint)
+                # Two loss chunks, recomputed only when checkpointing.
+                self.assertEqual(normalizer.call_count, calls)
+                torch.testing.assert_close(actual, expected)
+        ids = predictions.teacher.compact_argmax(predictions.vocab_mask, 2)
+        self.assertEqual(ids.flatten().tolist(), [0, 1, 4, 2])
+
+    def test_mixed_dtype_eligibility_uses_tiled_argmax_under_autocast(self):
+        from specforge.algorithms.objectives import teacher as ops
+
+        head = nn.Linear(2, 4, bias=False, dtype=torch.bfloat16)
+        with torch.no_grad():
+            head.weight.copy_(torch.tensor([[1, 0], [2, 0], [0, 2], [0, 1]]))
+        teacher = Teacher(torch.eye(2), head)
+        mask = torch.tensor([False, True, False, True])
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            _, expected, _ = teacher.compact(mask, 2)
+            with (
+                patch.object(Teacher, "compact") as compact,
+                patch.object(ops, "tiled_argmax", wraps=ops.tiled_argmax) as tiled,
+            ):
+                actual = teacher.compact_argmax(mask, 2)
+        compact.assert_not_called()
+        tiled.assert_called_once()
+        torch.testing.assert_close(actual, expected)
+        self.assertEqual(actual.tolist(), [1, 2])
+
+    def test_compact_argmax_accepts_bound_heads(self):
+        from specforge.config.draft.logits import NoLogitTransformSpec
+        from specforge.modeling.draft.bindings import BoundLMHead
+
+        mask = torch.tensor([False, True, False, True])
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                head = BoundLMHead(
+                    NoLogitTransformSpec(), vocab_size=4, hidden_size=2, dtype=dtype
+                )
+                head.load_target_weight(
+                    torch.tensor([[1.0, 0.0], [0.0, 2.0], [1.0, 2.0], [-1.0, -1.0]])
+                )
+                teacher = Teacher(torch.eye(2, dtype=dtype), head)
+                _, expected, _ = teacher.compact(mask, 2)
+                torch.testing.assert_close(teacher.compact_argmax(mask, 2), expected)
+
+        with self.assertRaisesRegex(ValueError, "vocabulary mask"):
+            teacher.compact_argmax(mask[:-1], 2)
+        with self.assertRaisesRegex(ValueError, "linear teacher"):
+            Teacher(teacher.values).compact_argmax(mask, 2)
+        with self.assertRaisesRegex(ValueError, "linear teacher"):
+            Teacher(teacher.values, nn.Linear(2, 4)).compact_argmax(mask, 2)
+
+    def test_tiled_argmax_matches_compact_teacher(self):
+        head = nn.Linear(1, 4, bias=False, dtype=torch.float64)
+        mask = torch.tensor([True, False, True, False])
+        teacher = Teacher(torch.tensor([[1.0], [-1.0]], dtype=torch.float64), head)
+        with torch.no_grad():
+            head.weight.copy_(
+                torch.tensor([[2.0], [1.0], [2.0 + 1e-10], [0.5]], dtype=torch.float64)
+            )
+        for tile in (2, 4):
+            with self.subTest(tile=tile):
+                _, expected, _ = teacher.compact(mask, tile)
+                self.assertEqual(expected.tolist(), [0, 3])
+                torch.testing.assert_close(teacher.compact_argmax(mask, tile), expected)
+        with self.assertRaisesRegex(ValueError, "chunk_size"):
+            teacher.compact_argmax(mask, 0)
+
     def test_compact_teacher_and_trim_do_not_project_full_vocabulary(self):
         for architecture in ("Eagle3DraftModel", "PEagleDraftModel"):
             config, runtime = build_runtime(architecture)
