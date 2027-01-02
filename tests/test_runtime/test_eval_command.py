@@ -19,7 +19,11 @@ from specforge.cli import main
 from specforge.config import load_config
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.hf_config import SpecForgeDraftConfig
-from specforge.training.evaluation import evaluation_config
+from specforge.training.evaluation import (
+    evaluation_config,
+    load_evaluation_config,
+    resolve_evaluation_run,
+)
 from tests.test_modeling.test_canonical_domino import model_config as domino_config
 from tests.test_modeling.test_canonical_eagle3 import model_config as eagle_config
 from tests.test_runtime.test_canonical_end_to_end import (
@@ -406,6 +410,19 @@ class EvalCommandTest(unittest.TestCase):
                 str(root / "held")
             ]
             self.assertEqual([inherited], expected)
+
+            held = [str(root / "held")]
+            for overrides, mode, seed in (
+                (["training.anchor_sampling=host"], "host", 77),
+                (["training.anchor_sampling=host", "training.seed=0"], "host", 0),
+                (["training.seed=0"], "host", 0),
+                (["training.anchor_sampling=device"], "device", 42),
+            ):
+                with self.subTest(overrides=overrides):
+                    cfg = load_evaluation_config(str(bare), str(ckpt), held, overrides)
+                    training = resolve_evaluation_run(cfg, held).config.training
+                    self.assertEqual(training.anchor_sampling, mode)
+                    self.assertEqual(training.seed, seed)
 
             # Explicit CLI overrides still take precedence over recorded checkpoint settings.
             status, stdout, stderr = run_cli(
