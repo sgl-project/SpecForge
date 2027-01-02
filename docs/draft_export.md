@@ -151,7 +151,7 @@ SPECFORGE_SGLANG_EXPORT_TESTS=1 TORCHDYNAMO_DISABLE=1 \
 
 ## SGLang-Omni
 
-[SGLang-Omni](https://github.com/sgl-project/sglang-omni) loads drafts in the `speculators` layout, not in the one above:
+[SGLang-Omni](https://github.com/sgl-project/sglang-omni) speech pipelines load DFlash and DFlash2 drafts in the `speculators` layout, not in the one above:
 
 ```bash
 specforge export --converter sglang_omni --checkpoint CHECKPOINT_PATH \
@@ -167,7 +167,7 @@ sgl-omni serve --model-path Qwen/Qwen3-ASR-1.7B \
 | DFlash | The draft, the target's output head read from `--target-model`, and an identity vocabulary mapping. SGLang-Omni gives a DFlash draft its own head. |
 | DFlash2 | The draft only. SGLang-Omni applies the served model's head, and `--target-model` is optional. |
 
-Other architectures are rejected. So are settings that SGLang-Omni would ignore: convolutions, MLA or a narrower width in a DFlash draft, and a DFlash2 `output_multiplier` or `final_logit_softcapping`.
+This converter supports `DFlashDraftModel` and `DFlash2DraftModel`; other architectures are rejected. So are settings that SGLang-Omni would ignore: convolutions, MLA or a narrower width in a DFlash draft, and a DFlash2 `output_multiplier` or `final_logit_softcapping`. Non-causal sliding windows set `sliding_window_non_causal: true`, which only pipelines that opt in (currently Qwen3-ASR) accept; bidirectional full attention without a sliding window loads across all speech pipelines.
 
 ## Adding family adapters
 

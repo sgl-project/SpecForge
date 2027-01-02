@@ -3,13 +3,32 @@
 from .canonical import read_export
 
 
+def _write_sglang(checkpoint, state, output_dir, *, target_model=None):
+    from .to_sglang import write_sglang
+
+    return write_sglang(checkpoint, state, output_dir)
+
+
+def _write_sglang_omni(checkpoint, state, output_dir, *, target_model=None):
+    from .to_sglang_omni import write_sglang_omni
+
+    return write_sglang_omni(checkpoint, state, output_dir, target_model=target_model)
+
+
+_STANDALONE_CONVERTERS = {
+    "sglang": _write_sglang,
+    "sglang_omni": _write_sglang_omni,
+}
+CONVERTERS = tuple(_STANDALONE_CONVERTERS)
+
+
 def check_export_options(
     *, export_mode=None, converter=None, target_model=None, copy_target=False
 ):
     """Validate mode/flag combinations without reading checkpoint files."""
     if export_mode not in (None, "standalone", "native"):
         raise ValueError(f"unknown export mode: {export_mode}")
-    if converter not in (None, "sglang", "sglang_omni"):
+    if converter not in (None, *CONVERTERS):
         raise ValueError(f"unknown export converter: {converter}")
     if export_mode == "native" and converter is not None:
         raise ValueError("native export keeps the target format; omit --converter")
@@ -50,17 +69,12 @@ def export_draft(
             output_dir,
             copy_target=copy_target,
         )
+    elif converter is None:
+        from .to_hf import write_hf
+
+        write_hf(checkpoint, state, model_class, output_dir)
     else:
-        if converter is None:
-            from .to_hf import write_hf
-
-            write_hf(checkpoint, state, model_class, output_dir)
-        elif converter == "sglang_omni":
-            from .to_sglang_omni import write_sglang_omni
-
-            write_sglang_omni(checkpoint, state, output_dir, target_model=target_model)
-        else:
-            from .to_sglang import write_sglang
-
-            write_sglang(checkpoint, state, output_dir)
+        _STANDALONE_CONVERTERS[converter](
+            checkpoint, state, output_dir, target_model=target_model
+        )
     return output_dir
