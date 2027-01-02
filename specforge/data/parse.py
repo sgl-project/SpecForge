@@ -21,6 +21,7 @@ from .template import ChatTemplate
 Conversation = List[Dict[str, Any]]
 
 __all__ = [
+    "DeepSeekV3Parser",
     "DeepSeekV4Parser",
     "GeneralParser",
     "GLMParser",
@@ -1006,6 +1007,62 @@ class ThinkingParser(GeneralParser):
         return super().render_with_boundaries(
             conversation, tool=tool, trimmed=trimmed, **kwargs
         )
+
+
+class DeepSeekV3Parser(GeneralParser):
+    """Render and mask DeepSeek-V3 conversations including tool-call turns."""
+
+    _TOOL_OUTPUTS_BEGIN = "<｜tool▁outputs▁begin｜>"
+    _TOOL_OUTPUTS_END = "<｜tool▁outputs▁end｜>"
+
+    def _normalize_message(self, message: dict) -> dict:
+        normalized = super()._normalize_message(message)
+        if (
+            normalized["role"] == "assistant"
+            and message.get("content") is None
+            and message.get("value") is None
+            and message.get("tool_calls")
+        ):
+            normalized["content"] = None
+        return normalized
+
+    def _sanitize_message(self, message: dict) -> dict:
+        cleaned = super()._sanitize_message(message)
+        tool_calls = cleaned.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tool_call in tool_calls:
+                function = tool_call.get("function")
+                if isinstance(function, dict) and not isinstance(
+                    function.get("arguments"), str
+                ):
+                    function["arguments"] = json.dumps(
+                        function["arguments"], ensure_ascii=False
+                    )
+        return cleaned
+
+    def _boundary_markers(self, template: ChatTemplate) -> Tuple[str, ...]:
+        markers = list(super()._boundary_markers(template))
+        markers.extend((self._TOOL_OUTPUTS_BEGIN, self._TOOL_OUTPUTS_END))
+        if template.user_header:
+            markers.append(template.user_header)
+        return tuple(dict.fromkeys(m for m in markers if m))
+
+    def set_assistant_pattern(self, chat_template: ChatTemplate):
+        self._select_plain_think_turns: Optional[bool] = None
+        header = (
+            f"(?:{re.escape(self.assistant_message_separator)}"
+            f"|{re.escape(self._TOOL_OUTPUTS_END)})"
+        )
+        eot = re.escape(self._end_of_turn_token())
+        stops = [
+            self._TOOL_OUTPUTS_BEGIN,
+            self._TOOL_OUTPUTS_END,
+            self.assistant_message_separator,
+        ]
+        if chat_template.user_header:
+            stops.append(chat_template.user_header)
+        stop_pattern = "|".join(re.escape(token) for token in dict.fromkeys(stops))
+        self.assistant_pattern = rf"{header}([\s\S]*?(?:{eot}|(?={stop_pattern}|$)))"
 
 
 class DeepSeekV4Parser(ThinkingParser):

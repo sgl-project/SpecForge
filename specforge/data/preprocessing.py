@@ -53,6 +53,7 @@ from .jsonl import (
 from .loss_mask import normalize_loss_mask_1d
 from .media import MediaSupport, PlaceholderMismatchError, bind_media, take_media
 from .parse import (
+    DeepSeekV3Parser,
     DeepSeekV4Parser,
     GeneralParser,
     GLMParser,
@@ -102,6 +103,7 @@ MEDIA_DATASET_FEATURES = Features(
 _PARSER_CLASSES = {
     "general": GeneralParser,
     "thinking": ThinkingParser,
+    "deepseek-v3": DeepSeekV3Parser,
     "deepseek-v4": DeepSeekV4Parser,
     "glm": GLMParser,
     "openai-harmony": HarmonyParser,

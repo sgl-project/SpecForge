@@ -297,6 +297,7 @@ TEMPLATE_REGISTRY.register(
         user_header="<｜User｜>",
         system_prompt="You are a helpful assistant.",
         end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="deepseek-v3",
     ),
 )
 
