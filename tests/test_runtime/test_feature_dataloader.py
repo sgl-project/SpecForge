@@ -22,6 +22,7 @@ from specforge.runtime.data_plane.streaming_ref_channel import (
     StreamingRefQueue,
 )
 from specforge.training.canonical_data import normalize_sample
+from specforge.utils import get_device_type, supports_pin_memory
 
 _OFFLINE_KEYS = ("input_ids", "loss_mask", "hidden_state", "aux_hidden_state")
 _OFFLINE_EAGLE3_TRANSFORM = partial(normalize_sample, keys=_OFFLINE_KEYS, max_len=2048)
@@ -215,7 +216,10 @@ class TestFeatureDataLoader(unittest.TestCase):
             self.assertEqual(q.in_flight(), 0)
             self.assertEqual(q.depth(), 0)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "pinned memory requires CUDA")
+    @unittest.skipUnless(
+        supports_pin_memory(get_device_type()),
+        "pinned memory requires a host-pinning accelerator",
+    )
     def test_pin_memory_pins_collated_cpu_tensors(self):
         store = LocalFeatureStore("st")
         ref = store.put(
@@ -1093,6 +1097,204 @@ class TestFeatureDataLoader(unittest.TestCase):
         finally:
             warm_loader.close()
             it.close()
+
+    def test_pin_memory_device_rejects_cpu(self):
+        store = LocalFeatureStore("st")
+        with self.assertRaisesRegex(ValueError, "pin_memory_device cannot be 'cpu'"):
+            FeatureDataLoader(store, refs=[], pin_memory=True, pin_memory_device="cpu")
+
+    def test_explicit_pin_memory_device_validates_before_starting_workers_or_leasing_refs(
+        self,
+    ):
+        import specforge.utils as sf_utils
+
+        store = LocalFeatureStore("st")
+        for invalid_spec, pattern in (
+            ("tpu", "does not support host memory pinning"),
+            ("tpu:0", "does not support host memory pinning"),
+            ("mps:0", "does not support host memory pinning"),
+            ("unknown:0", "does not support host memory pinning"),
+            (("npu", -1), "index must be >= 0"),
+            ("npu:bad", "invalid device index"),
+        ):
+            with self.subTest(init_reject=invalid_spec):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    FeatureDataLoader(
+                        store,
+                        refs=[],
+                        pin_memory=True,
+                        pin_memory_device=invalid_spec,
+                    )
+
+        offline_backend = mock.Mock()
+        offline_backend.is_available.return_value = False
+        two_device_backend = mock.Mock()
+        two_device_backend.is_available.return_value = True
+        two_device_backend.device_count.return_value = 2
+
+        runtime_cases = (
+            ("unavailable", offline_backend, ("npu", 0), RuntimeError, "not available"),
+            (
+                "missing_package",
+                RuntimeError("missing torch_musa"),
+                ("musa", 0),
+                RuntimeError,
+                "missing torch_musa",
+            ),
+            (
+                "out_of_range",
+                two_device_backend,
+                ("npu", 2),
+                ValueError,
+                "outside the 2 visible npu devices",
+            ),
+        )
+        for label, backend_or_err, pin_device, exc_type, pattern in runtime_cases:
+            for mode in ("refs", "queue"):
+                for num_workers in (0, 2):
+                    with self.subTest(case=label, mode=mode, num_workers=num_workers):
+                        refs = [
+                            store.put(
+                                {"x": torch.tensor([index], dtype=torch.float32)},
+                                sample_id=f"{label}-{mode}-{num_workers}-{index}",
+                                metadata={"run_id": "run"},
+                            )
+                            for index in range(2)
+                        ]
+                        queue = _RecordingQueue()
+                        if mode == "queue":
+                            queue.put(refs)
+                            source = {"queue": queue}
+                        else:
+                            source = {"refs": refs}
+
+                        loader = FeatureDataLoader(
+                            store,
+                            **source,
+                            batch_size=1,
+                            num_workers=num_workers,
+                            pin_memory=True,
+                            pin_memory_device=pin_device,
+                        )
+                        patch_kw = (
+                            {"side_effect": backend_or_err}
+                            if isinstance(backend_or_err, Exception)
+                            else {"return_value": backend_or_err}
+                        )
+                        with (
+                            mock.patch.object(sf_utils, "_device_module", **patch_kw),
+                            mock.patch(
+                                "specforge.runtime.data_plane.feature_dataloader.futures.ThreadPoolExecutor"
+                            ) as pool_cls,
+                            mock.patch.object(
+                                threading.Thread, "start"
+                            ) as thread_start,
+                            mock.patch.object(torch.Tensor, "pin_memory") as pin_call,
+                        ):
+                            with self.assertRaisesRegex(exc_type, pattern):
+                                next(iter(loader))
+
+                        pool_cls.assert_not_called()
+                        thread_start.assert_not_called()
+                        pin_call.assert_not_called()
+                        self.assertIsNone(loader._prefetch_state)
+                        if mode == "queue":
+                            self.assertEqual(queue.in_flight(), 0)
+                            self.assertEqual(queue.depth(), 2)
+                            self.assertEqual(queue.failures, [])
+
+    def test_pin_memory_prefetch_binds_worker_threads_to_rank_device(self):
+        import specforge.utils as sf_utils
+
+        for mode in ("refs", "queue"):
+            for explicit in (True, False):
+                with self.subTest(mode=mode, explicit=explicit):
+                    tls = threading.local()
+                    bound_calls = []
+                    pin_contexts = []
+                    main_ident = threading.get_ident()
+
+                    accelerator = mock.Mock()
+                    accelerator.is_available.return_value = True
+                    accelerator.current_device.side_effect = lambda: (
+                        3
+                        if threading.get_ident() == main_ident
+                        else getattr(tls, "device", 0)
+                    )
+
+                    def fake_set_device(index):
+                        tls.device = index
+                        bound_calls.append(
+                            (threading.current_thread().name, int(index))
+                        )
+
+                    accelerator.set_device.side_effect = fake_set_device
+
+                    def fake_pin_memory(tensor):
+                        pin_contexts.append(
+                            (
+                                threading.current_thread().name,
+                                getattr(tls, "device", None),
+                            )
+                        )
+                        return tensor.clone()
+
+                    store = LocalFeatureStore("st")
+                    refs = [
+                        store.put(
+                            {"x": torch.tensor([index], dtype=torch.float32)},
+                            sample_id=f"s{index}",
+                            metadata={"run_id": "run"},
+                        )
+                        for index in range(4)
+                    ]
+                    source = {"refs": refs}
+                    if mode == "queue":
+                        queue = SampleRefQueue()
+                        queue.put(refs)
+                        source = {"queue": queue}
+
+                    loader = FeatureDataLoader(
+                        store,
+                        **source,
+                        batch_size=1,
+                        num_workers=2,
+                        pin_memory=True,
+                        pin_memory_device=("musa", 3) if explicit else None,
+                    )
+                    with (
+                        mock.patch.object(
+                            sf_utils, "get_device_type", return_value="npu"
+                        ),
+                        mock.patch.object(
+                            sf_utils, "_device_module", return_value=accelerator
+                        ) as get_mod,
+                        mock.patch.object(torch.Tensor, "pin_memory", fake_pin_memory),
+                    ):
+                        try:
+                            batches = list(loader)
+                        finally:
+                            loader.close()
+
+                    expected_device_type = "musa" if explicit else "npu"
+                    self.assertTrue(
+                        any(
+                            call.args == (expected_device_type,)
+                            for call in get_mod.call_args_list
+                        )
+                    )
+                    self.assertEqual(len(batches), 4)
+                    self.assertEqual(len(pin_contexts), 4)
+                    self.assertTrue(bound_calls)
+                    self.assertTrue(all(idx == 3 for _, idx in bound_calls))
+                    self.assertTrue(
+                        all(
+                            thread_name.startswith(("feature-loader", "loader-fetch"))
+                            and bound_idx == 3
+                            for thread_name, bound_idx in pin_contexts
+                        ),
+                        f"worker threads pinned without rank device binding: {pin_contexts}",
+                    )
 
 
 if __name__ == "__main__":

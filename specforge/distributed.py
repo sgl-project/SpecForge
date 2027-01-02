@@ -1,4 +1,3 @@
-import importlib
 import os
 import threading
 import time
@@ -6,10 +5,9 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-import torch
 import torch.distributed as dist
 
-from specforge.utils import get_device_type, print_with_rank
+from specforge.utils import _device_module, get_device_type, print_with_rank
 
 
 @dataclass(frozen=True)
@@ -126,31 +124,6 @@ def _distributed_backend(device_type: str) -> str:
             f"unsupported distributed device type {device_type!r}; "
             f"supported: {sorted(_DISTRIBUTED_BACKENDS)}"
         ) from None
-
-
-_EXTERNAL_DEVICE_PACKAGES = {
-    "npu": ("torch_npu", "torch-npu"),
-    "musa": ("torch_musa", "torch_musa"),
-}
-
-
-def _device_module(device_type: str):
-    """Return the active accelerator module, importing external backends lazily."""
-    external = _EXTERNAL_DEVICE_PACKAGES.get(device_type)
-    if external is not None and not hasattr(torch, device_type):
-        module_name, package_label = external
-        try:
-            importlib.import_module(module_name)
-        except ImportError as exc:
-            raise RuntimeError(
-                f"SPECFORGE_DEVICE={device_type} requires a compatible {package_label} package"
-            ) from exc
-    module = getattr(torch, device_type, None)
-    if module is None:
-        raise RuntimeError(
-            f"PyTorch does not expose the requested {device_type!r} device module"
-        )
-    return module
 
 
 def _load_yunchang_globals():

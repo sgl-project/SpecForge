@@ -37,6 +37,7 @@ class DomainTrainerWiringTest(unittest.TestCase):
         topology=Topology(rank=3, world_size=8),
         store="STORE",
         runtime=None,
+        dataloader_num_workers=0,
     ):
         import specforge.training.trainer as tr
         from specforge.training.contracts import PartitionHints, ProgramSpec
@@ -171,6 +172,7 @@ class DomainTrainerWiringTest(unittest.TestCase):
                 on_fit_failure=on_fit_failure,
                 on_fit_finally=on_fit_finally,
                 topology=topology,
+                dataloader_num_workers=dataloader_num_workers,
             )
         return trainer, cap, dfc_calls, model
 
@@ -234,6 +236,96 @@ class DomainTrainerWiringTest(unittest.TestCase):
         ):
             _, captured, _, _ = self._build({"refs": list(range(6))}, store=store)
         self.assertEqual(captured["loader_kw"]["device"], "cpu")
+
+    def test_pin_memory_follows_topology_device_and_runtime_availability(self):
+        import torch
+
+        import specforge.utils as sf_utils
+        from specforge.distributed import Topology
+
+        live_backend = SimpleNamespace(is_available=lambda: True)
+        offline_backend = SimpleNamespace(is_available=lambda: False)
+
+        for device_type in ("cuda", "npu", "xpu", "musa"):
+            with self.subTest(device_type=device_type, state="available"):
+                topology = Topology(
+                    rank=3,
+                    world_size=8,
+                    local_rank=3,
+                    device_type=device_type,
+                )
+                with mock.patch.object(
+                    sf_utils, "_device_module", return_value=live_backend
+                ):
+                    _, captured, _, _ = self._build(
+                        {"refs": list(range(6))},
+                        topology=topology,
+                        dataloader_num_workers=2,
+                    )
+                self.assertTrue(captured["loader_kw"]["pin_memory"])
+                self.assertEqual(
+                    captured["loader_kw"]["pin_memory_device"], (device_type, 3)
+                )
+
+                with mock.patch.object(
+                    sf_utils, "_device_module", return_value=live_backend
+                ):
+                    _, captured_sync, _, _ = self._build(
+                        {"refs": list(range(6))},
+                        topology=topology,
+                        dataloader_num_workers=0,
+                    )
+                self.assertFalse(captured_sync["loader_kw"]["pin_memory"])
+                self.assertIsNone(captured_sync["loader_kw"]["pin_memory_device"])
+
+            with self.subTest(device_type=device_type, state="unavailable"):
+                topology = Topology(
+                    rank=1,
+                    world_size=4,
+                    local_rank=1,
+                    device_type=device_type,
+                )
+                with mock.patch.object(
+                    sf_utils, "_device_module", return_value=offline_backend
+                ):
+                    _, captured, _, _ = self._build(
+                        {"refs": list(range(6))},
+                        topology=topology,
+                        dataloader_num_workers=2,
+                    )
+                self.assertFalse(captured["loader_kw"]["pin_memory"])
+                self.assertIsNone(captured["loader_kw"]["pin_memory_device"])
+
+                with mock.patch.object(
+                    sf_utils,
+                    "_device_module",
+                    side_effect=RuntimeError("backend missing"),
+                ):
+                    _, captured_missing, _, _ = self._build(
+                        {"refs": list(range(6))},
+                        topology=topology,
+                        dataloader_num_workers=2,
+                    )
+                self.assertFalse(captured_missing["loader_kw"]["pin_memory"])
+                self.assertIsNone(captured_missing["loader_kw"]["pin_memory_device"])
+
+        # Explicit CPU and TPU topologies remain unpinned even on a CUDA host.
+        for unpinned_type in ("cpu", "tpu"):
+            with self.subTest(device_type=unpinned_type):
+                topology = Topology(device_type=unpinned_type)
+                with (
+                    mock.patch.object(torch.cuda, "is_available", return_value=True),
+                    mock.patch.object(
+                        sf_utils, "_device_module", return_value=live_backend
+                    ),
+                ):
+                    _, captured, _, _ = self._build(
+                        {"refs": list(range(6))},
+                        topology=topology,
+                        dataloader_num_workers=2,
+                    )
+                self.assertFalse(captured["loader_kw"]["pin_memory"])
+                self.assertIsNone(captured["loader_kw"]["pin_memory_device"])
 
     def test_offline_wiring_matches_assemble_trainer(self):
         try:
