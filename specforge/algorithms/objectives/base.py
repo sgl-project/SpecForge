@@ -143,6 +143,7 @@ class ObjectiveModel(nn.Module):
         self.draft_model = draft_model
         self.statistics = statistics
         self.objective = objective
+        self._prepare_batch = getattr(objective, "prepare_batch", None)
         self.registration = registration
         self.objective_name = name
         self.target_head = target_head
@@ -412,6 +413,8 @@ class ObjectiveModel(nn.Module):
             sample_ids: The batch's sample ids, one per row.
             epoch: The epoch the batch belongs to.
         """
+        if self._prepare_batch is not None:
+            tensors = self._prepare_batch(tensors)
         training = self.registration.training if self.registration else None
         sp_active = (
             self.sequence_parallel is not None and self.sequence_parallel.size > 1
@@ -560,6 +563,8 @@ class ObjectiveModel(nn.Module):
         statistic = (
             self.registration.training.window_statistic if self.registration else None
         )
+        if self._prepare_batch is not None:
+            batch = self._prepare_batch(batch)
         valid_tokens(batch)
         if self.anchor_sampling == "host":
             missing = {"anchors", "anchor_keep"} | (

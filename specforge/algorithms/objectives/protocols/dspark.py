@@ -5,6 +5,7 @@ from functools import partial
 
 import torch
 
+from specforge.algorithms.common.vlm_draft_alignment import VisionTokenOptions
 from specforge.algorithms.metrics.dspark import measure
 
 from ..base import check_options
@@ -45,7 +46,7 @@ from .dflash import COMMON_MODULES
     trains=COMMON_MODULES + ("mtp_fusion", "markov_head", "confidence_head"),
 )
 @dataclass
-class DSparkObjective:
+class DSparkObjective(VisionTokenOptions):
     num_anchors: int = 512
     loss_decay_gamma: float | None = None
 
@@ -70,6 +71,7 @@ class DSparkObjective:
     default_loss = TokenLoss("ce_l1", {"ce_weight": 0.1, "l1_weight": 0.9})
 
     def __post_init__(self):
+        super().__post_init__()
         check_options(
             counts={"num_anchors": self.num_anchors},
             positive={"loss_decay_gamma": self.loss_decay_gamma},

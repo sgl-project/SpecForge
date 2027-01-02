@@ -7,6 +7,7 @@ import torch
 from torch import Tensor
 
 from specforge.algorithms.common import batch_shapes
+from specforge.algorithms.common.vlm_draft_alignment import block_position_ids
 from specforge.modeling.draft.layers.attention.masks import (
     AttentionLayout,
     ContextBlocks,
@@ -357,6 +358,15 @@ def prepare_blocks(
     for slot in range(protocol.known_prefix_tokens):
         noisy[..., slot] = gather(ids, local_anchors + input_offset + slot).masked_fill(
             ~local_keep, spec.target_features.mask_token_id
+        )
+
+    if (
+        batch.get("vision_token_mask") is not None
+        and "position_ids" in batch
+        and config.architecture in ("DFlashDraftModel", "DSparkDraftModel")
+    ):
+        rope_positions = block_position_ids(
+            batch["position_ids"], local_positions, sequence_parallel=sequence_parallel
         )
 
     entries = tuple(
