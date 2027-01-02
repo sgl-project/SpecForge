@@ -92,6 +92,7 @@ class GQAAttention(nn.Module):
         self.q_proj = nn.Linear(
             input_size, q_width * (2 if config.output_gate else 1), **options
         )
+        self.k_proj_target = self.v_proj_target = None
         self.k_proj = nn.Linear(input_size, kv_width, **options)
         self.v_proj = nn.Linear(input_size, kv_width, **options)
         self.o_proj = nn.Linear(q_width, hidden_size, **options)
@@ -184,6 +185,8 @@ class GQAAttention(nn.Module):
         if self._fp8_projections is not None:
             from ..fp8_triton import delayed_fp8_multi_linear
 
+            if self.k_proj_target is not None:
+                raise ValueError("FP8 does not support separate target projections")
             hidden_projections, context_projections, _ = self._fp8_projections
             q_lin, k_lin, v_lin = delayed_fp8_multi_linear(
                 hidden,
@@ -204,8 +207,10 @@ class GQAAttention(nn.Module):
             if target_context is not None:
                 # Keep separate projections to preserve the existing context path's
                 # GEMM shapes and accumulation order, including its input gradients.
-                k_lin = torch.cat((self.k_proj(target_context), k_lin), dim=1)
-                v_lin = torch.cat((self.v_proj(target_context), v_lin), dim=1)
+                context_k = self.k_proj_target or self.k_proj
+                context_v = self.v_proj_target or self.v_proj
+                k_lin = torch.cat((context_k(target_context), k_lin), dim=1)
+                v_lin = torch.cat((context_v(target_context), v_lin), dim=1)
 
         if self.use_fused_qknorm_rope:
             if torch.compiler.is_compiling():

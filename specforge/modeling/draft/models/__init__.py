@@ -1,5 +1,6 @@
 """Canonical draft model implementations and their registry."""
 
+from .dflare import DFlareDraftModel
 from .dflash import DFlashDraftModel
 from .dflash2 import DFlash2DraftModel
 from .domino import DominoDraftModel
@@ -11,6 +12,7 @@ from .peagle import PEagleDraftModel
 from .registry import build_draft_model, register_draft_model, resolve_draft_model
 
 __all__ = [
+    "DFlareDraftModel",
     "DFlashDraftModel",
     "DFlash2DraftModel",
     "DominoDraftModel",

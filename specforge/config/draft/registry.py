@@ -254,6 +254,7 @@ register_component_schema(
 )
 
 register_spec("DFlashDraftModel", DFlashSpec, validate_target_context)
+register_spec("DFlareDraftModel", DFlashSpec, validate_target_context)
 register_spec("DFlash2DraftModel", DFlash2Spec, validate_dflash2)
 register_spec("DSparkDraftModel", DSparkSpec, validate_target_context)
 register_spec("DSpineDraftModel", DSpineSpec, validate_dspine)
