@@ -28,6 +28,7 @@ class DraftVocabulary(nn.Module):
             "d2t", torch.empty(draft_vocab_size, device=device, dtype=torch.long)
         )
         self._ready = False
+        self._target_ids = None
         self._reset()
 
     def _reset(self) -> None:
@@ -44,6 +45,7 @@ class DraftVocabulary(nn.Module):
         return self._ready
 
     def _apply(self, fn, recurse=True):
+        self._target_ids = None
         was_ready = self._ready
         self._ready = False
         result = super()._apply(fn, recurse=recurse)
@@ -55,6 +57,7 @@ class DraftVocabulary(nn.Module):
         keys = (prefix + "t2d", prefix + "d2t")
         present = [key in state_dict for key in keys]
         if any(present):
+            self._target_ids = None
             self._ready = False
             if not all(present):
                 raise ValueError(
@@ -121,7 +124,20 @@ class DraftVocabulary(nn.Module):
 
     def target_ids(self) -> Tensor:
         self.require_ready()
-        return self.d2t + torch.arange(self.draft_vocab_size, device=self.d2t.device)
+        # Keep column identity stable across rollouts for compact teacher tiles.
+        offsets = self.d2t
+        if self._target_ids is not None:
+            source, version, ids, ids_version = self._target_ids
+            if (
+                source is offsets
+                and offsets._version == version
+                and ids._version == ids_version
+            ):
+                return ids
+        ids = offsets + torch.arange(self.draft_vocab_size, device=offsets.device)
+        if not offsets.is_inference() and not ids.is_inference():
+            self._target_ids = offsets, offsets._version, ids, ids._version
+        return ids
 
     def to_target(self, draft_ids: Tensor) -> Tensor:
         self.require_ready()

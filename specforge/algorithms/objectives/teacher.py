@@ -5,6 +5,27 @@ from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+from torch.utils.weak import WeakTensorKeyDictionary
+
+# One host split per tile, owned only as long as the selected columns live.
+_tile_ends = WeakTensorKeyDictionary()
+
+
+def _selected_ends(ids, vocab_size, chunk_size):
+    # Inference tensors have no version counter to detect in-place edits.
+    key = None if ids.is_inference() else (ids._version, vocab_size, chunk_size)
+    cached = _tile_ends.get(ids)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+
+    host = ids.tolist()
+    ends = tuple(
+        bisect_left(host, min(start + chunk_size, vocab_size))
+        for start in range(0, vocab_size, chunk_size)
+    )
+    if key is not None:
+        _tile_ends[ids] = key, ends
+    return ends
 
 
 @torch.no_grad()
@@ -37,21 +58,19 @@ def tiled_logsumexp_argmax(
     running_argmax = torch.zeros(lead_shape, dtype=torch.long, device=device)
 
     selected_logits = None
-    selected_ids_host = None
     selected_start = 0
     if selected_token_ids is not None:
-        # Copy once so chunk boundaries do not synchronize the device inside the loop.
-        selected_ids_host = selected_token_ids.tolist()
+        ends = _selected_ends(selected_token_ids, vocab_size, chunk_size)
         selected_logits = torch.empty(
-            (*lead_shape, len(selected_ids_host)), dtype=torch.float32, device=device
+            (*lead_shape, len(selected_token_ids)), dtype=torch.float32, device=device
         )
 
     for start in range(0, vocab_size, chunk_size):
         end = min(start + chunk_size, vocab_size)
         chunk_logits = F.linear(hidden, weight[start:end]).float()
 
-        if selected_ids_host is not None:
-            selected_end = bisect_left(selected_ids_host, end, lo=selected_start)
+        if selected_token_ids is not None:
+            selected_end = ends[start // chunk_size]
             if selected_end > selected_start:
                 chunk_indices = selected_token_ids[selected_start:selected_end] - start
                 torch.index_select(

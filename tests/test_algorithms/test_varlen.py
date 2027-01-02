@@ -820,6 +820,23 @@ class Eagle3VarlenTest(unittest.TestCase):
         assert_matches(self, actual, expected, half=backend == "fa")
         return actual[0]
 
+    def test_compact_teacher_reuses_columns_across_packed_rollouts(self):
+        config = eagle_config()
+        runtime = make_runtime(
+            config,
+            "sdpa",
+            options={"ttt_length": 2},
+            loss={"execution": {"teacher_chunk_size": 8}},
+        )
+        samples = make_samples(config)
+        columns = runtime.draft_model.vocabulary.target_ids()
+        with patch.object(columns, "tolist", wraps=columns.tolist) as read:
+            cold = run_packed(runtime, samples)
+            runtime.zero_grad(set_to_none=True)
+            warm = run_packed(runtime, samples)
+            read.assert_called_once_with()
+        torch.testing.assert_close(warm, cold, rtol=0, atol=0)
+
     def test_matches_single_sample_microbatches_on_each_backend(self):
         samples = make_samples(eagle_config())
         for backend, model_backend, rollout in self.backends():
@@ -1269,6 +1286,12 @@ class VocabularyTargetIdsTest(unittest.TestCase):
         selected = t2d.nonzero().flatten()
         vocabulary.load_mapping(t2d=t2d, d2t=selected - torch.arange(3))
         torch.testing.assert_close(vocabulary.target_ids(), selected)
+        vocabulary.target_ids().zero_()
+        torch.testing.assert_close(vocabulary.target_ids(), selected)
+        state = {"t2d": t2d.roll(1), "d2t": vocabulary.d2t + 1}
+        vocabulary.load_state_dict(state)
+        torch.testing.assert_close(vocabulary.target_ids(), selected + 1)
+        vocabulary.load_mapping(t2d=t2d, d2t=selected - torch.arange(3))
         values = torch.randn(2, 8)
         torch.testing.assert_close(
             values.index_select(-1, vocabulary.target_ids()), values[..., t2d]
@@ -1276,6 +1299,26 @@ class VocabularyTargetIdsTest(unittest.TestCase):
         # an equal vocabulary is the identity mapping
         identity = DraftVocabulary(vocab_size=4, draft_vocab_size=4)
         torch.testing.assert_close(identity.target_ids(), torch.arange(4))
+
+    def test_target_ids_refresh_after_swap_restore(self):
+        from specforge.modeling.draft.models.vocabulary import DraftVocabulary
+
+        def mapped(offset):
+            vocab = DraftVocabulary(vocab_size=8, draft_vocab_size=3, device=DEVICE)
+            mask = torch.zeros(8, dtype=torch.bool, device=DEVICE)
+            mask[offset : offset + 3] = True
+            vocab.load_mapping(t2d=mask, d2t=torch.full_like(vocab.d2t, offset))
+            return vocab
+
+        vocab, source = mapped(0), mapped(2)
+        torch.testing.assert_close(vocab.target_ids(), torch.arange(3, device=DEVICE))
+        previous = torch.__future__.get_swap_module_params_on_conversion()
+        try:
+            torch.__future__.set_swap_module_params_on_conversion(True)
+            vocab.load_state_dict(source.state_dict(), assign=True)
+            torch.testing.assert_close(vocab.target_ids(), source.target_ids())
+        finally:
+            torch.__future__.set_swap_module_params_on_conversion(previous)
 
     def test_predictions_reject_invalid_prediction_index(self):
         config = eagle_config()

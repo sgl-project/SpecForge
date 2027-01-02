@@ -37,6 +37,42 @@ class CompactTeacherStrategyTest(unittest.TestCase):
                     sum(c.args[1].shape[0] for c in linear.call_args_list), 64
                 )
 
+    def test_tile_boundaries_follow_columns_and_chunk_size(self):
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            hidden = torch.ones(2, 1, device=device)
+            weight = torch.arange(11, device=device).float()[:, None]
+            ids = torch.tensor([0, 3, 4, 10], device=device)
+
+            def project(columns, width):
+                return tiled_logsumexp_argmax(
+                    hidden, weight, chunk_size=width, selected_token_ids=columns
+                )
+
+            other = torch.tensor([4, 5, 6, 7], device=device)
+            for columns, width in (
+                (ids, 4),
+                (ids, 3),
+                (other, 3),
+                (other, 11),
+                (ids[:0], 12),
+            ):
+                with (
+                    self.subTest(device=device, width=width),
+                    patch.object(columns, "tolist", wraps=columns.tolist) as read,
+                ):
+                    cold = project(columns, width)
+                    warm = project(columns, width)
+                    read.assert_called_once_with()
+                    torch.testing.assert_close(warm, cold, rtol=0, atol=0)
+                    self.assertTrue(
+                        torch.equal(warm[2], (hidden @ weight.T)[:, columns])
+                    )
+
+            ids.copy_(other)
+            self.assertTrue(
+                torch.equal(project(ids, 3)[2], (hidden @ weight.T)[:, ids])
+            )
+
     def test_argmax_ties_keep_first_token(self):
         hidden = torch.ones(1, 1, 4)
         weight = torch.zeros(8, 4)
